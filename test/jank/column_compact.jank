@@ -1,0 +1,91 @@
+(ns column-compact-checks
+  "Compaction must survive a fresh connection, not just the writer's cache."
+  (:require [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.columns.delta :as delta]))
+
+(def root (first *command-line-args*))
+(def path (str root "/db"))
+(def schema {:a {:db/valueType :db.type/long}
+             :b {:db/valueType :db.type/ref}
+             :c {:db/valueType :db.type/string}
+             :t {:db/valueType :db.type/tuple :db/tupleTypes [:db.type/long :db.type/long]}
+             :name {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :weight {:db/valueType :db.type/double}})
+
+(defn admit! [conn s dir rows]
+  (d/with-conn [src (d/create-conn nil s)]
+    (d/transact! src rows)
+    (d/fill-transactional-columns! conn dir (d/export-columns! @src dir))))
+
+(defn rejected? [f] (try (f) false (catch :default _ true)))
+
+(defn check! [expected]
+  (d/with-transactional-columns path
+    (fn [view]
+      (assert (= (d/datoms expected :eav) (d/datoms view :eav)))
+      (assert (= (d/datoms expected :ave) (d/datoms view :ave)))
+      (assert (= (:revision expected) (:revision view))))))
+
+(defn compact! [conn n]
+  (let [before @conn
+        receipt (d/compact-transactional-columns! conn)]
+    (assert (= (inc (:revision before)) (:revision @conn) (:revision receipt)
+               (get-in @conn [:transactional-base :revision])))
+    (assert (= n (:columns receipt)))
+    (assert (= (:facts receipt) (count (d/datoms before :eav))))
+    (assert (= (d/datoms before :eav) (d/datoms @conn :eav)))
+    (assert (nil? (:column-delta @conn)))
+    (assert (= 0 (:columns (d/compact-transactional-columns! conn))))
+    (assert (= (:revision receipt) (:revision @conn)))
+    (check! @conn)))
+
+(def snapshot
+  (d/with-conn [conn (d/create-conn path schema)]
+    (assert (rejected? #(d/compact-transactional-columns! conn)))
+    (admit! conn (select-keys schema [:a :b]) (str root "/numeric")
+            [{:db/id 1 :a 100 :b 3} {:db/id 3 :a 0}])
+    (admit! conn (select-keys schema [:c :t :name]) (str root "/pooled")
+            [{:db/id 1 :c "one" :t [4 5] :name "first"}
+             {:db/id 3 :c "three" :t [6 7] :name "third"}])
+    ;; Keep a reader of the pristine arrays and one with private patches
+    ;; alive while a third revision replaces the on-disk columns.
+    (d/with-transactional-columns path
+      (fn [base]
+        (d/transact! conn [[:db/add 1 :a -1] [:db/retract 3 :a 0] [:db/add 1 :b 1]])
+        (d/with-transactional-columns path
+          (fn [pinned]
+            (let [prior (d/datoms pinned :eav)]
+              (d/transact! conn [[:db/add 1 :a -2]])
+              (compact! conn 2)
+              (assert (= prior (d/datoms pinned :eav)))
+              (assert (= -1 (:a (d/entity pinned 1)))))))
+        (assert (= 100 (:a (d/entity base 1))))
+        (assert (= 0 (:a (d/entity base 3))))))
+    (d/transact! conn [[:db/add 3 :t [-1 0]] [:db/add 1 :c "東京"]
+                       [:db/add 3 :name "new"] [:db/add 3 :weight 1.5]])
+    (compact! conn 4)
+    ;; Another commit must treat the compacted values as the originals.
+    (d/transact! conn [[:db/add 1 :a 3]])
+    (d/transact! conn [[:db/add 1 :a -2]])
+    (compact! conn 0)
+    @conn))
+
+(lmdb/with-read-only path
+  (fn [txn]
+    (doseq [prefix ["e/" "column-history/" delta/key-prefix]]
+      (assert (zero? (lmdb/reduce-prefix txn prefix :none (fn [n _ _] (inc n)) 0))))))
+
+(d/with-conn [conn (d/get-conn path)]
+  (assert (= (d/datoms snapshot :eav) (d/datoms @conn :eav)))
+  (assert (= "three" (:c (d/entity @conn [:name "new"]))))
+  (assert (= "東京" (:c (d/entity @conn 1))))
+  (check! @conn)
+  (d/transact! conn [[:db/retractEntity 1]])
+  (compact! conn 5)
+  (d/transact! conn [[:db/add 4294967300 :weight 2.0]])
+  (let [before @conn]
+    (assert (rejected? #(d/compact-transactional-columns! conn)))
+    (assert (= (:revision before) (:revision @conn)))
+    (check! before)))
+(println "JANK-COLUMN-COMPACT-PASSED")

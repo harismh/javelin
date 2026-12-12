@@ -141,7 +141,9 @@
     (io/write-byte! bit-ptr byte-index (bit-or byte mask))
     (io/write-value! (:ptr values) (* i width) width raw)))
 
-(defn- format-catalog [facts cols]
+(defn format-catalog
+  "Encode column descriptors in their on-disk slot order."
+  [facts cols]
   (str catalog-magic "\t" facts "\n"
        (apply str (map (fn [{:keys [name type width lo hi count]}]
                          (str (str/join "\t" [name type width lo hi count]) "\n"))
@@ -320,7 +322,7 @@
   [db mapping]
   (track-map! (:mappings db) mapping))
 
-(defn- read-cell [{:keys [ptr size]} {:keys [type width values]} i]
+(defn read-cell [{:keys [ptr size]} {:keys [type width values]} i]
   (let [raw (io/little-value (:ptr values) (* i width) width)]
     (case type
       "s" (do

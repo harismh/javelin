@@ -125,6 +125,23 @@ the generated loop took **7.5% less time** than the existing SIMD path
 and finished within 1% of a hand-written loop. JOB exercises the
 separate minimum executor.
 
+### Reading after writes
+
+The results above time queries on prepared data. In a separate
+[transactional STATS-CEB run](benchmarks/stats-ceb/transactions.md),
+each pass opened a fresh view and ran all 146 counts. After 255 commits
+changing **25% of entities**, Javelin took **0.550 s** and Datalevin
+**5.290 s**. Javelin spent **7.36 ms** opening the view, down from
+**24.90 s** before it tracked changes by cell. All counts agreed at all
+six checkpoints. We measured compaction separately after the final pass.
+
+Peak physical footprint was **2,970 MiB** for Javelin and **3,793 MiB**
+for Datalevin. Writes showed a tradeoff. For batches of
+1,024 operations, Javelin's median commit took **50.43 ms** against
+Datalevin's **56.24 ms**, while its 95th percentile was **236.57 ms**
+against **61.49 ms**. Loading the writable store took **20.52 s** from
+typed columns in Javelin and **5.14 s** from binary facts in Datalevin.
+
 ## How Javelin works
 
 An ordinary [connection](src/javelin/store.jank) keeps entity and attribute
@@ -148,7 +165,10 @@ one value per entity.
 
 After validating the counts, the importer publishes the directory with an
 atomic rename. Applications can memory-map the files or load disjoint groups
-of attributes into [DLMDB](src/javelin/columns/transactional.jank).
+of attributes into [DLMDB](src/javelin/columns/transactional.jank). Opening
+a writable store walks the set bits in each bitmap and builds the entity
+and AVE maps with temporary mutable collections. The connection publishes
+immutable maps once the load finishes.
 
 ### Reading columns after a transaction
 
@@ -158,12 +178,24 @@ stores the current attributes for each changed entity. An empty record
 marks a deletion. A reader sees the same revision throughout its callback,
 even if another transaction commits. Collect results inside the callback.
 
-The [overlay](src/javelin/columns/overlay.jank) compares those records with
-the base and borrows unchanged columns directly. When the changed columns
-and any required string or tuple pools fit a 64 MiB copy budget, the reader
-patches private copies and can still run SIMD queries. If a change exceeds
-that budget or cannot use the column encoding, the general evaluator merges
-the base and replacement records as it scans.
+For cardinality-one integers and references, the writer also maintains a
+[delta](src/javelin/columns/delta.jank) for each changed cell. A second
+edit replaces the pending value. Restoring the imported value removes
+the delta. The reader walks those records by attribute and entity ID,
+patches private copies of the affected columns and borrows the rest.
+
+If the delta cannot describe the full revision, the
+[overlay](src/javelin/columns/overlay.jank) compares the entity records
+with the base. Both paths keep typed execution when the layout permits
+it and the copies fit within 64 MiB. Otherwise the general evaluator
+merges the base and changes as it scans.
+
+Call [`d/compact-transactional-columns!`](src/javelin/columns/compact.jank)
+on the write connection to fold a typed overlay into the base. One DLMDB
+transaction rewrites the affected columns and their catalogs and retires
+the pending records. Readers already in progress keep their original
+revision. Compaction leaves a clean base alone and rejects scan-only
+views without changing the database.
 
 ### Query planner
 
@@ -252,7 +284,9 @@ a trusted local machine.
 
 [JOB](benchmarks/JOB-bench/README.md) and
 [STATS-CEB](benchmarks/stats-ceb/README.md) exercise read-only joins
-over imported columns. The other 12 suites in [Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
+over imported columns. We also run STATS-CEB after
+[scattered writes](benchmarks/stats-ceb/transactions.md).
+The other 12 suites in [Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
 still need jank runners and result checks.
 
 - **Joins and analytics** — TPC-H and the TPC-DS-derived DSB workload.
@@ -353,10 +387,10 @@ keeping the same separation between code, parameters and data.
   For sums and grouped results, generated code could reuse the branch
   counts from the [film example](#query-planner) to weight each film's
   contribution. Projecting fewer variables may require deduplication.
-- **Overlays and compaction.** Tracking [changes](src/javelin/columns/overlay.jank)
-  by block would let generated code scan unchanged blocks directly
-  and merge updates only where needed. Compaction would fold changes into
-  a new base while active readers finish on their original snapshot.
+- **Smaller copies.** Today, changing one cell can require copying a whole
+  column. Tracking [changes by block](benchmarks/stats-ceb/overlay-analysis.md)
+  would let generated code scan unchanged blocks directly. The planner
+  could also use the rate of fresh reads to recommend when to compact.
 
 ## Run locally
 

@@ -2,18 +2,29 @@
   "Publish and borrow column groups within the caller's DLMDB transaction."
   (:include "dlmdb.h")
   (:require [javelin.columns :as columns]
+            [javelin.columns.delta :as delta]
             [javelin.columns.io :as io]
             [javelin.columns.overlay :as overlay]
             [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]))
 
-(defn- prefix [group]
+(defn prefix [group]
   (io/check (pos-int? group) "Invalid column group" {:group group})
   (str "column/" group "/"))
 
-(defn- with-group [txn group f]
+(defn with-group [txn group f]
   (let [key-prefix (prefix group)]
-    (columns/with-blobs #(lmdb/borrowed txn (str key-prefix %)) f)))
+    (columns/with-blobs #(lmdb/borrowed txn (str key-prefix %))
+      (fn [view]
+        ;; A compacted string or tuple column can have its own extended
+        ;; pool. Other columns keep using the group's original offsets.
+        (f (assoc view :group group
+             :columns (reduce-kv
+                        (fn [out attr {:keys [type id] :as col}]
+                          (let [pool (when (or (= "s" type) (= "t" type))
+                                       (lmdb/borrowed txn (str key-prefix id ".pool")))]
+                            (assoc out attr (assoc col :group group :pool (or pool (:pool view))))))
+                        {} (:columns view))))))))
 
 (defn- merge-attributes [known descriptors]
   (reduce-kv (fn [known attr {:keys [type count] :as col}]
@@ -35,11 +46,7 @@
     (walk groups [])))
 
 (defn- combined-view [views]
-  (let [cols (reduce (fn [known view]
-                       (merge-attributes known
-                         (into {} (map (fn [[attr col]] [attr (assoc col :pool (:pool view))])
-                                       (:columns view)))))
-                     {} views)]
+  (let [cols (reduce merge-attributes {} (map :columns views))]
     (assoc (first views)
       :columns cols
       :attribute-order (vec (sort (keys cols)))
@@ -74,15 +81,52 @@
                   {:actual (:count db) :expected (:facts transactional-base)})
         (if (= revision (:revision transactional-base))
           (f db)
-          (overlay/with-overlay db header (read-replacements txn high-id) f))))))
+          (let [fallback #(overlay/with-overlay db header (read-replacements txn high-id) f)]
+            (if-let [manifest (delta/current header)]
+              (overlay/with-fixed-deltas db header txn manifest fallback f)
+              (fallback))))))))
 
 (defn entities
   "Return {entity {attribute #{value}}} for the specified groups."
   [txn groups]
   (with-groups txn groups
     (fn [views]
-      (reduce (fn [out [e a v]] (assoc-in out [e a] #{v}))
-              {} (columns/datoms (combined-view views))))))
+      (let [db (combined-view views)
+            entities (volatile! (transient {}))]
+        ;; Keep the borrowed mappings pinned for the whole scan. Reading the
+        ;; bitmaps and typed arrays directly avoids one lazy-seq and one
+        ;; begin/end-read pair per datom.
+        (columns/with-read db
+          (fn []
+            (doseq [attr (:attribute-order db)]
+              (let [{:keys [lo hi count bitmap pool] :as col}
+                    (get (:columns db) attr)]
+                (when (pos? count)
+                  (let [span (inc (- hi lo))
+                        bitmap-size (:size bitmap)
+                        bitmap-ptr (:ptr bitmap)]
+                    (loop [byte-index 0]
+                      (when (< byte-index bitmap-size)
+                        (let [bits (io/u8 bitmap-ptr byte-index)]
+                          (loop [remaining bits]
+                            (when (pos? remaining)
+                              (let [bit-index (cpp/std.countr_zero (cpp/cast cpp/uint32_t remaining))
+                                    slot (+ (* byte-index 8) bit-index)]
+                                (when (< slot span)
+                                  (let [value (columns/read-cell (or pool (:pool db)) col slot)
+                                        entity (+ lo slot)
+                                        outer @entities
+                                        attrs (get outer entity)
+                                        attrs (if attrs
+                                                (assoc! attrs attr #{value})
+                                                (transient {attr #{value}}))]
+                                    (vreset! entities (assoc! outer entity attrs))))
+                                (recur (bit-and remaining (dec remaining))))))
+                          (recur (inc byte-index)))))))))))
+        (persistent!
+          (reduce-kv (fn [result entity attrs]
+                       (assoc! result entity (persistent! attrs)))
+                     (transient {}) (persistent! @entities)))))))
 
 (defn stage!
   "Publish a validated snapshot's files into the transaction under group."

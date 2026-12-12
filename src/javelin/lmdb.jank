@@ -261,6 +261,31 @@
    (let [prefix (when (pos? (count prefix)) prefix)]
      (reduce-cursor txn true prefix true nil false prefix projection f init))))
 
+(defn delete-prefix!
+  "Delete a nonempty key prefix in an unjournaled write transaction.
+   Return the number of removed records without copying keys or values."
+  [[box dbi] prefix]
+  (when (or *record-mutation* (not (string? prefix)) (empty? prefix))
+    (throw (ex-info "Expected an unjournaled transaction and a key prefix" {})))
+  (let [cursor (#cpp (:* MDB_cursor))
+        txn (cpp/unbox (:* MDB_txn) box)
+        text (cpp/cast cpp/jtl.immutable_string prefix)
+        lower (cpp/std.string_view (.data text) (.size text))
+        k (input-val text)
+        v (cpp/MDB_val)]
+    (check :cursor-open (cpp/mdb_cursor_open txn dbi (cpp/& cursor)))
+    (try
+      (loop [n 0 code (long (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_SET_RANGE))]
+        (if (= code cpp/MDB_NOTFOUND) n
+          (do
+            (check :cursor-get code)
+            (if-not (.starts_with (val-view k) lower) n
+              (do
+                (check :cursor-del (cpp/mdb_cursor_del cursor 0))
+                ;; DLMDB positions NEXT on the first record after the deleted key.
+                (recur (inc n) (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_NEXT)))))))
+      (finally (cpp/mdb_cursor_close cursor)))))
+
 (defn borrowed
   "A borrowed binary value. Use it before the next write and within this transaction."
   [[box dbi] key]

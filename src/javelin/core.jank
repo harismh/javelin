@@ -121,6 +121,13 @@
 (def enable-bounded-remote-writes! store/enable-bounded-remote-writes!)
 (def fill-transactional-columns! store/fill-columns!)
 
+(defn compact-transactional-columns!
+  "Fold committed changes into the typed base atomically. Return the new
+   revision, fact count, number of rewritten columns and retired entity
+   records. A clean base is unchanged. Scan-only views cannot be compacted."
+  [conn]
+  (store/compact-columns! conn))
+
 (defmacro with-conn [[name expr] & body]
   `(let [~name ~expr] (try ~@body (finally (close ~name)))))
 

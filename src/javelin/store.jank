@@ -2,7 +2,9 @@
   "One native environment per directory. Each handle dereferences to its last
    published immutable snapshot. A fresh db call also observes external writers."
   (:include "pthread.h" "filesystem" "dlmdb.h")
-  (:require [javelin.columns.transactional :as transactional]
+  (:require [javelin.columns.compact :as compact]
+            [javelin.columns.delta :as delta]
+            [javelin.columns.transactional :as transactional]
             [javelin.edn :as edn]
             [javelin.index :as index]
             [javelin.lmdb :as lmdb]
@@ -296,8 +298,14 @@
 
 (defn- persist-changes! [txn before forms]
   (let [{:keys [after changed updates] :as result} (changes before forms)
-        overflow (reduce (partial index/persist! txn (:schema after)) (:ave-overflow before {}) updates)
-        after (cond-> (assoc after :ave-overflow overflow)
+        ;; An imported base has no complete on-disk AVE, so ave-range always
+        ;; uses the immutable in-memory index. Persist the column differences
+        ;; instead of maintaining a second, partial index of changed values.
+        after (if (:transactional-base before)
+                (delta/record! txn before after updates)
+                (assoc after :ave-overflow
+                  (reduce (partial index/persist! txn (:schema after)) (:ave-overflow before {}) updates)))
+        after (cond-> after
                 (:sparse-base before) (update :fact-counts sparse/counts updates)
                 (:remote-history before)
                 (assoc :remote-ave-history
@@ -306,11 +314,10 @@
       (let [attrs (get-in after [:entities e])]
         (if (or (:sparse-base before) (:remote-history before))
           (sparse/put! txn e (:revision after) attrs (get-in before [:remote-history :started]))
-          (let [value (when (or (:transactional-base before) attrs) (edn/encode (or attrs {})))]
-            (lmdb/store! txn (str "e/" e) value)
-            (when (:transactional-base before)
-              (lmdb/store! txn (str "column-history/" (index/value-key :db.type/ref e) "/"
-                                    (index/value-key :db.type/long (:revision after))) value))))))
+          ;; Borrowed column readers pin their revision in DLMDB. The latest
+          ;; entity (or tombstone) suffices for reopen and the scan fallback.
+          (lmdb/store! txn (str "e/" e)
+                       (when (or (:transactional-base before) attrs) (edn/encode (or attrs {})))))))
     (write-header! txn (dissoc after :entities :ave :identity-index))
     (assoc result :after after)))
 
@@ -439,6 +446,14 @@
                       (throw (ex-info "Inconsistent derived tuple" {:attr a :entity e})))))))
             (write-header! txn h)
             [(assoc receipt :revision revision) data]))))))
+
+(defn compact-columns! [conn]
+  (write! conn
+    (fn [txn before]
+      (let [[receipt after] (compact/compact! txn before)]
+        (when-not (identical? before after)
+          (write-header! txn (dissoc after :entities :ave :identity-index)))
+        [receipt after]))))
 
 (defn ave-range
   "Seek a live, complete AVE index. Return nil when the immutable view is needed."

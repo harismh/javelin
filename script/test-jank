@@ -39,13 +39,15 @@ def main():
     with TemporaryDirectory(prefix="javelin-jank-") as scratch:
         tmp = Path(scratch)
         signed_bounds(tmp)
-        for name in ["transaction", "query", "semijoin", "branch", "count_kernel", "count_tree",
+        for name in ["transaction", "index_build", "query", "semijoin", "branch", "count_kernel", "count_tree",
                      "mask_simd", "minimum", "csv",
                      "wal", "search", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")
         jank("test/jank/kv.jank", tmp / "kv")
         jank("test/jank/core.jank", tmp / "core")
         jank("test/jank/column_overlay.jank", tmp / "overlay")
+        jank("test/jank/column_overlay_delta.jank")
+        jank("test/jank/column_compact.jank", tmp / "compact")
         jank("test/jank/sparse.jank", tmp / "sparse")
         jank("test/jank/history.jank", tmp / "history")
         jank("test/jank/reduction.jank", tmp / "columns")

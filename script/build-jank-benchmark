@@ -7,11 +7,12 @@ case "${1:-}" in
   job)       module=job-bench;   bench="$root/benchmarks/JOB-bench/jank" ;;
   stats-ceb) module=stats-bench; bench="$root/benchmarks/stats-ceb" ;;
   branches)  module=branch-bench; bench="$root/benchmarks/stats-ceb" ;;
-  *) echo "Usage: $0 job|stats-ceb|branches [source-directory [target-directory]]" >&2; exit 2 ;;
+  transactions) module=transaction-bench; bench="$root/benchmarks/stats-ceb" ;;
+  *) echo "Usage: $0 job|stats-ceb|branches|transactions [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1
-if [ "$suite" = branches ]; then suite=stats-ceb; fi
+case "$suite" in branches|transactions) suite=stats-ceb ;; esac
 target=${3:-"$build/$suite"}
 include=${DLMDB_INCLUDE_DIR:-"$build/dlmdb/libraries/liblmdb"}
 libdir="$build"

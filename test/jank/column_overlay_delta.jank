@@ -1,0 +1,90 @@
+(ns column-overlay-delta-checks
+  "Verify persisted fixed-width deltas and the existing fallback reader."
+  (:include "filesystem")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]))
+
+(def schema
+  {:item/rank {:db/valueType :db.type/long}
+   :item/target {:db/valueType :db.type/ref}
+   :item/label {:db/valueType :db.type/string}})
+
+(defn- view! [path f] (d/with-transactional-columns path f))
+
+(defn- compare-view! [path expected]
+  (view! path
+    (fn [view]
+      (assert (= (d/datoms expected :eav) (d/datoms view :eav)))
+      (assert (= (d/count-datoms expected nil nil nil) (:count view)))
+      (assert (= (:revision expected) (:revision view))))))
+
+(let [dir (io/create-staging!
+            (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-delta"))
+      path (str dir "/store")
+      prepared (str dir "/base")
+      far 4294967429]
+  (try
+    (d/with-conn [writer (d/create-conn path schema)]
+      (d/with-conn [source (d/create-conn nil schema)]
+        (d/transact! source [[:db/add 10 :item/rank 1] [:db/add 11 :item/rank 2]
+                             [:db/add 10 :item/target 11] [:db/add 11 :item/target 10]
+                             [:db/add 10 :item/label "original"]])
+        (d/fill-transactional-columns! writer prepared (d/export-columns! @source prepared)))
+      (let [original (view! path #(select-keys (get-in % [:columns :item/rank]) [:id :group]))]
+        (d/transact! writer [[:db/add 10 :item/rank 3] [:db/retract 11 :item/rank 2]])
+        (view! path
+          (fn [view]
+            (let [column (get-in view [:columns :item/rank])]
+              (assert (= original (select-keys column [:id :group])))
+              (assert (:patched? column))
+              (assert (not (:patched? (get-in view [:columns :item/target]))))
+              (assert (= 2 (get-in view [:column-delta :attributes :item/rank :records])))
+              (assert (= 3 (:item/rank (d/entity view 10))))
+              (assert (nil? (:item/rank (d/entity view 11))))
+              ;; A reader already borrowing the prior revision is immutable.
+              (d/transact! writer [[:db/add 10 :item/rank -7]])
+              (assert (= 3 (:item/rank (d/entity view 10)))))))
+        (compare-view! path @writer)
+        (view! path
+          (fn [view]
+            (assert (= -7 (:item/rank (d/entity view 10))))
+            (assert (= 2 (get-in view [:column-delta :attributes :item/rank :records])))))
+        (d/transact! writer [[:db/add 10 :item/rank 1] [:db/add 11 :item/rank 2]])
+        (view! path
+          (fn [view]
+            (assert (not (:patched? (get-in view [:columns :item/rank]))))
+            (assert (zero? (get-in view [:column-delta :attributes :item/rank :records])))))
+        (d/transact! writer [[:db/add 10 :item/target 10]])
+        (view! path
+          (fn [view]
+            (assert (:patched? (get-in view [:columns :item/target])))
+            (assert (= 10 (:item/target (d/entity view 10))))))
+        ;; A value beyond an existing narrow reference must use the scan,
+        ;; but reverting removes its delta and makes the typed view viable.
+        (d/transact! writer [[:db/add 10 :item/target far]])
+        (view! path (fn [view] (assert (nil? (:columns view)))))
+        (compare-view! path @writer)
+        (d/transact! writer [[:db/add 10 :item/target 11]])
+        (view! path (fn [view] (assert (:columns view))))
+        ;; Add below a full column’s low bound; the old span cannot fit it.
+        (d/transact! writer [[:db/add 9 :item/rank 4]])
+        (compare-view! path @writer)
+        (d/transact! writer [[:db/retract 9 :item/rank 4]])
+        (d/transact! writer [[:db/add far :item/rank 4]])
+        (view! path (fn [view] (assert (nil? (:columns view)))))
+        (compare-view! path @writer)
+        (d/transact! writer [[:db/retract far :item/rank 4] [:db/add 10 :item/rank 14]])
+        (view! path (fn [view] (assert (:columns view))))))
+    (d/with-conn [writer (d/create-conn path)]
+      (compare-view! path @writer)
+      (d/transact! writer [[:db/add 10 :item/label "changed"]])
+      (view! path
+        (fn [view]
+          (assert (nil? (:column-delta view)))
+          (assert (= "changed" (:item/label (d/entity view 10))))
+          (assert (get-in view [:columns :item/label :pool :patched?]))))
+      (compare-view! path @writer))
+    (finally (cpp/std.filesystem.remove_all
+               (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+
+(println :jank-column-overlay-delta-passed)

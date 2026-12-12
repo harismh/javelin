@@ -1,0 +1,159 @@
+(ns transaction-bench
+  "Measure public transactions and fresh typed snapshots of STATS-CEB."
+  (:include "time.h" "cstdio" "filesystem")
+  (:require [clojure.string :as str]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.int64 :as int64]))
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read monotonic clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn- emit! [& fields]
+  (println (str/join "," fields))
+  (cpp/fflush cpp/nullptr))
+
+(defn- require! [ok message context]
+  (when-not ok (throw (ex-info message context))))
+
+(defn- read-edn [path]
+  (edn/read-string (slurp path)))
+
+(defn- corpus [directory]
+  (let [queries (read-edn (str directory "/queries.edn"))]
+    (require! (and (vector? queries) (= 146 (count queries))
+                   (= (set (range 1 147)) (set (map :id queries)))
+                   (every? #(and (sequential? (:query %)) (nat-int? (:expected-count %))) queries))
+              "Unexpected STATS-CEB query corpus" {:directory directory})
+    queries))
+
+(defn- steps [directory]
+  (let [steps (read-edn (str directory "/steps.edn"))]
+    (require! (and (vector? steps)
+                   (= {:step 0 :total 0 :batches []} (first steps))
+                   (= (vec (range (count steps))) (mapv :step steps))
+                   (every? (fn [{:keys [total batches]}]
+                             (and (nat-int? total) (vector? batches)
+                                  (every? #(and (string? %) (re-matches #"[0-9]+\.edn" %)) batches)))
+                           steps))
+              "Invalid transactional benchmark steps" {:directory directory})
+    steps))
+
+(defn- fresh-directory! [directory]
+  (let [p (cpp/std.filesystem.path (cpp/cast cpp/std.string directory))]
+    (when (cpp/std.filesystem.exists p)
+      (require! (and (cpp/std.filesystem.is_directory p) (cpp/std.filesystem.is_empty p))
+                "Transaction benchmark requires a fresh store" {:directory directory}))))
+
+(defn- base-info [directory]
+  (let [db (d/open-column-db directory)]
+    (try (select-keys db [:schema :count])
+         (finally (d/close-db db)))))
+
+(defn- effects [snapshot batch]
+  (require! (and (vector? batch) (<= 1 (count batch) 1024))
+            "Invalid transaction batch size" {:size (count batch)})
+  (reduce
+    (fn [expected [op e a v :as form]]
+      (require! (and (vector? form) (= 4 (count form)) (#{:db/add :db/retract} op)
+                     (int64/fits? e) (pos? e) (int64/fits? v)
+                     (= :db.type/long (get-in snapshot [:schema a :db/valueType]))
+                     (not= :db.cardinality/many (get-in snapshot [:schema a :db/cardinality])))
+                "Expected a cardinality-one long transaction" {:form form})
+      (let [key [e a]
+            before (get expected key (get-in snapshot [:entities e a]))
+            after (case op
+                    :db/add #{v}
+                    :db/retract nil)]
+        (require! (if (= op :db/add) (not= before after) (contains? before v))
+                  "Expected a real change in each benchmark operation" {:form form :before before})
+        (assoc expected key after)))
+    {} batch))
+
+(defn- write-batch! [conn step batch-index batch]
+  (let [before @conn
+        expected (effects before batch)
+        start (nanos)
+        result (d/transact! conn batch)
+        elapsed (- (nanos) start)
+        after (:db-after result)
+        revision (:revision after)]
+    (require! (= (inc (:revision before)) revision)
+              "Benchmark transaction did not commit a new revision"
+              {:step step :batch batch-index :revision revision})
+    (doseq [[[e a] expected-values] expected]
+      (require! (= expected-values (get-in after [:entities e a]))
+                "Incorrect committed benchmark value"
+                {:step step :batch batch-index :entity e :attr a :expected expected-values}))
+    (emit! "write" step batch-index (count batch) elapsed)
+    (count batch)))
+
+(defn- check-stage! [directory queries step run revision expected-counts]
+  (let [start (nanos)]
+    (d/with-transactional-columns directory
+      (fn [view]
+        (let [snapshot-ns (- (nanos) start)
+              typed? (some? (:columns view))]
+          (emit! "view" step run snapshot-ns (:count view) (:revision view) (if typed? "typed" "scan"))
+          (require! (= revision (:revision view)) "Unexpected benchmark snapshot revision"
+                    {:step step :run run :expected revision :actual (:revision view)})
+          (require! typed? "Transactional benchmark exceeded the typed overlay budget" {:step step :run run})
+          (mapv (fn [{:keys [id query expected-count]}]
+                  (let [start (nanos)
+                        actual (d/count-query query view)
+                        elapsed (- (nanos) start)
+                        expected (if (zero? step) expected-count (get expected-counts id))]
+                    (require! (and (integer? actual) (not (neg? actual))
+                                   (or (nil? expected) (= expected actual)))
+                              "Incorrect or inconsistent transaction query count"
+                              {:step step :run run :id id :expected expected :actual actual})
+                    (emit! "query" step run id actual elapsed)
+                    [id actual]))
+                queries))))))
+
+(defn- passes! [conn directory queries repeats step]
+  (let [revision (:revision @conn)
+        warm (into {} (check-stage! directory queries step 0 revision nil))]
+    (doseq [run (range 1 (inc repeats))]
+      (check-stage! directory queries step run revision warm))
+    (emit! "end" step)))
+
+(defn -main [data-directory changes-directory store-directory repeats-text]
+  (let [repeats (parse-long repeats-text)
+        queries (corpus data-directory)
+        stages (steps changes-directory)
+        columns-directory (str data-directory "/columns")
+        {schema :schema facts :count} (base-info columns-directory)]
+    (require! (pos-int? repeats) "The number of timed repeats must be positive" {:repeats repeats-text})
+    (fresh-directory! store-directory)
+    (emit! "loading")
+    (d/with-conn [conn (d/create-conn store-directory schema {:kv-opts {:mapsize 1024}})]
+      (let [start (nanos)
+            receipt (d/fill-transactional-columns! conn columns-directory facts)
+            elapsed (- (nanos) start)]
+        (require! (= facts (:facts receipt)) "Incorrect base admission count" {:expected facts :receipt receipt})
+        (emit! "ready" elapsed))
+      (reduce (fn [previous {:keys [step total batches]}]
+                (emit! "step" step total)
+                (let [actual (reduce-kv (fn [count i batch]
+                                         (+ count (write-batch! conn step (inc i)
+                                                    (read-edn (str changes-directory "/" batch)))))
+                                       previous batches)]
+                  (require! (= total actual) "Unexpected cumulative benchmark operation count"
+                            {:step step :expected total :actual actual})
+                  (passes! conn store-directory queries repeats step)
+                  actual))
+              0 stages)
+      ;; Keep maintenance outside the cumulative experiment. Read the same
+      ;; logical state again after publishing the compacted columns.
+      (let [step (count stages)]
+        (emit! "step" step (:total (peek stages)))
+        (let [start (nanos)
+              receipt (d/compact-transactional-columns! conn)
+              elapsed (- (nanos) start)]
+          (emit! "compact" elapsed (:columns receipt) (:entities receipt)))
+        (passes! conn store-directory queries repeats step))
+      (emit! "done"))))

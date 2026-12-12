@@ -5,6 +5,10 @@ queries covering 58 join patterns over 1,029,842 rows from eight tables.
 The [upstream workload](https://github.com/Nathaniel-Han/End-to-End-CardEst-Benchmark/blob/670cb8d4bf4cbfa32f94fdf17f33973d3fd67d1b/workloads/stats_CEB/stats_CEB.sql)
 provides both the SQL and the expected count for each query.
 
+The [transactional experiment](transactions.md) repeats all 146 counts
+after cumulative writes to both Javelin and Datalevin. It reports the
+cost of opening each fresh view alongside the query times.
+
 ## Results
 
 Javelin and Datalevin 1.2.11 matched **all 4,672 timed counts**

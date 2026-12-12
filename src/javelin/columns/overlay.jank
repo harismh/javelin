@@ -2,6 +2,7 @@
   "Present current entity replacements over borrowed cardinality-one columns."
   (:include "cstdint" "cstdlib" "cstring" "string")
   (:require [javelin.columns :as columns]
+            [javelin.columns.delta :as delta]
             [javelin.columns.io :as io]
             [javelin.int64 :as int64]))
 
@@ -164,7 +165,7 @@
     {:size 0}
     (let [ptr (cpp/cast (:* char) (cpp/calloc (cpp/size_t 1) (cpp/size_t size)))]
       (io/check (cpp/!= ptr cpp/nullptr) "Cannot allocate column overlay" {:bytes size})
-      (let [mapping {:ptr (cpp/box ptr) :size size}]
+      (let [mapping {:ptr (cpp/box ptr) :size size :patched? true}]
         (vswap! allocations conj mapping)
         mapping))))
 
@@ -228,7 +229,7 @@
                offset))))
        (:size pool) changes))
     (assoc prior :attr attr :name (str attr) :type type :width width :count count :lo lo :hi hi
-           :values cells :bitmap bitmap :pool patched-pool)))
+           :values cells :bitmap bitmap :pool patched-pool :patched? true)))
 
 (defn- with-copied [base plan counts f]
   (let [allocated (volatile! [])]
@@ -240,6 +241,76 @@
                   :attribute-order (vec (sort (keys patched)))
                   :attribute-counts counts :count (reduce + 0 (vals counts)))))
       (finally (free-all! allocated)))))
+
+(defn- fixed-plan [base header txn manifest]
+  (reduce-kv
+    (fn [{:keys [used entries] :as plan} attr {:keys [id type records net] :as patch}]
+      (if (zero? records)
+        (do (io/check (zero? net) "Invalid reverted column delta count" {:attribute attr}) plan)
+        (let [prior (get-in base [:columns attr])
+              n (+ (:count prior 0) net)
+              prior? (pos? (:count prior 0))
+              width (:width prior 8)
+              spec (get-in header [:schema attr])
+              [first-edit last-edit] (delta/extents txn id)
+              low (if prior? (:lo prior) first-edit)
+              high (if prior? (max (:hi prior) last-edit) last-edit)
+              span (if (pos? n) (inc' (-' high low)) 0)
+              bytes (+' (*' span width) (quot (+' span 7) 8))
+              total (+' used bytes)]
+          (io/check (and (<= 0 n (inc' (-' high (min low first-edit)))) (pos-int? records)
+                         (<= last-edit (:high-id header)))
+                    "Invalid fixed-width column delta bounds" {:attribute attr :count n})
+          (if (and (or (nil? prior) (= type (:type prior)))
+                   (contains? #{"l" "r"} type)
+                   (= type (get columns/type-codes (:db/valueType spec)))
+                   (not= :db.cardinality/many (:db/cardinality spec))
+                   (or (zero? n) (<= low first-edit))
+                   (<= total copy-budget))
+            {:used total
+             :entries (assoc entries attr
+                        (assoc patch :prior prior :width width :count n :span (long span)
+                               :lo (if (zero? n) 0 low) :hi (if (zero? n) 0 high)))}
+            (reduced nil)))))
+    {:used 0 :entries {}}
+    (:attributes manifest)))
+
+(defn- patch-fixed! [txn allocations attr {:keys [prior type width count span lo hi] :as patch}]
+  (let [values (allocate! allocations (* width span))
+        bitmap (allocate! allocations (quot (+ span 7) 8))
+        column (assoc prior :attr attr :name (str attr) :type type :width width :count count
+                      :lo lo :hi hi :values values :bitmap bitmap :patched? true)]
+    (when (pos? span)
+      (copy-back! values (:values prior))
+      (copy-back! bitmap (:bitmap prior))
+      (delta/apply! txn patch column))
+    column))
+
+(defn- patch-fixed-columns [txn allocations base entries]
+  (try
+    (reduce-kv (fn [cols attr patch]
+                 (assoc cols attr (patch-fixed! txn allocations attr patch)))
+               (:columns base) entries)
+    (catch cpp/jank.runtime.object_ref e
+      (when-not (delta/incompatible? e) (throw e)))))
+
+(defn with-fixed-deltas
+  "Build private typed arrays by applying the latest fixed-width differences.
+   Use fallback for a layout outside the copy budget or representation."
+  [base header txn manifest fallback f]
+  (if-let [{:keys [entries]} (fixed-plan base header txn manifest)]
+    (if (empty? entries)
+      (f base)
+      (let [allocations (volatile! [])]
+        (try
+          (if-let [patched (patch-fixed-columns txn allocations base entries)]
+            (let [counts (into {} (map (fn [[attr col]] [attr (:count col)])) patched)]
+              (f (assoc (dissoc base :directory) :columns patched
+                        :attribute-order (vec (sort (keys patched)))
+                        :attribute-counts counts :count (reduce + 0 (vals counts)))))
+            (fallback))
+          (finally (free-all! allocations)))))
+    (fallback)))
 
 (defn with-overlay
   "Apply complete per-entity replacements. Retain native typed access when
