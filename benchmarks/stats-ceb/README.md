@@ -12,6 +12,8 @@ cost of opening each fresh view alongside the query times. The
 edits with only the affected entities in memory. A
 [planner check](results/2026-12-13/planner/README.md) compares ordinary
 snapshots and explicit column reads on the compacted database.
+The [filtered minimum experiment](#compiled-filtered-minima) uses the same
+columns for four additional queries outside the count suite.
 
 ## Results
 
@@ -153,6 +155,67 @@ differences from SIMD. For Datalevin it sums those same 17 IDs within
 each of the eight saved passes of the complete workload.
 To check the saved measurements offline, run
 `python3 -B benchmarks/stats-ceb/branches.py benchmarks/stats-ceb/results/2026-12-13/branches`.
+
+## Compiled filtered minima
+
+How few views did a post with a score of at least five receive? A single
+loop can check that both attributes exist, test the score and retain the
+smallest view count. The [planner](../../src/javelin/query/reduce_tree.jank)
+selects a [generated jank function](../../src/javelin/query/minimum.jank)
+for one required signed minimum over one entity with one numeric filter.
+The earlier build created a candidate mask and reduced it in a second step.
+
+These four prepared queries use the STATS-CEB tables on the same M4 Pro.
+They are separate from the 146 join counts. Times are median microseconds
+per execution on December 13, 2026. Both columns have gaps in all three
+two-attribute cases. The first query reads just one sparse column.
+
+| Query | Answer | [Previous Javelin](https://github.com/harismh/javelin/commit/6d95a4205f4e314681d08ff3d587f7c0fc3a0242) | Javelin | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Minimum post score ≥ 5 | 5 | 245.25 µs | 139.86 µs | 1.75× |
+| Fewest views on posts scoring ≥ 5 | 17 | 260.54 µs | 96.24 µs | 2.71× |
+| Earliest vote date with type ≥ 3 | 1279497600 | 759.08 µs | 551.18 µs | 1.38× |
+| Earliest post link date with type ≥ 1 | 1279723653 | 841.65 µs | 91.54 µs | 9.19× |
+
+Post links have 11,102 populated positions across 3,356,682 possible IDs.
+The loop can skip 64 absent IDs at once by intersecting packed presence
+bits. The size of that benefit depends on how sparse the IDs are.
+These timings cover the two sparse loops. The
+[planner tests](../../test/jank/query_planner.jank) also exercise dense columns.
+
+The minimum and join count loops share the same bitmap code. We checked
+all 146 standard counts on both builds with one warm-up and eight timed
+passes each. All 2,336 timed answers matched. The median pass took
+[0.560 s in Javelin](results/2026-12-13/minima/counts-javelin/summary.json)
+and [0.567 s in the previous build](results/2026-12-13/minima/counts-before/summary.json).
+This was a regression check. A [separate unprimed pass](results/2026-12-13/minima/counts-unprimed/summary.json)
+took 1.517 s, so the warm medians only describe runs after the initial pass.
+
+The [driver](minimum_bench.jank) prepares each query, warms it five times
+and rotates the starting query across eight rounds of 40 executions.
+Each build ran twice, reversing process order on the second pass. The
+[summary](results/2026-12-13/minima/summary.csv) takes the median of
+the 16 [batch means](results/2026-12-13/minima/rounds.csv) per query
+and build. All 5,120 measured results passed. Timing includes binding
+the cutoff, executing the prepared query and checking its result.
+Compilation, opening the columns and preparing the query happen beforehand.
+
+After [preparing the columns](#run-javelin), run from the repository root.
+
+```sh
+out=$(mktemp -d "$PWD/target/jank/minima.XXXXXX")
+mkdir "$out/before" "$out/javelin"
+git archive 6d95a420 src | tar -xf - -C "$out/before"
+script/build-jank-benchmark minima "$out/before/src" "$out/before"
+script/build-jank-benchmark minima "$PWD/src" "$out/javelin"
+for run in before-1 javelin-1 javelin-2 before-2; do
+  "$out/${run%-*}/minimum-bench" target/jank/stats-ceb/columns > "$out/$run.csv"
+done
+python3 -B benchmarks/stats-ceb/minima.py --collect "$out"
+```
+
+To check the saved batches and rebuild the table offline, run
+`python3 -B benchmarks/stats-ceb/minima.py benchmarks/stats-ceb/results/2026-12-13/minima`.
 
 ## What the count means
 

@@ -120,6 +120,22 @@
     (assert (= label (:person/name (d/entity @reopened @id))))
     (assert (= @id (d/entid @reopened [:person/name label])))))
 
+(d/with-conn [conn (d/create-conn (path "ack") schema)]
+  (let [initial (d/db conn)
+        initial-revision (:revision initial)]
+    (assert (= :transacted (d/transact-ack! conn [{:db/id 11 :team/score 4}])))
+    (assert (nil? (score initial)))
+    (assert (= 4 (score (d/db conn))))
+    (assert (= (inc initial-revision) (:revision (d/db conn))))
+    (assert (= :transacted
+               (d/with-transaction [w conn]
+                 (d/transact-ack! w [[:db/add 11 :team/score 5]]))))
+    (assert (= 5 (score @conn)))
+    (let [before (d/db conn)]
+      (assert (fails? #(d/transact-ack! conn [[:db/add 12 :person/active "invalid"]])))
+      (assert (= before (d/db conn)))
+      (assert (= 5 (score (d/db conn)))))))
+
 (let [dir (path "journal")]
   (d/with-conn [conn (d/create-conn dir schema {:wal? true})]
     (let [kv (d/datalog-kv conn)]

@@ -443,7 +443,7 @@
             after (:after (persist-changes! txn base forms))]
         [(view conn after) after]))))
 
-(defn transact! [conn forms]
+(defn- transact-operation! [conn forms with-report?]
   (if-let [{:keys [aborted txn]} (writer conn)]
     (do
       (live conn)
@@ -452,15 +452,28 @@
         (try
           (let [before @conn
                 result (persist-changes! txn before forms)
-                r (report nil before result)]
-            (reset! conn (:db-after r))
+                value (if with-report?
+                        (report nil before result)
+                        :transacted)]
+            (reset! conn (if with-report? (:db-after value) (view nil (:after result))))
             (vreset! ok true)
-            r)
+            value)
           (finally (when-not @ok (reset! aborted true))))))
     (write! conn
       (fn [txn before]
         (let [result (persist-changes! txn before forms)]
-          [(report conn before result) (:after result)])))))
+          [(if with-report?
+             (report conn before result)
+             :transacted)
+           (:after result)])))))
+
+(defn transact! [conn forms]
+  (transact-operation! conn forms true))
+
+(defn transact-ack!
+  "Apply and durably commit transaction data without constructing a report."
+  [conn forms]
+  (transact-operation! conn forms false))
 
 (defn abort-transact [conn]
   (live conn)

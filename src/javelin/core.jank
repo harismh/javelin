@@ -225,7 +225,7 @@
   ([conn data tx-meta]
    (if (remote/datalog? conn)
      (remote/call! conn :ack (tx-forms data) tx-meta)
-     (do (transact! conn data tx-meta) :transacted))))
+     (store/transact-ack! conn (tx-forms data)))))
 
 (defn db-with [database data]
   (when-not (:entities (checked database))

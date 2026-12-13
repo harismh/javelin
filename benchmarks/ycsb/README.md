@@ -6,7 +6,13 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
-The [latest measurements](lifecycle.md) compare three ways to read a
+The [latest prepared replay](writes.md) compares the updated journal
+and transaction path with the previous Javelin build and original
+Datalevin. It covers A, B, C and E through both Datalog and KV, with
+three runs at one and eight workers. It reports loading time separately
+from individual requests.
+
+The [snapshot measurements](lifecycle.md) compare three ways to read a
 snapshot at every worker count from 1 to 8. With an atomic handoff of
 the DLMDB reader slot, fresh reads peaked at 938,142 per second with six
 workers. We keep the sweep at eight workers while throughput at eight

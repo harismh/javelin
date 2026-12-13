@@ -1,0 +1,53 @@
+(ns minimum-bench
+  "Prepared minimum queries on the STATS-CEB columns, separate from the join counts."
+  (:include "time.h" "cstdio")
+  (:require [javelin.core :as d]))
+
+(def cases
+  [[:score 5 5
+    '[:find (min ?score) :in $ ?cut
+      :where [?post :posts/Score ?score] [(>= ?score ?cut)]]]
+   [:views 5 17
+    '[:find (min ?views) :in $ ?cut
+      :where [?post :posts/Score ?score] [?post :posts/ViewCount ?views] [(>= ?score ?cut)]]]
+   [:votes 3 1279497600
+    '[:find (min ?date) :in $ ?cut
+      :where [?vote :votes/VoteTypeId ?type] [?vote :votes/CreationDate ?date] [(>= ?type ?cut)]]]
+   [:links 1 1279723653
+    '[:find (min ?date) :in $ ?cut
+      :where [?link :postLinks/LinkTypeId ?type] [?link :postLinks/CreationDate ?date]
+             [(>= ?type ?cut)]]]])
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read monotonic clock" {})))
+    (long (cpp/+ (cpp/* (.-tv_sec ts) (cpp/int64_t 1000000000)) (.-tv_nsec ts)))))
+
+(defn- prepare [db [id cutoff expected form]]
+  (let [plan (get-in (d/explain {} form db cutoff) [:selected-plan-alternative])
+        op (d/prepare-q db form)
+        inputs [cutoff]
+        answer [[expected]]]
+    (when-not (= :semijoin-minima (:method plan))
+      (throw (ex-info "Unexpected plan" {:case id})))
+    [id (get-in plan [:kernel :shape] :masks)
+     (fn []
+       (when-not (= answer (d/execute-prepared op inputs))
+         (throw (ex-info "Incorrect filtered minimum" {:case id :expected answer}))))]))
+
+(defn -main [directory]
+  (let [db (d/open-column-db directory)]
+    (try
+      (let [jobs (mapv (partial prepare db) cases)]
+        (doseq [[_ _ run] jobs] (dotimes [_ 5] (run)))
+        (println "case,shape,round,queries,elapsed_ns")
+        (dotimes [round 8]
+          (dotimes [i (count jobs)]
+            (let [[id shape run] (nth jobs (mod (+ round i) (count jobs)))
+                  start (nanos)]
+              (dotimes [_ 40] (run))
+              (let [elapsed (- (nanos) start)]
+                (println (str (name id) "," (name shape) "," (inc round) ",40," elapsed))
+                (cpp/fflush cpp/nullptr))))))
+      (finally (d/close-db db)))))

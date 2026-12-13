@@ -171,6 +171,23 @@ def recordings(engine, rounds):
     return [engine] if rounds == 1 else [f"{engine}-{i+1}" for i in range(rounds)]
 
 
+def compare(work, tree, binary, before, plan):
+    """Run one process at a time, rotating each build through the starting position."""
+    check(tree and tree.is_dir(), "Supply the compiled Datalevin tree")
+    engines = list(ENGINES)
+    if plan.get("baseline"):
+        check(before and before.is_file(), "Supply --before-binary for the baseline build")
+        engines.insert(1, "before")
+    rounds = plan.get("rounds", 1)
+    for i in range(rounds):
+        for engine in engines:
+            recording = recordings(engine, rounds)[i]
+            print(f"Running {recording}", flush=True)
+            run(engine, work, tree, before if engine == "before" else binary, plan, recording)
+        engines = engines[1:] + engines[:1]
+    verify(work, plan)
+
+
 def verify(work, plan, references=None):
     engines = ("before", *ENGINES) if plan.get("baseline") else ENGINES
     rounds = plan.get("rounds", 1)
@@ -200,7 +217,7 @@ def verify(work, plan, references=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "before", *ENGINES, "verify"))
+    parser.add_argument("action", choices=("prepare", "before", *ENGINES, "compare", "verify"))
     parser.add_argument("workdir", type=Path)
     parser.add_argument("--tree", type=Path)
     parser.add_argument("--records", type=int, default=10000)
@@ -210,6 +227,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--baseline", action="store_true", help="Include a separate pre-change build")
     parser.add_argument("--binary", type=Path)
+    parser.add_argument("--before-binary", type=Path, help="Previous Javelin build for compare")
     args = parser.parse_args()
     work = args.workdir.resolve()
     if args.action == "prepare":
@@ -217,7 +235,9 @@ def main():
                 args.workloads, args.rounds, args.baseline)
         return
     plan = json.loads((work / "manifest.json").read_text())
-    if args.action == "verify":
+    if args.action == "compare":
+        compare(work, args.tree, args.binary, args.before_binary, plan)
+    elif args.action == "verify":
         verify(work, plan)
     else:
         if args.action == "before" and not (plan.get("baseline") and args.binary):

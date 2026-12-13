@@ -1,6 +1,6 @@
 (ns javelin.wal-file
   "Exclusive ownership, append, fsync and truncation for a local journal."
-  (:include "cerrno" "fcntl.h" "sys/file.h" "unistd.h" "string")
+  (:include "cerrno" "fcntl.h" "sys/file.h" "unistd.h" "jtl/immutable_string.hpp")
   (:require [javelin.columns.io :as io]))
 
 (cpp/raw "
@@ -41,10 +41,8 @@ int error_number() { return errno; }
   (check :truncate (cpp/ftruncate fd (cpp/cast cpp/off_t size)))
   (flush! fd))
 
-(defn append! [fd text]
-  (let [s (cpp/cast cpp/std.string text)
-        ptr (.data s)
-        size (count text)]
+(defn append-bytes! [fd address size]
+  (let [ptr (cpp/unbox (:* char) address)]
     (loop [at 0]
       (when (< at size)
         (let [written (cpp/write fd (cpp/+ ptr (cpp/cast cpp/size_t at))
@@ -54,3 +52,8 @@ int error_number() { return errno; }
             (zero? written) (throw (ex-info "Journal write made no progress" {:offset at}))
             (= cpp/javelin_wal_file.interrupted (cpp/javelin_wal_file.error_number)) (recur at)
             :else (check :write written)))))))
+
+(defn append! [fd text]
+  (let [bytes (cpp/cast cpp/jtl.immutable_string text)
+        ptr (cpp/unsafe-cast (:* char) (.data bytes))]
+    (append-bytes! fd (cpp/box ptr) (long (.size bytes)))))

@@ -1,8 +1,8 @@
 (ns javelin.wal-frame
   "Javelin JVW1 frames with ASCII database names."
-  (:include "string" "zlib.h")
-  (:require [clojure.string :as str]
-            [javelin.columns.io :as io]))
+  (:include "string" "jtl/immutable_string.hpp" "zlib.h")
+  (:require [javelin.columns.io :as io]
+            [javelin.native-string :as native-string]))
 
 (def ^:private magic 0x4a565731)
 (def header-size 16)
@@ -10,52 +10,80 @@
 (def ^:private max-body 2147483647)
 (def ^:private write-ops {:put 1 :del 2 :create 3 :clear 4 :drop 5})
 
-(defn- big-endian [width value]
-  (let [b (cpp/std.string)]
-    (dotimes [i width]
-      (let [n (bit-and 255 (unsigned-bit-shift-right value (* 8 (- width 1 i))))]
-        (.push_back b (cpp/cast cpp/char (cpp/cast cpp/int n)))))
-    b))
+(defmacro ^:private write-be! [ptr at width value]
+  `(let [data# ~ptr
+         start# (cpp/size_t ~at)
+         size# (cpp/int ~width)
+         bits# (cpp/uint64_t ~value)
+         i# (cpp/int 0)]
+     (loop []
+       (when (cpp/< i# size#)
+         (let [shift# (cpp/* 8 (cpp/- (cpp/- size# i#) 1))]
+           (cpp/= (cpp/aget data# (cpp/+ start# (cpp/size_t i#)))
+                  (cpp/cast cpp/char (cpp/>> bits# shift#))))
+         (cpp/= i# (cpp/+ i# 1))
+         (recur)))))
 
-(defn- text-crc [text]
-  (let [s (cpp/cast cpp/std.string text)]
-    (cpp/crc32 0 (cpp/unsafe-cast (:* (:const Bytef)) (.data s)) (cpp/cast cpp/uInt (.size s)))))
+(defn- append-be! [buffer width value]
+  (let [out (cpp/unbox (:* std.string) buffer)
+        at (.size out)]
+    (.resize out (cpp/+ at (cpp/size_t width)))
+    (write-be! (.data out) at width value)))
 
 (defn- mapping-crc [ptr offset length]
   (let [data (cpp/unbox (:* char) ptr)
         start (cpp/+ data (cpp/cast cpp/size_t offset))]
     (cpp/crc32 0 (cpp/unsafe-cast (:* (:const Bytef)) start) (cpp/cast cpp/uInt length))))
 
-(defn- field [text]
-  (let [n (count text)]
-    (io/check (and (string? text) (<= n max-body)) "Invalid journal binary field" {:length n})
-    (str (big-endian 4 n) text)))
+(defn- field! [buffer text]
+  (io/check (string? text) "Invalid journal binary field" {})
+  (let [bytes (cpp/cast cpp/jtl.immutable_string text)
+        n (long (.size bytes))
+        out (cpp/unbox (:* std.string) buffer)]
+    (io/check (<= n max-body) "Invalid journal binary field" {:length n})
+    (append-be! buffer 4 n)
+    (.append out (.data bytes) (.size bytes))
+    nil))
 
 (defn- ascii-name? [name]
   (every? #(<= 1 (int %) 127) name))
 
-(defn- mutation [[op name k v]]
+(defn- mutation! [buffer [op name k v]]
   (let [name (or name "")]
     (io/check (and (string? name) (<= (count name) 65535) (ascii-name? name))
               "Journal requires an ASCII database name" {:name name})
-    (str (big-endian 1 (get write-ops op))
-         (big-endian 2 (count name))
-         name
-         (case op
-           :put (str (field k) (field v))
-           :del (field k)
-           :create (big-endian 4 k)
-           (:clear :drop) ""))))
+    (let [bytes (cpp/cast cpp/jtl.immutable_string name)
+          out (cpp/unbox (:* std.string) buffer)]
+      (append-be! buffer 1 (get write-ops op))
+      (append-be! buffer 2 (long (.size bytes)))
+      (.append out (.data bytes) (.size bytes))
+      (case op
+        :put (do (field! buffer k) (field! buffer v))
+        :del (field! buffer k)
+        :create (append-be! buffer 4 k)
+        (:clear :drop) nil))))
+
+(defn with-encoded
+  "Build one JVW1 frame and pass its bytes to (f ptr size) until f returns."
+  [lsn mutations f]
+  (let [out (cpp/std.string (cpp/size_t header-size) (cpp/char 0))
+        buffer (cpp/box (cpp/& out))]
+    (append-be! buffer 8 lsn)
+    (doseq [change mutations] (mutation! buffer change))
+    (let [size (long (.size out))
+          body-size (- size header-size)
+          data (.data out)
+          ptr (cpp/box data)]
+      (io/check (<= 11 body-size max-body) "Invalid journal record size" {:length body-size})
+      (write-be! data 0 4 magic)
+      (write-be! data 4 4 body-size)
+      (write-be! data 8 4 (bit-and u32-mask (bit-not body-size)))
+      (write-be! data 12 4 (mapping-crc ptr header-size body-size))
+      (f ptr size))))
 
 (defn encode [lsn mutations]
-  (let [body (str (big-endian 8 lsn) (str/join "" (map mutation mutations)))
-        size (count body)]
-    (io/check (<= 11 size max-body) "Invalid journal record size" {:length size})
-    (str (big-endian 4 magic)
-         (big-endian 4 size)
-         (big-endian 4 (bit-and u32-mask (bit-not size)))
-         (big-endian 4 (text-crc body))
-         body)))
+  (with-encoded lsn mutations
+    (fn [ptr size] (native-string/owned (cpp/unbox (:* char) ptr) size))))
 
 (defn- need! [position length end]
   (io/check (<= length (- end position))

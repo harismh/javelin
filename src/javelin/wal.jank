@@ -124,14 +124,15 @@
                                                         (fn [op name k v] (vswap! mutations conj [op name k v]))]
                                                 (f txn))]
                                    (when (seq @mutations)
-                                     (let [record (frame/encode lsn @mutations)]
-                                       (lmdb/store! txn applied-key (str lsn))
-                                       (vreset! publishing? true)
-                                       (file/append! fd record)
-                                       (swap! state assoc :appended lsn)
-                                       (file/flush! fd)
-                                       (swap! state assoc :durable lsn)
-                                       (vreset! ready [@mutations result])))
+                                     (frame/with-encoded lsn @mutations
+                                       (fn [ptr size]
+                                         (lmdb/store! txn applied-key (str lsn))
+                                         (vreset! publishing? true)
+                                         (file/append-bytes! fd ptr size)
+                                         (swap! state assoc :appended lsn)
+                                         (file/flush! fd)
+                                         (swap! state assoc :durable lsn)
+                                         (vreset! ready [@mutations result]))))
                                    result))))]
                 (when @ready (swap! state assoc :committed lsn))
                 result)

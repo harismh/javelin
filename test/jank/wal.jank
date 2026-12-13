@@ -45,6 +45,28 @@
         0 0 0 0 0 0 0 1 1 0 0 0 0 0 1 97 0 0 0 1 98]
        (unsigned-bytes (frame/encode 1 [[:put nil "a" "b"]])))
 
+;; The scoped frame and owned adapter agree for multibyte and binary fields.
+;; A growing buffer must stay alive through CRC validation and mutation replay.
+(let [key (str "菌" (char 0) "key")
+      value (apply str (repeat 300 "日"))
+      mutations [[:create "mixed" 0x40000 nil]
+                 [:put "mixed" key value]
+                 [:put nil "" ""]
+                 [:del "mixed" key nil]
+                 [:clear "mixed" nil nil]
+                 [:drop "mixed" nil nil]]]
+  (frame/with-encoded 17 mutations
+    (fn [ptr size]
+      (let [{:keys [lsn start end]} (frame/read-frame {:ptr ptr :size size} 0)
+            decoded (volatile! [])]
+        (check 17 lsn)
+        (check size end)
+        (check size (count (frame/encode 17 mutations)))
+        (frame/visit! ptr start end (fn [& op] (vswap! decoded conj (vec op))))
+        (check mutations @decoded))))
+  (check true (fails? #(frame/encode 17 [[:clear "世界" nil nil]])))
+  (check true (fails? #(frame/with-encoded 17 [] (constantly :unexpected)))))
+
 (let [directory (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-wal"))
       path (str directory "/javelin.wal")
       value (str "a" (char 0) "值")

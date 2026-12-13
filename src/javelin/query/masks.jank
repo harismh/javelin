@@ -42,6 +42,50 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
          (cpp/= ~i (cpp/+ ~i 1))
          (recur)))))
 
+(defmacro ^:private live-bit [bits start row]
+  `(let [at# (cpp/+ ~start ~row)]
+     (cpp/& 1 (cpp/>> (cpp/aget ~bits (cpp/>> at# 3)) (cpp/& at# 7)))))
+
+(defmacro ^:private bitmap-word [bits start row]
+  `(let [word# (cpp/uint64_t 0)]
+     (cpp/memcpy (cpp/& word#) (cpp/+ ~bits (cpp/>> (cpp/+ ~start ~row) 3)) 8)
+     word#))
+
+(defmacro present-rows
+  "Iterate the intersection of packed presence bitmaps without a row mask.
+   Each pair in inputs supplies a byte pointer and its starting bit offset."
+  [[row n] inputs & body]
+  (when (or (empty? inputs) (odd? (count inputs)))
+    (throw (ex-info "Expected bitmap and offset pairs" {})))
+  (let [base (gensym "base")
+        pairs (partition 2 inputs)
+        offsets (reduce (fn [a b] `(cpp/| ~a ~b)) (map second pairs))
+        intersect (fn [read]
+                    (reduce (fn [a b] `(cpp/& ~a ~b))
+                            (map (fn [[p offset]] (list read p offset base)) pairs)))]
+    `(let [~base (cpp/int64_t 0)]
+       ;; Use complete words only. Trailing bits and independently shifted
+       ;; columns always stay within their own byte spans.
+       (when (and (cpp/== cpp/std.endian.native cpp/std.endian.little)
+                  (cpp/== 0 (cpp/& 7 ~offsets)))
+         (loop []
+           (when (cpp/<= (cpp/+ ~base 64) ~n)
+             (let [live# ~(intersect `bitmap-word)]
+               (loop []
+                 (when (cpp/!= live# 0)
+                   (let [~row (cpp/+ ~base (cpp/std.countr_zero live#))]
+                     ~@body)
+                   (cpp/= live# (cpp/& live# (cpp/- live# 1)))
+                   (recur))))
+             (cpp/= ~base (cpp/+ ~base 64))
+             (recur))))
+       (loop []
+         (when (cpp/< ~base ~n)
+           (when (cpp/!= 0 ~(intersect `live-bit))
+             (let [~row ~base] ~@body))
+           (cpp/= ~base (cpp/+ ~base 1))
+           (recur))))))
+
 (defn size [{:keys [lo hi]}] (inc (- hi lo)))
 
 (defn allocate [{:keys [lo hi] :as domain} initial]

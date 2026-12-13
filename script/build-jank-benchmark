@@ -7,16 +7,17 @@ case "${1:-}" in
   job)       module=job-bench;   bench="$root/benchmarks/JOB-bench/jank" ;;
   stats-ceb) module=stats-bench; bench="$root/benchmarks/stats-ceb" ;;
   branches)  module=branch-bench; bench="$root/benchmarks/stats-ceb" ;;
+  minima)    module=minimum-bench; bench="$root/benchmarks/stats-ceb" ;;
   transactions) module=transaction-bench; bench="$root/benchmarks/stats-ceb" ;;
   ycsb) module=ycsb-bench; bench="$root/benchmarks/ycsb" ;;
   snapshots) module=snapshot-bench; bench=${JAVELIN_SNAPSHOT_BENCH:-"$root/benchmarks/ycsb"} ;;
   lookup) module=allocator.lookup-probe; bench="$root/benchmarks/ycsb" ;;
   allocator) module=allocator.allocator-probe; bench="$root/benchmarks/ycsb" ;;
-  *) echo "Usage: $0 job|stats-ceb|branches|transactions|ycsb|snapshots|lookup|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
+  *) echo "Usage: $0 job|stats-ceb|branches|minima|transactions|ycsb|snapshots|lookup|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1
-case "$suite" in branches|transactions) suite=stats-ceb ;; esac
+case "$suite" in branches|minima|transactions) suite=stats-ceb ;; esac
 target=${3:-"$build/$suite"}
 include=${DLMDB_INCLUDE_DIR:-"$build/dlmdb/libraries/liblmdb"}
 libdir="$build"

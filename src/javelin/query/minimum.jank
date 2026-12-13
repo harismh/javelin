@@ -1,8 +1,81 @@
 (ns javelin.query.minimum
   "Minima over typed columns and their active row masks."
-  (:include "cstdint" "cstring" "string")
-  (:require [javelin.native-string :as native-string]
+  (:include "bit" "cstdint" "cstring" "string")
+  (:require [javelin.int64 :as int64]
+            [javelin.native-string :as native-string]
             [javelin.query.masks :as masks]))
+
+;; A borrowed column can begin at an unaligned address. Check the entire
+;; slice before entering the native loop and load values with memcpy.
+(defn- start-bit [{:keys [lo hi width type bitmap values]} first last]
+  (let [end (- last lo)]
+    (when-not (and (= type "l") (= 8 width) (<= lo first last hi)
+                   (:ptr bitmap) (:ptr values)
+                   (< (quot end 8) (:size bitmap))
+                   (< end (quot (:size values) 8)))
+      (throw (ex-info "Invalid signed minimum column slice" {:first first :last last})))
+    (- first lo)))
+
+(defmacro ^:private load-long [data row]
+  `(let [value# (cpp/int64_t 0)]
+     (cpp/memcpy (cpp/& value#) (cpp/+ ~data (cpp/* ~row 8)) 8)
+     value#))
+
+(defn- emit-minimum [shared? dense?]
+  ;; Generate just the loads this shape needs. The function receives both
+  ;; bounds and both column descriptors on each invocation, never as code.
+  (let [row (gensym "row") tested (gensym "tested")
+        bits (gensym "bits") offset (gensym "offset")
+        other-bits (gensym "other_bits") other-offset (gensym "other_offset")
+        projection (gensym "projection")
+        bitmaps (if shared? [bits offset] [bits offset other-bits other-offset])]
+    `(fn [domain# filter# output# low# high#]
+       (let [first# (:lo domain#) last# (:hi domain#)
+             ~offset (cpp/int64_t (start-bit filter# first# last#))
+             ~other-offset (cpp/int64_t (start-bit output# first# last#))
+             ~bits (cpp/unbox (:* char) (get-in filter# [:bitmap :ptr]))
+             ~other-bits (cpp/unbox (:* char) (get-in output# [:bitmap :ptr]))
+             input# (cpp/+ (cpp/unbox (:* char) (get-in filter# [:values :ptr]))
+                           (cpp/* ~offset 8))
+             ~projection (cpp/+ (cpp/unbox (:* char) (get-in output# [:values :ptr]))
+                                 (cpp/* ~other-offset 8))
+             n# (cpp/int64_t (masks/size domain#))
+             lo# (cpp/int64_t low#) hi# (cpp/int64_t high#)
+             best# (cpp/int64_t 9223372036854775807)
+             found# (cpp/bool false)]
+         (~(if dense? `masks/rows `masks/present-rows) [~row n#]
+           ~@(when-not dense? [bitmaps])
+           (let [~tested (load-long input# ~row)]
+             (when (cpp/!= 0 (cpp/& (cpp/>= ~tested lo#) (cpp/<= ~tested hi#)))
+               (let [value# ~(if shared? tested `(load-long ~projection ~row))]
+                 (when (cpp/< value# best#) (cpp/= best# value#) nil)
+                 (cpp/= found# (cpp/bool true))
+                 nil))))
+         (when found# (long best#))))))
+
+(defn generated-form
+  "Return the jank emitted for a signed minimum, independent of the query data."
+  [shape]
+  (case shape
+    :dense-self (emit-minimum true true)
+    :dense-pair (emit-minimum false true)
+    :sparse-self (emit-minimum true false)
+    :sparse-pair (emit-minimum false false)
+    nil))
+
+(defmacro ^:private emit [shape] (generated-form shape))
+
+;; A closed set of shapes can be compiled at namespace build time. No
+;; per-query evaluation, compiler lock or cache of borrowed pointers.
+(def ^:private kernels
+  {:dense-self (emit :dense-self) :dense-pair (emit :dense-pair)
+   :sparse-self (emit :sparse-self) :sparse-pair (emit :sparse-pair)})
+
+(defn filtered [domain columns {:keys [shape filter-attr output-attr low high]}]
+  (when-not (and (int64/fits? low) (int64/fits? high))
+    (throw (ex-info "Invalid signed minimum bounds" {})))
+  (when (<= low high)
+    ((get kernels shape) domain (get columns filter-attr) (get columns output-attr) low high)))
 
 (defmacro ^:private byte-at [p i]
   `(cpp/cast cpp/uint32_t (cpp/cast cpp/uint8_t (cpp/aget ~p ~i))))

@@ -1,17 +1,26 @@
 (ns query-planner-checks
   (:include "filesystem")
   (:require [javelin.columns.io :as io]
+            [javelin.int64 :as int64]
+            [javelin.query.masks :as masks]
+            [javelin.query.minimum :as minimum-kernel]
             [javelin.core :as d]))
 
 (def schema {:person/name {:db/valueType :db.type/string}
              :post/owner {:db/valueType :db.type/ref}
-             :post/rank {:db/valueType :db.type/long}})
+             :post/rank {:db/valueType :db.type/long}
+             :post/year {:db/valueType :db.type/long}
+             :metric/x {:db/valueType :db.type/long}
+             :metric/y {:db/valueType :db.type/long}})
 (def minimum
   '[:find (min ?name) (min ?rank)
     :where [?post :post/owner ?owner] [?owner :person/name ?name] [?post :post/rank ?rank]])
 (def parameterized-minimum
   '[:find (min ?rank) :in $ ?cutoff
     :where [?post :post/rank ?rank] [(<= ?rank ?cutoff)]])
+(def filtered-year
+  '[:find (min ?year) :in $ ?cutoff
+    :where [?post :post/rank ?rank] [?post :post/year ?year] [(>= ?rank ?cutoff)]])
 (def counts
   '[:find ?post ?owner :in $ ?cutoff
     :where [?post :post/owner ?owner] [?owner :person/name _] [?post :post/rank ?rank]
@@ -21,6 +30,35 @@
 (def options {:result :count})
 (defn- method [report] (get-in report [:selected-plan-alternative :method]))
 
+(defn- check-minima! [db]
+  (let [sparse '[:find (min ?v) :in $ ?limit
+                 :where [?e :metric/x ?x] [?e :metric/y ?v] [(>= ?x ?limit)]]
+        single '[:find (min ?v) :in $ ?limit :where [?e :metric/y ?v] [(> ?v ?limit)]]
+        kernel #(get-in (d/explain {} %1 db %2) [:selected-plan-alternative :kernel])]
+    (assert (= :dense-self (:shape (kernel parameterized-minimum 4))))
+    (assert (= :dense-pair (:shape (kernel filtered-year 4))))
+    (assert (= :sparse-self (:shape (kernel single -1))))
+    (assert (= :sparse-pair (:shape (kernel sparse -1))))
+    (assert (seq? (:jank (kernel filtered-year 4))))
+    (assert (nil? (minimum-kernel/generated-form '(do :invalid))))
+    ;; Each shape must fuse presence, comparison and reduction without a mask.
+    (with-redefs [masks/allocate (fn [& _] (throw (ex-info "Unexpected row mask" {})))]
+      (assert (= [[3]] (d/q parameterized-minimum db 3)))
+      (assert (= [[1999]] (d/q filtered-year db 5)))
+      (assert (= [[int64/maximum]] (d/q sparse db 6)))
+      (assert (= [[int64/minimum]] (d/q sparse db -2)))
+      (assert (= [[-5]] (d/q single db int64/minimum)))
+      (assert (= [[0]] (d/q single db -5)))
+      (assert (empty? (d/q single db int64/maximum)))
+      (assert (empty? (d/q filtered-year db 9)))
+      (assert (= [[8]] (d/q '[:find (min ?r) :where [?p :post/rank ?r] [(< 3 ?r 9)]] db)))
+      (assert (= [[3]] (d/q '[:find (min ?r) :where [?p :post/rank ?r] [(> 8 ?r)]] db))))
+    ;; An extra required fact must still restrict the candidates.
+    (let [form '[:find (min ?r) :where [?p :post/rank ?r] [?p :post/owner _]
+                                      [?p :post/year ?y] [(>= ?y 1999)]]]
+      (assert (nil? (get-in (d/explain {} form db) [:selected-plan-alternative :kernel])))
+      (assert (= [[3]] (d/q form db))))))
+
 (let [temp (io/create-staging!
              (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-plan"))
       path (str temp "/store")
@@ -29,12 +67,20 @@
     (d/with-conn [writer (d/create-conn path schema)]
       (d/with-conn [source (d/create-conn nil schema)]
         (d/transact! source [{:db/id 10 :person/name "Ada"} {:db/id 11 :person/name "Nils"}
-                             {:db/id 20 :post/owner 10 :post/rank 3}
-                             {:db/id 21 :post/owner 11 :post/rank 8}])
+                             {:db/id 20 :post/owner 10 :post/rank 3 :post/year 2000}
+                             {:db/id 21 :post/owner 11 :post/rank 8 :post/year 1999}
+                             {:db/id 31 :metric/x 8}
+                             {:db/id 33 :metric/y 0}
+                             {:db/id 40 :metric/x -2 :metric/y int64/minimum}
+                             {:db/id 106 :metric/x 6 :metric/y int64/maximum}
+                             {:db/id 110 :metric/y -5}])
         (d/fill-transactional-columns! writer base (d/export-columns! @source base)))
       (let [old (d/db writer)
             rows (d/prepare-q old minimum)
+            ranked (d/prepare-q old filtered-year)
             count-rows (d/prepare-q old counts options)]
+        (check-minima! old)
+        (assert (empty? (d/execute-prepared ranked [9])))
         (assert (= :semijoin-minima (method (d/explain {} minimum old))))
         (assert (= :weighted-tree (method (d/explain options counts old 5))))
         (assert (= [["Ada" 3]] (d/q minimum old) (d/execute-prepared rows [])))
@@ -62,6 +108,8 @@
           (d/abort-transact pending))
         (d/transact! writer [[:db/add 20 :post/rank 9]])
         (let [current (d/db writer)]
+          (assert (= [[2000]] (d/execute-prepared ranked [9])))
+          (assert (empty? (d/execute-prepared ranked old [9])))
           (assert (= :weighted-tree (method (d/explain options counts current 5))))
           (assert (= :snapshot-not-current (:typed-fallback-reason (d/explain {} minimum old))))
           (assert (= [["Ada" 3]] (d/q minimum old) (d/execute-prepared rows old [])))

@@ -119,11 +119,16 @@ measured elapsed time only.
 | [STATS-CEB counts](benchmarks/stats-ceb/README.md#compiled-count-branches) | **0.544 s** | 6.081 s |
 | [JOB minima](benchmarks/JOB-bench/results/2026-12-13-branches/README.md) | **4.087 s** | 49.081 s |
 
-The compiler specializes one branch of a count query. In a
+That compiler specialized one branch of a count query. In a
 [paired test of 17 prepared queries](benchmarks/stats-ceb/README.md#seventeen-prepared-queries),
 the generated loop took **7.5% less time** than the existing SIMD path
 and finished within 1% of a hand-written loop. JOB exercises the
 separate minimum executor.
+
+We then tested generated loops on [four filtered minimum queries](benchmarks/stats-ceb/README.md#compiled-filtered-minima)
+over the STATS-CEB columns. They took **27.4% to 89.1% less time** than
+the previous Javelin build. These queries fall outside both standard
+suites. The largest gain came from skipping gaps in post link IDs.
 
 ### Reading after writes
 
@@ -153,6 +158,32 @@ The ordinary APIs return full transaction reports.
 
 ## Performance on embedded YCSB
 
+### Prepared queries and writes
+
+We [replayed A, B, C and E](benchmarks/ycsb/writes.md) three times on
+each engine with synchronous write-ahead logging. Javelin led on
+single-worker Datalog reads at **284,762 requests/s** against **237,412**
+for Datalevin. Datalevin led the other 15 comparisons, including all
+eight-worker cases. The table shows median requests per second.
+
+| Mix at 8 workers | Javelin Datalog | Datalevin Datalog | Javelin KV | Datalevin KV |
+| --- | ---: | ---: | ---: | ---: |
+| A · 50% updates | 4,244 | 41,131 | 5,846 | 51,227 |
+| B · 5% updates | 41,205 | 238,205 | 14,978 | 458,350 |
+| C · Reads only | 123,834 | 847,715 | 19,944 | 2,715,424 |
+| E · 95% scans | 1,621 | 39,739 | 497 | 107,276 |
+
+Each measurement covers 10,000 requests against a freshly loaded store.
+Loading in batches of 100 took **26.2% less time** through Datalog and
+**34.4% less** through KV than in the previous build. In the timed
+eight-worker A mix, throughput fell 14.6% and 4.7% respectively.
+The [original six-workload run](benchmarks/ycsb/README.md) also covers
+recent inserts and read-modify-write operations.
+
+### Snapshot reads
+
+This separate test uses longer passes on a warm database, calls `d/q`
+and samples latency on a subset of reads.
 Javelin completed **1,040,457 point reads/s** with five workers sharing
 one immutable snapshot. Checking DLMDB for external commits on every
 request peaked at **938,142 reads/s** with six workers. Each query
@@ -176,11 +207,7 @@ was **291.8 MiB** for Javelin and **1,182.0 MiB** for Datalevin.
 
 All three Javelin paths still ran slower at eight workers than at four. The
 [earlier 14-worker experiment](benchmarks/ycsb/scaling.md) also
-measured allocation and contention. In a separate
-[earlier prepared replay](benchmarks/ycsb/identity.md#prepared-ycsb),
-Datalevin led all 12 Datalog and KV comparisons across workloads A, C
-and E. The [original six-workload run](benchmarks/ycsb/README.md) also
-covers inserts and read-modify-write operations. All runs used write-ahead logging.
+measured allocation and contention.
 
 ## How Javelin works
 
@@ -358,9 +385,15 @@ of matching terms, then by TF-IDF within each group.
 ### Write-ahead journal
 
 With `{:wal? true}`, the [journal](src/javelin/wal.jank) records each
-transaction's key-value mutations in a checksummed frame and calls `fsync`
-before DLMDB commits. DLMDB stores the last applied sequence number in the
-same transaction as the data.
+transaction's key-value mutations in a checksummed frame. The
+[encoder](src/javelin/wal_frame.jank) builds the frame in one buffer and
+the journal writes directly from that buffer. It calls `fsync` before
+DLMDB commits. DLMDB stores the last applied sequence number in the same
+transaction as the data.
+
+Local `d/transact-ack!` shares validation, persistence and snapshot
+publication with `d/transact!`. It skips building the transaction report
+and returns `:transacted`. Both APIs use the same durability settings.
 
 On reopen, recovery checks the sequence and checksums, replays complete
 frames beyond that marker and trims an incomplete final frame. One process
@@ -466,19 +499,40 @@ One shape covers 48 branches in 45 STATS-CEB queries across six tables.
 [Prepared counts and explain plans](examples/jank/README.md#prepared-counts)
 show how to inspect the emitted form and reuse it across snapshots.
 
+The [minimum compiler](src/javelin/query/minimum.jank) handles a second
+case. On a [STATS-CEB snapshot](benchmarks/stats-ceb/README.md#compiled-filtered-minima),
+what is the lowest view count among posts with a score of at least five?
+
+```clojure
+(def fewest-views
+  '[:find (min ?views) :in $ ?cutoff
+    :where [?post :posts/Score ?score] [?post :posts/ViewCount ?views]
+           [(>= ?score ?cutoff)]])
+
+(d/q fewest-views db 5)  ;; ([17])
+(get-in (d/explain {} fewest-views db 5)
+        [:selected-plan-alternative :kernel :shape])  ;; :sparse-pair
+```
+
+The planner chooses among four loops generated when the namespace
+compiles. The filter and minimum can use the same signed integer column
+or two columns on one entity. Dense loops visit every row. Sparse loops
+read packed presence bits and skip missing values. Each loop tests the
+bounds and updates the minimum in one pass. The plan shows the generated
+jank form, and each call supplies its own columns and bounds. Joins and
+additional predicates keep their existing evaluation paths.
+
 Following [Gravity's approach](https://pgrust.com/blog/programming-at-light-speed/),
 the [branch experiment](benchmarks/stats-ceb/README.md#compiled-count-branches)
 measures compilation separately from execution. The next step is to use
 selectivity and expected reuse to decide which additional loops to generate.
-A minimum year after a cutoff would exercise a different operation while
-keeping the same separation between code, parameters and data.
 
 ### Choosing what to compile
 
 - **Index lookup or column scan.** Javelin exposes
   [Datalevin's `EAV` and `AVE` orders](https://datalevin.org/docs/15-index-architecture).
   The [typed columns](src/javelin/columns.jank) add an `AEV` layout. For
-  the year filter, the planner could choose an `AVE` seek when few films
+  the score filter, the planner could choose an `AVE` seek when few posts
   qualify or a sequential scan when most do.
 - **Graph traversal.** For `[101 :knows ?x] [?x :knows 104]`, generated
   code could intersect packed lists of outgoing and incoming references.

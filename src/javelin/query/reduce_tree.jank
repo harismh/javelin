@@ -9,16 +9,39 @@
 
 (def ^:private reverse-op '{< >, <= >=, > <, >= <=, = =, not= not=})
 
-(defn- compare! [mask col operator a b]
+(defn- comparison-bounds [operator a b]
   (let [value (if (keyword? a) b a)
-        op (if (keyword? a) operator (reverse-op operator))
-        [lo hi] (case op
-                  (= not=) [value value]
-                  <= [int64/minimum value]
-                  >= [value int64/maximum]
-                  < (if (= value int64/minimum) [1 0] [int64/minimum (dec value)])
-                  > (if (= value int64/maximum) [1 0] [(inc value) int64/maximum]))]
-    (masks/numeric! mask col lo hi (= 'not= op))))
+        op (if (keyword? a) operator (reverse-op operator))]
+    (case op
+      (= not=) [value value]
+      <= [int64/minimum value]
+      >= [value int64/maximum]
+      < (if (= value int64/minimum) [1 0] [int64/minimum (dec value)])
+      > (if (= value int64/maximum) [1 0] [(inc value) int64/maximum]))))
+
+(defn- compare! [mask col operator a b]
+  (let [[lo hi] (comparison-bounds operator a b)]
+    (masks/numeric! mask col lo hi (= 'not= operator))))
+
+(defn- filtered-minimum [nodes columns minima]
+  ;; The semijoin planner has already checked variable bindings and types.
+  ;; Fuse only when one scan accounts for every required fact and predicate.
+  (when (and (= 1 (count nodes)) (= 1 (count minima)))
+    (let [[alias output optional] (first minima)
+          {:keys [attrs filters]} (get nodes alias)
+          [op & args] (first filters)
+          input (first (filter keyword? args))
+          shared? (= input output)]
+      (when (and (not optional) (= 1 (count filters)) (contains? '#{= < <= > >=} op)
+                 (= attrs (conj #{output} input))
+                 (every? #(= "l" (get-in columns [% :type])) attrs))
+        (let [bounds (map (fn [[a b]] (comparison-bounds op a b)) (partition 2 1 args))
+              dense? (every? (fn [attr] (let [c (get columns attr)]
+                                          (= (:count c) (masks/size c)))) attrs)]
+          {:shape (if dense? (if shared? :dense-self :dense-pair)
+                              (if shared? :sparse-self :sparse-pair))
+           :filter-attr input :output-attr output
+           :low (reduce max (map first bounds)) :high (reduce min (map second bounds))})))))
 
 (declare restrict!)
 
@@ -206,22 +229,30 @@
           (let [{:keys [nodes] :as context} (bounded-tree db {:nodes nodes :edges edges})]
             (when (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes))
                        (<= (reduce +' 0 (map masks/size (vals nodes))) 536870912))
-              (f (assoc context :minima minima)))))))))
+              (f (assoc context :minima minima
+                                :kernel (filtered-minimum nodes (:columns context) minima))))))))))
 
 (defn run
   "Return nil to defer to the general evaluator. A successful empty query returns ()."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? nodes graph columns minima]}]
-      (if empty? (list) (execute db nodes graph columns minima)))))
+    (fn [{:keys [empty? nodes graph columns minima kernel]}]
+      (cond
+        empty? (list)
+        kernel (if-some [value (minimum/filtered (first (vals nodes)) columns kernel)]
+                 (list [value]) (list))
+        :else (execute db nodes graph columns minima)))))
 
 (defn explain
   "Describe the same minima reduction that run would use."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? graph minima]}]
-      (let [report {:method :semijoin-minima :empty? (boolean empty?)
-                    :joins graph :minima minima}]
+    (fn [{:keys [empty? graph minima kernel]}]
+      (let [report (cond-> {:method :semijoin-minima :empty? (boolean empty?)
+                            :joins graph :minima minima}
+                     kernel (assoc :kernel (assoc kernel :op :filtered-minimum
+                                                        :implementation :generated
+                                                        :jank (minimum/generated-form (:shape kernel)))))]
         {:access-path-selected? true
          :preferred-access-plan report
          :selected-plan-alternative report}))))

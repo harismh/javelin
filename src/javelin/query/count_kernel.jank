@@ -1,7 +1,8 @@
 (ns javelin.query.count-kernel
   "Width-specialized native kernels for counting filtered reference leaves."
   (:include "bit" "cstdint" "cstring" "jank/util/environment.hpp")
-  (:require [javelin.int64 :as int64]))
+  (:require [javelin.int64 :as int64]
+            [javelin.query.masks :as masks]))
 
 (def ^:private max-domain 16777216)
 (def ^:private max-long 9223372036854775807)
@@ -71,10 +72,6 @@
   (throw (ex-info "Promote column count to arbitrary precision"
                   {:javelin.query.count-tree/overflow true})))
 
-(defmacro ^:private live-bit [bits start row]
-  `(let [at# (cpp/+ ~start ~row)]
-     (cpp/& 1 (cpp/>> (cpp/aget ~bits (cpp/>> at# 3)) (cpp/& at# 7)))))
-
 (defmacro ^:private add-reference! [ref base parent-size totals]
   `(let [i# (cpp/- (cpp/uint64_t ~ref) ~base)]
      (when (cpp/< i# ~parent-size)
@@ -106,42 +103,9 @@
      ~@body
      nil))
 
-(defmacro ^:private bitmap-word [bits start row]
-  `(let [word# (cpp/uint64_t 0)]
-     (cpp/memcpy (cpp/& word#) (cpp/+ ~bits (cpp/>> (cpp/+ ~start ~row) 3)) 8)
-     word#))
-
-(defmacro ^:private present-rows [[row n] [es ei rs ri fs fi] & body]
-  ;; Only read complete words from byte-aligned slices. This also skips
-  ;; whole gaps in sparse ID domains without visiting their values.
-  `(let [base# (cpp/int64_t 0)]
-     (when (and (cpp/== cpp/std.endian.native cpp/std.endian.little)
-                (cpp/== 0 (cpp/& 7 (cpp/| ~ei (cpp/| ~ri ~fi)))))
-       (loop []
-         (when (cpp/<= (cpp/+ base# 64) ~n)
-           (let [live# (cpp/& (bitmap-word ~es ~ei base#)
-                              (cpp/& (bitmap-word ~rs ~ri base#)
-                                     (bitmap-word ~fs ~fi base#)))]
-             (loop []
-               (when (cpp/!= live# 0)
-                 (let [~row (cpp/+ base# (cpp/std.countr_zero live#))]
-                   ~@body)
-                 (cpp/= live# (cpp/& live# (cpp/- live# 1)))
-                 (recur))))
-           (cpp/= base# (cpp/+ base# 64))
-           (recur))))
-     ;; Different bitmap offsets, big-endian hosts, and the tail.
-     (loop []
-       (when (cpp/< base# ~n)
-         (when (cpp/!= 0 (cpp/& (live-bit ~es ~ei base#)
-                                 (cpp/& (live-bit ~rs ~ri base#) (live-bit ~fs ~fi base#))))
-           (let [~row base#] ~@body))
-         (cpp/= base# (cpp/+ base# 1))
-         (recur)))))
-
 (defmacro ^:private handwritten-loop
   [width native-type [n base size out limit existence ei ref-bits ri filter-bits fi refs filters]]
-  `(present-rows [i# ~n] [~existence ~ei ~ref-bits ~ri ~filter-bits ~fi]
+  `(masks/present-rows [i# ~n] [~existence ~ei ~ref-bits ~ri ~filter-bits ~fi]
      (let [value# (cpp/int64_t 0)]
        (cpp/memcpy (cpp/& value#) (cpp/+ ~filters (cpp/* i# 8)) 8)
        (when (cpp/<= value# ~limit)
@@ -169,7 +133,7 @@
        (when-let [input# (prepare leaf# cols# parent# cutoff# ~width)]
          (with-native-input [n# base# size# out# limit# existence# ei# ref-bits# ri# filter-bits# fi# refs# filters#]
            input# sums# cutoff#
-           (present-rows [row# n#] [existence# ei# ref-bits# ri# filter-bits# fi#]
+           (masks/present-rows [row# n#] [existence# ei# ref-bits# ri# filter-bits# fi#]
              (let [value# (cpp/int64_t 0)]
                (cpp/memcpy (cpp/& value#) (cpp/+ filters# (cpp/* row# 8)) 8)
                (when (cpp/<= value# limit#)
