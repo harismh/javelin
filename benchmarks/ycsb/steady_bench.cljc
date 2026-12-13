@@ -101,13 +101,13 @@
                   (nth trace (mod (+ id (* pos width)) (count trace))))))
             (range n)))))
 
-(defn- run-case! [out api workload width base trace keys stride durations]
+(defn- run-case! [out api workload width base trace keys stride durations precomputed?]
   (require! (zero? (mod (quot (count trace) 2) width)) "Trace must divide across lanes")
   (let [label (str (name api) "-" (name workload) "-" width)
         path (str out "/" label)
         scan? (= workload :e)
-        {:keys [put size close] :as db}
-        (case api :kv (y/open-kv path) :datalog (y/open-datalog path scan?))]
+        {:keys [put size close lookup] :as db}
+        (case api :kv (y/open-kv path) :datalog (y/open-datalog path scan? precomputed?))]
     (try
       (doseq [batch (partition-all 100 base)] (put batch))
       (require! (= (count base) (size)) "Load count mismatch")
@@ -119,20 +119,31 @@
             (y/log! "lane" label id step ops writes wall cpu (count samples))))
         (spit (str path ".ns") (str/join "\n" (mapcat #(mapcat last %) jobs)))
         (let [history (audit-trace workload trace keys jobs)
-              [rows committed durable] (y/audit! db base history width scan?)]
+              ;; Audit the original scalar keys independently of the replay trace.
+              audit-db (if precomputed? (assoc db :lookup #(lookup [%])) db)
+              [rows committed durable] (y/audit! audit-db base history width scan?)]
           (y/log! "verified" label rows committed durable)))
       (finally (close)))))
 
+(defn- prepare-point-read [[op k :as request]]
+  (require! (and (= op :read) (= 2 (count request)) (string? k)) "Expected a point read")
+  [op [k]])
+
 (defn -main [dir out settings]
-  (let [[api workload widths stride durations] (edn/read-string settings)
+  (let [[api workload widths stride durations precomputed?] (edn/read-string settings)
+        _ (when precomputed?
+            (require! (and (= api :datalog) (= workload :c)) "Input vectors require Datalog C"))
         read-input (fn [file] (edn/read-string (slurp (str dir "/" file ".edn"))))
         base (read-input "base")
-        requests (read-input (str (name workload) "-1-measured"))
+        raw (read-input (str (name workload) "-1-measured"))
+        ;; Only the query arguments are reusable. Every read still executes the
+        ;; prepared query and checks the returned record inside the timed loop.
+        requests (if precomputed? (mapv prepare-point-read raw) raw)
         trace (into requests (map alternate requests))
         keys (when (= workload :e) (read-input "insert-keys"))]
     (require! (= 10000 (count base) (count requests)) "Wrong base or trace length")
     (doseq [width widths]
-      (run-case! out api workload width base trace keys stride durations))
+      (run-case! out api workload width base trace keys stride durations precomputed?))
     (y/log! "complete" (count widths))))
 
 #?(:clj

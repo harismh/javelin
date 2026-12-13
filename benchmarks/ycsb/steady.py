@@ -61,6 +61,8 @@ def prepare(work, args):
                 sha256={p.name: digest(p) for p in sorted(inputs.iterdir())})
     if args.pair:
         plan["pair"] = args.pair
+    if args.precompute_inputs:
+        plan["precompute_inputs"] = True
     (work / "manifest.json").write_text(json.dumps(plan, indent=2) + "\n")
 
 
@@ -85,7 +87,8 @@ def run(work, args, plan, group):
     # Convert before crossing into jank. A five-second window overflows a
     # 32-bit millisecond-to-nanosecond multiplication on jank 0.1-alpha.
     durations_ns = [ms * 1_000_000 for ms in plan["durations_ms"]]
-    settings = f"[:{api} :{mix} {widths} {plan['stride'][mix]} {durations_ns}]"
+    precomputed = plan.get("precompute_inputs", False) and (api, mix) == ("datalog", "c")
+    settings = f"[:{api} :{mix} {widths} {plan['stride'][mix]} {durations_ns} {str(precomputed).lower()}]"
     print("Running", stem, widths, flush=True)
     with (work / f"{stem}.csv").open("xb") as log, (work / f"{stem}-memory.csv").open("x") as mem:
         with subprocess.Popen([*cmd, inputs, folder, settings], cwd=cwd, stdout=subprocess.PIPE,
@@ -199,6 +202,7 @@ def write(work, name, fields, rows):
 
 def check_plan(work, plan):
     check(digest(work / "patterns.csv.gz") == plan["patterns_sha256"], "Changed operation patterns")
+    check(isinstance(plan.get("precompute_inputs", False), bool), "Invalid query input mode")
     expected = list(schedule(plan.get("pair")))
     check(expected and plan["schedule"] == json.loads(json.dumps(expected)), "Unexpected case schedule")
     check(plan["stride"] == STRIDE and plan["datalevin"] == PIN, "Unexpected benchmark configuration")
@@ -233,10 +237,14 @@ def main():
     parser.add_argument("--windows", type=int, default=3)
     parser.add_argument("--pair", choices=[f"{api}-{mix}" for api in ("datalog", "kv") for mix in STRIDE],
                         help="Prepare one engine pair with the same ordering as in the full run")
+    parser.add_argument("--precompute-inputs", action="store_true",
+                        help="Build Datalog C query input vectors before warmup on both engines")
     args = parser.parse_args()
     args.drivers = args.drivers.resolve()
     if args.pair and args.action != "prepare":
         parser.error("Supply --pair to prepare, then compare or verify that directory")
+    if args.precompute_inputs and (args.action != "prepare" or args.pair not in (None, "datalog-c")):
+        parser.error("Use --precompute-inputs with prepare for the full schedule or --pair datalog-c")
     work = args.workdir.resolve()
     if args.action == "prepare":
         prepare(work, args)

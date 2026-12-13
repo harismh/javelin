@@ -51,7 +51,7 @@
        :size #(d/entries h "records")
        :handle h :close #(d/close-kv h)})))
 
-(defn open-datalog [path scan?]
+(defn open-datalog [path scan? & [precomputed-inputs?]]
   (let [opts (merge options {:kv-opts {:mapsize 4096}}
                     #?(:clj {:cache-limit 0 :background-sampling? false} :jank {}))
         c (d/create-conn path schema opts)
@@ -59,7 +59,7 @@
         page (when scan? (d/prepare-q @c (projection true)))]
     {:put (fn [rows]
             (d/transact-ack! c (mapv (fn [[k vs]] (assoc (zipmap attrs vs) :ycsb/key k)) rows)))
-     :lookup #(d/execute-prepared point [%])
+     :lookup (if precomputed-inputs? #(d/execute-prepared point %) #(d/execute-prepared point [%]))
      :change #(d/transact-ack! c [[:db/add [:ycsb/key %1] (nth attrs %2) %3]])
      :page (fn [k n] (mapv (fn [row] [(first row) (subvec row 1)]) (d/execute-prepared page [k n])))
      :size #(d/count-datoms @c nil :ycsb/key nil)

@@ -7,8 +7,9 @@ to 1,549,901 on the same machine. Every eight-worker window on Javelin
 was slower than every four-worker window. Javelin led the two-worker
 Datalog C comparison. Datalevin led the other 23. Changing how the
 driver checked each record [changed the four-worker result](#how-the-driver-affected-point-reads).
-The [workload C rerun](#workload-c-after-the-read-path-changes) measures
-the subsequent changes to transaction setup and prepared queries separately.
+After the [read path changes](#workload-c-after-the-read-path-changes),
+[precomputing query inputs](#precomputing-datalog-inputs) narrowed the
+four-to-eight-worker drop on Javelin to **9.0%**.
 
 ![Throughput by API, workload and worker count for Javelin and Datalevin](results/2026-12-13/steady/throughput.svg)
 
@@ -183,10 +184,52 @@ allocator waits rose from 14.8% of Datalog worker samples at four workers
 to 59.7% at eight. Of the 3,803 allocator waits at eight, 1,915 occurred
 while the [driver](ycsb_bench.cljc#L62) built the one-element input vector
 and 1,094 while Javelin built the result tuple. The remaining 794 came
-from reading the operation tag and the timer. A useful control would
-prepare the input vectors before timing on both engines and keep all
-ten field checks. On KV at eight workers, allocator waits accounted for
-44.7% of samples and lifecycle lock waits for 30.6%.
+from reading the operation tag and the timer. On KV at eight workers,
+allocator waits accounted for 44.7% of samples and lifecycle lock
+waits for 30.6%.
+
+### Precomputing Datalog inputs
+
+At eight workers Javelin handled **1,288,723 reads/s** when the driver
+reused query arguments, up from **651,343** when it built `[key]` on
+each read. Its p99 fell from 109 to 37 µs. Throughput still peaked at
+four workers. The drop from four to eight narrowed from 38.3% to 9.0%.
+
+The [shared driver](steady_bench.cljc) builds one immutable input vector
+per trace entry before warmup. Each timed operation still executes a
+prepared query on the current database and checks all ten fields. The
+final audit uses the original scalar keys. This measures the cost of
+replaying known inputs. Applications that construct arguments on demand
+also pay for that construction.
+
+| Workers | Javelin inline | Javelin precomputed | Change | Datalevin inline | Datalevin precomputed | Change |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 621,120 | 750,364 | +20.8% | 446,630 | 503,309 | +12.7% |
+| 4 | 1,056,471 | 1,416,629 | +34.1% | 877,301 | 930,551 | +6.1% |
+| 8 | 651,343 | 1,288,723 | +97.9% | 1,484,153 | 1,536,278 | +3.5% |
+
+Rates are reads per second. We ran [precomputed inputs](results/2026-12-13/steady/input-vectors/precomputed/summary.csv)
+first, then [per-read construction](results/2026-12-13/steady/input-vectors/inline/summary.csv)
+with the same binaries, traces, indexed field checks and worker order.
+Each case had five seconds of warmup and three consecutive five-second
+windows on a fresh store. Small differences can reflect run order or
+machine load. With precomputed inputs at eight workers, both engines
+used about 5.13 µs of CPU per read. Javelin averaged 6.62 cores and
+Datalevin averaged 7.89.
+
+We profiled Javelin separately from the timed runs. At eight workers
+the share of samples waiting on the allocator fell from
+[58.6% with inline inputs](results/2026-12-13/steady/input-vectors/inline/contention.csv)
+to [16.5% with precomputed inputs](results/2026-12-13/steady/input-vectors/precomputed/contention.csv).
+The largest remaining wait was the lifecycle lock in
+[`guarded-probe-id`](../../src/javelin/lmdb.jank#L150), which checks the
+latest committed revision. It accounted for 210 of 5,288 samples at
+four workers (4.0%) and 1,356 of 7,560 at eight (17.9%).
+
+The [KV control](results/2026-12-13/steady/input-vectors/kv/summary.csv)
+uses scalar keys throughout. At two, four and eight workers, Javelin
+handled 175,135, 136,788 and 92,574 reads/s. Datalevin handled 1,860,756,
+3,604,099 and 5,874,835 reads/s.
 
 ### Variation under writes
 
@@ -376,6 +419,28 @@ profile.write_counts(out, profile.APIS, (("c", 257),))
 PY
 ```
 
+To compare input construction with reuse, keep the indexed driver and
+binary above. The `--precompute-inputs` option on `prepare` records the
+mode in the manifest for both engines. Use a fresh directory per pair.
+
+```sh
+run_c_pair() {
+  destination="$work/$1"
+  shift
+  python3 -B "$suite/steady.py" prepare "$destination" --tree "$tree" \
+    --drivers "$drivers" "$@" &&
+  python3 -B "$suite/steady.py" compare "$destination" --tree "$tree" \
+    --drivers "$drivers" --binary "$work/indexed-bin/steady-bench"
+}
+run_c_pair precomputed --pair datalog-c --precompute-inputs
+run_c_pair inline --pair datalog-c
+run_c_pair kv --pair kv-c
+python3 -B "$suite/contention/profile_steady.py" --indexed --precompute-inputs \
+  --work "$work" --output "$work/contention/precomputed"
+python3 -B "$suite/contention/profile_steady.py" --indexed \
+  --work "$work" --output "$work/contention/inline"
+```
+
 To check the archived counters, write counts, deadlines, sample counts,
 store sizes and WAL positions, rebuild the summaries with Python 3.
 Recreating the chart also requires Matplotlib.
@@ -387,6 +452,9 @@ python3 -B benchmarks/ycsb/steady.py verify "$results/kv-a-repeat"
 python3 -B benchmarks/ycsb/steady.py verify "$results/indexed"
 for run in datalog datalog-repeat kv; do
   python3 -B benchmarks/ycsb/steady.py verify "$results/point-reads/$run"
+done
+for run in precomputed inline kv; do
+  python3 -B benchmarks/ycsb/steady.py verify "$results/input-vectors/$run"
 done
 python3 -B "$results/plot.py"
 ```

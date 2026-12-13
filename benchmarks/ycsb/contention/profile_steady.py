@@ -144,11 +144,12 @@ def classify(path, workers):
     return rows, dict(total)
 
 
-def run_case(binary, inputs, output, api, workload, width, stride):
+def run_case(binary, inputs, output, api, workload, width, stride, *, precompute_inputs=False):
     label = f"{api}-{workload}-{width}"
     case_dir = output / label
     case_dir.mkdir(parents=True, exist_ok=False)
-    settings = f"[:{api} :{workload} [{width}] {stride} [5000000000 5000000000]]"
+    precomputed = precompute_inputs and (api, workload) == ("datalog", "c")
+    settings = f"[:{api} :{workload} [{width}] {stride} [5000000000 5000000000] {str(precomputed).lower()}]"
     command = [str(binary), str(inputs), str(case_dir), settings]
     sample_path = case_dir / "workers.txt"
     log_path = case_dir / "run.log"
@@ -227,6 +228,8 @@ def main():
                         help="rebuild counts.csv from existing raw profiles without running benchmarks")
     parser.add_argument("--indexed", action="store_true",
                         help="Profile the indexed field validation control on Datalog C only")
+    parser.add_argument("--precompute-inputs", action="store_true",
+                        help="Build Datalog C query input vectors before warmup")
     args = parser.parse_args()
     output = args.output.resolve()
     apis = ("datalog",) if args.indexed else APIS
@@ -241,7 +244,8 @@ def main():
         for api in apis:
             for workload, stride in cases:
                 for width in WIDTHS:
-                    run_case(binary, inputs, output, api, workload, width, stride)
+                    run_case(binary, inputs, output, api, workload, width, stride,
+                             precompute_inputs=args.precompute_inputs)
     else:
         check(output.is_dir(), "Existing profile directory does not exist")
     write_counts(output, apis, cases)
