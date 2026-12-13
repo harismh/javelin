@@ -12,6 +12,8 @@ per case after a five-second warmup and reports throughput, tail latency
 and CPU time. The [Datalog C sweep](steady.md#datalog-c-from-1-to-14-workers)
 measures point reads at every worker count from **1 to 14**. Both engines
 reuse query input vectors and validate all ten fields on each read.
+The [driver and result allocation comparison](point-consumer.md) separates
+the cost of running the trace from building the Datalog result vector.
 Separate diagnostics cover [allocation per request](allocator/README.md)
 and [where workers wait](contention/prepared-runtime.md).
 

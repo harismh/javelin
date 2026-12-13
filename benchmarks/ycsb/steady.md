@@ -6,6 +6,10 @@ workers delivered 96% of that throughput with a p99 latency of 9 µs
 versus 35 µs at eight. Datalevin peaked at **1.83 million reads/s
 with 13 workers** and led at every count from nine through 14.
 
+The [point-read follow-up](point-consumer.md) compares the original
+loop with a dedicated point loop at 4, 8 and 14 workers. It also
+measures Javelin with an opt-in callback for consuming projected fields.
+
 The chart and full A/B/C/E tables below cover the original run, before
 the reader and driver changes. On C, Javelin handled 559,416 Datalog
 reads/s at two workers, 636,494 at four and 255,866 at eight.

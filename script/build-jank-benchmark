@@ -13,8 +13,9 @@ case "${1:-}" in
   steady) module=steady-bench; bench=${JAVELIN_YCSB_BENCH:-"$root/benchmarks/ycsb"} ;;
   snapshots) module=snapshot-bench; bench=${JAVELIN_SNAPSHOT_BENCH:-"$root/benchmarks/ycsb"} ;;
   lookup) module=allocator.lookup-probe; bench="$root/benchmarks/ycsb" ;;
+  point-costs) module=allocator.point-costs; bench=${JAVELIN_YCSB_BENCH:-"$root/benchmarks/ycsb"} ;;
   allocator) module=allocator.allocator-probe; bench="$root/benchmarks/ycsb" ;;
-  *) echo "Usage: $0 job|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|lookup|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
+  *) echo "Usage: $0 job|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|lookup|point-costs|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1
@@ -33,7 +34,7 @@ sources=$({
   for file in "$bench"/*.jank "$bench"/*.cljc; do
     if [ -f "$file" ]; then cat "$file"; fi
   done
-  if [ "$suite" = allocator ] || [ "$suite" = lookup ]; then
+  if [ "$suite" = allocator ] || [ "$suite" = lookup ] || [ "$suite" = point-costs ]; then
     cat "$bench"/allocator/*.jank
   fi
 } \

@@ -227,4 +227,93 @@
   (assert (= ["dynamic" "retained"] tuple))
   (assert (= ["dynamic" "retained" :later] (conj tuple :later))))
 
+;; Prepared consumers receive projected fields positionally without building
+;; the result tuple. Repeated output variables retain their requested order.
+(let [attrs (mapv #(keyword (str "consume-" %)) (range 9))
+      vars (mapv #(symbol (str "?consume-" %)) (range 9))
+      schema (assoc (zipmap attrs (concat [{:db/valueType :db.type/boolean}]
+                                          (repeat 8 {:db/valueType :db.type/long})))
+                    :key {:db/valueType :db.type/string :db/unique :db.unique/identity})
+      row (assoc (zipmap attrs (range 9)) :key "present" (first attrs) false)
+      incomplete {:key "incomplete" (first attrs) true}
+      form {:find [(conj (vec vars) (first vars))]
+            :in '[$ ?key]
+            :where (into [['?e :key '?key]]
+                         (map (fn [attr var] ['?e attr var]) attrs vars))}]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c [row incomplete])
+    (let [old (d/db c)
+          calls (atom [])
+          consumer (fn [& values]
+                     (swap! calls conj (vec values))
+                     :consumed)
+          prepared (d/prepare-q old form {:consume consumer})
+          fixed-arity (d/prepare-q old form
+                                   {:consume (fn [a b c d e f g h i j]
+                                               [a b c d e f g h i j])})
+          expected [false 1 2 3 4 5 6 7 8 false]]
+      (assert (= :consumed (d/execute-prepared prepared ["present"])))
+      (assert (= [expected] @calls))
+      (assert (= expected (d/execute-prepared fixed-arity ["present"])))
+      (assert (nil? (d/execute-prepared prepared ["missing"])))
+      (assert (= 1 (count @calls)))
+      ;; A row missing any required predicate does not invoke the consumer.
+      (assert (nil? (d/execute-prepared prepared ["incomplete"])))
+      (assert (= 1 (count @calls)))
+      ;; An omitted output still contributes its existence predicate.
+      (let [narrow (assoc form :find [[(first vars)]])
+            flag (d/prepare-q old narrow {:consume identity})]
+        (assert (false? (d/execute-prepared flag ["present"])))
+        (assert (nil? (d/execute-prepared flag ["incomplete"]))))
+      ;; The caller's return value is passed through, including nil and false.
+      (assert (nil? (d/execute-prepared
+                      (d/prepare-q old form {:consume (fn [& _] nil)}) ["present"])))
+      (assert (false? (d/execute-prepared
+                        (d/prepare-q old form {:consume (fn [& _] false)}) ["present"])))
+      ;; A consumer exception propagates and its callback is invoked once.
+      (let [attempts (atom 0)
+            failing (d/prepare-q old form
+                                 {:consume (fn [& _]
+                                             (swap! attempts inc)
+                                             (throw (ex-info "consumer failed" {:marker :consume})))})
+            error (try (d/execute-prepared failing ["present"])
+                       nil
+                       (catch cpp/jank.runtime.object_ref e (ex-data e)))]
+        (assert (= :consume (:marker error)))
+        (assert (= 1 @attempts)))
+      ;; No-view execution follows the connection's current snapshot, while
+      ;; the explicit-view arity retains the prepared snapshot's values.
+      (d/transact! c [[:db/add [:key "present"] (first attrs) true]
+                      [:db/add [:key "present"] (second attrs) 99]])
+      (reset! calls [])
+      (assert (= :consumed (d/execute-prepared prepared ["present"])))
+      (assert (= true (ffirst @calls)))
+      (assert (= 99 (second (first @calls))))
+      (reset! calls [])
+      (assert (= :consumed (d/execute-prepared prepared old ["present"])))
+      (assert (= expected (first @calls)))
+      ;; A schema-incompatible supplied view declines the compiled lookup and
+      ;; uses the ordinary query path before invoking the same consumer.
+      (reset! calls [])
+      (let [drifted (assoc-in old [:schema :key :db/unique] nil)]
+        (assert (= :consumed (d/execute-prepared prepared drifted ["present"])))
+        (assert (= expected (first @calls))))
+      ;; Invalid prepare forms/options and non-vector inputs fail closed.
+      (doseq [opts [{:consume nil} {:consume consumer :result :count}]]
+        (assert (try (d/prepare-q old form opts) false
+                     (catch cpp/jank.runtime.object_ref _ true))))
+      (doseq [unsupported [page (update-in form [:find 0] conj (first vars))]]
+        (assert (try (d/prepare-q old unsupported {:consume consumer}) false
+                     (catch cpp/jank.runtime.object_ref _ true))))
+      (assert (try (d/execute-prepared prepared '("present")) false
+                   (catch cpp/jank.runtime.object_ref _ true)))
+      (let [expired (d/with-db c #(d/prepare-q % form {:consume consumer}))]
+        (assert (try (d/execute-prepared expired ["present"]) false
+                     (catch cpp/jank.runtime.object_ref _ true))))
+      ;; The compiled consumer is immutable and safe to call concurrently.
+      (let [jobs (mapv (fn [_]
+                         (future (d/execute-prepared prepared ["present"])))
+                       (range 4))]
+        (doseq [job jobs] (assert (= :consumed @job)))))))
+
 (println :jank-projection-passed)

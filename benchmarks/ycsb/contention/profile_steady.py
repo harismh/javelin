@@ -52,11 +52,12 @@ def classify(path, workers):
         stack = {d: s for d, s in stack.items() if d < depth}
         stack_categories = {d: s for d, s in stack_categories.items() if d < depth}
         stack[depth] = name
-        if name.startswith("steady_bench$lane"):
+        if name.startswith(("steady_bench$lane", "steady_bench$point_lane", "steady_bench$point_window")):
             worker_frame = True
         frames = tuple(stack.values())
 
-        validation = any(x.startswith("ycsb_bench$check_record_BANG") for x in frames)
+        validation = any(x.startswith(("ycsb_bench$check_record_BANG", "steady_bench$valid_fields_QMARK_"))
+                         for x in frames)
         engine_frame = any(x.startswith("javelin_") for x in frames)
         if name == "__psynch_mutexwait":
             counts["mutex_wait"] += samples
@@ -97,8 +98,16 @@ def classify(path, workers):
         found = set()
         if name.startswith(("javelin_query_projection$projected_", "javelin_projection::packed_tuple")):
             found.add("projection")
-        if name.startswith("ycsb_bench$check_record_BANG"):
+        if name.startswith(("ycsb_bench$check_record_BANG", "steady_bench$valid_fields_QMARK_")):
             found.add("check_record")
+        if name.startswith("javelin_store$db_"):
+            found.add("store_db")
+        if name.startswith("jank::runtime::meta(") and any(
+                x.startswith(("javelin_store$writer_", "javelin_store$closed_QMARK_", "javelin_store$group_"))
+                for x in frames):
+            found.add("connection_meta")
+        if "connection_meta" in inherited and name.startswith("folly::SharedMutexImpl<"):
+            found.add("connection_meta_mutex")
         in_lmdb_begin = any(x.startswith("javelin_lmdb$begin_") for x in frames)
         if name.startswith("_jank_eval_str") and in_lmdb_begin:
             found.add("begin_edn_eval")
@@ -146,12 +155,13 @@ def classify(path, workers):
     return rows, dict(total)
 
 
-def run_case(binary, inputs, output, api, workload, width, stride, *, precompute_inputs=False):
+def run_case(binary, inputs, output, api, workload, width, stride, *, precompute_inputs=False, point_mode=None):
     label = f"{api}-{workload}-{width}"
     case_dir = output / label
     case_dir.mkdir(parents=True, exist_ok=False)
     precomputed = precompute_inputs and (api, workload) == ("datalog", "c")
-    settings = f"[:{api} :{workload} [{width}] {stride} [5000000000 5000000000] {str(precomputed).lower()}]"
+    extra = f" :{point_mode}" if point_mode else ""
+    settings = f"[:{api} :{workload} [{width}] {stride} [5000000000 5000000000] {str(precomputed).lower()}{extra}]"
     command = [str(binary), str(inputs), str(case_dir), settings]
     sample_path = case_dir / "workers.txt"
     log_path = case_dir / "run.log"
@@ -183,7 +193,8 @@ def run_case(binary, inputs, output, api, workload, width, stride, *, precompute
     lines = log_path.read_text().splitlines()
     check(any(line.startswith(f"verified,{label},") for line in lines),
           f"Missing verification for {label}")
-    check(lines[-1] == "complete,1", f"Missing completion marker for {label}")
+    complete = f"complete,1,{point_mode}" if point_mode else "complete,1"
+    check(lines[-1] == complete, f"Missing completion marker for {label}")
     return None
 
 
@@ -206,7 +217,8 @@ def write_counts(output, apis=APIS, cases=CASES, widths=WIDTHS):
               "allocator_wait_packed_tuple",
               "allocator_wait_begin_edn", "begin_edn_eval", "begin_edn_read", "begin_edn_parse_map",
               "lifecycle_wait", "transaction_mutex_wait", "other_mutex_wait", "reader_semaphore",
-              "scheduler_wait", "projection", "probe_fast_path", "probe_guarded_path",
+              "scheduler_wait", "store_db", "connection_meta", "connection_meta_mutex",
+              "projection", "probe_fast_path", "probe_guarded_path",
               "read_transaction", "kv_read", "kv_decode", "prepared_dispatch", "future_runtime"]
     with (output / "counts.csv").open("w") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, restval=0, lineterminator="\n")
@@ -233,9 +245,13 @@ def main():
                         help="Profile the indexed field validation control on Datalog C only")
     parser.add_argument("--precompute-inputs", action="store_true",
                         help="Build Datalog C query input vectors before warmup")
+    parser.add_argument("--point-mode", choices=("vector", "consume"),
+                        help="Use the dedicated Datalog C loop with the selected result path")
     parser.add_argument("--widths", type=int, nargs="+", default=WIDTHS,
                         help="Worker counts to sample or reclassify (default 2 4 8)")
     args = parser.parse_args()
+    if args.point_mode and not (args.indexed and args.precompute_inputs):
+        parser.error("--point-mode requires --indexed --precompute-inputs")
     if len(set(args.widths)) != len(args.widths) or any(n < 1 or n > 10000 for n in args.widths):
         parser.error("Use distinct worker counts between 1 and 10000")
     if not args.indexed and any(10000 % n for n in args.widths):
@@ -254,7 +270,7 @@ def main():
             for workload, stride in cases:
                 for width in args.widths:
                     run_case(binary, inputs, output, api, workload, width, stride,
-                             precompute_inputs=args.precompute_inputs)
+                             precompute_inputs=args.precompute_inputs, point_mode=args.point_mode)
     else:
         check(output.is_dir(), "Existing profile directory does not exist")
     write_counts(output, apis, cases, args.widths)

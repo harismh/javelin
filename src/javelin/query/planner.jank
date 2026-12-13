@@ -69,6 +69,9 @@
   (when-let [prepared (projection/prepare database form)]
     (projection/compile-current prepared)))
 
+(defn prepare-consumer [database form consumer]
+  (projection/compile-consumer database form consumer))
+
 (defn- generic-query [mode count? form inputs source reason]
   (let [inputs (query/map-sources form source inputs)]
     (case mode

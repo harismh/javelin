@@ -160,7 +160,15 @@ The ordinary APIs return full transaction reports.
 
 ### Prepared queries and writes
 
-In the [YCSB C sweep from 1 to 14 workers](benchmarks/ycsb/steady.md#datalog-c-from-1-to-14-workers),
+With the [dedicated YCSB C point loop](benchmarks/ycsb/point-consumer.md),
+Javelin returned **2.33 million vectors/s** at eight workers against
+Datalevin's **1.51 million**. Passing the ten fields directly to a
+callback raised Javelin to **2.74 million reads/s** and lowered p99
+latency from 13 to 8 µs. At 14 workers both Javelin paths handled
+1.09 million reads/s. Datalevin led with 1.49 million in the matched
+vector comparison.
+
+In the [earlier YCSB C sweep from 1 to 14 workers](benchmarks/ycsb/steady.md#datalog-c-from-1-to-14-workers),
 Javelin peaked at **1.47 million Datalog reads/s with eight workers**.
 Five workers delivered 96% of that rate with a p99 latency of 9 µs
 versus 35 µs at eight. Datalevin peaked at **1.83 million reads/s
@@ -333,6 +341,28 @@ The compiler binds the output order and checks for required fields.
 For up to 16 distinct output attributes, a jank macro generates the
 field reads and tuple construction. Wider projections use a loop and
 repeated fields share one lookup. The plan retains no rows.
+
+For local point queries that return a tuple of one to ten fields,
+`{:consume f}` passes those fields directly to `f` in `:find` order.
+For example, given a unique `:item/sku` and two single-valued attributes,
+this lookup checks stock without allocating an intermediate result vector.
+
+```clojure
+(def restock?
+  (d/prepare-q db
+    '[:find [?on-hand ?minimum] :in $ ?sku
+      :where [?item :item/sku ?sku]
+             [?item :item/on-hand ?on-hand]
+             [?item :item/minimum ?minimum]]
+    {:consume (fn [on-hand minimum] (< on-hand minimum))}))
+
+(d/execute-prepared restock? ["A42"])
+```
+
+A hit returns the function's value, including `false`. A missing item
+or required field returns `nil` without calling the function. A supplied
+snapshot with an incompatible schema can fall back to materializing
+the tuple before calling `f`. The ordinary API still returns a vector.
 
 A point lookup takes the matching entity ID from the snapshot's
 in-memory AVE index. A range scan pins the DLMDB cursor and immutable

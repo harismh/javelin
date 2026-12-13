@@ -1,0 +1,53 @@
+(ns allocator.point-costs
+  "Separate the steady driver from prepared result allocation on Datalog C."
+  (:include "gc/gc.h")
+  (:require [javelin.edn :as edn]
+            [steady-bench :as steady]
+            [ycsb-bench :as y]))
+
+(defn- report [round label requests prior]
+  (let [allocated (- (long (cpp/GC_get_total_bytes)) prior)]
+    (y/log! round label requests allocated)))
+
+(defn- reader-cost! [round label inputs read!]
+  ;; No timing loop or futures. Each reader checks all ten fields.
+  (let [n (count inputs)
+        prior (long (cpp/GC_get_total_bytes))]
+    (dotimes [_ 10]
+      (dotimes [i n]
+        (when-not (read! (nth inputs i))
+          (throw (ex-info "Incomplete record" {:index i})))))
+    (report round label (* 10 n) prior)))
+
+(defn- driver-cost! [round label fixed trace mode]
+  ;; Include lane setup, warmup, timed samples and joining the worker.
+  ;; The same already materialized record stands in for the database.
+  (let [prior (long (cpp/GC_get_total_bytes))
+        [[warm timed]] (steady/replay! fixed trace nil 1 257 [100000000 300000000] mode)]
+    (report round label (first timed) prior)
+    (assert (empty? (last warm)))
+    (assert (= (count (last timed)) (quot (+ 256 (- (first timed) (first warm))) 257)))))
+
+(defn -main [dir path]
+  (let [load-data (fn [name] (edn/read-string (slurp (str dir "/" name ".edn"))))
+        base (load-data "base")
+        inputs (mapv (fn [[op k]] (assert (= :read op)) [k]) (load-data "c-1-measured"))
+        trace (mapv (fn [input] [:read input]) inputs)
+        fields (second (first base))
+        fixed {:lookup (fn [_] fields)}
+        {:keys [put close lookup] :as db} (y/open-datalog path false true)]
+    (try
+      (assert (= 10000 (count base) (count inputs)))
+      (doseq [batch (partition-all 100 base)] (put batch))
+      (let [readers [[:fixed (steady/point-reader fixed :vector)]
+                     [:vector (steady/point-reader db :vector)]
+                     [:consume (steady/point-reader db :consume)]]
+            drivers [[:generic-driver nil] [:point-driver :vector]]]
+        (y/log! "round" "case" "requests" "bdwgc_bytes")
+        (dotimes [round 4]
+          (doseq [[label reader] (if (odd? round) (reverse readers) readers)]
+            (reader-cost! round label inputs reader))
+          (doseq [[label mode] (if (odd? round) (reverse drivers) drivers)]
+            (driver-cost! round label fixed trace mode))))
+      (y/audit! (assoc db :lookup #(lookup [%])) base [] 1 false)
+      (finally (close)))))

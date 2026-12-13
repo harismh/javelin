@@ -57,11 +57,11 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
 }
 ")
 
-(defmacro ^:private small-tuple [row & attrs]
+(defmacro ^:private project-fields [row deliver & attrs]
   ;; An entity stores sets, even for a single false value. Test the
   ;; container before unwrapping it so missing attributes short-circuit.
   (let [fields (mapv (fn [_] (gensym "field")) attrs)
-        out (cons 'cpp/javelin_projection.packed_tuple
+        out (cons deliver
                   (map (fn [field] (list 'cpp/javelin_projection.first_value field)) fields))]
     (reduce (fn [body [attr field]]
               `(when-let [~field (cpp/jank.runtime.get ~row ~attr)] ~body))
@@ -96,18 +96,28 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
             (recur (conj! out (cpp/javelin_projection.first_value field)) (inc i)))
           (persistent! out))))))
 
+(defn- emitter-cases [output deliver max-width]
+  (mapcat
+    (fn [width]
+      (let [attrs (vec (repeatedly width #(gensym "attr")))
+            row (gensym "row")]
+        [width `(let [~attrs ~output]
+                  (fn [~row] (project-fields ~row ~deliver ~@attrs)))]))
+    (range 1 (inc max-width))))
+
 (defmacro ^:private distinct-emitter [output]
   ;; Bind small layouts once and emit a literal vector directly. Wider
   ;; layouts use a single forward pass through the distinct fields.
-  (let [cases (mapcat (fn [width]
-                       (let [attrs (vec (repeatedly width #(gensym "attr")))
-                             row (gensym "row")]
-                         [width `(let [~attrs ~output]
-                                   (fn [~row] (small-tuple ~row ~@attrs)))]))
-                     (range 1 17))]
-    `(case (count ~output)
-       ~@cases
-       (wide-distinct-tuple ~output))))
+  `(case (count ~output)
+     ~@(emitter-cases output 'cpp/javelin_projection.packed_tuple 16)
+     (wide-distinct-tuple ~output)))
+
+(def ^:private max-consumer-arity 10)
+
+(defmacro ^:private consumer-emitter [output consumer]
+  `(case (count ~output)
+     ~@(emitter-cases output consumer max-consumer-arity)
+     (throw (ex-info "Unsupported point consumer arity" {}))))
 
 (defn- tuple-emitter [output]
   (if (apply distinct? output)
@@ -121,13 +131,13 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
           (and (contains? row (nth attrs i))
                (recur (inc i)))))))
 
-(defn- compile-row [attrs output anchor]
+(defn- compile-row [attrs output anchor consumer]
   ;; The unique index already proved the anchor. Only other unprojected
   ;; clauses need existence checks. Bind those guards once per layout.
   (let [columns (mapv attrs output)
         known (conj (set columns) anchor)
         required (into [] (comp (remove known) (distinct)) (vals attrs))
-        emit (tuple-emitter columns)]
+        emit (if consumer (consumer-emitter columns consumer) (tuple-emitter columns))]
     (case (count required)
       0 emit
       1 (let [a (first required)] (fn [row] (when (contains? row a) (emit row))))
@@ -186,35 +196,38 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
 (defn prepare
   "Compile the field order once. Only a projected unique sort key permits
    pushing the limit through Datalog's distinct projection."
-  [{:keys [schema entities identity-index] :as db} form]
-  (when (and (store/snapshot? db) entities identity-index (not (:columns db)) (not (:scan db)))
-    (let [{:keys [find in where order-by limit] :as q} (query/sections form)
-          [entity attr key :as anchor] (when (vector? (first where)) (first where))
-          spec (get schema attr)
-          type (:db/valueType spec)]
-      (when (and (= 3 (count anchor)) (keyword? attr) (:db/unique spec)
-                 (distinct-vars? [entity key]) (= '$ (first in))
-                 (vector? find) (seq find))
-        (cond
-          (and (= #{:find :in :where} (set (keys q)))
-               (= in ['$ key])
-               (= 1 (count find)) (vector? (first find)) (seq (first find)))
-          (when-let [attrs (fields schema entity where)]
-            (when (and (not (contains? attrs entity)) (every? #(contains? attrs %) (first find)))
-              {:method :unique-lookup :attribute attr :schema schema
-               :lookup (compile-lookup attr (compile-row attrs (first find) attr))}))
+  ([db form] (prepare db form nil))
+  ([{:keys [schema entities identity-index] :as db} form consumer]
+   (when (and (store/snapshot? db) entities identity-index (not (:columns db)) (not (:scan db)))
+     (let [{:keys [find in where order-by limit] :as q} (query/sections form)
+           [entity attr key :as anchor] (when (vector? (first where)) (first where))
+           spec (get schema attr)
+           type (:db/valueType spec)]
+       (when (and (= 3 (count anchor)) (keyword? attr) (:db/unique spec)
+                  (distinct-vars? [entity key]) (= '$ (first in))
+                  (vector? find) (seq find))
+         (cond
+           (and (= #{:find :in :where} (set (keys q)))
+                (= in ['$ key])
+                (= 1 (count find)) (vector? (first find)) (seq (first find))
+                (or (nil? consumer) (<= (count (first find)) max-consumer-arity)))
+           (when-let [attrs (fields schema entity where)]
+             (when (and (not (contains? attrs entity)) (every? #(contains? attrs %) (first find)))
+               {:method :unique-lookup :attribute attr :schema schema
+                :lookup (compile-lookup attr (compile-row attrs (first find) attr consumer))}))
 
-          (and (= #{:find :in :where :limit :order-by} (set (keys q)))
-               (= 3 (count in)) (#{:db.type/string :db.type/long} type)
-               (= order-by [key]) (some #{key} find)
-               (= (nth in 2) (if (and (vector? limit) (= 1 (count limit))) (first limit) limit))
-               (= (second where) [(list '>= key (second in))]))
-          (when-let [attrs (fields schema entity (cons anchor (drop 2 where)))]
-            (when (and (distinct-vars? (concat [entity] (rest in) (keys attrs)))
-                       (every? #(contains? attrs %) find))
-              {:method :ave-range :attribute attr :schema schema :type type
-               :page (compile-page attr type (count (take-while #(not= key %) find))
-                                   (compile-row attrs find attr))})))))))
+           (and (nil? consumer)
+                (= #{:find :in :where :limit :order-by} (set (keys q)))
+                (= 3 (count in)) (#{:db.type/string :db.type/long} type)
+                (= order-by [key]) (some #{key} find)
+                (= (nth in 2) (if (and (vector? limit) (= 1 (count limit))) (first limit) limit))
+                (= (second where) [(list '>= key (second in))]))
+           (when-let [attrs (fields schema entity (cons anchor (drop 2 where)))]
+             (when (and (distinct-vars? (concat [entity] (rest in) (keys attrs)))
+                        (every? #(contains? attrs %) find))
+               {:method :ave-range :attribute attr :schema schema :type type
+                :page (compile-page attr type (count (take-while #(not= key %) find))
+                                    (compile-row attrs find attr nil))}))))))))
 
 (defn lookup-prepared
   "Run a unique lookup already validated for db's schema. A missing row returns nil."
@@ -302,3 +315,11 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
                                      (range-eligible? prepared db inputs start limit))
                             (page db start limit read-range))))]
         (or rows (fallback db inputs))))))
+
+(defn compile-consumer [db form consumer]
+  (when-let [{:keys [schema lookup]} (prepare db form consumer)]
+    (fn [view inputs fallback]
+      (let [key (nth inputs 0 nil)]
+        (if (and (= 1 (count inputs)) (some? key) (compatible? schema view))
+          (lookup view key)
+          (fallback view inputs))))))

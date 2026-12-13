@@ -20,6 +20,7 @@ TRACE = 10000
 STRIDE = {"c": 257, "e": 13, "a": 13, "b": 41}
 POOL = 524288
 ENGINES = ("javelin", "datalevin")
+POINT_MODES = ("vector", "consume")
 
 
 def schedule(pair=None, widths=WIDTHS):
@@ -72,6 +73,8 @@ def prepare(work, args):
         plan["widths"] = args.widths
     if args.precompute_inputs:
         plan["precompute_inputs"] = True
+    if args.point_mode:
+        plan["point_mode"] = {"javelin": args.point_mode, "datalevin": "vector"}
     (work / "manifest.json").write_text(json.dumps(plan, indent=2) + "\n")
 
 
@@ -97,7 +100,9 @@ def run(work, args, plan, group):
     # 32-bit millisecond-to-nanosecond multiplication on jank 0.1-alpha.
     durations_ns = [ms * 1_000_000 for ms in plan["durations_ms"]]
     precomputed = plan.get("precompute_inputs", False) and (api, mix) == ("datalog", "c")
-    settings = f"[:{api} :{mix} {widths} {plan['stride'][mix]} {durations_ns} {str(precomputed).lower()}]"
+    mode = plan.get("point_mode", {}).get(engine)
+    extra = f" :{mode}" if mode else ""
+    settings = f"[:{api} :{mix} {widths} {plan['stride'][mix]} {durations_ns} {str(precomputed).lower()}{extra}]"
     print("Running", stem, widths, flush=True)
     with (work / f"{stem}.csv").open("xb") as log, (work / f"{stem}-memory.csv").open("x") as mem:
         with subprocess.Popen([*cmd, inputs, folder, settings], cwd=cwd, stdout=subprocess.PIPE,
@@ -197,7 +202,10 @@ def verify_group(work, plan, group):
             ops, writes, ns, cpu_ns = [v - p for v, p in zip(totals, warmup)]
             cases.append([*key, ops, writes, ns, cpu_ns, len(pooled),
                           *metrics(ops, ns, cpu_ns, pooled), median(rates)])
-        check(next(events) == ["complete", str(len(widths))] and next(events, None) is None
+        complete = ["complete", str(len(widths))]
+        if "point_mode" in plan:
+            complete.append(plan["point_mode"][engine])
+        check(next(events) == complete and next(events, None) is None
               and next(raw, None) is None, f"Extra or incomplete data for {stem}")
     return windows, cases, [engine, api, mix.upper(), round(max(peaks) / 2**20, 2)]
 
@@ -212,6 +220,10 @@ def write(work, name, fields, rows):
 def check_plan(work, plan):
     check(digest(work / "patterns.csv.gz") == plan["patterns_sha256"], "Changed operation patterns")
     check(isinstance(plan.get("precompute_inputs", False), bool), "Invalid query input mode")
+    if "point_mode" in plan:
+        check(plan.get("pair") == "datalog-c" and plan.get("precompute_inputs")
+              and plan["point_mode"] in [{"javelin": mode, "datalevin": "vector"} for mode in POINT_MODES],
+              "Invalid Datalog C point loop settings")
     expected = list(schedule(plan.get("pair"), plan.get("widths", WIDTHS)))
     check(expected and plan["schedule"] == json.loads(json.dumps(expected)), "Unexpected case schedule")
     check(plan["stride"] == STRIDE and plan["datalevin"] == PIN, "Unexpected benchmark configuration")
@@ -250,12 +262,16 @@ def main():
                         help="Prepare one engine pair with the same ordering as in the full run")
     parser.add_argument("--precompute-inputs", action="store_true",
                         help="Build Datalog C query input vectors before warmup on both engines")
+    parser.add_argument("--point-mode", choices=POINT_MODES,
+                        help="Use the dedicated Datalog C loop. Datalevin always returns a vector.")
     args = parser.parse_args()
     args.drivers = args.drivers.resolve()
     if (args.pair or args.widths) and args.action != "prepare":
         parser.error("Set --pair and --widths during prepare. Later steps use the manifest.")
     if args.precompute_inputs and (args.action != "prepare" or args.pair not in (None, "datalog-c")):
         parser.error("Use --precompute-inputs with prepare for the full schedule or --pair datalog-c")
+    if args.point_mode and not (args.precompute_inputs and args.pair == "datalog-c"):
+        parser.error("Use --point-mode with prepare --pair datalog-c --precompute-inputs")
     work = args.workdir.resolve()
     if args.action == "prepare":
         prepare(work, args)

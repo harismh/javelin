@@ -387,14 +387,41 @@
          (execute (if (and conn (not (neg? (:revision database)))) (db conn) database) inputs)))
       ([view inputs] (execute view inputs)))))
 
+(defn- local-prepare-consumer [database form consumer]
+  (checked database)
+  (when-not (ifn? consumer)
+    (throw (ex-info "Expected a callable point query consumer" {})))
+  (let [point (or (planner/prepare-consumer database form consumer)
+                  (throw (ex-info "Consumer requires a unique point tuple of one to ten fields" {})))
+        conn (when-not (neg? (:revision database)) (store/connection database))
+        fallback (fn [view inputs]
+                   (when-let [tuple (plan-query :execute false form (cons view inputs) :auto)]
+                     (apply consumer tuple)))
+        execute (fn [view inputs]
+                  (when-not (vector? inputs) (throw (ex-info "Expected a vector of query inputs" {})))
+                  (point view inputs fallback))]
+    (fn
+      ([inputs]
+       (store/check-view database)
+       (execute (if conn (store/db conn) database) inputs))
+      ([view inputs] (execute (checked view) inputs)))))
+
 (defn prepare-q
   "Prepare a row query, or use {:result :count} for count-query semantics.
-   A prepared count can use :compile :jit on a dynamic jank runtime."
+   A prepared count can use :compile :jit on a dynamic jank runtime.
+   For local unique point tuples of 1–10 fields, {:consume f} passes the
+   fields to f as positional arguments in find order and returns its result.
+   A missing row returns nil without calling f."
   ([database form] (prepare-q database form {}))
   ([database form options]
-   (if (remote/view? database)
-     (remote/prepare-q database form options)
-     (local-prepare-q database form options))))
+   (cond
+     (and (map? options) (contains? options :consume))
+     (do
+       (when-not (and (= #{:consume} (set (keys options))) (not (remote/view? database)))
+         (throw (ex-info "Unsupported point consumer options or source" {})))
+       (local-prepare-consumer database form (:consume options)))
+     (remote/view? database) (remote/prepare-q database form options)
+     :else (local-prepare-q database form options))))
 
 (defn execute-prepared
   ([operation input] (operation input))
