@@ -9,7 +9,10 @@ with ordinary transactions and uses no imported columns.
 The [steady-state comparison](steady.md) runs A, B, C and E on warm
 stores at **2, 4 and 8 workers**. It measures both APIs for 15 seconds
 per case after a five-second warmup and reports throughput, tail latency
-and CPU time. Separate diagnostics cover [allocation per request](allocator/README.md)
+and CPU time. The [Datalog C sweep](steady.md#datalog-c-from-1-to-14-workers)
+measures point reads at every worker count from **1 to 14**. Both engines
+reuse query input vectors and validate all ten fields on each read.
+Separate diagnostics cover [allocation per request](allocator/README.md)
 and [where workers wait](contention/prepared-runtime.md).
 
 The [fixed-length prepared replay](projections.md) compares compiled projections,
@@ -22,8 +25,8 @@ and [journal encoding and transaction report costs](writes.md).
 The [snapshot measurements](lifecycle.md) compare three ways to read a
 snapshot at every worker count from 1 to 8. With an atomic handoff of
 the DLMDB reader slot, fresh reads peaked at 938,142 per second with six
-workers. We keep the sweep at eight workers while throughput at eight
-still trails four.
+workers. In that earlier snapshot test, throughput at eight workers
+trailed four on all three paths.
 
 Earlier experiments cover [reader slot reuse](reader-reuse.md),
 [scaling to 14 workers and allocator choices](scaling.md),

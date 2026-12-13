@@ -74,6 +74,8 @@ def classify(path, workers):
                     counts["allocator_wait_validation"] += samples
                 elif engine_frame:
                     counts["allocator_wait_engine"] += samples
+                    if any(x.startswith("javelin_projection::packed_tuple") for x in frames):
+                        counts["allocator_wait_packed_tuple"] += samples
                 else:
                     counts["allocator_wait_driver"] += samples
                 if any(x.startswith("javelin_lmdb$begin_") for x in frames) and any(
@@ -93,7 +95,7 @@ def classify(path, workers):
 
         inherited = set().union(*stack_categories.values()) if stack_categories else set()
         found = set()
-        if name.startswith("javelin_query_projection$projected_"):
+        if name.startswith(("javelin_query_projection$projected_", "javelin_projection::packed_tuple")):
             found.add("projection")
         if name.startswith("ycsb_bench$check_record_BANG"):
             found.add("check_record")
@@ -185,11 +187,11 @@ def run_case(binary, inputs, output, api, workload, width, stride, *, precompute
     return None
 
 
-def write_counts(output, apis=APIS, cases=CASES):
+def write_counts(output, apis=APIS, cases=CASES, widths=WIDTHS):
     results = []
     for api in apis:
         for workload, _ in cases:
-            for width in WIDTHS:
+            for width in widths:
                 label = f"{api}-{workload}-{width}"
                 profile = output / label / "workers.txt"
                 worker_rows, total = classify(profile, width)
@@ -201,6 +203,7 @@ def write_counts(output, apis=APIS, cases=CASES):
     fields = ["api", "workload", "workers", "thread", "worker_match", "samples", "mutex_wait",
               "validation_mutex_wait", "check_record", "allocator_wait", "allocator_refill",
               "allocator_wait_validation", "allocator_wait_engine", "allocator_wait_driver",
+              "allocator_wait_packed_tuple",
               "allocator_wait_begin_edn", "begin_edn_eval", "begin_edn_read", "begin_edn_parse_map",
               "lifecycle_wait", "transaction_mutex_wait", "other_mutex_wait", "reader_semaphore",
               "scheduler_wait", "projection", "probe_fast_path", "probe_guarded_path",
@@ -230,7 +233,13 @@ def main():
                         help="Profile the indexed field validation control on Datalog C only")
     parser.add_argument("--precompute-inputs", action="store_true",
                         help="Build Datalog C query input vectors before warmup")
+    parser.add_argument("--widths", type=int, nargs="+", default=WIDTHS,
+                        help="Worker counts to sample or reclassify (default 2 4 8)")
     args = parser.parse_args()
+    if len(set(args.widths)) != len(args.widths) or any(n < 1 or n > 10000 for n in args.widths):
+        parser.error("Use distinct worker counts between 1 and 10000")
+    if not args.indexed and any(10000 % n for n in args.widths):
+        parser.error("Workload E requires evenly divided traces")
     output = args.output.resolve()
     apis = ("datalog",) if args.indexed else APIS
     cases = tuple(case for case in CASES if case[0] == "c") if args.indexed else CASES
@@ -243,12 +252,12 @@ def main():
         output.mkdir(parents=True, exist_ok=False)
         for api in apis:
             for workload, stride in cases:
-                for width in WIDTHS:
+                for width in args.widths:
                     run_case(binary, inputs, output, api, workload, width, stride,
                              precompute_inputs=args.precompute_inputs)
     else:
         check(output.is_dir(), "Existing profile directory does not exist")
-    write_counts(output, apis, cases)
+    write_counts(output, apis, cases, args.widths)
     print(f"Profiles and counts saved under {output}")
 
 

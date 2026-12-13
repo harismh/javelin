@@ -1,8 +1,15 @@
-# Sustained YCSB throughput at 2, 4 and 8 workers
+# Sustained YCSB throughput
 
-**Javelin's prepared Datalog point reads peaked at four workers.**
-On workload C, Javelin handled 559,416 reads/s at two workers, 636,494
-at four and 255,866 at eight. Datalevin went from 498,711 to 866,226
+In the [1–14 worker sweep](#datalog-c-from-1-to-14-workers), Javelin
+peaked at **1.47 million Datalog reads/s with eight workers**. Five
+workers delivered 96% of that throughput with a p99 latency of 9 µs
+versus 35 µs at eight. Datalevin peaked at **1.83 million reads/s
+with 13 workers** and led at every count from nine through 14.
+
+The chart and full A/B/C/E tables below cover the original run, before
+the reader and driver changes. On C, Javelin handled 559,416 Datalog
+reads/s at two workers, 636,494 at four and 255,866 at eight.
+Datalevin went from 498,711 to 866,226
 to 1,549,901 on the same machine. Every eight-worker window on Javelin
 was slower than every four-worker window. Javelin led the two-worker
 Datalog C comparison. Datalevin led the other 23. Changing how the
@@ -222,7 +229,7 @@ the share of samples waiting on the allocator fell from
 [58.6% with inline inputs](results/2026-12-13/steady/input-vectors/inline/contention.csv)
 to [16.5% with precomputed inputs](results/2026-12-13/steady/input-vectors/precomputed/contention.csv).
 The largest remaining wait was the lifecycle lock in
-[`guarded-probe-id`](../../src/javelin/lmdb.jank#L150), which checks the
+[`guarded-probe-id`](../../src/javelin/lmdb.jank#L170), which checks the
 latest committed revision. It accounted for 210 of 5,288 samples at
 four workers (4.0%) and 1,356 of 7,560 at eight (17.9%).
 
@@ -230,6 +237,53 @@ The [KV control](results/2026-12-13/steady/input-vectors/kv/summary.csv)
 uses scalar keys throughout. At two, four and eight workers, Javelin
 handled 175,135, 136,788 and 92,574 reads/s. Datalevin handled 1,860,756,
 3,604,099 and 5,874,835 reads/s.
+
+### Concurrent revision checks
+
+Javelin checks the latest committed DLMDB revision before using an
+immutable snapshot. Previously, when one reader held the cached
+transaction, the next reader had to acquire the lifecycle lock. Now
+[readers can claim independent slots](../../src/javelin/lmdb.jank#L144).
+The pool grows on demand to eight slots per eligible environment.
+Each reader renews its transaction, reads the revision and resets the
+transaction before returning its slot. The lock still protects the
+fallback path and lifecycle changes.
+
+We reran C with the same driver, trace files, worker order and field
+checks as the preceding run. Both engines reused Datalog input vectors.
+Each rate covers 15 seconds after a five-second warmup on a fresh store.
+
+| Datalog workers | Javelin reads/s | Datalevin reads/s | Javelin p99 (µs) | Datalevin p99 (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 736,369 | 491,664 | 4.00 | 5.88 |
+| 4 | 1,362,164 | 973,674 | 5.00 | 5.46 |
+| 8 | 1,742,578 | 1,490,139 | 25.00 | 12.04 |
+
+[Javelin throughput](results/2026-12-13/steady/probe-pool/datalog/summary.csv)
+rose **27.9%** from four to eight workers. Even the slowest eight-worker
+[window](results/2026-12-13/steady/probe-pool/datalog/windows.csv)
+beat the fastest four-worker window. Compared with the
+[single-slot run](results/2026-12-13/steady/input-vectors/precomputed/summary.csv),
+Javelin was 1.9% slower at two workers, 3.8% slower at four and **35.2%
+faster at eight**. Eight-worker p99 fell from 37 to 25 µs.
+
+The [separate profile](results/2026-12-13/steady/probe-pool/datalog/contention.csv)
+showed no lifecycle lock waits in 8,584 eight-worker samples, down from
+17.9% in the single-slot profile. This is a sampled observation. The
+guarded path still runs when a slot needs to be created or all slots
+are busy. Allocator waits accounted for 2,157 samples (25.1%), including
+1,247 during result tuple construction.
+
+The [KV control](results/2026-12-13/steady/probe-pool/kv/summary.csv)
+still slowed down by **37.0%** on Javelin from four to eight workers.
+[KV lookups](../../src/javelin/kv.jank#L241) open a read transaction
+for each request. The new slots serve the Datalog revision check.
+
+| KV workers | Javelin reads/s | Datalevin reads/s | Javelin p99 (µs) | Datalevin p99 (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 178,199 | 1,934,573 | 25.00 | 1.46 |
+| 4 | 140,164 | 3,542,666 | 80.00 | 1.75 |
+| 8 | 88,312 | 6,128,887 | 277.00 | 2.62 |
 
 ### Variation under writes
 
@@ -264,9 +318,66 @@ by window. Datalevin led every pair in both runs. The cause of the
 write stalls remains open. Separating journal sync time, queueing and
 database commit time would help establish which part accounts for them.
 
+## Datalog C from 1 to 14 workers
+
+Javelin led in throughput at one through six workers and at eight.
+From eight to 14 workers Javelin lost **30.0%** in throughput while
+Datalevin gained **19.3%**. At 14 workers Datalevin handled 62% more
+reads per second with a p99 latency of 13.88 µs against Javelin's 157 µs.
+
+![Throughput and p99 latency for prepared Datalog reads on Javelin and Datalevin at every worker count from 1 to 14](results/2026-12-13/steady/workers-14/scaling.svg)
+
+[Full intervals](results/2026-12-13/steady/workers-14/summary.csv) ·
+[Five-second windows](results/2026-12-13/steady/workers-14/windows.csv) ·
+[Process footprint](results/2026-12-13/steady/workers-14/footprint.csv) ·
+[Run manifest](results/2026-12-13/steady/workers-14/manifest.json)
+
+| Workers | Javelin reads/s | Datalevin reads/s | Javelin p99 (µs) | Datalevin p99 (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1,271,072 | 834,951 | 6 | 6.75 |
+| 5 | 1,419,342 | 1,019,354 | 9 | 7.21 |
+| 8 | 1,471,673 | 1,402,419 | 35 | 13.83 |
+| 9 | 1,443,901 | 1,593,621 | 52 | 13.50 |
+| 13 | 1,036,121 | 1,829,853 | 137 | 13.29 |
+| 14 | 1,030,477 | 1,672,905 | 157 | 13.88 |
+
+Javelin's median read took 3 µs at both eight and 14 workers. Over
+that range, average CPU use grew from 6.52 to 7.59 cores and CPU
+time per read rose from 4.43 to 7.36 µs. Datalevin used 9.96 cores
+at 14 workers and spent 5.95 µs of CPU per read. Peak physical
+footprint across the whole sweep was 348 MiB for Javelin and
+1,254 MiB for Datalevin.
+
+In [separate Javelin profiles](results/2026-12-13/steady/workers-14/contention.csv),
+the share of worker stacks waiting for the allocator to refill rose
+from **5.7% at four workers** to **23.2% at eight** and **40.4% at 14**.
+At 14 workers, 2,444 of 4,185 allocator waits occurred while
+[building the result tuple](../../src/javelin/query/projection.jank#L40).
+The remaining 1,741 came from the driver. None of the 10,360 worker
+samples at 14 showed a wait on the lifecycle lock. These two-second
+profiles point to allocation as the next place to investigate. Sample
+shares alone cannot tell us how much throughput an optimization would recover.
+
+This sweep kept the [eight-slot reader pool](#concurrent-revision-checks)
+and the same 10,000-record input. Javelin ran first, then Datalevin.
+Each engine went from one to 14 workers in order. Each worker count
+got a fresh store, five seconds of warmup and three consecutive five-second
+windows. Both engines built the `[key]` vectors before warmup. Every
+timed read ran the prepared query and checked all ten returned fields.
+The whiskers show variation within one run per case. The earlier
+[2, 4 and 8 worker run](#concurrent-revision-checks) reached 1.74 million
+reads/s at eight on the same Javelin sources. The difference between
+runs is larger than the gap between five and eight workers in this sweep.
+
+For C, worker `i` reads positions `i`, `i + workers` and so on, then
+returns to `i` at the end of the 10,000-request trace. At 14 workers
+four workers get 715 requests each per pass and ten get 714. This covers
+every trace position once per pass. Write workloads still require
+evenly divided traces.
+
 ## Measurement
 
-We compared [Javelin at `59608db5`](https://github.com/harismh/javelin/commit/59608db50a0e2c2c7449209d355ca434e040a1c5)
+The original A/B/C/E run compared [Javelin at `59608db5`](https://github.com/harismh/javelin/commit/59608db50a0e2c2c7449209d355ca434e040a1c5)
 with [Datalevin 1.2.11 at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255)
 on a 14-core Apple M4 Pro with 24 GiB of memory and macOS 27.0.1.
 Javelin ran ahead-of-time compiled jank 0.1-alpha at `-O 3` with
@@ -276,7 +387,7 @@ and background sampling were disabled.
 
 The [runner](steady.py) started a separate process for each combination
 of engine, API and workload, one at a time. Each pair used the same
-worker order. The [schedule](results/2026-12-13/steady/manifest.json)
+worker order. The [original schedule](results/2026-12-13/steady/manifest.json)
 varies the starting engine and rotates the starting worker count.
 Each worker count got a new store with 10,000 records loaded in batches
 of 100. Each record has ten 100-byte fields. Datalog uses ordinary
@@ -338,7 +449,7 @@ Each worker samples the first request in each measured window and
 then every 13th request on A and E, every 41st on B and every 257th
 on C. The strides are coprime to the per-worker trace lengths. We pool
 samples from all workers across the three windows for each case and
-take nearest-rank percentiles. The suite collected 2,520,799 latency
+take nearest-rank percentiles. The original run collected 2,520,799 latency
 samples. A rare long stall can fall between samples. Latencies cover the
 operation and result checks. CPU time comes from the process CPU clock
 on jank and the JVM's `OperatingSystemMXBean`. CPU seconds divided by
@@ -346,11 +457,11 @@ elapsed seconds give average cores used, including runtime threads.
 
 The runner samples physical footprint via macOS `proc_pid_rusage` every
 100 ms. Peaks span the **whole process**, including startup, load, all
-three worker counts, sample output and audits. They cannot be assigned
+worker counts, sample output and audits. They cannot be assigned
 to an individual worker count. E also retains a pool of 524,288 insert
 keys and accumulates new records.
 
-| Peak physical footprint (MiB) | Javelin Datalog | Datalevin Datalog | Javelin KV | Datalevin KV |
+| Original peak footprint (MiB) | Javelin Datalog | Datalevin Datalog | Javelin KV | Datalevin KV |
 | --- | ---: | ---: | ---: | ---: |
 | A | 353 | 843 | 198 | 744 |
 | B | 327 | 853 | 191 | 782 |
@@ -422,6 +533,8 @@ PY
 To compare input construction with reuse, keep the indexed driver and
 binary above. The `--precompute-inputs` option on `prepare` records the
 mode in the manifest for both engines. Use a fresh directory per pair.
+The concurrent revision check run used the `precomputed` and `kv`
+pairs and the precomputed profile with the updated engine.
 
 ```sh
 run_c_pair() {
@@ -441,6 +554,17 @@ python3 -B "$suite/contention/profile_steady.py" --indexed \
   --work "$work" --output "$work/contention/inline"
 ```
 
+To repeat the 14-worker sweep, use the indexed build and `run_c_pair`
+above. The profile command runs separately using the same generated inputs.
+
+```sh
+run_c_pair workers-14 --pair datalog-c --precompute-inputs \
+  --widths 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+diff -qr "$work/indexed/inputs" "$work/workers-14/inputs"
+python3 -B "$suite/contention/profile_steady.py" --indexed --precompute-inputs \
+  --widths 4 8 9 10 12 14 --work "$work" --output "$work/contention/workers-14"
+```
+
 To check the archived counters, write counts, deadlines, sample counts,
 store sizes and WAL positions, rebuild the summaries with Python 3.
 Recreating the chart also requires Matplotlib.
@@ -456,5 +580,10 @@ done
 for run in precomputed inline kv; do
   python3 -B benchmarks/ycsb/steady.py verify "$results/input-vectors/$run"
 done
+for run in datalog kv; do
+  python3 -B benchmarks/ycsb/steady.py verify "$results/probe-pool/$run"
+done
+python3 -B benchmarks/ycsb/steady.py verify "$results/workers-14"
 python3 -B "$results/plot.py"
+python3 -B "$results/workers-14/plot.py"
 ```

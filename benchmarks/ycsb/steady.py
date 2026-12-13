@@ -16,51 +16,60 @@ import sys
 from benchmark import HERE, ROOT, PIN, capture, check, digest
 
 WIDTHS = (2, 4, 8)
+TRACE = 10000
 STRIDE = {"c": 257, "e": 13, "a": 13, "b": 41}
 POOL = 524288
 ENGINES = ("javelin", "datalevin")
 
 
-def schedule(pair=None):
+def schedule(pair=None, widths=WIDTHS):
+    check(isinstance(widths, (list, tuple)) and widths
+          and all(type(n) is int and 1 <= n <= TRACE for n in widths)
+          and len(set(widths)) == len(widths), "Expected distinct, positive worker counts up to the trace length")
+    if pair not in ("kv-c", "datalog-c"):
+        check(all(TRACE % width == 0 for width in widths), "Write workloads require evenly divided traces")
     # Keep each matched pair adjacent. Rotate worker order across mixes.
     for i, (mix, api) in enumerate(itertools.product(STRIDE, ("datalog", "kv"))):
         if pair and pair != f"{api}-{mix}":
             continue
-        offset = i % 3
-        widths = WIDTHS[offset:] + WIDTHS[:offset]
+        offset = i % len(widths)
+        order = widths[offset:] + widths[:offset]
         # Alternate which API runs Javelin first on successive workloads.
         for engine in (reversed(ENGINES) if (i + i // 2) % 2 else ENGINES):
-            yield engine, api, mix, widths
+            yield engine, api, mix, order
 
 
 def prepare(work, args):
     check(args.tree and min(args.warmup_ms, args.window_ms, args.windows) > 0,
           "Supply a Datalevin tree and positive window sizes")
+    groups = list(schedule(args.pair, args.widths or WIDTHS))
     inputs = work / "inputs"
     inputs.mkdir(parents=True)
     source = inputs / "workload.clj"
     source.write_bytes(subprocess.check_output(
         ["git", "show", f"{PIN}:benchmarks/ycsb-bench/src/ycsb_bench/workload.clj"], cwd=ROOT))
     subprocess.run(["clojure", "-J-Xmx4g", "-M:dev", args.drivers / "generate.clj", source, inputs,
-                    "10000", "1000", "10000", "a,b,c,e", "1", str(POOL)], cwd=args.tree, check=True)
+                    "10000", "1000", str(TRACE), "a,b,c,e", "1", str(POOL)], cwd=args.tree, check=True)
     # Save only the operation order for checking the worker counters offline.
     with gzip.open(work / "patterns.csv.gz", "wt") as out:
         writer = csv.writer(out, lineterminator="\n")
         for mix in STRIDE:
             data = (inputs / f"{mix}-1-measured.edn").read_text()
             pattern = "".join(op[0] for op in re.findall(r"\[:([a-z]+) ", data))
-            check(len(pattern) == 10000, "Bad trace size")
+            check(len(pattern) == TRACE, "Bad trace size")
             writer.writerow([mix, pattern])
     sources = sorted((ROOT / "src").rglob("*.jank"))
-    plan = dict(datalevin=PIN, seed=17, records=10000, trace=10000, insert_pool=POOL,
+    plan = dict(datalevin=PIN, seed=17, records=10000, trace=TRACE, insert_pool=POOL,
                 durations_ms=[args.warmup_ms] + [args.window_ms] * args.windows,
-                stride=STRIDE, schedule=list(schedule(args.pair)), footprint_ms=100,
+                stride=STRIDE, schedule=groups, footprint_ms=100,
                 source_sha256=hashlib.sha256(b"".join(p.read_bytes() for p in sources)).hexdigest(),
                 driver_sha256={n: digest(args.drivers / n) for n in ("steady_bench.cljc", "ycsb_bench.cljc", "generate.clj")},
                 patterns_sha256=digest(work / "patterns.csv.gz"),
                 sha256={p.name: digest(p) for p in sorted(inputs.iterdir())})
     if args.pair:
         plan["pair"] = args.pair
+    if args.widths:
+        plan["widths"] = args.widths
     if args.precompute_inputs:
         plan["precompute_inputs"] = True
     (work / "manifest.json").write_text(json.dumps(plan, indent=2) + "\n")
@@ -203,7 +212,7 @@ def write(work, name, fields, rows):
 def check_plan(work, plan):
     check(digest(work / "patterns.csv.gz") == plan["patterns_sha256"], "Changed operation patterns")
     check(isinstance(plan.get("precompute_inputs", False), bool), "Invalid query input mode")
-    expected = list(schedule(plan.get("pair")))
+    expected = list(schedule(plan.get("pair"), plan.get("widths", WIDTHS)))
     check(expected and plan["schedule"] == json.loads(json.dumps(expected)), "Unexpected case schedule")
     check(plan["stride"] == STRIDE and plan["datalevin"] == PIN, "Unexpected benchmark configuration")
 
@@ -216,7 +225,7 @@ def verify(work, plan):
         memory.append(peak)
         cases.extend(results)
         windows.extend(rows)
-    check(len(cases) == len(plan["schedule"]) * len(WIDTHS)
+    check(len(cases) == sum(len(group[3]) for group in plan["schedule"])
           and len(windows) == len(cases) * (len(plan["durations_ms"]) - 1),
           "Incomplete steady-state results")
     write(work, "windows.csv", PREFIX + ["window"] + COUNTERS + ["overrun_ns", "samples"] + METRICS, windows)
@@ -235,14 +244,16 @@ def main():
     parser.add_argument("--warmup-ms", type=int, default=5000)
     parser.add_argument("--window-ms", type=int, default=5000)
     parser.add_argument("--windows", type=int, default=3)
+    parser.add_argument("--widths", nargs="+", type=int,
+                        help="Worker counts for prepare (default 2 4 8). Only C allows uneven lanes.")
     parser.add_argument("--pair", choices=[f"{api}-{mix}" for api in ("datalog", "kv") for mix in STRIDE],
                         help="Prepare one engine pair with the same ordering as in the full run")
     parser.add_argument("--precompute-inputs", action="store_true",
                         help="Build Datalog C query input vectors before warmup on both engines")
     args = parser.parse_args()
     args.drivers = args.drivers.resolve()
-    if args.pair and args.action != "prepare":
-        parser.error("Supply --pair to prepare, then compare or verify that directory")
+    if (args.pair or args.widths) and args.action != "prepare":
+        parser.error("Set --pair and --widths during prepare. Later steps use the manifest.")
     if args.precompute_inputs and (args.action != "prepare" or args.pair not in (None, "datalog-c")):
         parser.error("Use --precompute-inputs with prepare for the full schedule or --pair datalog-c")
     work = args.workdir.resolve()

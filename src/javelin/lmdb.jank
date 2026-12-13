@@ -67,9 +67,10 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
       (cpp/std.filesystem.create_directories p)
       (.string (cpp/std.filesystem.canonical p)))))
 
-;; MDB_NOTLS lets threads take turns using a reset transaction. :probe is
-;; the guarded spare. :probe-slot holds nil, a ready transaction wrapped
-;; in its own volatile, or ::busy while one reader owns that transaction.
+;; MDB_NOTLS lets threads take turns using reset transactions. :probe is the
+;; guarded spare. Each cell in :probe-slots holds nil, a wrapped reset
+;; transaction, or ::busy while one reader owns that transaction.
+(def ^:private probe-slot-count 8)
 (defn- drop-probe! [probe]
   (when-let [box (when probe @probe)]
     (vreset! probe nil)
@@ -79,23 +80,29 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
 ;; Only the lifecycle lock can seed an empty slot. Detach an idle slot
 ;; before DBI changes, remapping or close. A busy reader owns its slot
 ;; through reset, so the caller must defer or reject the transition.
-(defn- retire-probe! [probe-slot]
-  (let [idle (when probe-slot @probe-slot)]
-    (or (nil? idle)
-        (and (not (identical? idle ::busy))
-             (compare-and-set! probe-slot idle nil)
-             (drop-probe! idle)))))
+(defn- retire-probe! [slot]
+  (let [idle @slot]
+    (cond
+      (nil? idle) :empty
+      (or (identical? idle ::busy) (not (compare-and-set! slot idle nil))) :busy
+      :else (do (drop-probe! idle) :retired))))
 
-(defn- begin [{:keys [env probe probe-slot]} write?]
+(defn- retire-probes! [slots]
+  (reduce (fn [status slot] (conj status (retire-probe! slot))) #{} slots))
+
+(defn- probes-idle? [slots]
+  (not (contains? (retire-probes! slots) :busy)))
+
+(defn- begin [{:keys [env probe probe-slots]} write?]
   (let [txn (#cpp (:* MDB_txn))
         env (cpp/unbox (:* MDB_env) env)
         flags (if write? 0 cpp/MDB_RDONLY)
         rc (cpp/mdb_txn_begin env cpp/nullptr flags (cpp/& txn))]
-    ;; Give ordinary readers priority over both idle transactions.
+    ;; Give ordinary readers priority over every idle cached transaction.
     (check :begin (if (= rc cpp/MDB_READERS_FULL)
                     (let [spare (drop-probe! probe)
-                          idle (and probe-slot @probe-slot (retire-probe! probe-slot))]
-                      (if (or spare idle)
+                          retired (retire-probes! probe-slots)]
+                      (if (or spare (contains? retired :retired))
                         (cpp/mdb_txn_begin env cpp/nullptr flags (cpp/& txn))
                         rc))
                     rc))
@@ -134,20 +141,33 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (try (long (cpp/mdb_txn_id txn))
          (finally (if probe (cpp/mdb_txn_reset txn) (cpp/mdb_txn_abort txn))))))
 
-(defn- try-probe [{:keys [probe-slot closed] :as handle}]
-  (let [idle (when probe-slot @probe-slot)]
+(defn- try-probe-slot [handle slot]
+  (let [idle @slot]
     (when (and idle (not (identical? idle ::busy))
-               (compare-and-set! probe-slot idle ::busy))
+               (compare-and-set! slot idle ::busy))
       (try
         (check-open handle)
         (probe-id handle idle)
         (finally
           ;; A failed renewal destroyed the transaction. Leave the slot
           ;; empty for a guarded begin. Close may have deferred to us.
-          (reset! probe-slot (when @idle idle))
-          (when @closed (locked #(finish-close! handle))))))))
+          (reset! slot (when @idle idle))
+          (when @(:closed handle) (locked #(finish-close! handle))))))))
 
-(defn- guarded-probe-id [{:keys [probe probe-slot] :as handle} on-id]
+(defn- try-probe [{:keys [probe-slots] :as handle}]
+  (loop [i 0]
+    (when (< i (count probe-slots))
+      (or (try-probe-slot handle (nth probe-slots i))
+          (recur (inc i))))))
+
+(defn- seed-probe! [probe slots]
+  (when-let [slot (first (filter #(nil? @%) slots))]
+    ;; A fresh wrapper keeps stale CAS attempts from claiming a replacement.
+    (let [idle (volatile! @probe)]
+      (vreset! probe nil)
+      (reset! slot idle))))
+
+(defn- guarded-probe-id [{:keys [probe probe-slots] :as handle} on-id]
   (with-lifecycle-lock
     (check-open handle)
     (check-idle-exclusive handle)
@@ -156,17 +176,10 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         ;; A reentrant callback can request a close or a map resize.
         (do (swap! (:readers handle) inc)
             (try (on-id id) (finally (release-reader! handle))))
-        (do
-          ;; Seed only after a guarded begin. A fresh wrapper keeps stale
-          ;; compare-and-set attempts from claiming a replacement transaction.
-          (when (and probe-slot (nil? @probe-slot))
-            (let [idle (volatile! @probe)]
-              (vreset! probe nil)
-              (reset! probe-slot idle)))
-          id)))))
+        (do (seed-probe! probe probe-slots) id)))))
 
 (defn committed-id
-  "Read the latest committed ID. Try one slot handoff before falling back
+  "Read the latest committed ID. Try the bounded slot cache before falling back
    to the lifecycle lock. The optional callback always runs under the lock
    after the read transaction has released its revision."
   ([handle] (or (try-probe handle) (guarded-probe-id handle nil)))
@@ -186,11 +199,11 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
       (finally
         (when-not @consumed (cpp/mdb_txn_abort txn))))))
 
-(defn- finish-close! [{:keys [env path closed readers writing probe probe-slot native-closed]}]
+(defn- finish-close! [{:keys [env path closed readers writing probe probe-slots native-closed]}]
   ;; Called under the lifetime lock once when a closed environment loses its
   ;; final native pin. Keep the path reserved until the native close completes.
   (when (and @closed (not @native-closed) (zero? @readers) (not @writing)
-             (retire-probe! probe-slot))
+             (probes-idle? probe-slots))
     (vreset! native-closed true)
     (drop-probe! probe)
     (cpp/mdb_env_close (cpp/unbox (:* MDB_env) env))
@@ -250,7 +263,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (when (or (and @exclusive (not (identical? box @exclusive)))
               (> @readers (if write? 0 1))
               (and (not write?) @writing)
-              (not (retire-probe! (:probe-slot handle))))
+              (not (probes-idle? (:probe-slots handle))))
       (throw (ex-info "DLMDB DBI change requires an idle environment" {:op :dbi-busy})))
     (drop-probe! (:probe handle))
     (reset! exclusive box)))
@@ -287,7 +300,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
               handle {:path path :env (cpp/box env) :closed (atom false)
                       :native-closed (volatile! false)
                       :probe (when cache? (volatile! nil))
-                      :probe-slot (when cache? (atom nil))
+                      :probe-slots (when cache? (mapv (fn [_] (atom nil)) (range probe-slot-count)))
                       :borrowed-readers (atom 0) :readers (atom 0)
                       :writing (atom false) :exclusive (atom nil)
                       :key-limit (int (cpp/mdb_env_get_maxkeysize env))}
@@ -365,7 +378,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
                 (throw result))
               (let [size (map-size handle)]
                 (when (> size (quot 9223372036854775807 2)) (throw result))
-                (when-not (retire-probe! (:probe-slot handle)) (throw result))
+                (when-not (probes-idle? (:probe-slots handle)) (throw result))
                 (drop-probe! (:probe handle))
                 (check :mapsize
                        (cpp/mdb_env_set_mapsize (cpp/unbox (:* MDB_env) (:env handle)) (* size 2))))

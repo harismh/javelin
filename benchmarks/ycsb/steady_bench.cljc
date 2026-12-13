@@ -102,7 +102,11 @@
             (range n)))))
 
 (defn- run-case! [out api workload width base trace keys stride durations precomputed?]
-  (require! (zero? (mod (quot (count trace) 2) width)) "Trace must divide across lanes")
+  ;; Reads can wrap independently. Write replay and the final write audit
+  ;; both rely on having a whole number of turns per worker in each half.
+  (require! (and (pos-int? width) (<= width (count trace))
+                 (or (= workload :c) (zero? (mod (quot (count trace) 2) width))))
+            "Expected nonempty lanes and evenly divided write traces")
   (let [label (str (name api) "-" (name workload) "-" width)
         path (str out "/" label)
         scan? (= workload :e)
@@ -139,7 +143,9 @@
         ;; Only the query arguments are reusable. Every read still executes the
         ;; prepared query and checks the returned record inside the timed loop.
         requests (if precomputed? (mapv prepare-point-read raw) raw)
-        trace (into requests (map alternate requests))
+        ;; Keep each read at offset i on worker (mod i width), even when
+        ;; the trace length is not divisible by the number of workers.
+        trace (if (= workload :c) requests (into requests (map alternate requests)))
         keys (when (= workload :e) (read-input "insert-keys"))]
     (require! (= 10000 (count base) (count requests)) "Wrong base or trace length")
     (doseq [width widths]

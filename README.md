@@ -160,7 +160,15 @@ The ordinary APIs return full transaction reports.
 
 ### Prepared queries and writes
 
-The [sustained YCSB comparison](benchmarks/ycsb/steady.md) ran Javelin
+In the [YCSB C sweep from 1 to 14 workers](benchmarks/ycsb/steady.md#datalog-c-from-1-to-14-workers),
+Javelin peaked at **1.47 million Datalog reads/s with eight workers**.
+Five workers delivered 96% of that rate with a p99 latency of 9 µs
+versus 35 µs at eight. Datalevin peaked at **1.83 million reads/s
+with 13 workers**. At 14 workers Javelin handled 1.03 million reads/s
+and Datalevin handled 1.67 million. Both engines reused query input
+vectors and checked all ten fields on every read.
+
+The [original full YCSB comparison](benchmarks/ycsb/steady.md) ran Javelin
 and original Datalevin at **2, 4 and 8 workers** on the same M4 Pro.
 Javelin led on two-worker Datalog C with **559,416 reads/s** against
 **498,711** for Datalevin. Datalevin led the other 23 comparisons.
