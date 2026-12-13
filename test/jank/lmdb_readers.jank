@@ -47,6 +47,23 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
   (cpp/javelin_lmdb_reader_test.reset_slots
     (cpp/unbox (:* MDB_env) (:env handle))))
 
+(defn- transaction-boxes! []
+  (let [h (lmdb/open nil 1048576 (bit-or cpp/MDB_INMEMORY cpp/MDB_NOTLS) 0)]
+    (try
+      (lmdb/transact h true #(lmdb/store! % "seed" "stable"))
+      (lmdb/transact h false
+        (fn [[outer :as before]]
+          (lmdb/transact h false
+            (fn [[inner :as during]]
+              (assert (not (identical? outer inner)))
+              (assert (not (cpp/== (cpp/unbox (:* MDB_txn) outer)
+                                  (cpp/unbox (:* MDB_txn) inner))))
+              (assert (:jank/source (meta outer)))
+              (assert (identical? (meta outer) (meta inner)))
+              (assert (= (lmdb/snapshot-id before) (lmdb/snapshot-id during)))))
+          (assert (= "stable" (lmdb/lookup before "seed")))))
+      (finally (lmdb/close-env h)))))
+
 (defn- reader-table-pressure! [handle]
   ;; Fill every other slot with reset transactions on this thread. A probe
   ;; must reuse its own slot, then yield it to an ordinary reader on demand.
@@ -316,6 +333,7 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
 (let [dir (io/create-staging!
             (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-readers"))]
   (try
+    (transaction-boxes!)
     (resize-with-reader! (str dir "/resize"))
     (committed-id-pins! (str dir "/probe"))
     (fast-probe-under-lock!)

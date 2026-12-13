@@ -7,6 +7,8 @@ to 1,549,901 on the same machine. Every eight-worker window on Javelin
 was slower than every four-worker window. Javelin led the two-worker
 Datalog C comparison. Datalevin led the other 23. Changing how the
 driver checked each record [changed the four-worker result](#how-the-driver-affected-point-reads).
+The [workload C rerun](#workload-c-after-the-read-path-changes) measures
+the subsequent changes to transaction setup and prepared queries separately.
 
 ![Throughput by API, workload and worker count for Javelin and Datalevin](results/2026-12-13/steady/throughput.svg)
 
@@ -127,14 +129,12 @@ collector, which is a different measure from live process memory.
 | KV C | 0.5% | 86.6% |
 | KV E | 55.5% | 23.5% |
 
-The first engine change to test is in [read transaction setup](../../src/javelin/lmdb.jank).
+The first investigation focused on [read transaction setup](../../src/javelin/lmdb.jank).
 An empty KV read transaction allocated 48,472 bytes per request at
 eight workers, about 90% of the 53,944 bytes for a full lookup in
-that experiment. The compiled transaction start constructs a box for
-the native handle, parses metadata and attaches it while holding the
-lifecycle lock. Test moving that repeated work out of the critical
-section while preserving the reader's lifetime and snapshot guarantees.
-The profiles do not establish how many bytes that change would save.
+that experiment. The original transaction start constructed a box for
+the native handle, parsed metadata and attached it while holding the
+lifecycle lock. This made repeated metadata parsing a candidate for removal.
 
 For Datalog E, the raw prepared scan allocated about 74 kB per page.
 The YCSB adapter added another 53 kB to return key and field pairs.
@@ -142,6 +142,51 @@ Supplying precomputed entity IDs cut the raw scan to about 21 kB.
 That control also skips cursor work. A narrower experiment would
 decode the entity ID from the cursor key before advancing it, keeping
 the same revision pin, result order and limit.
+
+### Workload C after the read path changes
+
+**Javelin still slowed down from four to eight workers.** Datalog peaked
+at four in both runs. KV peaked at two. Datalevin gained throughput at
+each step on both APIs.
+
+This rerun used Javelin with shared transaction metadata and direct
+indexing of prepared query inputs. Each transaction kept its own native
+handle. Both engines used the [indexed field check](contention/indexed-fields.patch)
+and the same input files as the earlier Datalog C control. The original
+chart and tables above describe the earlier build.
+
+| Reads/s | Engine | 2 workers | 4 workers | 8 workers | 4 → 8 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Datalog](results/2026-12-13/steady/point-reads/datalog/summary.csv) | Javelin | 613,818 | 945,378 | 630,999 | −33.3% |
+| Datalog | Datalevin | 489,639 | 888,241 | 1,026,577 | +15.6% |
+| [Datalog repeat](results/2026-12-13/steady/point-reads/datalog-repeat/summary.csv) | Javelin | 630,232 | 990,736 | 675,300 | −31.8% |
+| Datalog repeat | Datalevin | 485,728 | 905,951 | 1,348,073 | +48.8% |
+| [KV](results/2026-12-13/steady/point-reads/kv/summary.csv) | Javelin | 175,905 | 144,393 | 86,268 | −40.3% |
+| KV | Datalevin | 1,845,771 | 3,322,736 | 4,669,163 | +40.5% |
+
+We repeated Datalog on fresh stores because Datalevin's eight-worker
+[windows](results/2026-12-13/steady/point-reads/datalog/windows.csv)
+ranged from 887k to 1.29M reads/s during other CPU activity. Across
+both runs, Javelin's fastest eight-worker window (679k) fell below its
+slowest four-worker window (845k). In the [repeat](results/2026-12-13/steady/point-reads/datalog-repeat/windows.csv),
+Javelin's p99 rose from 15 to 106 µs while average CPU use rose from
+4.10 to 4.58 cores. Datalevin used 7.84 cores at eight workers.
+
+In the separate [KV allocation probe](allocator/kv-prepared-costs.md#reproduce),
+median allocation per full KV lookup at eight workers fell from
+[53,944 bytes](results/2026-12-13/steady/kv-extended.csv) to
+[7,613 bytes](results/2026-12-13/steady/point-reads/kv-extended.csv).
+The probe counts bytes allocated through the garbage collector.
+
+In [separate Javelin profiles](results/2026-12-13/steady/point-reads/contention.csv),
+allocator waits rose from 14.8% of Datalog worker samples at four workers
+to 59.7% at eight. Of the 3,803 allocator waits at eight, 1,915 occurred
+while the [driver](ycsb_bench.cljc#L62) built the one-element input vector
+and 1,094 while Javelin built the result tuple. The remaining 794 came
+from reading the operation tag and the timer. A useful control would
+prepare the input vectors before timing on both engines and keep all
+ten field checks. On KV at eight workers, allocator waits accounted for
+44.7% of samples and lifecycle lock waits for 30.6%.
 
 ### Variation under writes
 
@@ -308,6 +353,29 @@ python3 -B "$suite/contention/profile_steady.py" --indexed --work "$work" \
   --output "$work/contention/indexed"
 ```
 
+For the workload C rerun, use the updated Javelin sources with the
+indexed driver above. Repeat the `prepare` and `compare` commands with
+`--pair kv-c` on `prepare` and a fresh directory for KV. Use another
+fresh directory with `--pair datalog-c` for the Datalog repeat.
+To profile both APIs outside the timed comparison, use the same
+`indexed-bin` and `indexed/inputs` directories from the rerun.
+
+```sh
+PYTHONPATH="$suite/contention" python3 -B - "$work" <<'PY'
+import sys
+from pathlib import Path
+import profile_steady as profile
+
+work = Path(sys.argv[1]).resolve()
+out = work / "contention/point-reads"
+for api in profile.APIS:
+    for width in profile.WIDTHS:
+        profile.run_case(work / "indexed-bin/steady-bench", work / "indexed/inputs",
+                         out, api, "c", width, 257)
+profile.write_counts(out, profile.APIS, (("c", 257),))
+PY
+```
+
 To check the archived counters, write counts, deadlines, sample counts,
 store sizes and WAL positions, rebuild the summaries with Python 3.
 Recreating the chart also requires Matplotlib.
@@ -317,5 +385,8 @@ results=benchmarks/ycsb/results/2026-12-13/steady
 python3 -B benchmarks/ycsb/steady.py verify "$results"
 python3 -B benchmarks/ycsb/steady.py verify "$results/kv-a-repeat"
 python3 -B benchmarks/ycsb/steady.py verify "$results/indexed"
+for run in datalog datalog-repeat kv; do
+  python3 -B benchmarks/ycsb/steady.py verify "$results/point-reads/$run"
+done
 python3 -B "$results/plot.py"
 ```

@@ -225,31 +225,29 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
   (and (= schema (:schema db)) (:entities db) (:identity-index db)
        (not (:scan db)) (not (:columns db))))
 
-(defn- range-eligible? [{:keys [attribute schema type]} db args]
-  (let [start (first args)
-        limit (second args)]
-    (and (compatible? schema db)
-         (= 2 (count args)) (pos-int? limit)
-         (or (and (= type :db.type/string) (string? start) (printable? start))
-             (and (= type :db.type/long) (int? start)))
-         (not (:transactional-base db)) (not (neg? (:revision db)))
-         (not (get (:ave-overflow db) attribute)))))
+(defn- range-eligible? [{:keys [attribute schema type]} db args start limit]
+  (and (compatible? schema db)
+       (= 2 (count args)) (pos-int? limit)
+       (or (and (= type :db.type/string) (string? start) (printable? start))
+           (and (= type :db.type/long) (int? start)))
+       (not (:transactional-base db)) (not (neg? (:revision db)))
+       (not (get (:ave-overflow db) attribute))))
 
 (defn- bind-plan [{:keys [method attribute page schema] :as prepared} db args]
   (when prepared
-    (let [start (first args)]
+    (let [start (nth args 0 nil)]
       (case method
         :unique-lookup
         (when (and (= 1 (count args)) (some? start) (compatible? schema db))
           prepared)
         :ave-range
-        (let [n (second args)
+        (let [limit (nth args 1 nil)
               conn (store/connection db)]
-          (when (and (range-eligible? prepared db args)
+          (when (and (range-eligible? prepared db args start limit)
                      (store/conn? conn) (= (:revision db) (:revision @conn)))
-            {:method method :attribute attribute :limit n
+            {:method method :attribute attribute :limit limit
              :fallback-on #{:revision-change :incompatible-collation :oversized-key}
-             :run #(page db start n (partial store/reduce-ave-ids db))}))))))
+             :run #(page db start limit (partial store/reduce-ave-ids db))}))))))
 
 (defn- reusable-plan [db form]
   ;; Keep one successful projection per connection. The unbound plan contains
@@ -276,7 +274,7 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
 
 (defn execute [plan db args]
   (if (= :unique-lookup (:method plan))
-    (lookup-prepared plan db (first args))
+    (lookup-prepared plan db (nth args 0 nil))
     ((:run plan))))
 
 (defn compile-current
@@ -287,15 +285,20 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
   (case method
     :unique-lookup
     (fn [conn inputs fallback]
+      ;; first/second create temporary sequences over prepared input vectors.
+      ;; nth with a default also lets incomplete inputs reach the fallback.
       (let [db (store/db conn)
-            key (first inputs)]
+            key (nth inputs 0 nil)]
         (if (and (= 1 (count inputs)) (some? key) (compatible? schema db))
           (lookup db key)
           (fallback db inputs))))
     :ave-range
     (fn [conn inputs fallback]
-      (let [[db rows] (store/with-current-ave conn
+      (let [start (nth inputs 0 nil)
+            limit (nth inputs 1 nil)
+            [db rows] (store/with-current-ave conn
                         (fn [db read-range]
-                          (when (and read-range (range-eligible? prepared db inputs))
-                            (page db (first inputs) (second inputs) read-range))))]
+                          (when (and read-range
+                                     (range-eligible? prepared db inputs start limit))
+                            (page db start limit read-range))))]
         (or rows (fallback db inputs))))))

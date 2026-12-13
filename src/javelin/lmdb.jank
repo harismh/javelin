@@ -1,6 +1,7 @@
 (ns javelin.lmdb
   "DLMDB handles and copied UTF-8 records. Cursors never escape their transaction."
-  (:include "dlmdb.h" "filesystem" "jtl/immutable_string.hpp" "mutex" "pthread.h" "string_view")
+  (:include "dlmdb.h" "filesystem" "jank/runtime/obj/opaque_box.hpp" "jank/runtime/rtti.hpp"
+            "jtl/immutable_string.hpp" "mutex" "pthread.h" "string_view")
   (:require [clojure.string :as str]
             [javelin.native-string :as native-string]))
 
@@ -14,6 +15,23 @@
     (long key)))
 (defonce ^:private paths (atom #{}))
 (def ^:dynamic *record-mutation* nil)
+
+;; cpp/box derives the runtime's canonical pointer type and parses its source
+;; metadata. Reuse that immutable metadata while boxing each distinct transaction.
+(defonce ^:private transaction-box-template
+  (cpp/box (cpp/cast (:* MDB_txn) cpp/nullptr)))
+
+(cpp/raw "
+namespace javelin_lmdb {
+inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::object_ref exemplar) {
+  using namespace jank::runtime;
+  auto const source = expect_object<obj::opaque_box>(exemplar);
+  auto const result = make_box<obj::opaque_box>(jtl::ptr<void>{txn}, source->canonical_type);
+  result->set_meta(source->get_meta());
+  return result;
+}
+}
+")
 
 (defn lifecycle-owner?
   "A caller holding the lifecycle lock must never wait on a different writer."
@@ -81,7 +99,7 @@
                         (cpp/mdb_txn_begin env cpp/nullptr flags (cpp/& txn))
                         rc))
                     rc))
-    (cpp/box txn)))
+    (cpp/javelin_lmdb.box_transaction txn transaction-box-template)))
 
 (defn snapshot-id
   "The ID of the snapshot pinned by this active read transaction."

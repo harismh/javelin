@@ -34,9 +34,13 @@
     (assert (nil? (by-key c ["absent"] rejected)))
     (assert (nil? (by-key c ["b"] rejected)))
     (assert (= ["one" "a"] (by-key c ["a"] rejected)))
+    ;; Direct compiled closures historically accepted sequential inputs too.
+    ;; Keep that fallback-compatible path while vectors use direct nth access.
+    (assert (= ["one" "a"] (by-key c '("a") rejected)))
     (doseq [args [[] [nil] ["a" "b"]]]
       (assert (= (rejected db args) (by-key c args rejected))))
     (assert (= [["one" "a"] ["three" "ba"]] (by-range c ["a" 2] rejected)))
+    (assert (= [["one" "a"] ["three" "ba"]] (by-range c '("a" 2) rejected)))
     (assert (= (rejected db ["c" 2]) (by-range c ["c" 2] rejected)))
     (assert (= (query/q reordered db "c" 2)
                (d/execute-prepared (d/prepare-q db reordered) ["c" 2])))
