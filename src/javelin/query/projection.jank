@@ -1,5 +1,9 @@
 (ns javelin.query.projection
   "Project cardinality-one attributes reached through one unique key."
+  (:include "memory" "type_traits" "jank/runtime/core/to_string.hpp"
+            "jank/runtime/obj/persistent_hash_set.hpp"
+            "jank/runtime/obj/persistent_vector.hpp"
+            "jank/runtime/rtti.hpp")
   (:require [javelin.index :as index]
             [javelin.lmdb :as lmdb]
             [javelin.query :as query]
@@ -19,28 +23,139 @@
       (when (= (count clauses) (count (set vars)))
         (zipmap vars (mapv second clauses))))))
 
-(defn- projected [entities eid required output]
-  ;; A missing attribute removes the whole row, even when it isn't projected.
+(cpp/raw "
+namespace javelin_projection {
+inline jank::runtime::object_ref first_value(jank::runtime::object_ref values) {
+  using namespace jank::runtime;
+  if (values.get_type() == object_type::persistent_hash_set) {
+    auto const &members = expect_object<obj::persistent_hash_set>(values)->data;
+    if (members.size() == 1) { return *members.begin(); }
+  }
+  return first(values);
+}
+
+// A finished small tuple needs neither a transient owner token nor room
+// for another element. Immer's persistence constructor accepts the exact
+// immutable leaf; its normal updates copy that unowned leaf when needed.
+template <class... Values>
+inline jank::runtime::object_ref packed_tuple(Values const... values) {
+  using namespace jank::runtime;
+  using vector = obj::persistent_vector::value_type;
+  using tree = std::remove_cvref_t<decltype(std::declval<vector>().impl())>;
+  constexpr auto width = sizeof...(values);
+  static_assert(width > 0);
+  std::initializer_list<object_ref> fields{values...};
+  if constexpr (width <= (std::size_t{1} << vector::bits_leaf)
+                 && !vector::memory_policy::use_transient_rvalues) {
+    auto *tail = tree::node_t::make_leaf_n(width);
+    std::uninitialized_copy(fields.begin(), fields.end(), tail->leaf());
+    return make_box<obj::persistent_vector>(
+      vector{tree{width, vector::bits_leaf, tree::empty_root(), tail}});
+  } else {
+    return make_box<obj::persistent_vector>(std::in_place, fields);
+  }
+}
+}
+")
+
+(def ^:private missing (atom nil))
+
+(defmacro ^:private small-tuple [row & attrs]
+  ;; Generate nested lookups that stop at the first missing projected field.
+  ;; The output vector is the only collection constructed on the hit path.
+  (let [fields (mapv (fn [_] (gensym "field")) attrs)
+        out (cons 'cpp/javelin_projection.packed_tuple
+                  (map (fn [field] (list 'cpp/javelin_projection.first_value field)) fields))]
+    (reduce (fn [body [attr field]]
+              `(let [~field (get ~row ~attr missing)]
+                 (when-not (identical? ~field missing) ~body)))
+            out (reverse (map vector attrs fields)))))
+
+(defn- fill-slots! [out slots value]
+  (loop [out out i 0]
+    (if (< i (count slots))
+      (recur (assoc! out (nth slots i) value) (inc i))
+      out)))
+
+(defn- grouped-tuple [output]
+  (let [positions (reduce-kv (fn [groups i attr]
+                               (update groups attr (fnil conj []) i))
+                             {} output)
+        groups (vec positions)
+        blank (vec (repeat (count output) nil))]
+    (fn [row]
+      (loop [out (transient blank) i 0]
+        (if (< i (count groups))
+          (let [[attr slots] (nth groups i)
+                field (get row attr missing)]
+            (when-not (identical? missing field)
+              (recur (fill-slots! out slots (cpp/javelin_projection.first_value field)) (inc i))))
+          (persistent! out))))))
+
+(defn- wide-distinct-tuple [output]
+  (let [size (count output)]
+    (fn [row]
+      (loop [out (transient []) i 0]
+        (if (< i size)
+          (let [field (get row (nth output i) missing)]
+            (when-not (identical? missing field)
+              (recur (conj! out (cpp/javelin_projection.first_value field)) (inc i))))
+          (persistent! out))))))
+
+(defmacro ^:private distinct-emitter [output]
+  ;; Bind small layouts once and emit a literal vector directly. Wider
+  ;; layouts use a single forward pass through the distinct fields.
+  (let [cases (mapcat (fn [width]
+                       (let [attrs (vec (repeatedly width #(gensym "attr")))
+                             row (gensym "row")]
+                         [width `(let [~attrs ~output]
+                                   (fn [~row] (small-tuple ~row ~@attrs)))]))
+                     (range 1 17))]
+    `(case (count ~output)
+       ~@cases
+       (wide-distinct-tuple ~output))))
+
+(defn- tuple-emitter [output]
+  (if (apply distinct? output)
+    (distinct-emitter output)
+    (grouped-tuple output)))
+
+(defn- required-present? [row attrs]
+  (let [n (count attrs)]
+    (loop [i 0]
+      (or (= i n)
+          (and (contains? row (nth attrs i))
+               (recur (inc i)))))))
+
+(defn- row-layout [attrs output]
+  (let [columns (mapv attrs output)
+        projected (set columns)
+        required (into [] (comp (remove projected) (distinct)) (vals attrs))]
+    {:required (not-empty required) :emit (tuple-emitter columns)}))
+
+(defn- projected [entities eid required emit]
   (when-let [row (get entities eid)]
-    (when (every? #(contains? row %) required)
-      (mapv #(first (get row %)) output))))
+    (when (or (nil? required) (required-present? row required))
+      (emit row))))
 
 (defn- printable? [s]
   ;; AVE string keys are UTF-8. Only push the limit through a prefix of
   ;; ASCII keys, where byte order agrees with Datalog's UTF-16 ordering.
   (not (re-find #"[^ -~]" s)))
 
-(defn- page [database attr type start limit required output]
-  (let [prefix (index/attr-key attr)]
-    (store/reduce-ave database attr (str prefix (index/value-key type start)) (str prefix "~")
-      (fn [rows [eid _ key]]
-        (if (and (string? key) (not (printable? key)))
-          (reduced nil)
-          (if-let [row (projected (:entities database) eid required output)]
-            (let [rows (conj rows row)]
-              (if (= limit (count rows)) (reduced rows) rows))
-            rows)))
-      [])))
+(defn- page [database attr type start limit required emit]
+  (let [prefix (index/attr-key attr)
+        entities (:entities database)
+        rows (store/reduce-ave database attr (str prefix (index/value-key type start)) (str prefix "~")
+               (fn [rows [eid _ key]]
+                 (if (and (string? key) (not (printable? key)))
+                   (reduced nil)
+                   (if-let [row (projected entities eid required emit)]
+                     (let [rows (conj! rows row)]
+                       (if (= limit (count rows)) (reduced rows) rows))
+                     rows)))
+               (transient []))]
+    (when rows (persistent! rows))))
 
 (defn- distinct-vars? [vars]
   (and (every? expr/variable? vars) (= (count vars) (count (set vars)))))
@@ -63,8 +178,8 @@
                (= 1 (count find)) (vector? (first find)) (seq (first find)))
           (when-let [attrs (fields schema entity where)]
             (when (and (not (contains? attrs entity)) (every? #(contains? attrs %) (first find)))
-              {:method :unique-lookup :attribute attr :schema schema
-               :required (vec (vals attrs)) :output (mapv attrs (first find))}))
+              (assoc (row-layout attrs (first find))
+                     :method :unique-lookup :attribute attr :schema schema)))
 
           (and (= #{:find :in :where :limit :order-by} (set (keys q)))
                (= 3 (count in)) (#{:db.type/string :db.type/long} type)
@@ -74,21 +189,36 @@
           (when-let [attrs (fields schema entity (cons anchor (drop 2 where)))]
             (when (and (distinct-vars? (concat [entity] (rest in) (keys attrs)))
                        (every? #(contains? attrs %) find))
-              {:method :ave-range :attribute attr :schema schema :type type
-               :required (vec (vals attrs)) :output (mapv attrs find)})))))))
+              (assoc (row-layout attrs find)
+                     :method :ave-range :attribute attr :schema schema :type type))))))))
 
-(defn- bind-plan [{:keys [method attribute type required output schema] :as prepared} db args]
+(defn- unique-owner [{:keys [ave identity-index]} attribute key]
+  ;; The in-memory AVE includes unindexed and unencodable values from this
+  ;; exact snapshot. Schema and encoding restrictions apply to disk seeks.
+  (if ave
+    (when-let [owners (get (get ave attribute) key)]
+      (if (= 1 (count owners))
+        (cpp/javelin_projection.first_value owners)
+        (get identity-index [attribute key])))
+    (get identity-index [attribute key])))
+
+(defn lookup-prepared
+  "Run a unique lookup already validated for db's schema. A missing row returns nil."
+  [{:keys [attribute required emit]} db key]
+  (when-let [eid (unique-owner db attribute key)]
+    (projected (:entities db) eid required emit)))
+
+(defn- bind-plan [{:keys [method attribute type required emit schema] :as prepared} db args]
   (when (and prepared (= schema (:schema db)) (:entities db) (:identity-index db)
              (not (:scan db)) (not (:columns db)))
-    (let [[start n] args]
+    (let [start (first args)]
       (case method
         :unique-lookup
         (when (and (= 1 (count args)) (some? start))
-          {:method method :attribute attribute :estimated-candidates 1
-           :run #(when-let [eid (get (:identity-index db) [attribute start])]
-                   (projected (:entities db) eid required output))})
+          prepared)
         :ave-range
-        (let [conn (store/connection db)]
+        (let [n (second args)
+              conn (store/connection db)]
           (when (and (= 2 (count args)) (pos-int? n)
                      (or (and (= type :db.type/string) (string? start) (printable? start))
                          (and (= type :db.type/long) (int? start)))
@@ -97,12 +227,12 @@
                      (not (neg? (:revision db))) (not (get-in db [:ave-overflow attribute])))
             {:method method :attribute attribute :limit n
              :fallback-on #{:revision-change :incompatible-collation :oversized-key}
-             :run #(page db attribute type start n required output)}))))))
+             :run #(page db attribute type start n required emit)}))))))
 
 (defn- reusable-plan [db form]
   ;; Keep one successful projection per connection. The unbound plan contains
-  ;; field order and type information only. The view, inputs, range checks
-  ;; and executable closure belong to this call, even on a cache hit.
+  ;; the tuple emitter and schema information. Only a range needs a cursor
+  ;; closure bound to a particular revision. Point reads take their view as an argument.
   (if-let [cache (store/projection-cache db)]
     (let [prior @cache]
       (if (and prior (identical? form (:form prior))
@@ -116,6 +246,16 @@
 (defn plan [db form args]
   (when (<= 1 (count args) 2)
     (bind-plan (reusable-plan db form) db args)))
+
+(defn describe [plan]
+  (if (= :unique-lookup (:method plan))
+    {:method :unique-lookup :attribute (:attribute plan) :estimated-candidates 1}
+    (dissoc plan :run)))
+
+(defn execute [plan db args]
+  (if (= :unique-lookup (:method plan))
+    (lookup-prepared plan db (first args))
+    ((:run plan))))
 
 (defn execute-current
   "Pin the latest snapshot and its range seek under one store lock. Otherwise
@@ -131,5 +271,5 @@
       (or rows (fallback db inputs)))
     (let [db (store/db conn)]
       (if-let [plan (bind-plan prepared db inputs)]
-        ((:run plan))
+        (execute plan db inputs)
         (fallback db inputs)))))

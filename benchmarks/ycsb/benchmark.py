@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+from statistics import median
 import subprocess
 import sys
 import time
@@ -23,7 +24,12 @@ ENGINES = ("datalevin", "javelin")
 WORKLOADS = dict(a={"read", "update"}, b={"read", "update"}, c={"read"},
                  d={"read", "insert"}, e={"scan", "insert"}, f={"read", "rmw"})
 WIDTHS = (1, 8)
-CASES = list(itertools.product(("kv", "datalog"), WORKLOADS, WIDTHS, ("warmup", "measured")))
+
+
+def cases(workloads):
+    check(workloads and len(set(workloads)) == len(workloads) and set(workloads) <= WORKLOADS.keys(),
+          "Choose distinct workloads A–F")
+    return list(itertools.product(("kv", "datalog"), workloads, WIDTHS, ("warmup", "measured")))
 
 
 def check(ok, msg):
@@ -39,21 +45,25 @@ def label(case):
     return "-".join(map(str, case))
 
 
-def prepare(work, tree, records, warmup, measured):
+def prepare(work, tree, records, warmup, measured, workloads, rounds, baseline):
     check(tree and min(records, warmup, measured) > 0, "Supply --tree and positive trace sizes")
+    check(rounds > 0, "Supply a positive number of rounds")
+    selected = cases(workloads)
     inputs = work / "inputs"
     inputs.mkdir(parents=True)
     source = inputs / "workload.clj"
     source.write_bytes(subprocess.check_output(
         ["git", "show", f"{PIN}:benchmarks/ycsb-bench/src/ycsb_bench/workload.clj"], cwd=ROOT))
     subprocess.run(["clojure", "-J-Xmx4g", "-M:dev", HERE / "generate.clj", source, inputs,
-                    str(records), str(warmup), str(measured), ",".join(WORKLOADS),
+                    str(records), str(warmup), str(measured), ",".join(workloads),
                     ",".join(map(str, WIDTHS))], cwd=tree, check=True)
-    cases = "\n".join(f"[:{a} :{w} {n} :{p}]" for a, w, n, p in CASES)
-    (inputs / "cases.edn").write_text(f"[{cases}]\n")
+    specs = "\n".join(f"[:{a} :{w} {n} :{p}]" for a, w, n, p in selected)
+    (inputs / "cases.edn").write_text(f"[{specs}]\n")
     plan = dict(datalevin=PIN, seed=17, records=records, warmup=warmup, measured=measured,
                 batch=100, fields=10, bytes_per_field=100, max_scan=100, sample_ms=100,
                 sha256={p.name: digest(p) for p in sorted(inputs.iterdir())})
+    if workloads != list(WORKLOADS) or rounds != 1 or baseline:
+        plan.update(workloads=workloads, rounds=rounds, baseline=baseline)
     (work / "manifest.json").write_text(json.dumps(plan, indent=2) + "\n")
 
 
@@ -86,9 +96,8 @@ def capture(proc, log, memory):
     check(proc.wait() == 0, "Driver failed")
 
 
-def run(engine, work, tree):
+def run(engine, work, tree, binary, plan, recording):
     check(sys.platform == "darwin", "Physical footprint measurement requires macOS")
-    plan = json.loads((work / "manifest.json").read_text())
     inputs = work / "inputs"
     check({p.name: digest(p) for p in inputs.iterdir()} == plan["sha256"], "Changed trace inputs")
     if engine == "datalevin":
@@ -96,33 +105,34 @@ def run(engine, work, tree):
         cmd = ["clojure", "-J-Xmx4g", "-M:dev", HERE / "datalevin.clj", HERE / "ycsb_bench.cljc"]
     else:
         tree = ROOT
-        cmd = [ROOT / "target/jank/ycsb/ycsb-bench"]
-    out = work / engine
+        cmd = [(binary or ROOT / "target/jank/ycsb/ycsb-bench").resolve()]
+    out = work / recording
     out.mkdir()
-    with (work / f"{engine}.csv").open("xb") as log, (work / f"{engine}-memory.csv").open("x") as memory:
+    with (work / f"{recording}.csv").open("xb") as log, (work / f"{recording}-memory.csv").open("x") as memory:
         with subprocess.Popen([*cmd, inputs, out], cwd=tree, stdout=subprocess.PIPE, bufsize=0) as proc:
             try:
                 capture(proc, log, memory)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
-    with gzip.open(work / f"{engine}-samples.csv.gz", "xt", compresslevel=6) as stream:
+    with gzip.open(work / f"{recording}-samples.csv.gz", "xt", compresslevel=6) as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["case", "op", "ns"])
-        for case in CASES:
+        for case in cases(plan.get("workloads", WORKLOADS)):
             trace = (inputs / f"{label(case[1:])}.edn").read_text()
             ops = re.findall(r"\[:([a-z]+) ", trace)
             times = (out / f"{label(case)}.ns").read_text().splitlines()
             check(len(ops) == len(times) == plan[case[3]], f"Incomplete trace {case}")
             writer.writerows((label(case), op, ns) for op, ns in zip(ops, times))
-    list(verify_engine(work, engine, plan, {}))
+    list(verify_engine(work, recording, plan, {}))
 
 
 def verify_engine(work, engine, plan, traces):
+    selected = cases(plan.get("workloads", WORKLOADS))
     with (work / f"{engine}.csv").open() as log, gzip.open(work / f"{engine}-samples.csv.gz", "rt") as data:
         events = csv.reader(log)
         samples = csv.DictReader(data)
-        for case in CASES:
+        for case in selected:
             api, workload, width, phase = case
             name = label(case)
             loaded, elapsed, verified = next(events), next(events), next(events)
@@ -149,37 +159,71 @@ def verify_engine(work, engine, plan, traces):
                     percentiles = [times[math.ceil(len(times) * p / 100) - 1] / 1000 for p in (50, 95, 99)]
                     yield [engine, api, workload.upper(), width, op, len(times),
                            int(loaded[2]) / 1e6, wall / 1e6, round(1e9 * len(times) / wall, 2), *percentiles]
-        check(next(events) == ["complete", str(len(CASES))] and next(events, None) is None
+        check(next(events) == ["complete", str(len(selected))] and next(events, None) is None
               and next(samples, None) is None, f"Incomplete or extra data for {engine}")
     with (work / f"{engine}-memory.csv").open() as memory:
         peak = max(int(row["physical_footprint_bytes"]) for row in csv.DictReader(memory))
         check(peak > 0, "No footprint samples")
-        print(f"{engine} verified {len(CASES)} phases, peak footprint {peak / 2**20:.1f} MiB")
+        print(f"{engine} verified {len(selected)} phases, peak footprint {peak / 2**20:.1f} MiB")
+
+
+def recordings(engine, rounds):
+    return [engine] if rounds == 1 else [f"{engine}-{i+1}" for i in range(rounds)]
+
+
+def verify(work, plan, references=None):
+    engines = ("before", *ENGINES) if plan.get("baseline") else ENGINES
+    rounds = plan.get("rounds", 1)
+    check(rounds > 0, "Invalid number of rounds")
+    traces, rows, grouped = {}, [], {}
+    for engine in engines:
+        folder, name = (references or {}).get(engine, (work, engine))
+        for i, recording in enumerate(recordings(name, rounds), 1):
+            for row in verify_engine(folder, recording, plan, traces):
+                key = (engine, *row[1:6])
+                rows.append([*key, i, *row[6:]])
+                grouped.setdefault(key, []).append(row[6:])
+    columns = ["engine", "api", "workload", "workers", "operation", "requests"]
+    metrics = ["load_ms", "wall_ms", "ops_s", "p50_us", "p95_us", "p99_us"]
+    if rounds > 1:
+        with (work / "rounds.csv").open("w") as out:
+            writer = csv.writer(out, lineterminator="\n")
+            writer.writerow([*columns, "round", *metrics])
+            writer.writerows(rows)
+    with (work / "summary.csv").open("w") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow([*columns, *metrics])
+        for key, values in grouped.items():
+            check(len(values) == rounds, f"Incomplete rounds for {key}")
+            writer.writerow([*key, *map(median, zip(*values))])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", *ENGINES, "verify"))
+    parser.add_argument("action", choices=("prepare", "before", *ENGINES, "verify"))
     parser.add_argument("workdir", type=Path)
     parser.add_argument("--tree", type=Path)
     parser.add_argument("--records", type=int, default=10000)
     parser.add_argument("--warmup", type=int, default=1000)
     parser.add_argument("--ops", type=int, default=10000)
+    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
+    parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--baseline", action="store_true", help="Include a separate pre-change build")
+    parser.add_argument("--binary", type=Path)
     args = parser.parse_args()
     work = args.workdir.resolve()
     if args.action == "prepare":
-        prepare(work, args.tree, args.records, args.warmup, args.ops)
-    elif args.action == "verify":
-        plan = json.loads((work / "manifest.json").read_text())
-        traces = {}
-        rows = [row for engine in ENGINES for row in verify_engine(work, engine, plan, traces)]
-        with (work / "summary.csv").open("w") as out:
-            writer = csv.writer(out, lineterminator="\n")
-            writer.writerow(["engine", "api", "workload", "workers", "operation", "requests",
-                             "load_ms", "wall_ms", "ops_s", "p50_us", "p95_us", "p99_us"])
-            writer.writerows(rows)
+        prepare(work, args.tree, args.records, args.warmup, args.ops,
+                args.workloads, args.rounds, args.baseline)
+        return
+    plan = json.loads((work / "manifest.json").read_text())
+    if args.action == "verify":
+        verify(work, plan)
     else:
-        run(args.action, work, args.tree)
+        if args.action == "before" and not (plan.get("baseline") and args.binary):
+            parser.error("Prepare with --baseline and supply the --binary for the earlier engine")
+        for recording in recordings(args.action, plan.get("rounds", 1)):
+            run(args.action, work, args.tree, args.binary, plan, recording)
 
 
 if __name__ == "__main__":

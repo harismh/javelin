@@ -6,9 +6,16 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
+The [latest measurements](scaling.md) compare three ways to read a
+snapshot at every worker count from 1 to 14. They include matched runs
+of original Datalevin, allocation controls and worker profiles.
+Earlier experiments cover [unique key lookups and prepared workloads A,
+C and E](identity.md) and [tuple construction and dispatch](allocations.md).
+
 ## Results
 
-Datalevin completed more requests per second in **all 24 comparisons**.
+In the original six-workload run, Datalevin completed more requests per
+second in **all 24 comparisons**.
 Javelin used **392 MiB** at peak versus **1,119 MiB** for Datalevin, a
 65.0% smaller process footprint across the complete run. The tables show
 requests per second with **1** and **8** workers. Higher is better.

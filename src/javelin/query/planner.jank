@@ -3,6 +3,7 @@
   (:require [javelin.columns :as columns]
             [javelin.columns.delta :as delta]
             [javelin.query :as query]
+            [javelin.query.branch :as branch]
             [javelin.query.count-tree :as count-tree]
             [javelin.query.expression :as expr]
             [javelin.query.projection :as projection]
@@ -68,47 +69,61 @@
   (when-let [prepared (projection/prepare database form)]
     (partial projection/execute-current prepared)))
 
-(defn dispatch
-  "Execute or explain using the same typed selection and generic fallback."
-  [mode count? form inputs binder source]
+(defn- generic-query [mode count? form inputs source reason]
+  (let [inputs (query/map-sources form source inputs)]
+    (case mode
+      :explain (with-fallback (apply query/explain {} form inputs) reason)
+      :execute (apply (if count? query/count-query query/q) form inputs))))
+
+(defn- dispatch-other [mode count? form inputs binder source]
   (let [database (first inputs)
         args (vec (rest inputs))
+        ;; Prepared queries can already have ruled out scalar substitution
+        ;; (nil binder). Only unprepared calls ask us to analyze the form.
+        binder (if (= :auto binder)
+                 (when (and (seq args) (or (:columns database) (:transactional-base database)))
+                   (branch/prepare-inputs form))
+                 binder)
         bound (if (seq args) (when binder (binder args)) form)
-        generic (fn [reason]
-                  (let [inputs (query/map-sources form source inputs)]
-                    (case mode
-                      :explain (with-fallback (apply query/explain {} form inputs) reason)
-                      :execute (apply (if count? query/count-query query/q) form inputs))))
+        generic (fn [reason] (generic-query mode count? form inputs source reason))
         typed-or-fallback (fn [view]
                            (some->> (when (and bound (:columns view))
                                       (typed mode count? bound view))
                                     (vector :typed)))]
+    (cond
+      (and (:columns database) (:state database))
+      (if-let [answer (typed-or-fallback (source database))]
+        (second answer)
+        (generic (if bound :unsupported-query-or-domain :unsupported-inputs)))
+
+      (and (:state database) (:scan database) (:transactional-base database))
+      (generic :sparse-column-overlay)
+
+      (and (map? database) (:transactional-base database))
+      (if-let [reason (candidate-rejection count? bound database)]
+        (generic reason)
+        (let [[status value] (store/with-query-columns database
+                               (fn [reason] [:fallback reason])
+                               (fn [view]
+                                 (or (typed-or-fallback view)
+                                     [:fallback :unsupported-column-domain])))]
+          (if (= :typed status) value (generic value))))
+
+      :else (generic :no-transactional-columns))))
+
+(defn dispatch
+  "Select the same plan for execution and explanation. Defer the input vector,
+   typed binding and fallback closures until a projection actually misses."
+  [mode count? form inputs binder source]
+  (let [database (first inputs)
+        args (next inputs)]
     (if-let [indexed (when-not count? (projection/plan database form args))]
       (if (= mode :execute)
-        (let [rows ((:run indexed))]
+        (let [rows (projection/execute indexed database args)]
           (if (and (nil? rows) (= :ave-range (:method indexed)))
-            (generic :range-unavailable)
+            (generic-query mode count? form inputs source :range-unavailable)
             rows))
-        (let [report (dissoc indexed :run)]
+        (let [report (projection/describe indexed)]
           {:access-path-selected? true
            :preferred-access-plan report :selected-plan-alternative report}))
-      (cond
-        (and (:columns database) (:state database))
-        (if-let [answer (typed-or-fallback (source database))]
-          (second answer)
-          (generic (if bound :unsupported-query-or-domain :unsupported-inputs)))
-
-        (and (:state database) (:scan database) (:transactional-base database))
-        (generic :sparse-column-overlay)
-
-        (and (map? database) (:transactional-base database))
-        (if-let [reason (candidate-rejection count? bound database)]
-          (generic reason)
-          (let [[status value] (store/with-query-columns database
-                                 (fn [reason] [:fallback reason])
-                                 (fn [view]
-                                   (or (typed-or-fallback view)
-                                       [:fallback :unsupported-column-domain])))]
-            (if (= :typed status) value (generic value))))
-
-        :else (generic :no-transactional-columns)))))
+      (dispatch-other mode count? form inputs binder source))))

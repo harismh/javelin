@@ -8,8 +8,8 @@
             #?(:clj [datalevin.query.plan :as plan])))
 
 (defn- read-loop [query acquire trace width id passes]
-  ;; Assign each worker the same lane on each pass. Sample every 17th
-  ;; request per worker, so the sampled keys rotate across trace passes.
+  ;; Stripe the concatenated trace across workers, including its remainder.
+  ;; Sample every 17th request within each worker's lane.
   (let [n (count trace)
         end (* passes n)]
     (loop [i id, sample-in 0, samples []]
@@ -38,7 +38,10 @@
           times (mapv deref jobs)
           elapsed (- (y/nanos) t)
           label (str round "-" width "-" (name path))]
-      (spit (str out "/" label ".ns") (str/join "\n" (mapcat identity times)))
+      ;; Profiles still collect samples inside the loop, but only timed
+      ;; benchmark runs need to format them for offline verification.
+      (when out
+        (spit (str out "/" label ".ns") (str/join "\n" (mapcat identity times))))
       (y/log! "pass" label (* passes (count trace)) elapsed))))
 
 (defn- check-store! [{:keys [size handle]} records]
@@ -49,8 +52,11 @@
       (throw (ex-info "Missing records or durable commits" {})))
     committed))
 
-(defn -main [dir out repeats rounds]
-  (let [base (edn/read-string (slurp (str dir "/base.edn")))
+(defn -main [dir out repeats rounds worker-counts]
+  (let [settings (edn/read-string worker-counts)
+        profile (:profile settings)
+        widths (if profile [profile] settings)
+        base (edn/read-string (slurp (str dir "/base.edn")))
         rows (into {} base)
         trace (mapv (fn [[op k]]
                       (when-not (and (= :read op) (= 10 (count (get rows k))))
@@ -65,9 +71,9 @@
             paths [[:pinned (fn [] pinned)] [:published (fn [] @conn)] [:fresh (fn [] (d/db conn))]]
             lsn (check-store! db (count base))]
         (doseq [r (range (inc (parse-long rounds)))
-                w (if (odd? r) [8 4 2 1] [1 2 4 8])
+                w (if (odd? r) (reverse widths) widths)
                 i (range 3)]
-          (measure! out query trace r w (nth paths (mod (+ r i) 3))
+          (measure! (when-not profile out) query trace r w (nth paths (mod (+ r i) 3))
                     (if (zero? r) 1 (parse-long repeats))))
         (when-not (and (= lsn (check-store! db (count base)))
                        #?(:jank (= (:revision pinned) (:revision @conn) (:revision (d/db conn)))

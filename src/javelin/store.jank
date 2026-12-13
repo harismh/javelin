@@ -233,11 +233,10 @@
     (if (writer conn)
       @conn
       (loop []
-        (or (lmdb/locked
-              (fn []
+        (or (lmdb/committed-id (:handle store)
+              (fn [id]
                 (live conn)
-                (when (= (:id @(:published store)) (lmdb/committed-id (:handle store)))
-                  @conn)))
+                (when (= id (:id @(:published store))) @conn)))
             (refresh! conn store)
             (recur))))))
 

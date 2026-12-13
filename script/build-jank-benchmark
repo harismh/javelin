@@ -9,8 +9,10 @@ case "${1:-}" in
   branches)  module=branch-bench; bench="$root/benchmarks/stats-ceb" ;;
   transactions) module=transaction-bench; bench="$root/benchmarks/stats-ceb" ;;
   ycsb) module=ycsb-bench; bench="$root/benchmarks/ycsb" ;;
-  snapshots) module=snapshot-bench; bench="$root/benchmarks/ycsb" ;;
-  *) echo "Usage: $0 job|stats-ceb|branches|transactions|ycsb|snapshots [source-directory [target-directory]]" >&2; exit 2 ;;
+  snapshots) module=snapshot-bench; bench=${JAVELIN_SNAPSHOT_BENCH:-"$root/benchmarks/ycsb"} ;;
+  lookup) module=allocator.lookup-probe; bench="$root/benchmarks/ycsb" ;;
+  allocator) module=allocator.allocator-probe; bench="$root/benchmarks/ycsb" ;;
+  *) echo "Usage: $0 job|stats-ceb|branches|transactions|ycsb|snapshots|lookup|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1
@@ -29,6 +31,9 @@ sources=$({
   for file in "$bench"/*.jank "$bench"/*.cljc; do
     if [ -f "$file" ]; then cat "$file"; fi
   done
+  if [ "$suite" = allocator ] || [ "$suite" = lookup ]; then
+    cat "$bench"/allocator/*.jank
+  fi
 } \
   | cksum | awk '{print $1 "-" $2}')
 exec "${JANK:-jank}" -O 3 --module-path "$src:$bench" \

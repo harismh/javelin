@@ -1,0 +1,121 @@
+(ns allocator.allocator-probe
+  "Isolated BDWGC allocation probe for the installed Jank runtime."
+  (:include "atomic" "chrono" "cstdint" "cstddef" "gc/gc.h" "gc/gc_inline.h"))
+
+(cpp/raw "
+namespace javelin_allocator_probe {
+inline uint64_t now_ns() {
+  return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline bool registered() {
+  return GC_thread_is_registered() != 0;
+}
+
+// Only scanned objects. A pointer on this worker's stack keeps the unused
+// tail reachable across collections. No extra roots or runtime hooks.
+template<int path>
+inline uint64_t run(size_t count, size_t bytes) {
+  uintptr_t keep = 0;
+  void *next = nullptr;
+  auto const start = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < count; ++i) {
+    void *p;
+    if constexpr (path == 0) {
+      p = GC_malloc_kind(bytes, GC_I_NORMAL);
+    } else if constexpr (path == 1) {
+      p = GC_malloc_kind_global(bytes, GC_I_NORMAL);
+    } else {
+      p = next ? next : GC_malloc_many(bytes);
+      if (!p) return 0;
+      next = GC_NEXT(p);
+      GC_NEXT(p) = nullptr;
+    }
+    if (!p) return 0;
+    keep += reinterpret_cast<uintptr_t>(p);
+  }
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  auto const end = std::chrono::steady_clock::now();
+  volatile uintptr_t checksum = keep;
+  (void)checksum;
+  return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+}
+inline uint64_t allocate(size_t count, size_t bytes, int path) {
+  switch (path) {
+    case 0: return run<0>(count, bytes);
+    case 1: return run<1>(count, bytes);
+    default: return run<2>(count, bytes);
+  }
+}
+}
+")
+
+(defn- run-native [n bytes path]
+  (cpp/javelin_allocator_probe.allocate (cpp/size_t n) (cpp/size_t bytes) (cpp/int path)))
+
+(defn- churn-jank [n]
+  (count (mapv (fn [i] {:id i :text (str i) :pair [i (inc i)]}) (range n))))
+
+(defn- run-case [kind worker-count count-per-worker round bytes]
+  (let [before-heap (cpp/GC_get_heap_size)
+        before-total (cpp/GC_get_total_bytes)
+        ready (atom 0)
+        entered (promise)
+        gate (promise)
+        tasks (mapv (fn [_]
+                      (future
+                        (when (= worker-count (swap! ready inc)) (deliver entered true))
+                        @gate
+                        [(case kind
+                           :thread-local (run-native count-per-worker bytes 0)
+                           :global-free-list (run-native count-per-worker bytes 1)
+                           :worker-list (run-native count-per-worker bytes 2)
+                           :jank-objects (let [start (cpp/javelin_allocator_probe.now_ns)]
+                                           (churn-jank count-per-worker)
+                                           (- (cpp/javelin_allocator_probe.now_ns) start)))
+                         (cpp/javelin_allocator_probe.registered)]))
+                    (range worker-count))
+        _ @entered
+        start (cpp/javelin_allocator_probe.now_ns)
+        _ (deliver gate true)
+        results (mapv deref tasks)
+        elapsed (- (cpp/javelin_allocator_probe.now_ns) start)
+        after-heap (cpp/GC_get_heap_size)
+        after-total (cpp/GC_get_total_bytes)
+        registered (count (filter true? (map second results)))
+        worker-times (mapv first results)
+        allocations (* count-per-worker worker-count)
+        rate (/ (* allocations 1000000000.0) elapsed)]
+    {:kind (name kind)
+     :request-bytes (when-not (= :jank-objects kind) bytes)
+     :marker-helpers (long (cpp/GC_get_parallel))
+     :free-space-divisor (long (cpp/GC_get_free_space_divisor))
+     :workers worker-count
+     :round round
+     :barrier-ready @ready
+     :items allocations
+     :elapsed-ns elapsed
+     :items-per-second rate
+     :worker-ns worker-times
+     :registered registered
+     :heap-before before-heap
+     :heap-after after-heap
+     :gc-bytes-before before-total
+     :gc-bytes-after after-total}))
+
+(defn -main [& args]
+  (let [[kind workers items round bytes] args
+        kind (keyword (or kind "thread-local"))
+        workers (if workers (parse-long workers) 1)
+        items (if items (parse-long items) 250000)
+        round (if round (parse-long round) 0)
+        bytes (if bytes (parse-long bytes) 64)]
+    (when-not (and (pos-int? workers) (pos-int? items) (nat-int? round) (pos-int? bytes)
+                   (cpp/javelin_allocator_probe.registered))
+      (throw (ex-info "Invalid allocator probe arguments or unregistered main thread" {})))
+    (let [result (run-case kind workers items round bytes)]
+      (when-not (and (= workers (:registered result) (:barrier-ready result))
+                     (every? pos? (:worker-ns result)))
+        (throw (ex-info "Missing worker or failed allocation" result)))
+      (println (pr-str result)))))

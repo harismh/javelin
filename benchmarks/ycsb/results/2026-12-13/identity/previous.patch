@@ -1,0 +1,48 @@
+--- a/src/javelin/core.jank
++++ b/src/javelin/core.jank
+@@ -336,0 +337,7 @@
++(defn- column-inputs [form inputs]
++  ;; Only the column plans substitute scalar comparison parameters.
++  ;; Ordinary indexed queries bind their arguments directly.
++  (let [db (first inputs)]
++    (when (and (next inputs) (or (:columns db) (:transactional-base db)))
++      (branch/prepare-inputs form))))
++
+@@ -343 +350 @@
+-    (plan-query :execute false form inputs :auto)))
++    (plan-query :execute false form inputs (column-inputs form inputs))))
+@@ -348 +355 @@
+-    (plan-query :execute true form inputs :auto)))
++    (plan-query :execute true form inputs (column-inputs form inputs))))
+@@ -364,2 +371,2 @@
+-        (plan-query :explain true form inputs :auto))
+-      (= {} options) (plan-query :explain false form inputs :auto)
++        (plan-query :explain true form inputs (column-inputs form inputs)))
++      (= {} options) (plan-query :explain false form inputs (column-inputs form inputs))
+--- a/src/javelin/query/planner.jank
++++ b/src/javelin/query/planner.jank
+@@ -6 +5,0 @@
+-            [javelin.query.branch :as branch]
+@@ -81,6 +79,0 @@
+-        ;; Prepared queries can already have ruled out scalar substitution
+-        ;; (nil binder). Only unprepared calls ask us to analyze the form.
+-        binder (if (= :auto binder)
+-                 (when (and (seq args) (or (:columns database) (:transactional-base database)))
+-                   (branch/prepare-inputs form))
+-                 binder)
+--- a/src/javelin/query/projection.jank
++++ b/src/javelin/query/projection.jank
+@@ -171,10 +170,0 @@
+-(defn- unique-owner [{:keys [ave identity-index]} attribute key]
+-  ;; The in-memory AVE includes unindexed and unencodable values from this
+-  ;; exact snapshot. Schema and encoding restrictions apply to disk seeks.
+-  (if ave
+-    (when-let [owners (get (get ave attribute) key)]
+-      (if (= 1 (count owners))
+-        (cpp/javelin_projection.first_value owners)
+-        (get identity-index [attribute key])))
+-    (get identity-index [attribute key])))
+-
+@@ -184 +174 @@
+-  (when-let [eid (unique-owner db attribute key)]
++  (when-let [eid (get (:identity-index db) [attribute key])]

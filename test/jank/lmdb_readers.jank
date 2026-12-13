@@ -31,6 +31,14 @@
                        (lmdb/snapshot-id txn)))]
         (assert (< before staged))
         (assert (= staged (lmdb/committed-id handle))))
+      ;; A committed-ID reader pin must block mapping growth even though its
+      ;; native read transaction has already ended before the callback runs.
+      (let [growth (lmdb/committed-id handle
+                     (fn [_]
+                       (outcome #(lmdb/transact-growing handle
+                                  (fn [txn] (lmdb/store! txn "size" big))))))]
+        (assert (= cpp/MDB_MAP_FULL (:code growth)) (pr-str growth))
+        (assert (= 1048576 (lmdb/map-size handle))))
       (let [reader (future
                      (lmdb/transact handle false
                        (fn [txn]
@@ -51,6 +59,54 @@
       (assert (< 1048576 (lmdb/map-size handle)))
       (assert (= 2097152 (lmdb/transact handle false #(:size (lmdb/borrowed % "size")))))
       (finally (lmdb/close-env handle)))))
+
+(defn- committed-id-pins! [path]
+  (let [handle (lmdb/open path 1048576 cpp/MDB_NOTLS 2)]
+    (try
+      (let [before (lmdb/committed-id handle)
+            callback-error (outcome #(lmdb/committed-id handle
+                                      (fn [_] (throw (ex-info "callback failure" {:error :callback})))))]
+        (assert (= :callback (:error callback-error)))
+        (assert (zero? @(:readers handle)))
+        (assert (= before (lmdb/committed-id handle))))
+      ;; Probe calls released from one barrier must all finish with the same
+      ;; committed ID and leave no lifecycle pins behind.
+      (let [worker-count 8
+            ready-count (atom 0)
+            ready (promise)
+            start (promise)
+            workers (mapv (fn [_]
+                            (future
+                              (when (= worker-count (swap! ready-count inc))
+                                (deliver ready true))
+                              @start
+                              (lmdb/committed-id handle)))
+                          (range worker-count))]
+        (await! ready)
+        (deliver start true)
+        (let [ids (mapv await! workers)]
+          (assert (apply = ids))
+          (assert (zero? @(:readers handle)))))
+      ;; A DBI-exclusive operation is rejected before it can reserve another
+      ;; reader, and the write transaction still releases its exclusive mark.
+      (let [result
+            (lmdb/transact handle true
+              (fn [txn]
+                (lmdb/named-dbi txn "extra" cpp/MDB_CREATE)
+                (outcome #(lmdb/committed-id handle))))]
+        (assert (= :dbi-busy (:op result)) (pr-str result))
+        (assert (integer? (lmdb/committed-id handle)))
+        (assert (zero? @(:readers handle))))
+      ;; Closing from the callback is reentrant. The native environment stays
+      ;; alive until the outstanding pin is released, then rejects new probes.
+      (let [id (lmdb/committed-id handle (fn [id] (lmdb/close-env handle) id))]
+        (assert (integer? id))
+        (assert @(:closed handle))
+        (assert (zero? @(:readers handle)))
+        (assert (= :env-closed (:op (outcome #(lmdb/committed-id handle))))))
+      (finally (lmdb/close-env handle))))
+  ;; The last pin released the path reservation when the callback returned.
+  (lmdb/close-env (lmdb/open path 1048576 cpp/MDB_NOTLS 2)))
 
 (defn- concurrent-kv! [path]
   (let [db (kv/open-kv path {:wal? true})
@@ -121,6 +177,7 @@
             (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-readers"))]
   (try
     (resize-with-reader! (str dir "/resize"))
+    (committed-id-pins! (str dir "/probe"))
     (concurrent-kv! (str dir "/kv"))
     (finally (cpp/std.filesystem.remove_all
                (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))

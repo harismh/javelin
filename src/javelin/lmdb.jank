@@ -47,21 +47,35 @@
   (when @exclusive
     (throw (ex-info "DLMDB DBI change is active" {:op :dbi-busy}))))
 
+(declare finish-close!)
+
+(defn- release-reader! [handle]
+  (swap! (:readers handle) dec)
+  (finish-close! handle))
+
 (defn committed-id
-  "Probe the committed native transaction ID without opening a callback scope."
-  [{:keys [env] :as handle}]
-  (locked
-    (fn []
-      (check-open handle)
-      (check-idle-exclusive handle)
-      ;; Keep begin through abort inside the lifecycle lock. The transaction
-      ;; never escapes this frame, so it needs no separate lifetime pin.
-      (let [txn (#cpp (:* MDB_txn))]
-        (check :begin (cpp/mdb_txn_begin (cpp/unbox (:* MDB_env) env) cpp/nullptr
-                                        cpp/MDB_RDONLY (cpp/& txn)))
-        (let [id (cpp/mdb_txn_id txn)]
-          (cpp/mdb_txn_abort txn)
-          (long id))))))
+  "Probe the committed native transaction ID with a short concurrent lifetime pin.
+   The optional callback runs under the release lock and can consume the ID."
+  ([handle] (committed-id handle nil))
+  ([{:keys [env] :as handle} on-id]
+   (let [env (locked
+               (fn []
+                 (check-open handle)
+                 (check-idle-exclusive handle)
+                 (swap! (:readers handle) inc)
+                 env))
+         id (try
+              (let [txn (#cpp (:* MDB_txn))]
+                (check :begin (cpp/mdb_txn_begin (cpp/unbox (:* MDB_env) env) cpp/nullptr
+                                                cpp/MDB_RDONLY (cpp/& txn)))
+                (try (long (cpp/mdb_txn_id txn))
+                     (finally (cpp/mdb_txn_abort txn))))
+              (catch :default e
+                (locked (fn [] (release-reader! handle)))
+                (throw e)))]
+     (if on-id
+       (locked (fn [] (try (on-id id) (finally (release-reader! handle)))))
+       (do (locked (fn [] (release-reader! handle))) id)))))
 
 (defn- with-native-transaction [handle box write? f]
   (let [txn (cpp/unbox (:* MDB_txn) box)

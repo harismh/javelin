@@ -47,6 +47,9 @@
   (d/transact! conn (rows))
   (let [initial (d/db conn)]
     (assert (consistent? initial))
+    (assert (identical? initial @conn))
+    (assert (identical? conn (store/connection initial)))
+    (assert (identical? initial (d/db conn)))
     ;; A successful transaction scope with no edits can expose a tentative
     ;; native ID. The next external commit must still be discovered.
     (assert (= :empty (d/with-transaction [writer conn] :empty)))

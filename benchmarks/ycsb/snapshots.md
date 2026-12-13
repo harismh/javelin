@@ -1,5 +1,9 @@
 # Reading an unchanged database
 
+This experiment covers reader lifetimes and projection plan reuse through
+`141e39a2`. The [next experiment](allocations.md) repeats the same three
+paths after changing how Javelin builds and dispatches the result tuple.
+
 How much does it cost to acquire a database view on each read? The
 [driver](snapshot_bench.cljc) changes one expression in the same Datalog
 point lookup. All workers share a connection to an ordinary, journaled
@@ -95,8 +99,8 @@ worker samples were in `projection/projected`, which checks the required
 fields and builds the output tuple. In 3,860 samples, a worker was waiting
 on a mutex inside the allocator. These categories overlap. Both profiles
 sampled the eight-worker pinned phase after warm-up in separate processes
-from the timed runs. Reducing temporary allocations during projection is
-the next experiment to try.
+from the timed runs. These observations led to the
+[projection and dispatch measurements](allocations.md#isolating-the-changes).
 
 ## Method
 
@@ -144,16 +148,18 @@ snapshot acquisition from changes to planning.
 mkdir "$work/before" "$work/readers"
 git archive c15a483d src | tar -xf - -C "$work/before"
 cp -R "$work/before/src" "$work/readers/"
-cp src/javelin/store.jank src/javelin/lmdb.jank src/javelin/kv.jank "$work/readers/src/javelin/"
+git archive 141e39a2 src/javelin/store.jank src/javelin/lmdb.jank src/javelin/kv.jank | tar -xf - -C "$work/readers"
 script/build-jank-benchmark snapshots "$work/before/src" "$work/before"
 script/build-jank-benchmark snapshots "$work/readers/src" "$work/readers"
-script/build-jank-benchmark snapshots
+mkdir "$work/final"
+git archive 141e39a2 src | tar -xf - -C "$work/final"
+script/build-jank-benchmark snapshots "$work/final/src" "$work/final"
 driver=benchmarks/ycsb/snapshots.py
 out="$work/snapshots"
-python3 -B "$driver" before "$out" --inputs "$work/inputs" --binary "$work/before/snapshot-bench"
-python3 -B "$driver" datalevin "$out" --inputs "$work/inputs" --tree "$tree"
-python3 -B "$driver" readers "$out" --inputs "$work/inputs" --binary "$work/readers/snapshot-bench"
-python3 -B "$driver" javelin "$out" --inputs "$work/inputs"
+python3 -B "$driver" before "$out" --widths 1 2 4 8 --inputs "$work/inputs" --binary "$work/before/snapshot-bench"
+python3 -B "$driver" datalevin "$out" --widths 1 2 4 8 --inputs "$work/inputs" --tree "$tree"
+python3 -B "$driver" readers "$out" --widths 1 2 4 8 --inputs "$work/inputs" --binary "$work/readers/snapshot-bench"
+python3 -B "$driver" javelin "$out" --widths 1 2 4 8 --inputs "$work/inputs" --binary "$work/final/snapshot-bench"
 python3 -B "$driver" verify "$out"
 ```
 

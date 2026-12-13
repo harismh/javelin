@@ -1,0 +1,46 @@
+(ns allocator.lookup-probe
+  "Measure BDWGC allocation while checking the same pinned Datalog reads."
+  (:include "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.projection :as projection]
+            [ycsb-bench :as y]))
+
+(defn- replay [trace lookup]
+  (let [n (count trace)]
+    (loop [i 0]
+      (when (< i n)
+        (let [[key expected] (nth trace i)]
+          (when-not (= expected (lookup key expected))
+            (throw (ex-info "Wrong point lookup" {:key key}))))
+        (recur (inc i))))))
+
+(defn -main [inputs store]
+  (let [base (edn/read-string (slurp (str inputs "/base.edn")))
+        rows (into {} base)
+        trace (mapv (fn [[op k]]
+                      (let [expected (get rows k)]
+                        (when-not (and (= :read op) (= 10 (count expected)))
+                          (throw (ex-info "Invalid workload C record" {:key k})))
+                        [k expected]))
+                    (edn/read-string (slurp (str inputs "/c-1-measured.edn"))))
+        {:keys [conn put close]} (y/open-datalog store false)]
+    (try
+      (doseq [batch (partition-all 100 base)] (put batch))
+      (let [db (d/db conn)
+            form (y/projection false)
+            plan (projection/prepare db form)
+            cases [["control" (fn [_ expected] expected)]
+                   ["lookup" (fn [key _] (projection/lookup-prepared plan db key))]
+                   ["query" (fn [key _] (d/q form db key))]]]
+        (when-not (= :unique-lookup (:method plan))
+          (throw (ex-info "Expected a point plan" {})))
+        (doseq [round (range 4) i (range 3)]
+          (let [[label lookup] (nth cases (mod (+ round i) 3))
+                before (long (cpp/GC_get_total_bytes))
+                _ (replay trace lookup)
+                allocated (- (long (cpp/GC_get_total_bytes)) before)]
+            (when (pos? round) (y/log! label round (count trace) allocated))))
+        (when-not (= (:revision db) (:revision @conn))
+          (throw (ex-info "Unexpected write" {}))))
+      (finally (close)))))

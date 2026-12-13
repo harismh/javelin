@@ -153,30 +153,34 @@ The ordinary APIs return full transaction reports.
 
 ## Performance on embedded YCSB
 
-Datalevin had higher throughput in **all 24 cases** across six
-[record workloads](benchmarks/ycsb/README.md), two APIs and one or
-eight workers. Javelin's peak process footprint was **392 MiB** against
-**1,119 MiB** for Datalevin. Each engine ran 240,000 timed operations
-with write-ahead logging enabled.
+Javelin completed **1,068,978 point reads/s** with five workers sharing
+one immutable snapshot. Reading the latest locally published snapshot
+on every request peaked at **1,076,771 reads/s** with four workers.
+Each query returned ten 100-byte fields from a warm, unchanged database
+of 10,000 records. These rates measure reads of an existing revision.
 
-| Read-only workload C | Javelin, 1 worker | Javelin, 8 workers | Datalevin, 1 worker | Datalevin, 8 workers |
+![Point reads per second across 1 to 14 workers on three snapshot paths](benchmarks/ycsb/results/2026-12-13/scaling/scaling.svg)
+
+| Workload C, reads/s | Javelin, 5 workers | Datalevin, 5 workers | Javelin, 14 workers | Datalevin, 14 workers |
 | --- | ---: | ---: | ---: | ---: |
-| Datalog reads/s | 39,472 | 35,867 | 253,969 | 956,301 |
-| KV reads/s | 30,029 | 26,052 | 740,860 | 3,610,055 |
+| Pinned snapshot | 1,068,978 | 242,041 | 570,738 | 398,644 |
+| Published via `@conn` | 1,062,447 | 245,213 | 566,026 | 411,069 |
+| Fresh via `(d/db conn)` | 344,137 | 244,470 | 206,400 | 408,727 |
 
-Each read fetches ten 100-byte fields from an ordinary store. This
-replay predates the changes to reader lifetimes and snapshot publication.
-Each case used one 10,000-request measurement, with
-the shortest taking 2.77 ms. See the [method and latency results](benchmarks/ycsb/README.md#results)
-for the limits of this comparison.
+The [six-round comparison](benchmarks/ycsb/scaling.md) found different
+limits as workers increased. Compact result vectors cut allocation from
+800 to **592 bytes per query**, but workers still waited on the allocator.
+At 14 workers, pinned p99 latency was 298.5 µs for Javelin and 171.4 µs
+for Datalevin. Peak process footprint was **278.8 MiB** for Javelin and
+**1,333.1 MiB** for Datalevin across the full snapshot runs.
 
-In a [separate snapshot experiment](benchmarks/ycsb/snapshots.md), all
-three paths used the same `d/q` point query with a pinned snapshot,
-`@conn` or `(d/db conn)`. With the new reader and planner changes,
-fresh reads rose from **18,167 to 120,047 reads/s** at one worker and
-from **13,947 to 57,139** at eight. Most of the gain came from reusing
-the projection plan. Javelin peaked at two workers. Datalevin led at
-four and eight workers.
+Javelin's fresh reads check DLMDB for external commits. Datalevin's
+`d/db` dereferences the connection. At 14 workers Javelin spent much
+of its time waiting for native reader slots. In an
+[earlier prepared replay](benchmarks/ycsb/identity.md#prepared-ycsb),
+Datalevin led all 12 Datalog and KV comparisons across workloads A, C
+and E. The [original six-workload run](benchmarks/ycsb/README.md) also
+covers inserts and read-modify-write operations. All runs used write-ahead logging.
 
 ## How Javelin works
 
@@ -184,7 +188,8 @@ An ordinary [connection](src/javelin/store.jank) keeps entity and attribute
 maps in memory. A writer publishes a new immutable snapshot after commit.
 Readers can keep using the old value. Dereferencing `@conn` reads the last
 locally published snapshot. Calling `d/db` also checks the DLMDB transaction
-ID for commits made outside the connection. If the database changed, a
+ID for commits made outside the connection. Readers can check that ID
+concurrently while the mapping stays pinned. If the database changed, a
 reader can rebuild the snapshot while other readers continue. A concurrent
 publication makes it retry before replacing the shared value.
 
@@ -271,15 +276,18 @@ Older snapshots keep their original values. The
 estimated match counts to pick the next clause when a typed plan
 cannot apply. Look for `:typed-fallback-reason` in the explanation.
 
-A selective lookup can also stay on the indexes. A
-[unique-key projection](src/javelin/query/projection.jank) reads a tuple
-directly from the matching entity. An ascending page over a unique
+A [unique-key projection](src/javelin/query/projection.jank) looks up the
+attribute and then the value in the snapshot's in-memory AVE index. The
+single matching entity supplies the tuple. This avoids allocating a new
+`[attribute value]` key for every read. An ascending page over a unique
 key can seek to its inclusive lower bound in AVE and stop once it has
 enough complete rows. Both paths check every required attribute.
 Each connection remembers one unbound projection. Queries using the
-same form and schema objects reuse its field order, then bind the key
-and snapshot for each call. A committed update is visible without
-replanning, and an older snapshot still returns its original fields.
+same form and schema objects reuse a function that reads each output
+field once and returns an immutable tuple. A point lookup supplies the
+key and snapshot directly, so it can skip building a plan map on every
+read. A committed update is visible without replanning, and an older
+snapshot still returns its original fields.
 
 On a [compacted STATS-CEB store](benchmarks/stats-ceb/results/2026-12-13/planner/README.md),
 both automatic and explicit column reads selected the weighted tree

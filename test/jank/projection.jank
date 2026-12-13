@@ -1,6 +1,8 @@
 (ns projection-checks
+  (:include "gc/gc.h")
   (:require [javelin.core :as d]
             [javelin.query :as query]
+            [javelin.query.projection :as projection]
             [javelin.store :as store]))
 
 (def point '{:find [[?v ?key]] :in [$ ?key]
@@ -57,6 +59,14 @@
     (let [plan @cache]
       (assert (= :unique-lookup (:method plan)))
       (assert (not-any? #(contains? plan %) [:run :entities :identity-index :ave]))
+      ;; A cache hit can return the immutable plan directly. Explanation
+      ;; must still expose only the public estimate, never the emitter.
+      (assert (identical? plan (projection/plan old point '("b"))))
+      (assert (= {:method :unique-lookup :attribute :key :estimated-candidates 1}
+                 (:selected-plan-alternative (d/explain {} point old "a"))))
+      (doseq [args [[] [nil] ["a" "b"] ["a" "b" "c"]]]
+        (assert (nil? (projection/plan old point args))))
+      (assert (nil? (projection/plan (assoc old :scan true) point ["a"])))
       (d/transact! c [[:db/add [:key "a"] :field "new"]])
       (assert (= ["second" "b"] (d/q point @c "b")))
       (assert (= ["new" "a"] (d/q point (d/db c) "a")))
@@ -92,4 +102,107 @@
     @writes
     (assert (= [[-3 30] [5 30]] (d/execute-prepared scan [-3 2])))
     (assert (= [[-3 0] [5 0]] (d/execute-prepared scan db [-3 2])))))
+;; Distinct lookup work is independent of output order and repeated variables
+;; or repeated attributes. Required-only attributes can still reject a match.
+(d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/long :db/unique :db.unique/identity}
+                                    :field {:db/valueType :db.type/boolean}
+                                    :required {:db/valueType :db.type/long}})]
+  (d/transact! c [{:key 1 :field false :required 0}
+                  {:key 2 :field true}
+                  {:key 3 :required 0}
+                  {:key 4 :field true :required 1}])
+  (let [db @c
+        wide '{:find [[?v ?key ?v2 ?v ?key ?v]]
+               :in [$ ?key]
+               :where [[?e :key ?key] [?e :field ?v] [?e :field ?v2] [?e :required ?r]]}
+        wide-page '[:find ?v ?key ?v ?other ?key :in $ ?start ?n
+                    :where [?e :key ?key] [(>= ?key ?start)] [?e :field ?v]
+                           [?e :field ?other] [?e :required ?r]
+                    :order-by ?key :limit ?n]
+        plan (projection/prepare db wide)]
+    (assert (= :unique-lookup (method wide db 1)))
+    (assert (= :ave-range (method wide-page db 1 2)))
+    (assert (= [false 1 false false 1 false] (d/q wide db 1)
+               (projection/lookup-prepared plan db 1)))
+    (doseq [key [1 2 3 4 5]]
+      (assert (= (query/q wide db key) (d/q wide db key)
+                 (projection/lookup-prepared plan db key))))
+    (assert (= [[false 1 false false 1] [true 4 true true 4]]
+               (query/q wide-page db 1 2) (d/q wide-page db 1 2)))))
+
+(let [attrs (mapv #(keyword (str "field-" %)) (range 17))
+      vars (mapv #(symbol (str "?field-" %)) (range 17))
+      spec {:db/valueType :db.type/long}
+      schema (assoc (zipmap attrs (repeat spec)) :key (assoc spec :db/unique :db.unique/identity))
+      row (assoc (zipmap attrs (range 17)) :key 1)]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c [row])
+    (let [db @c]
+      (doseq [width [1 3 4 10 16 17]]
+        (let [form {:find [(vec (reverse (take width vars)))]
+                    :in '[$ ?key]
+                    :where (into '[[?e :key ?key]] (map (fn [attr var] ['?e attr var]) attrs vars))}
+              expected (vec (reverse (range width)))]
+          (assert (= :unique-lookup (method form db 1)))
+          (let [tuple (d/q form db 1)]
+            (assert (vector? tuple))
+            (assert (= expected (query/q form db 1) tuple))
+            (assert (= (hash expected) (hash tuple)))
+            (assert (= (conj expected :appended) (conj tuple :appended)))
+            (assert (= (pop expected) (pop tuple)))
+            (assert (= (assoc expected 0 :changed) (assoc tuple 0 :changed)))
+            (assert (= (into expected (range 64)) (into tuple (range 64))))
+            (assert (= (assoc expected 0 :transient)
+                       (persistent! (assoc! (transient tuple) 0 :transient))))
+            (let [left (transient tuple)
+                  right (transient tuple)]
+              (assert (= (conj expected :appended)
+                         (persistent! (conj! left :appended))))
+              (assert (= (pop expected) (persistent! (pop! right)))))
+            (assert (= expected tuple))))))))
+
+;; Point ownership comes from the supplied immutable snapshot even when
+;; the same value appears under another attribute or moves to another entity.
+(d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/boolean :db/unique :db.unique/value}
+                                    :other {:db/valueType :db.type/boolean :db/unique :db.unique/identity}
+                                    :field {:db/valueType :db.type/string}
+                                    :required {:db/valueType :db.type/long}})]
+  (d/transact! c [{:db/id 0 :key false :field "first" :required 0}
+                  {:db/id 1 :other false :field "other" :required 1}])
+  (let [old (d/db c)
+        plan (projection/prepare old point)
+        other (assoc-in point [:where 0 1] :other)
+        lookup #(projection/lookup-prepared plan % false)]
+    (assert (= ["first" false] (lookup old) (d/q point old false)))
+    (assert (= ["other" false] (d/q other old false)))
+    (assert (nil? (d/q point old true)))
+    ;; Compatibility with an absent or ambiguous in-memory index.
+    (assert (= ["first" false]
+               (lookup (dissoc old :ave))
+               (lookup (assoc-in old [:schema :key :db/noindex] true))
+               (lookup (assoc-in old [:ave :key false] #{0 1}))))
+    (let [forms [[:db/retract 0 :key false] [:db/add 1 :key false]]
+          simulated (d/db-with old forms)]
+      (assert (= ["other" false] (lookup simulated)))
+      (d/with-transaction [w c]
+        (d/transact! w forms)
+        (assert (= ["other" false] (lookup (d/db w))))
+        (assert (= ["first" false] (lookup old)))
+        (d/abort-transact w))
+      (assert (= ["first" false] (lookup (d/db c))))
+      (d/transact! c forms)
+      (assert (= ["other" false] (lookup (d/db c))))
+      (assert (= ["first" false] (lookup old))))))
+
+;; A returned tuple must own its projected values after closing the view.
+(let [tuple (d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/string
+                                                     :db/unique :db.unique/identity}
+                                               :field {:db/valueType :db.type/string}
+                                               :required {:db/valueType :db.type/long}})]
+              (d/transact! c [{:key "retained" :field (str "dy" "namic") :required 1}])
+              (d/q point (d/db c) "retained"))]
+  (cpp/GC_gcollect)
+  (assert (= ["dynamic" "retained"] tuple))
+  (assert (= ["dynamic" "retained" :later] (conj tuple :later))))
+
 (println :jank-projection-passed)
