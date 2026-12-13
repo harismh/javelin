@@ -1,0 +1,109 @@
+(ns snapshot-concurrency-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.index :as index]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]))
+
+(def root (first *command-line-args*))
+(def path (str root "/store"))
+(def row-count 96)
+(def schema {:row/value {:db/valueType :db.type/long}
+             :row/external {:db/valueType :db.type/long :db/noindex true}})
+(defn rows []
+  (mapv (fn [eid] {:db/id eid :row/value eid :row/external 0})
+        (range 1 (inc row-count))))
+
+(defn consistent? [database]
+  (and (= row-count (count (:entities database)))
+       (every? (fn [[eid attrs]]
+                 (let [value (first (:row/value attrs))]
+                   (= #{eid} (get-in database [:ave :row/value value]))))
+               (:entities database))))
+
+(defn await! [value]
+  (loop [attempts 1000]
+    (if (realized? value)
+      @value
+      (do
+        (assert (pos? attempts) "Timed out waiting for snapshot concurrency")
+        (cpp/usleep 10000)
+        (recur (dec attempts))))))
+
+(defn external-commit! [conn eid value]
+  ;; Mutate a valid Javelin row/header in a native transaction without going
+  ;; through store publication. This exercises fresh d/db cache invalidation.
+  (lmdb/transact (:env (d/datalog-kv conn)) true
+    (fn [txn]
+      (let [h (edn/read-string (lmdb/lookup txn store/header-key))
+            attrs (edn/read-string (lmdb/lookup txn (str "e/" eid)))]
+        (lmdb/store! txn (str "e/" eid)
+                     (edn/encode (assoc attrs :row/external #{value})))
+        (lmdb/store! txn store/header-key
+                     (edn/encode (update h :revision inc)))))))
+
+(d/with-conn [conn (d/create-conn path schema)]
+  (d/transact! conn (rows))
+  (let [initial (d/db conn)]
+    (assert (consistent? initial))
+    ;; A successful transaction scope with no edits can expose a tentative
+    ;; native ID. The next external commit must still be discovered.
+    (assert (= :empty (d/with-transaction [writer conn] :empty)))
+    (external-commit! conn 1 9001)
+    (let [after-external (d/db conn)]
+      (assert (= (inc (:revision initial)) (:revision after-external)))
+      (assert (= 9001 (first (get-in after-external [:entities 1 :row/external]))))
+      (assert (consistent? after-external)))
+    (d/with-conn [other (d/create-conn path schema)]
+      ;; Hold one stale materialization after it has captured its read snapshot.
+      ;; A newer local commit publishes while that reader is paused.
+      (external-commit! conn 1 9002)
+      (let [entered (promise)
+            release (promise)
+            first-build? (atom true)
+            original-build index/build
+            paused-build (fn [entities]
+                           (when (compare-and-set! first-build? true false)
+                             (deliver entered true)
+                             @release)
+                           (original-build entities))
+            race
+            (with-redefs [index/build paused-build]
+              (let [reader (future (d/db conn))]
+                (try
+                  (await! entered)
+                  (let [write (future (d/transact! other [[:db/add 2 :row/value 9003]]))
+                        written (await! write)]
+                    (deliver release true)
+                    (let [stale-reader-result (await! reader)
+                          newest (d/db conn)
+                          expected (get-in written [:db-after :revision])]
+                      (assert (= expected (:revision stale-reader-result)))
+                      (assert (= expected (:revision newest)))
+                      (assert (= 9002 (first (get-in newest [:entities 1 :row/external]))))
+                      (assert (= 9003 (first (get-in newest [:entities 2 :row/value]))))
+                      (assert (= expected (:revision @conn)))
+                      expected))
+                  (finally (deliver release true)))))]
+        (let [writer (future
+                      (dotimes [i 45]
+                        (let [eid (inc (mod i row-count))]
+                          (d/transact! other [[:db/add eid :row/value (+ 10000 i)]]))))
+              readers (mapv (fn [_]
+                              (future
+                                (loop [last-revision -1, remaining 70]
+                                  (when (pos? remaining)
+                                    (let [snapshot (d/db conn)]
+                                      (assert (>= (:revision snapshot) last-revision))
+                                      (assert (consistent? snapshot))
+                                      (recur (:revision snapshot) (dec remaining)))))))
+                            (range 4))]
+          @writer
+          (doseq [reader readers] @reader)
+          (let [fresh (d/db conn)]
+            (assert (= (+ race 45) (:revision fresh)))
+            (assert (consistent? fresh))
+            (assert (= (:revision fresh) (:revision @other)))))))))
+
+(println "JANK-SNAPSHOT-CONCURRENCY-PASSED")

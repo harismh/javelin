@@ -55,6 +55,10 @@ to estimate sustained throughput.
 
 ### What the run exposed
 
+The [snapshot experiment](snapshots.md) varies only how the Datalog
+query gets its database view. It uses one, two, four and eight workers
+and repeats each measurement three times.
+
 Workload C only reads records. In an [earlier native run](results/2026-12-13/javelin-before.csv)
 using the same inputs, every fresh query decoded the database header.
 Javelin now checks the DLMDB transaction ID and reuses the current
@@ -71,9 +75,8 @@ releasing the database lock.
 
 Single-worker Datalog throughput rose **3.54×**. Eight-worker KV
 throughput fell 5.7% even as its p99 latency improved. Neither API
-scaled to eight workers on this workload. The shared lock still covers
-[KV database access](../../src/javelin/kv.jank) and
-[snapshot acquisition](../../src/javelin/store.jank).
+scaled to eight workers on this workload. This replay predates the
+changes to reader lifetimes and snapshot publication.
 
 In a separate [single-worker diagnostic](#repeating-the-read-diagnostic),
 the median time per `d/db` call on an unchanged store fell from

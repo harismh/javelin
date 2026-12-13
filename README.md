@@ -164,17 +164,33 @@ with write-ahead logging enabled.
 | Datalog reads/s | 39,472 | 35,867 | 253,969 | 956,301 |
 | KV reads/s | 30,029 | 26,052 | 740,860 | 3,610,055 |
 
-Each read fetches ten 100-byte fields from an ordinary store. More
-workers did little for Javelin's throughput. Its read paths share a
-process-wide lock. Each case used one 10,000-request measurement, with
+Each read fetches ten 100-byte fields from an ordinary store. This
+replay predates the changes to reader lifetimes and snapshot publication.
+Each case used one 10,000-request measurement, with
 the shortest taking 2.77 ms. See the [method and latency results](benchmarks/ycsb/README.md#results)
 for the limits of this comparison.
+
+In a [separate snapshot experiment](benchmarks/ycsb/snapshots.md), all
+three paths used the same `d/q` point query with a pinned snapshot,
+`@conn` or `(d/db conn)`. With the new reader and planner changes,
+fresh reads rose from **18,167 to 120,047 reads/s** at one worker and
+from **13,947 to 57,139** at eight. Most of the gain came from reusing
+the projection plan. Javelin peaked at two workers. Datalevin led at
+four and eight workers.
 
 ## How Javelin works
 
 An ordinary [connection](src/javelin/store.jank) keeps entity and attribute
-maps in memory. Calling `d/db` checks for new commits and returns an immutable
-snapshot. For large, read-only queries, Javelin can read typed columns
+maps in memory. A writer publishes a new immutable snapshot after commit.
+Readers can keep using the old value. Dereferencing `@conn` reads the last
+locally published snapshot. Calling `d/db` also checks the DLMDB transaction
+ID for commits made outside the connection. If the database changed, a
+reader can rebuild the snapshot while other readers continue. A concurrent
+publication makes it retry before replacing the shared value.
+
+Native readers pin the mapping for the lifetime of their transaction.
+Closing the environment prevents new reads and delays unmapping until
+the last reader exits. For large, read-only queries, Javelin can read typed columns
 directly from a DLMDB transaction, as JOB does. STATS-CEB reads the same
 column format from memory-mapped files.
 
@@ -260,6 +276,10 @@ A selective lookup can also stay on the indexes. A
 directly from the matching entity. An ascending page over a unique
 key can seek to its inclusive lower bound in AVE and stop once it has
 enough complete rows. Both paths check every required attribute.
+Each connection remembers one unbound projection. Queries using the
+same form and schema objects reuse its field order, then bind the key
+and snapshot for each call. A committed update is visible without
+replanning, and an older snapshot still returns its original fields.
 
 On a [compacted STATS-CEB store](benchmarks/stats-ceb/results/2026-12-13/planner/README.md),
 both automatic and explicit column reads selected the weighted tree

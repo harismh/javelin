@@ -9,7 +9,8 @@ case "${1:-}" in
   branches)  module=branch-bench; bench="$root/benchmarks/stats-ceb" ;;
   transactions) module=transaction-bench; bench="$root/benchmarks/stats-ceb" ;;
   ycsb) module=ycsb-bench; bench="$root/benchmarks/ycsb" ;;
-  *) echo "Usage: $0 job|stats-ceb|branches|transactions|ycsb [source-directory [target-directory]]" >&2; exit 2 ;;
+  snapshots) module=snapshot-bench; bench="$root/benchmarks/ycsb" ;;
+  *) echo "Usage: $0 job|stats-ceb|branches|transactions|ycsb|snapshots [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1

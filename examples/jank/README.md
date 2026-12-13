@@ -55,9 +55,10 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
 ## Connections and transactions
 
 * `d/get-conn` reuses an open handle for the directory. `d/create-conn`
-  creates an independent handle on the shared environment. Native operations
-  use a process-wide recursive lock. Close handles with `d/close` or
-  `d/with-conn`.
+  creates an independent handle on the shared environment. Writers and
+  changes to the lifetime of native handles use a process-wide recursive
+  lock. Readers can run concurrently once they pin a read transaction.
+  Close handles with `d/close` or `d/with-conn`.
 * `@conn` returns the last locally published immutable snapshot. `d/db` also
   checks for commits from other processes. Ordinary snapshots remain usable
   after a close. A view obtained through `d/with-db` is scoped to the callback.
@@ -78,6 +79,11 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
 * `d/open-kv` supports named databases, ordered scalar keys, EDN values,
   prepared reads, atomic updates and bounded scans in both directions.
   Give KV stores their own directory separate from Datalog stores.
+  Opening a new database handle or dropping one can return `:dbi-busy`
+  while a reader holds a cursor. A write that needs to grow the mapping
+  can return `MDB_MAP_FULL` while a reader has it pinned. Retry after
+  those reads finish. Closing the store prevents new work immediately.
+  The native environment stays open until its last reader exits.
 
 ## Loopback service
 

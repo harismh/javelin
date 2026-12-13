@@ -1,0 +1,128 @@
+(ns lmdb-reader-checks
+  (:include "filesystem" "string" "unistd.h")
+  (:require [javelin.columns.io :as io]
+            [javelin.kv :as kv]
+            [javelin.lmdb :as lmdb]))
+
+(defn- outcome [f]
+  (try (f) :success
+       (catch cpp/jank.runtime.object_ref e (ex-data e))))
+
+(defn- await! [value]
+  (loop [attempts 1000]
+    (if (realized? value)
+      @value
+      (do
+        (assert (pos? attempts) "Timed out waiting for a concurrent operation")
+        (cpp/usleep 10000)
+        (recur (dec attempts))))))
+
+(defn- resize-with-reader! [path]
+  (let [handle (lmdb/open path 1048576 cpp/MDB_NOTLS 0)
+        entered (promise)
+        resume (promise)
+        big (cpp/std.string (cpp/size_t 2097152) (cpp/char 122))]
+    (try
+      (let [before (lmdb/committed-id handle)
+            staged (lmdb/transact handle true
+                     (fn [txn]
+                       (lmdb/store! txn "seed" "old")
+                       (assert (= before (lmdb/committed-id handle)))
+                       (lmdb/snapshot-id txn)))]
+        (assert (< before staged))
+        (assert (= staged (lmdb/committed-id handle))))
+      (let [reader (future
+                     (lmdb/transact handle false
+                       (fn [txn]
+                         (deliver entered true)
+                         @resume
+                         [(lmdb/lookup txn "seed") (lmdb/lookup txn "size")])))]
+        (try
+          (await! entered)
+          (let [growth (future
+                         (outcome #(lmdb/transact-growing handle
+                                    (fn [txn] (lmdb/store! txn "size" big)))))]
+            (let [result (await! growth)]
+              (assert (= cpp/MDB_MAP_FULL (:code result)) (pr-str result)))
+            (assert (= 1048576 (lmdb/map-size handle))))
+          (finally (deliver resume true)))
+        (assert (= ["old" nil] (await! reader))))
+      (lmdb/transact-growing handle #(lmdb/store! % "size" big))
+      (assert (< 1048576 (lmdb/map-size handle)))
+      (assert (= 2097152 (lmdb/transact handle false #(:size (lmdb/borrowed % "size")))))
+      (finally (lmdb/close-env handle)))))
+
+(defn- concurrent-kv! [path]
+  (let [db (kv/open-kv path {:wal? true})
+        other (kv/open-kv nil)
+        entered (promise)
+        second-entered (promise)
+        resume (promise)]
+    (try
+      (kv/open-dbi db "entries")
+      (kv/open-dbi other "independent")
+      (kv/transact-kv db "entries" [[:put 1 "old"] [:put 2 "next"]] :long :string)
+      (let [reader
+            (future
+              (kv/read-dbis db
+                (fn [open]
+                  (let [tx (open "entries")
+                        nested (kv/get-value db "entries" 1 :long :string)
+                        before [(lmdb/snapshot-id tx) nested]
+                        visits (lmdb/reduce-prefix tx ""
+                                 (fn [rows _ value]
+                                   (when (empty? rows)
+                                     (deliver entered open)
+                                     @resume)
+                                   (conj rows value)) [])]
+                    [before visits]))))]
+        (try
+          (let [get-txn (await! entered)
+                second (future
+                         (kv/read-dbis db
+                           (fn [open]
+                             (deliver second-entered (lmdb/snapshot-id (open "entries")))
+                             @resume)))
+                independent (future
+                              (kv/transact-kv other "independent" [[:put 1 2]]))]
+            (assert (integer? (await! second-entered)))
+            (assert (= :transacted (await! independent)))
+            (assert (= :dbi-busy (:op (await! (future (outcome #(kv/drop-dbi db "entries")))))))
+            (assert (= :dbi-busy (:op (await! (future (outcome #(kv/open-dbi db "new")))))))
+            (assert (map? (outcome #(get-txn "entries"))))
+            (assert (= :transacted
+                       (await! (future (kv/transact-kv db "entries" [[:put 1 "new"]] :long :string)))))
+            (assert (= "new" (kv/get-value db "entries" 1 :long :string)))
+            (assert (< @second-entered (lmdb/committed-id (:env db))))
+            ;; Logical close rejects fresh work while both old readers keep their
+            ;; mapping and cursor. The path stays reserved until their release.
+            (kv/close-kv db)
+            (assert (kv/closed-kv? db))
+            (assert (map? (outcome #(kv/get-value db "entries" 1 :long :string))))
+            (assert (map? (outcome #(kv/open-kv path))))
+            (deliver resume true)
+            (await! second)
+            (let [[[id nested] visits] (await! reader)]
+              (assert (= id @second-entered))
+              (assert (= "old" nested))
+              (assert (= ["\"old\"" "\"next\""] visits)))
+            (assert (map? (outcome #(get-txn "entries")))))
+          (finally (deliver resume true))))
+      (let [again (kv/open-kv path)]
+        (try
+          (assert (= "new" (kv/get-value again "entries" 1 :long :string)))
+          (kv/drop-dbi again "entries")
+          (kv/open-dbi again "entries")
+          (assert (nil? (kv/get-value again "entries" 1 :long :string)))
+          (finally (kv/close-kv again))))
+      (finally (kv/close-kv db) (kv/close-kv other)))))
+
+(let [dir (io/create-staging!
+            (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-readers"))]
+  (try
+    (resize-with-reader! (str dir "/resize"))
+    (concurrent-kv! (str dir "/kv"))
+    (finally (cpp/std.filesystem.remove_all
+               (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+
+(println :jank-lmdb-readers-passed)

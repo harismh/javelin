@@ -334,20 +334,25 @@
     (when (db? database) (checked database))
     (planner/dispatch mode count? form inputs binder source)))
 
+(defn- column-inputs [form inputs]
+  ;; Only the column plans substitute scalar comparison parameters.
+  ;; Ordinary indexed queries bind their arguments directly.
+  (let [db (first inputs)]
+    (when (and (next inputs) (or (:columns db) (:transactional-base db)))
+      (branch/prepare-inputs form))))
+
 (defn q [form & inputs]
   (if (remote/view? (first inputs))
     (let [trace idoc/*trace*
           {:keys [rows events]} (remote/call! (first inputs) :q form (vec (rest inputs)) (boolean trace))]
       (when trace (doseq [event events] (trace event)))
       rows)
-    (plan-query :execute false form inputs
-                (when (next inputs) (branch/prepare-inputs form)))))
+    (plan-query :execute false form inputs (column-inputs form inputs))))
 
 (defn count-query [form & inputs]
   (if (remote/view? (first inputs))
     (remote/call! (first inputs) :count-query form (vec (rest inputs)))
-    (plan-query :execute true form inputs
-                (when (next inputs) (branch/prepare-inputs form)))))
+    (plan-query :execute true form inputs (column-inputs form inputs))))
 
 (defn- count-compiler [options]
   (cond
@@ -363,10 +368,8 @@
     (cond
       (= :count (:result options))
       (binding [count-tree/*compiler* (count-compiler options)]
-        (plan-query :explain true form inputs
-                    (when (next inputs) (branch/prepare-inputs form))))
-      (= {} options) (plan-query :explain false form inputs
-                                 (when (next inputs) (branch/prepare-inputs form)))
+        (plan-query :explain true form inputs (column-inputs form inputs)))
+      (= {} options) (plan-query :explain false form inputs (column-inputs form inputs))
       :else (throw (ex-info "Unsupported explain options" {:options options})))))
 
 (defn- local-prepare-q [database form options]

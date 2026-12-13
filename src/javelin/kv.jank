@@ -1,5 +1,6 @@
 (ns javelin.kv
   "Embedded key/value environments backed by named DLMDB databases."
+  (:include "pthread.h")
   (:refer-clojure :exclude [sync])
   (:require [javelin.int64 :as int64]
             [javelin.edn :as edn]
@@ -235,15 +236,36 @@
                             id)))]
                (swap! (:dbis db) assoc name id)
                id)))))))
-(defn- dbi [db name]
-  (check-live db)
-  (or (get @(:dbis db) name) (fail "DBI is not open" {:dbi name})))
+(defn- require-dbi [dbis name]
+  (or (get dbis name) (fail "DBI is not open" {:dbi name})))
+
+(defn- read-dbi [db name f]
+  (lmdb/read-transaction (:env db)
+    (fn [] (check-live db) (require-dbi @(:dbis db) name))
+    (fn [txn id] (f (assoc txn 1 id 3 name)))))
+
+(defn- with-dbis [txn dbis f]
+  (let [active (volatile! true)
+        owner (cpp/pthread_self)]
+    (try
+      (f (fn [name]
+           (when-not (and (not (zero? (cpp/pthread_equal owner (cpp/pthread_self)))) @active)
+             (fail "KV transaction is outside its read or write scope" {}))
+           (assoc txn 1 (require-dbi dbis name) 3 name)))
+      (finally (vreset! active false)))))
+
 (defn read-dbis [db f]
-  (check-live db)
-  (lmdb/locked #(lmdb/transact (:env db) false (fn [txn] (f (fn [name] (assoc txn 1 (dbi db name) 3 name)))))))
+  (lmdb/read-transaction (:env db)
+    (fn [] (check-live db) @(:dbis db))
+    (fn [txn dbis] (with-dbis txn dbis f))))
+
 (defn write-dbis! [db f]
-  (check-writable db)
-  (lmdb/locked #(wal/transact-growing (:env db) (fn [txn] (f (fn [name] (assoc txn 1 (dbi db name) 3 name)))))))
+  (lmdb/locked
+    (fn []
+      (check-writable db)
+      (let [dbis @(:dbis db)]
+        (wal/transact-growing (:env db) #(with-dbis % dbis f))))))
+
 (defn clear-dbi [db name]
   (check-user-name name)
   (write-dbis! db (fn [get-txn] (lmdb/clear-dbi! (get-txn name) false)))
@@ -264,10 +286,9 @@
       nil)))
 
 (defn stat
-  ([db] (lmdb/locked #(lmdb/transact (:env (check-live db)) false lmdb/stats)))
+  ([db] (lmdb/read-transaction (:env db) #(check-live db) (fn [txn _] (lmdb/stats txn))))
   ([db name] (check-user-name name)
-   (lmdb/locked #(lmdb/transact (:env (check-live db)) false
-                         (fn [txn] (lmdb/stats (assoc txn 1 (dbi db name) 3 name)))))))
+   (read-dbi db name lmdb/stats)))
 (defn entries [db name] (:entries (stat db name)))
 (defn get-env-flags [db]
   (lmdb/locked
@@ -327,11 +348,9 @@
   ([db name k kt vt ignore-key?]
    (check-user-name name)
    ;; lookup returns an owned string. Decoding it no longer needs the
-   ;; environment lock or the read transaction.
+   ;; read transaction.
    (let [key (encode-key k kt)
-         raw (lmdb/locked
-               #(lmdb/transact (:env (check-live db)) false
-                  (fn [txn] (lmdb/lookup (assoc txn 1 (dbi db name) 3 name) key))))]
+         raw (read-dbi db name #(lmdb/lookup % key))]
      (when raw
        (let [value (dec-value vt raw)] (if ignore-key? value [k value]))))))
 (defn update-kv
@@ -359,7 +378,8 @@
   ([db name kt vt] (prepare-get-value db name kt vt true))
   ([db name kt vt ignore-key?]
    (check-user-name name)
-   (dbi db name)
+   (check-live db)
+   (require-dbi @(:dbis db) name)
    (fn
      ([key] (get-value db name key kt vt ignore-key?))
      ([view key] (get-value view name key kt vt ignore-key?)))))
@@ -384,14 +404,13 @@
 (defn- scan-with [db name n r kt projection row]
   (check-user-name name)
   (let [[forward? start include-start? stop include-stop?] (endpoints r kt)]
-    (read-dbis db
-      (fn [open]
-        (let [txn (open name)]
-          (if (and n (not (pos? n))) []
-            (lmdb/reduce-range txn forward? start include-start? stop include-stop? projection
-              (fn [rows k v]
-                (let [rows (conj rows (row k v))]
-                  (if (= n (count rows)) (reduced rows) rows))) [])))))))
+    (read-dbi db name
+      (fn [txn]
+        (if (and n (not (pos? n))) []
+          (lmdb/reduce-range txn forward? start include-start? stop include-stop? projection
+            (fn [rows k v]
+              (let [rows (conj rows (row k v))]
+                (if (= n (count rows)) (reduced rows) rows))) []))))))
 
 (defn copy-string-page [db name n r]
   (scan-with db name n r :string :entries vector))

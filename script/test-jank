@@ -42,10 +42,11 @@ def main():
         for name in ["transaction", "index_build", "query", "query_planner", "projection",
                      "semijoin", "branch", "count_kernel", "count_tree",
                      "mask_simd", "minimum", "csv",
-                     "wal", "search", "wire", "remote_client"]:
+                     "wal", "lmdb_readers", "search", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")
         jank("test/jank/kv.jank", tmp / "kv")
         jank("test/jank/core.jank", tmp / "core")
+        jank("test/jank/snapshot_concurrency.jank", tmp / "snapshots")
         jank("test/jank/column_overlay.jank", tmp / "overlay")
         jank("test/jank/column_overlay_delta.jank")
         (tmp / "writer").mkdir()

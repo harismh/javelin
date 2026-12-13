@@ -9,13 +9,13 @@
 (defn- check! [ok message]
   (when-not ok (throw (ex-info message {}))))
 
-(defn- nanos []
+(defn nanos []
   #?(:clj (System/nanoTime)
      :jank (let [ts (cpp/timespec)]
              (check! (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts))) "Clock failure")
              (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts))))))
 
-(defn- log! [& fields]
+(defn log! [& fields]
   (println (str/join "," fields))
   #?(:clj (flush) :jank (cpp/fflush cpp/nullptr)))
 
@@ -51,7 +51,7 @@
        :size #(d/entries h "records")
        :handle h :close #(d/close-kv h)})))
 
-(defn- open-datalog [path scan?]
+(defn open-datalog [path scan?]
   (let [opts (merge options {:kv-opts {:mapsize 4096}}
                     #?(:clj {:cache-limit 0 :background-sampling? false} :jank {}))
         c (d/create-conn path schema opts)
@@ -63,7 +63,7 @@
      :change #(d/transact-ack! c [[:db/add [:ycsb/key %1] (nth attrs %2) %3]])
      :page (fn [k n] (mapv (fn [row] [(first row) (subvec row 1)]) (d/execute-prepared page [k n])))
      :size #(d/count-datoms @c nil :ycsb/key nil)
-     :handle (d/datalog-kv c) :close #(d/close c)}))
+     :conn c :handle (d/datalog-kv c) :close #(d/close c)}))
 
 (defn- check-record! [fields]
   (check! (and (= 10 (count fields)) (every? #(and (string? %) (= 100 (count %))) fields))

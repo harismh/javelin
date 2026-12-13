@@ -1,6 +1,7 @@
 (ns projection-checks
   (:require [javelin.core :as d]
-            [javelin.query :as query]))
+            [javelin.query :as query]
+            [javelin.store :as store]))
 
 (def point '{:find [[?v ?key]] :in [$ ?key]
              :where [[?e :key ?key] [?e :field ?v] [?e :required ?r]]})
@@ -41,6 +42,34 @@
     (assert (= [["a" "changed"]] (d/execute-prepared scan ["a" 1])))
     (assert (= ["one" "a"] (d/execute-prepared lookup db ["a"])))
     (assert (= ["changed" "a"] (d/execute-prepared lookup ["a"])))))
+
+;; Reuse just the field layout. A different key, view or revision must be
+;; bound at execution time, even when requests race to replace the plan.
+(d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/string :db/unique :db.unique/value}
+                                    :field {:db/valueType :db.type/string}
+                                    :required {:db/valueType :db.type/long}})]
+  (d/transact! c [{:key "a" :field "first" :required 1}
+                  {:key "b" :field "second" :required 2}])
+  (let [old (d/db c)
+        cache (store/projection-cache old)
+        other (assoc point :find '[[?key ?v]])]
+    (assert (= ["first" "a"] (d/q point old "a")))
+    (let [plan @cache]
+      (assert (= :unique-lookup (:method plan)))
+      (assert (not-any? #(contains? plan %) [:run :entities :identity-index :ave]))
+      (d/transact! c [[:db/add [:key "a"] :field "new"]])
+      (assert (= ["second" "b"] (d/q point @c "b")))
+      (assert (= ["new" "a"] (d/q point (d/db c) "a")))
+      (assert (= ["first" "a"] (d/q point old "a")))
+      (assert (nil? (d/q point old "absent")))
+      (assert (identical? plan @cache))
+      (assert (not= :unique-lookup (method point (assoc-in old [:schema :field :db/cardinality]
+                                                          :db.cardinality/many) "a"))))
+    (let [jobs (mapv (fn [[form db expected]]
+                       (future (dotimes [_ 100] (assert (= expected (d/q form db "a"))))))
+                     [[point old ["first" "a"]] [other @c ["a" "new"]]
+                      [point @c ["new" "a"]] [other old ["a" "first"]]])]
+      (doseq [job jobs] @job))))
 ;; A prepared page must read all its fields from one commit, while an
 ;; explicitly pinned view keeps returning the values it started with.
 (d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/long :db/unique :db.unique/identity}

@@ -99,9 +99,23 @@
              :fallback-on #{:revision-change :incompatible-collation :oversized-key}
              :run #(page db attribute type start n required output)}))))))
 
+(defn- reusable-plan [db form]
+  ;; Keep one successful projection per connection. The unbound plan contains
+  ;; field order and type information only. The view, inputs, range checks
+  ;; and executable closure belong to this call, even on a cache hit.
+  (if-let [cache (store/projection-cache db)]
+    (let [prior @cache]
+      (if (and prior (identical? form (:form prior))
+               (identical? (:schema db) (:schema prior)))
+        prior
+        (when-let [plan (prepare db form)]
+          (reset! cache (assoc plan :form form))
+          plan)))
+    (prepare db form)))
+
 (defn plan [db form args]
   (when (<= 1 (count args) 2)
-    (bind-plan (prepare db form) db args)))
+    (bind-plan (reusable-plan db form) db args)))
 
 (defn execute-current
   "Pin the latest snapshot and its range seek under one store lock. Otherwise

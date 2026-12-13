@@ -160,14 +160,15 @@
         handle (lmdb/open path bytes flags 0)
         ready (volatile! false)]
     (try
-      (let [current (atom nil)
+      (let [published (atom {:id nil :snapshot nil})
             active (wal/attach handle path opts
                      (fn [h]
-                       (reset! current
+                       (reset! published
                          (lmdb/transact-growing h
-                           (fn [txn] (materialize txn (initialize! txn schema opts)))))))
-            store {:path path :handle active :members (atom []) :current current
-                   :read-id (volatile! nil) :scopes (atom 0) :writing (atom false)}]
+                           (fn [txn]
+                             {:id nil :snapshot (materialize txn (initialize! txn schema opts))})))))
+            store {:path path :handle active :members (atom []) :published published
+                   :scopes (atom 0) :writing (atom false)}]
         (when path (swap! stores assoc path store))
         (vreset! ready true)
         store)
@@ -177,6 +178,8 @@
   (with-meta data {::conn conn}))
 
 (defn connection [database] (::conn (meta database)))
+(defn projection-cache [database]
+  (when-let [conn (connection database)] (::projection-cache (meta conn))))
 (defn- group [conn] (::store (meta conn)))
 (defn- writer [conn] (::writer (meta conn)))
 
@@ -193,37 +196,50 @@
       (throw (ex-info "Write connection belongs to another thread" {}))))
   (group conn))
 
-(defn- publish! [store data]
-  (vreset! (:read-id store) nil)
-  (reset! (:current store) data)
-  (doseq [c @(:members store)] (reset! c (view c data))))
+(defn- publish! [store data id]
+  ;; Publish only after a successful commit, or after validating a reader's
+  ;; root under the same lock. An empty write can leave its candidate ID
+  ;; unused, so in that case the next read must validate the header.
+  (let [prior (:snapshot @(:published store))]
+    (reset! (:published store) {:id id :snapshot data})
+    (when-not (identical? data prior)
+      (doseq [c @(:members store)] (reset! c (view c data))))))
 
 (defn- read-current [store txn]
   (let [h (header txn)
-        cached @(:current store)]
+        cached (:snapshot @(:published store))]
     (if (and (= (:revision h) (:revision cached))
              (= (:remote-history h) (:remote-history cached)))
       cached (materialize txn h))))
 
-(defn- read-latest [{:keys [read-id current] :as store} txn]
-  ;; Only remember IDs observed by a read transaction. A writer can abort
-  ;; and its ID can be reused. The environment lock protects publication.
-  (let [id (lmdb/snapshot-id txn)]
-    (if (= id @read-id)
-      @current
-      (let [latest (read-current store txn)]
-        (when (identical? latest @current) (vreset! read-id id))
-        latest))))
+(defn- refresh! [conn {:keys [published handle] :as store}]
+  ;; Capture the root with the read transaction. A newer local publication
+  ;; can win while we materialize an external commit. Never roll it back.
+  (let [[root id latest]
+        (lmdb/read-transaction handle
+          (fn [] (live conn) @published)
+          (fn [txn root]
+            (let [id (lmdb/snapshot-id txn)]
+              [root id (if (= id (:id root)) (:snapshot root) (read-current store txn))])))]
+    (lmdb/locked
+      (fn []
+        (live conn)
+        (when (identical? root @published)
+          (when-not (= id (:id root)) (publish! store latest id))
+          @conn)))))
 
 (defn db [conn]
-  (when (writer conn) (live conn))
-  (lmdb/locked
-    (fn []
-      (let [store (live conn)]
-        (when-not (writer conn)
-          (let [latest (lmdb/transact (:handle store) false (partial read-latest store))]
-            (when-not (identical? latest @(:current store)) (publish! store latest))))
-        @conn))))
+  (let [store (live conn)]
+    (if (writer conn)
+      @conn
+      (loop []
+        (or (lmdb/locked
+              (fn []
+                (live conn)
+                (when (= (:id @(:published store)) (lmdb/committed-id (:handle store)))
+                  @conn)))
+            (refresh! conn store)
+            (recur))))))
 
 (defn connect [dir schema opts reuse?]
   (when (some? schema) (tx/check-schema schema))
@@ -239,7 +255,7 @@
           (throw (ex-info "A column writer owns this database directory" {:path path})))
         (let [store (or (get @stores path) (new-store path schema opts))
               existing (first @(:members store))
-              current (if existing (db existing) @(:current store))]
+              current (if existing (db existing) (:snapshot @(:published store)))]
           (validate-schema! schema current)
           (when (and existing
                      (or (not= (dissoc opts :kv-opts)
@@ -248,7 +264,8 @@
                                (select-keys (get-in current [:opts :kv-opts]) (keys (:kv-opts opts))))))
             (throw (ex-info "Cannot change options on an open database" {:opts opts})))
           (if (and reuse? existing) existing
-            (let [conn (atom nil :meta {::store store ::closed (atom false) ::tail (atom nil)})]
+            (let [conn (atom nil :meta {::store store ::closed (atom false) ::tail (atom nil)
+                                        ::projection-cache (atom nil)})]
               (reset! conn (view conn current))
               (swap! (:members store) conj conn)
               conn)))))))
@@ -314,8 +331,8 @@
                 (lmdb/locked
                   (fn []
                     (when-not (or (closed? conn) (writer conn))
-                      (let [{:keys [handle scopes current writing path]} (group conn)
-                            published @current]
+                      (let [{:keys [handle scopes published writing path]} (group conn)
+                            published (:snapshot @published)]
                         (when (and path (not @writing)
                                    (= (:revision database) (:revision published))
                                    (= (:schema database) (:schema published))
@@ -388,9 +405,13 @@
     (fn []
       (let [{:keys [handle writing] :as store} (live conn)]
         (when @writing (throw (ex-info "Use the transaction-bound connection for writes" {})))
-        (let [[value after] (wal/transact-growing handle
-                              (fn [txn] (f txn (read-current store txn))))]
-          (publish! store after)
+        (let [[value after id] (wal/transact-growing handle
+                                  (fn [txn]
+                                    (let [before (read-current store txn)
+                                          [value after] (f txn before)]
+                                      [value after (when (not= (:revision before) (:revision after))
+                                                     (lmdb/snapshot-id txn))])))]
+          (publish! store after id)
           value)))))
 
 (defn- history-eligible? [h]
@@ -453,19 +474,21 @@
           (reset! writing true)
           (try
             ;; A user callback can have side effects. Never replay it on map growth.
-            (let [[value after]
+            (let [[value after id]
                   (wal/transact handle
                     (fn [txn]
                       (let [closed (atom false) aborted (atom false)
-                            tx (atom (read-current store txn)
+                            before (read-current store txn)
+                            tx (atom before
                                  :meta {::store store ::closed closed
                                         ::writer {:txn txn :aborted aborted :owner? (owner-check)}})]
                         (try
                           (let [value (f tx)]
                             (when @aborted (throw (ex-info "Aborted transaction" {::abort value})))
-                            [value @tx])
+                            [value @tx (when (not= (:revision before) (:revision @tx))
+                                         (lmdb/snapshot-id txn))])
                           (finally (reset! closed true) (reset! tx nil))))))]
-              (publish! store after)
+              (publish! store after id)
               value)
             (catch cpp/jank.runtime.object_ref error
               (if (contains? (ex-data error) ::abort) (::abort (ex-data error)) (throw error)))
@@ -646,20 +669,26 @@
    if the supplied immutable snapshot has to be consulted instead."
   [database attr low high step init]
   (when-let [conn (connection database)]
-    (let [overflow (:ave-overflow database)]
-      (when-not (or (:transactional-base database) (neg? (:revision database))
-                    (if attr (get overflow attr) (seq overflow)))
-        (lmdb/locked
-          (fn []
-            (when (conn? conn)
-              (let [{:keys [handle current read-id]} (group conn)]
-                (when (<= (max (count low) (count high)) (:key-limit handle))
-                  (lmdb/transact handle false
-                    (fn [txn]
-                      (let [h (if (= @read-id (lmdb/snapshot-id txn)) @current (header txn))]
-                        (when (= (:revision database) (:revision h))
-                          (lmdb/reduce-entries txn low high :values
-                            (fn [acc _ raw] (step acc (edn/read-string raw))) init))))))))))))))
+    (let [overflow (:ave-overflow database)
+          {:keys [handle published]} (group conn)]
+      (when (and (conn? conn) (not (:transactional-base database))
+                 (not (neg? (:revision database)))
+                 (not (if attr (get overflow attr) (seq overflow)))
+                 (<= (max (count low) (count high)) (:key-limit handle)))
+        (try
+          (lmdb/read-transaction handle
+            (fn [] (when (conn? conn) @published))
+            (fn [txn root]
+              (when root
+                (let [h (if (= (lmdb/snapshot-id txn) (:id root))
+                          (:snapshot root) (header txn))]
+                  (when (= (:revision database) (:revision h))
+                    (lmdb/reduce-entries txn low high :values
+                      (fn [acc _ raw] (step acc (edn/read-string raw))) init))))))
+          (catch cpp/jank.runtime.object_ref error
+            ;; Closing between the liveness check and the native pin leaves
+            ;; the caller's immutable fallback intact.
+            (when-not (= :env-closed (:op (ex-data error))) (throw error))))))))
 
 (defn ave-range [database attr low high]
   (reduce-ave database attr low high conj []))
