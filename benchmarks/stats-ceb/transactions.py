@@ -136,7 +136,7 @@ def capture(process, observations, memory):
         raise RuntimeError("Incomplete benchmark output")
 
 
-def measure(engine, data, folder, out, tree, runs):
+def measure(engine, data, folder, out, tree, runs, lazy):
     check_data(data)
     digest = change_digest(folder)
     if digest != CHANGES:
@@ -159,6 +159,9 @@ def measure(engine, data, folder, out, tree, runs):
                 "changes_sha256": digest, "sample_interval_ms": 100}
     if engine == "javelin":
         metadata["post_compaction"] = True
+        if lazy:
+            cmd.append("lazy")
+            metadata["writer"] = "transact-columns!"
     with (out / f"{engine}.json").open("x") as manifest:
         manifest.write(json.dumps(metadata, indent=2) + "\n")
     with (out / f"{engine}.csv").open("xb") as obs, (out / f"{engine}-memory.csv").open("x") as mem:
@@ -177,13 +180,16 @@ def main():
     parser.add_argument("--data", type=Path, default=DATA)
     parser.add_argument("--tree", type=Path, help="Datalevin source tree for the JVM driver")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--lazy", action="store_true", help="Use Javelin's bounded column writer")
     args = parser.parse_args()
+    if args.lazy and args.action != "javelin":
+        parser.error("--lazy requires javelin")
     out = args.workdir.resolve()
     folder = out / "updates"
     if args.action == "prepare":
         prepare(args.data.resolve(), folder)
     else:
-        measure(args.action, args.data.resolve(), folder, out, args.tree, args.runs)
+        measure(args.action, args.data.resolve(), folder, out, args.tree, args.runs, args.lazy)
 
 
 if __name__ == "__main__":

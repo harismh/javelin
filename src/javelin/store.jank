@@ -16,6 +16,7 @@
 (def header-key "javelin/header")
 (def format-version 1)
 (defonce ^:private stores (atom {}))
+(defonce ^:private column-writers (atom {}))
 
 (defn snapshot? [data] (= format-version (:javelin/format data)))
 
@@ -52,8 +53,10 @@
   (let [path (lmdb/directory! dir)]
     (lmdb/locked
      (fn []
-       (if-let [{:keys [handle scopes]} (get @stores path)]
+       (if-let [{:keys [handle scopes ready?]} (or (get @stores path) (get @column-writers path))]
          (do
+           (when (and ready? (not @ready?))
+             (throw (ex-info "The column writer is still initializing" {:path path})))
            (swap! scopes inc)
            (swap! (:borrowed-readers handle) inc)
            {:handle handle :scopes scopes})
@@ -67,22 +70,31 @@
        (swap! scopes dec)))
     (lmdb/close-env handle)))
 
-(defn with-transactional-columns [dir f]
-  (let [{:keys [handle] :as lease} (acquire-columns dir)
-        active (atom true)
+(defn- with-column-lease [{:keys [handle] :as lease} accept f typed-only?]
+  (let [active (atom true)
         owner? (owner-check)]
     (try
       (lmdb/transact handle false
         (fn [txn]
           (let [h (header txn)]
-            (when (wal/journaled? txn)
-              (throw (ex-info "Borrowed columns require a non-journaled store" {})))
-            (transactional/with-snapshot txn h
-              (fn [raw]
-                (f (with-meta (merge h raw) {::scope active ::column-owner? owner?})))))))
+            (if-let [reject (accept txn h)]
+              [:fallback reject]
+              (or (transactional/with-snapshot txn h
+                    (fn [raw]
+                      [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))])
+                    typed-only?)
+                  [:fallback :sparse-column-overlay])))))
       (finally
         (reset! active false)
         (release-columns! lease)))))
+
+(defn with-transactional-columns [dir f]
+  (second
+    (with-column-lease (acquire-columns dir)
+      (fn [txn _]
+        (when (wal/journaled? txn)
+          (throw (ex-info "Borrowed columns require a non-journaled store" {}))))
+      f false)))
 
 (defn- read-entities [txn h]
   (let [base (:transactional-base h)
@@ -155,7 +167,7 @@
                          (lmdb/transact-growing h
                            (fn [txn] (materialize txn (initialize! txn schema opts)))))))
             store {:path path :handle active :members (atom []) :current current
-                   :scopes (atom 0) :writing (atom false)}]
+                   :read-id (volatile! nil) :scopes (atom 0) :writing (atom false)}]
         (when path (swap! stores assoc path store))
         (vreset! ready true)
         store)
@@ -182,6 +194,7 @@
   (group conn))
 
 (defn- publish! [store data]
+  (vreset! (:read-id store) nil)
   (reset! (:current store) data)
   (doseq [c @(:members store)] (reset! c (view c data))))
 
@@ -192,13 +205,23 @@
              (= (:remote-history h) (:remote-history cached)))
       cached (materialize txn h))))
 
+(defn- read-latest [{:keys [read-id current] :as store} txn]
+  ;; Only remember IDs observed by a read transaction. A writer can abort
+  ;; and its ID can be reused. The environment lock protects publication.
+  (let [id (lmdb/snapshot-id txn)]
+    (if (= id @read-id)
+      @current
+      (let [latest (read-current store txn)]
+        (when (identical? latest @current) (vreset! read-id id))
+        latest))))
+
 (defn db [conn]
   (when (writer conn) (live conn))
   (lmdb/locked
     (fn []
       (let [store (live conn)]
         (when-not (writer conn)
-          (let [latest (lmdb/transact (:handle store) false (partial read-current store))]
+          (let [latest (lmdb/transact (:handle store) false (partial read-latest store))]
             (when-not (identical? latest @(:current store)) (publish! store latest))))
         @conn))))
 
@@ -212,6 +235,8 @@
         opts (if memory? (assoc-in opts [:kv-opts :inmemory?] true) opts)]
     (lmdb/locked
       (fn []
+        (when (and path (contains? @column-writers path))
+          (throw (ex-info "A column writer owns this database directory" {:path path})))
         (let [store (or (get @stores path) (new-store path schema opts))
               existing (first @(:members store))
               current (if existing (db existing) @(:current store))]
@@ -279,6 +304,37 @@
                        (vary-meta data assoc ::scope active))))]
     (try (f snapshot)
          (finally (reset! active false) (swap! (:scopes (group conn)) dec)))))
+
+(defn with-query-columns
+  "Borrow columns only for the published snapshot supplied by the caller.
+   Call fallback outside the read transaction if that revision is unavailable."
+  [database fallback f]
+  (let [conn (connection database)
+        lease (when conn
+                (lmdb/locked
+                  (fn []
+                    (when-not (or (closed? conn) (writer conn))
+                      (let [{:keys [handle scopes current writing path]} (group conn)
+                            published @current]
+                        (when (and path (not @writing)
+                                   (= (:revision database) (:revision published))
+                                   (= (:schema database) (:schema published))
+                                   (identical? (:entities database) (:entities published))
+                                   (identical? (:ave database) (:ave published)))
+                          (swap! scopes inc)
+                          (swap! (:borrowed-readers handle) inc)
+                          {:handle handle :scopes scopes}))))))]
+    (if lease
+      (let [[status x] (with-column-lease lease
+                         (fn [txn header]
+                           (cond
+                             (or (not= (:revision database) (:revision header))
+                                 (not= (:transactional-base database) (:transactional-base header))
+                                 (not= (:schema database) (:schema header))) :snapshot-not-current
+                             (wal/journaled? txn) :journaled-store))
+                         f true)]
+        (if (= status :result) x (fallback x)))
+      (fallback :snapshot-not-current))))
 
 (defn- changes [before forms]
   (let [schema (tx/schema-for-tx (:schema before) (get-in before [:opts :closed-schema?]) forms)
@@ -415,49 +471,180 @@
               (if (contains? (ex-data error) ::abort) (::abort (ex-data error)) (throw error)))
             (finally (reset! writing false))))))))
 
+(defn- stage-columns!
+  "Stage a disjoint group and construct its next header. The caller validates
+   any materialized indexes before publishing the header in the same txn."
+  [txn {:keys [schema revision transactional-base] :as before} dir expected]
+  (when-not (and (not (:remote-history before)) (not (:sparse-base before))
+                 (or (zero? revision) (= revision (:revision transactional-base)))
+                 (not-any? #(= :db.cardinality/many (:db/cardinality %)) (vals schema)))
+    (throw (ex-info "Column admission requires an unmodified cardinality-one store" {})))
+  (let [revision (inc revision)
+        {:keys [attributes facts high-id] types :schema :as receipt} (transactional/stage! txn dir revision)]
+    (when-not (and (= expected facts)
+                   (every? (fn [[a t]] (= t (get-in schema [a :db/valueType]))) types)
+                   (not-any? #(contains? (:attributes transactional-base) %) (keys attributes)))
+      (throw (ex-info "Column count, type or overlap mismatch" {:expected expected :receipt receipt})))
+    (let [base {:revision revision :facts (+ facts (:facts transactional-base 0))
+                :groups (conj (:groups transactional-base []) revision)
+                :attributes (merge (:attributes transactional-base) attributes)}]
+      [(assoc receipt :revision revision)
+       (-> before (dissoc :entities :ave :identity-index)
+           (assoc :revision revision :high-id (max high-id (:high-id before)) :transactional-base base))])))
+
 (defn fill-columns! [conn dir expected]
   (write! conn
     (fn [txn before]
-      (let [prior (:transactional-base before)
-            revision (inc (:revision before))
-            schema (:schema before)]
-        (when-not (and (not (:remote-history before))
-                       (or (zero? (:revision before)) (= (:revision before) (:revision prior)))
-                       (every? #(not= :db.cardinality/many (:db/cardinality %)) (vals schema)))
-          (throw (ex-info "Column admission requires an unmodified cardinality-one store" {})))
-        (let [{:keys [attributes facts high-id] types :schema :as receipt} (transactional/stage! txn dir revision)]
-          (when-not (and (= expected facts)
-                         (every? (fn [[a t]] (= t (get-in schema [a :db/valueType]))) types)
-                         (not-any? #(contains? (:attributes prior) %) (keys attributes)))
-            (throw (ex-info "Column count, type or overlap mismatch" {:expected expected :receipt receipt})))
-          (let [base {:revision revision :facts (+ facts (:facts prior 0))
-                      :groups (conj (:groups prior []) revision)
-                      :attributes (merge (:attributes prior) attributes)}
-                h (-> before (dissoc :entities :ave :identity-index)
-                      (assoc :revision revision :high-id (max high-id (:high-id before)) :transactional-base base))
-                data (materialize txn h)]
-            (doseq [[a spec] schema]
-              (when (and (:db/unique spec) (some #(> (count %) 1) (vals (get (:ave data) a))))
-                (throw (ex-info "Duplicate value in unique column" {:attr a})))
-              (when-let [components (:db/tupleAttrs spec)]
-                (doseq [[e attrs] (:entities data)]
-                  (let [tuple (mapv #(first (get attrs %)) components)]
-                    (when-not (= (when (every? some? tuple) tuple) (first (get attrs a)))
-                      (throw (ex-info "Inconsistent derived tuple" {:attr a :entity e})))))))
+      (let [[receipt h] (stage-columns! txn before dir expected)
+            data (materialize txn h)]
+        (doseq [[a spec] (:schema before)]
+          (when (and (:db/unique spec) (some #(> (count %) 1) (vals (get (:ave data) a))))
+            (throw (ex-info "Duplicate value in unique column" {:attr a})))
+          (when-let [components (:db/tupleAttrs spec)]
+            (doseq [[e attrs] (:entities data)]
+              (let [tuple (mapv #(first (get attrs %)) components)]
+                (when-not (= (when (every? some? tuple) tuple) (first (get attrs a)))
+                  (throw (ex-info "Inconsistent derived tuple" {:attr a :entity e})))))))
+        (write-header! txn h)
+        [receipt data]))))
+
+(defn- writer-env [dir]
+  (when-not (some? dir)
+    (throw (ex-info "Column writers require an on-disk database directory" {})))
+  (let [path (lmdb/directory! dir)]
+    (lmdb/locked
+      (fn []
+        (when (or (contains? @stores path) (contains? @column-writers path))
+          (throw (ex-info "Close the existing connection or column writer first" {:path path})))
+        (let [writer {:path path :handle (lmdb/open path 0 cpp/MDB_NOTLS 0)
+                      :scopes (atom 0) :ready? (atom false)}]
+          (swap! column-writers assoc path writer)
+          writer)))))
+
+(defn close-column-writer!
+  "Close the writer after all borrowed views have returned."
+  [{:keys [path handle scopes] :as writer}]
+  (lmdb/locked
+    (fn []
+      (when (identical? writer (get @column-writers path))
+        (when (pos? @scopes)
+          (throw (ex-info "Column writer has active borrowed readers" {:path path})))
+        (swap! column-writers dissoc path)
+        (lmdb/close-env handle)))))
+
+(defn- lazy-schema? [schema]
+  (and (map? schema)
+       (every? (fn [[_ spec]]
+                 (and (not (:db/unique spec))
+                      (not (:db/tupleAttrs spec))
+                      (not (:db/fulltext spec))
+                      (not (#{:db.type/idoc :db.type/vec} (:db/valueType spec)))
+                      (not= :db.cardinality/many (:db/cardinality spec))))
+               schema)))
+
+(defn fill-columns-lazy!
+  "Install an imported column group without building the public entity/AVE snapshot."
+  [dir schema columns-dir expected]
+  (tx/check-schema schema)
+  (when-not (lazy-schema? schema)
+    (throw (ex-info "Lazy column writer requires a schema without unique, tuple or many attributes" {})))
+  (let [writer (writer-env dir)]
+    (try
+      (lmdb/transact-growing (:handle writer)
+        (fn [txn]
+          (when (wal/journaled? txn)
+            (throw (ex-info "Lazy column writer requires a non-journaled store" {})))
+          (let [before (initialize! txn schema {})
+                [receipt h] (stage-columns! txn before columns-dir expected)]
             (write-header! txn h)
-            [(assoc receipt :revision revision) data]))))))
+            receipt)))
+      (finally (close-column-writer! writer)))))
+
+(defn- writer-header [txn]
+  (let [h (header txn)]
+    (when-not (and (:transactional-base h) (lazy-schema? (:schema h))
+                   (not (:remote-history h)) (not (:sparse-base h))
+                   (not (wal/journaled? txn)))
+      (throw (ex-info "Store is not eligible for the column writer" {})))
+    h))
+
+(defn open-column-writer
+  "Open a writer for an imported column store without creating a full snapshot."
+  [dir]
+  (let [writer (writer-env dir)]
+    (try
+      (lmdb/transact (:handle writer) false writer-header)
+      (reset! (:ready? writer) true)
+      writer
+      (finally (when-not @(:ready? writer) (close-column-writer! writer))))))
+
+(defn- write-columns! [{:keys [handle]} f]
+  (lmdb/locked
+    (fn []
+      (when @(:closed handle) (throw (ex-info "Column writer is closed" {})))
+      (lmdb/transact-growing handle
+        (fn [txn] (f txn (writer-header txn)))))))
+
+(defn- writer-forms! [schema high-id forms]
+  (when-not (and (vector? forms)
+                 (every? (fn [form]
+                           (and (vector? form) (= 4 (count form))
+                                (#{:db/add :db/retract} (nth form 0))
+                                (pos-int? (nth form 1)) (<= (nth form 1) high-id)
+                                (keyword? (nth form 2))
+                                (contains? schema (nth form 2))
+                                (not= :db.cardinality/many
+                                      (get-in schema [(nth form 2) :db/cardinality]))
+                                (or (not= :db.type/ref (get-in schema [(nth form 2) :db/valueType]))
+                                    (and (pos-int? (nth form 3)) (<= (nth form 3) high-id)))))
+                         forms))
+    (throw (ex-info "Column writer accepts only scalar add/retract forms for existing entity IDs" {})))
+  forms)
+
+(defn- writer-rows [txn before ids]
+  (let [base (transactional/entities-at txn (get-in before [:transactional-base :groups]) ids)]
+    (reduce (fn [rows eid]
+              (let [raw (lmdb/lookup txn (str "e/" eid))
+                    attrs (if raw (edn/read-string raw) (get base eid))]
+                (when-not (seq attrs)
+                  (throw (ex-info "Column writer can only edit existing entities" {:entity eid})))
+                (if raw (assoc rows eid attrs) rows)))
+            base ids)))
+
+(defn transact-columns!
+  "Commit scalar edits to existing entities. Return the revision and number of changed rows."
+  [writer forms]
+  (write-columns! writer
+    (fn [txn {:keys [schema high-id] :as before}]
+      (writer-forms! schema high-id forms)
+      (let [rows (writer-rows txn before (distinct (map second forms)))
+            {:keys [entities changed tx-data]} (tx/apply-tx schema rows high-id forms {} nil)
+            partial-before (assoc before :entities rows)
+            partial-after (assoc before :revision (inc (:revision before)) :entities entities)
+            after (delta/record! txn partial-before partial-after (remove :report-only tx-data))]
+        (doseq [eid changed]
+          (lmdb/store! txn (str "e/" eid) (edn/encode (get entities eid {}))))
+        (write-header! txn (dissoc after :entities))
+        {:revision (:revision after) :changed (count changed)}))))
+
+(defn- compact-store! [txn before]
+  (let [[receipt after] (compact/compact! txn before)]
+    (when-not (identical? before after)
+      (write-header! txn (dissoc after :entities :ave :identity-index)))
+    [receipt after]))
+
+(defn compact-columns-lazy!
+  "Fold committed changes into the base without materializing the whole store."
+  [writer]
+  (first (write-columns! writer compact-store!)))
 
 (defn compact-columns! [conn]
-  (write! conn
-    (fn [txn before]
-      (let [[receipt after] (compact/compact! txn before)]
-        (when-not (identical? before after)
-          (write-header! txn (dissoc after :entities :ave :identity-index)))
-        [receipt after]))))
+  (write! conn compact-store!))
 
-(defn ave-range
-  "Seek a live, complete AVE index. Return nil when the immutable view is needed."
-  [database attr low high]
+(defn reduce-ave
+  "Reduce a live, complete AVE range with early termination. Return nil
+   if the supplied immutable snapshot has to be consulted instead."
+  [database attr low high step init]
   (when-let [conn (connection database)]
     (let [overflow (:ave-overflow database)]
       (when-not (or (:transactional-base database) (neg? (:revision database))
@@ -465,10 +652,14 @@
         (lmdb/locked
           (fn []
             (when (conn? conn)
-              (let [handle (:handle (group conn))]
+              (let [{:keys [handle current read-id]} (group conn)]
                 (when (<= (max (count low) (count high)) (:key-limit handle))
                   (lmdb/transact handle false
                     (fn [txn]
-                      (when (= (:revision database) (:revision (header txn)))
-                        (lmdb/reduce-entries txn low high :values
-                          (fn [acc _ raw] (conj acc (edn/read-string raw))) [])))))))))))))
+                      (let [h (if (= @read-id (lmdb/snapshot-id txn)) @current (header txn))]
+                        (when (= (:revision database) (:revision h))
+                          (lmdb/reduce-entries txn low high :values
+                            (fn [acc _ raw] (step acc (edn/read-string raw))) init))))))))))))))
+
+(defn ave-range [database attr low high]
+  (reduce-ave database attr low high conj []))

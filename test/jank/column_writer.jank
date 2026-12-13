@@ -1,0 +1,76 @@
+(ns column-writer-checks
+  (:require [javelin.core :as d]))
+
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+
+(def root (first *command-line-args*))
+(def target-dir (str root "/target"))
+(def columns-dir (str root "/columns"))
+(def schema {:row/score {:db/valueType :db.type/long}
+             :row/label {:db/valueType :db.type/string}
+             :row/link {:db/valueType :db.type/ref}})
+
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source [{:db/id 1 :row/score 10 :row/label "one" :row/link 4}
+                       {:db/id 4 :row/score 40 :row/label "four"}])
+  (d/export-columns! @source columns-dir))
+
+;; Invalid inputs leave the path reusable. A journaled store cannot
+;; publish binary columns outside its journal.
+(assert (fails? #(d/open-column-writer nil)))
+(assert (fails? #(d/fill-columns-lazy! target-dir schema columns-dir 6)))
+(assert (fails? #(d/fill-columns-lazy! target-dir
+                   (assoc-in schema [:row/label :db/unique] :db.unique/value) columns-dir 5)))
+(let [journal (str root "/journal")]
+  (d/with-conn [_ (d/create-conn journal schema {:wal? true})])
+  (assert (fails? #(d/fill-columns-lazy! journal schema columns-dir 5)))
+  (assert (fails? #(d/open-column-writer journal))))
+
+;; A fresh target directory is initialized without a public snapshot.
+(let [receipt (d/fill-columns-lazy! target-dir schema columns-dir 5)]
+  (assert (= 5 (:facts receipt)))
+  (assert (= 1 (:revision receipt))))
+
+(let [writer (d/open-column-writer target-dir)]
+  (try
+    (assert (fails? #(d/open-column-writer target-dir)))
+    (assert (fails? #(d/get-conn target-dir schema)))
+    (assert (fails? #(d/transact-columns! writer [[:db/add 1 :row/score 1234]
+                                                 [:db/add 2 :row/score 7]])))
+    (d/with-transactional-columns target-dir
+      (fn [view]
+        (assert (= 1 (:revision view)))
+        (assert (= 10 (:row/score (d/entity view 1))))))
+    (assert (= {:revision 2 :changed 2}
+               (d/transact-columns! writer
+                 [[:db/add 1 :row/score 11]
+                  [:db/retract 4 :row/label "four"]])))
+    (d/with-transactional-columns target-dir
+      (fn [snapshot]
+        (assert (= 11 (:row/score (d/entity snapshot 1))))
+        (assert (= 40 (:row/score (d/entity snapshot 4))))
+        (assert (= 4 (:row/link (d/entity snapshot 1))))
+        (assert (fails? #(d/close-column-writer! writer)))
+        (assert (= {:revision 3 :changed 1}
+                   (d/transact-columns! writer [[:db/add 1 :row/label "ONE"]])))
+        (assert (= "one" (:row/label (d/entity snapshot 1))))))
+    (assert (= 4 (:facts (d/compact-columns-lazy! writer))))
+    (doseq [form [[:db/add 99 :row/score 5]
+                  [:db/add 1 :row/link 99]
+                  [:db/add 1 :row/link -1]
+                  [:db/add 1 :row/score "oops"]
+                  [:db/retractEntity 1]]]
+      (assert (fails? #(d/transact-columns! writer [form]))))
+    (finally (d/close-column-writer! writer)))
+  (assert (fails? #(d/transact-columns! writer [[:db/add 1 :row/score 12]])))
+  (assert (fails? #(d/compact-columns-lazy! writer))))
+
+(d/with-conn [db (d/get-conn target-dir schema)]
+  (assert (= {:db/id 1 :row/score 11 :row/label "ONE" :row/link 4} (d/entity @db 1)))
+  (assert (= {:db/id 4 :row/score 40} (d/entity @db 4)))
+  (assert (= 4 (:revision (d/db db)))))
+
+(d/with-conn [db (d/get-conn target-dir schema)]
+  (assert (= 4 (:row/link (d/entity @db 1)))))
+
+(println "JANK-COLUMN-WRITER-PASSED")

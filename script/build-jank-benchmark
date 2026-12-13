@@ -8,7 +8,8 @@ case "${1:-}" in
   stats-ceb) module=stats-bench; bench="$root/benchmarks/stats-ceb" ;;
   branches)  module=branch-bench; bench="$root/benchmarks/stats-ceb" ;;
   transactions) module=transaction-bench; bench="$root/benchmarks/stats-ceb" ;;
-  *) echo "Usage: $0 job|stats-ceb|branches|transactions [source-directory [target-directory]]" >&2; exit 2 ;;
+  ycsb) module=ycsb-bench; bench="$root/benchmarks/ycsb" ;;
+  *) echo "Usage: $0 job|stats-ceb|branches|transactions|ycsb [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1
@@ -22,7 +23,12 @@ fi
 export XDG_CACHE_HOME=${JANK_CACHE_HOME:-"$build/cache"}
 # Changing a macro does not invalidate its already compiled callers in 0.1-alpha.
 # Give each source revision a separate object directory.
-sources=$(cat "$src"/javelin/*.jank "$src"/javelin/*/*.jank "$bench"/*.jank \
+sources=$({
+  cat "$src"/javelin/*.jank "$src"/javelin/*/*.jank
+  for file in "$bench"/*.jank "$bench"/*.cljc; do
+    if [ -f "$file" ]; then cat "$file"; fi
+  done
+} \
   | cksum | awk '{print $1 "-" $2}')
 exec "${JANK:-jank}" -O 3 --module-path "$src:$bench" \
   --target-dir "$target" --build-dir "$target/_cache/$sources" \

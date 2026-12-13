@@ -197,16 +197,31 @@
         bounded (into {} (map (partial bounds graph cols (:ref-bounds-cache db))) nodes)]
     {:graph graph :columns cols :nodes bounded}))
 
-(defn run
-  "Return nil to defer to the general evaluator. A successful empty query returns ()."
-  [form db]
+(defn- with-plan [form db f]
   (when-let [{:keys [nodes edges minima]} (semijoin/plan form db)]
     (columns/with-read db
       (fn []
         (if (some empty-node? nodes)
-          (list)
-          (let [{:keys [graph columns] bounded :nodes} (bounded-tree db {:nodes nodes :edges edges})]
-            ;; Use the general evaluator for very sparse key spaces.
-            (when (and (every? #(<= 1 (:lo %) (:hi %)) (vals bounded))
-                       (<= (reduce + 0 (map masks/size (vals bounded))) 536870912))
-              (execute db bounded graph columns minima))))))))
+          (f {:empty? true :minima minima})
+          (let [{:keys [nodes] :as context} (bounded-tree db {:nodes nodes :edges edges})]
+            (when (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes))
+                       (<= (reduce +' 0 (map masks/size (vals nodes))) 536870912))
+              (f (assoc context :minima minima)))))))))
+
+(defn run
+  "Return nil to defer to the general evaluator. A successful empty query returns ()."
+  [form db]
+  (with-plan form db
+    (fn [{:keys [empty? nodes graph columns minima]}]
+      (if empty? (list) (execute db nodes graph columns minima)))))
+
+(defn explain
+  "Describe the same minima reduction that run would use."
+  [form db]
+  (with-plan form db
+    (fn [{:keys [empty? graph minima]}]
+      (let [report {:method :semijoin-minima :empty? (boolean empty?)
+                    :joins graph :minima minima}]
+        {:access-path-selected? true
+         :preferred-access-plan report
+         :selected-plan-alternative report}))))

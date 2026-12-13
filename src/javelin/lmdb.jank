@@ -35,6 +35,11 @@
     (check :begin (cpp/mdb_txn_begin env cpp/nullptr (if write? 0 cpp/MDB_RDONLY) (cpp/& txn)))
     (cpp/box txn)))
 
+(defn snapshot-id
+  "The ID of the snapshot pinned by this active read transaction."
+  [[box]]
+  (long (cpp/mdb_txn_id (cpp/unbox (:* MDB_txn) box))))
+
 (defn named-dbi [[box] name flags]
   (let [txn (cpp/unbox (:* MDB_txn) box)
         id (cpp/MDB_dbi)]

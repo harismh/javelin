@@ -1,0 +1,66 @@
+(ns projection-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]))
+
+(def point '{:find [[?v ?key]] :in [$ ?key]
+             :where [[?e :key ?key] [?e :field ?v] [?e :required ?r]]})
+(def page '[:find ?key ?v :in $ ?start ?n
+            :where [?e :key ?key] [(>= ?key ?start)] [?e :field ?v] [?e :required ?r]
+            :order-by ?key :limit ?n])
+(defn- method [form db & args]
+  (get-in (apply d/explain {} form db args) [:selected-plan-alternative :method]))
+
+(d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/string :db/unique :db.unique/value}
+                                    :field {:db/valueType :db.type/string :db/noindex true}
+                                    :required {:db/valueType :db.type/long}
+                                    :tags {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})]
+  (d/transact! c [{:key "a" :field "one" :required 0 :tags ["x" "y"]}
+                  {:key "b" :field "two"}
+                  {:key "ba" :field "three" :required 1}
+                  {:key "c" :field "four" :required 2}
+                  {:key "日" :field "five" :required 3}])
+  (let [db @c
+        lookup (d/prepare-q db point)
+        scan (d/prepare-q db page)]
+    (assert (= :unique-lookup (method point db "a")))
+    (assert (= :ave-range (method page db "a" 2)))
+    (assert (= ["one" "a"] (d/execute-prepared lookup ["a"])))
+    (assert (= [["a" "one"] ["ba" "three"]] (d/execute-prepared scan ["a" 2])))
+    (doseq [start ["a" "b" "ba" "bb" "c" "d" "日" "🍎"]]
+      (assert (= (query/q point db start) (d/q point db start) (d/execute-prepared lookup [start])))
+      (doseq [n [1 2 5]]
+        (assert (= (query/q page db start n) (d/q page db start n)
+                   (d/execute-prepared scan [start n])))))
+    (doseq [q ['[:find [?v] :in $ ?key :where [?e :key ?key] [?e :tags ?v]]
+               '[:find [?v] :in $ ?key :where [?e :key ?key] [?e :field ?v] [?e :key ?v]]]]
+      (assert (not= :unique-lookup (method q db "a")))
+      (assert (= (query/q q db "a") (d/q q db "a"))))
+    (d/transact! c [[:db/add [:key "a"] :field "changed"]])
+    (assert (not= :ave-range (method page db "a" 2)))
+    (assert (= [["a" "one"]] (d/execute-prepared scan db ["a" 1])))
+    (assert (= [["a" "changed"]] (d/execute-prepared scan ["a" 1])))
+    (assert (= ["one" "a"] (d/execute-prepared lookup db ["a"])))
+    (assert (= ["changed" "a"] (d/execute-prepared lookup ["a"])))))
+;; A prepared page must read all its fields from one commit, while an
+;; explicitly pinned view keeps returning the values it started with.
+(d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/long :db/unique :db.unique/identity}
+                                    :field {:db/valueType :db.type/long}
+                                    :required {:db/valueType :db.type/long}})]
+  (d/transact! c [{:key -3 :field 0 :required 1} {:key 5 :field 0 :required 1}])
+  (let [db @c
+        scan (d/prepare-q db page)
+        ready (promise)
+        writes (future
+                 @ready
+                 (doseq [i (range 1 31)]
+                   (d/transact! c [[:db/add [:key -3] :field i] [:db/add [:key 5] :field i]])))]
+    (assert (= :ave-range (method page db -3 2)))
+    (deliver ready true)
+    (dotimes [_ 50]
+      (let [[[a x] [b y]] (d/execute-prepared scan [-3 2])]
+        (assert (= [-3 5] [a b]))
+        (assert (= x y))))
+    @writes
+    (assert (= [[-3 30] [5 30]] (d/execute-prepared scan [-3 2])))
+    (assert (= [[-3 0] [5 0]] (d/execute-prepared scan db [-3 2])))))
+(println :jank-projection-passed)

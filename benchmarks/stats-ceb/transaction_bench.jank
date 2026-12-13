@@ -3,6 +3,7 @@
   (:include "time.h" "cstdio" "filesystem")
   (:require [clojure.string :as str]
             [javelin.core :as d]
+            [javelin.columns :as columns]
             [javelin.edn :as edn]
             [javelin.int64 :as int64]))
 
@@ -114,46 +115,82 @@
                     [id actual]))
                 queries))))))
 
-(defn- passes! [conn directory queries repeats step]
-  (let [revision (:revision @conn)
-        warm (into {} (check-stage! directory queries step 0 revision nil))]
+(defn- passes! [revision directory queries repeats step]
+  (let [warm (into {} (check-stage! directory queries step 0 revision nil))]
     (doseq [run (range 1 (inc repeats))]
       (check-stage! directory queries step run revision warm))
     (emit! "end" step)))
 
-(defn -main [data-directory changes-directory store-directory repeats-text]
+(defn- write-columns! [writer revision step index batch]
+  (let [start (nanos)
+        receipt (d/transact-columns! writer batch)
+        elapsed (- (nanos) start)]
+    (require! (and (= (vswap! revision inc) (:revision receipt))
+                   (= (count batch) (:changed receipt)))
+              "Missing column edit or revision" {:receipt receipt :step step :batch index})
+    (emit! "write" step index (count batch) elapsed)
+    (count batch)))
+
+(defn- verify-edits! [directory changes batches]
+  ;; The trace touches each entity only once. Check all changed cells
+  ;; outside the timed reads without asking the writer for an entity map.
+  (when (seq batches)
+    (d/with-transactional-columns directory
+      (fn [view]
+        (doseq [file batches
+                [op e a v] (read-edn (str changes "/" file))]
+          (require! (= (when (= :db/add op) v) (columns/probe view a e))
+                    "Incorrect committed benchmark cell" {:entity e :attr a}))))))
+
+(defn- experiment! [writer lazy? directory changes queries repeats stages]
+  (let [revision (volatile! 1)]
+    (reduce (fn [previous {:keys [step total batches]}]
+              (emit! "step" step total)
+              (let [actual (reduce-kv
+                             (fn [n i file]
+                               (let [batch (read-edn (str changes "/" file))]
+                                 (+ n (if lazy?
+                                        (write-columns! writer revision step (inc i) batch)
+                                        (write-batch! writer step (inc i) batch)))))
+                             previous batches)]
+                (require! (= total actual) "Unexpected cumulative benchmark operation count"
+                          {:step step :expected total :actual actual})
+                (passes! (if lazy? @revision (:revision @writer)) directory queries repeats step)
+                (when lazy? (verify-edits! directory changes batches))
+                actual))
+            0 stages)
+    (let [step (count stages)]
+      (emit! "step" step (:total (peek stages)))
+      (let [start (nanos)
+            receipt (if lazy? (d/compact-columns-lazy! writer) (d/compact-transactional-columns! writer))
+            elapsed (- (nanos) start)]
+        (emit! "compact" elapsed (:columns receipt) (:entities receipt)))
+      (passes! (if lazy? (inc @revision) (:revision @writer)) directory queries repeats step))
+    (emit! "done")))
+
+(defn -main [data-directory changes-directory store-directory repeats-text & [mode]]
   (let [repeats (parse-long repeats-text)
         queries (corpus data-directory)
         stages (steps changes-directory)
         columns-directory (str data-directory "/columns")
-        {schema :schema facts :count} (base-info columns-directory)]
-    (require! (pos-int? repeats) "The number of timed repeats must be positive" {:repeats repeats-text})
+        {schema :schema facts :count} (base-info columns-directory)
+        lazy? (= mode "lazy")]
+    (require! (and (pos-int? repeats) (or lazy? (nil? mode))) "Invalid experiment arguments" {})
     (fresh-directory! store-directory)
     (emit! "loading")
-    (d/with-conn [conn (d/create-conn store-directory schema {:kv-opts {:mapsize 1024}})]
-      (let [start (nanos)
-            receipt (d/fill-transactional-columns! conn columns-directory facts)
-            elapsed (- (nanos) start)]
-        (require! (= facts (:facts receipt)) "Incorrect base admission count" {:expected facts :receipt receipt})
-        (emit! "ready" elapsed))
-      (reduce (fn [previous {:keys [step total batches]}]
-                (emit! "step" step total)
-                (let [actual (reduce-kv (fn [count i batch]
-                                         (+ count (write-batch! conn step (inc i)
-                                                    (read-edn (str changes-directory "/" batch)))))
-                                       previous batches)]
-                  (require! (= total actual) "Unexpected cumulative benchmark operation count"
-                            {:step step :expected total :actual actual})
-                  (passes! conn store-directory queries repeats step)
-                  actual))
-              0 stages)
-      ;; Keep maintenance outside the cumulative experiment. Read the same
-      ;; logical state again after publishing the compacted columns.
-      (let [step (count stages)]
-        (emit! "step" step (:total (peek stages)))
+    (let [conn (d/create-conn store-directory schema {:kv-opts {:mapsize 1024}})]
+      (when lazy? (d/close conn))
+      (try
         (let [start (nanos)
-              receipt (d/compact-transactional-columns! conn)
+              receipt (if lazy?
+                        (d/fill-columns-lazy! store-directory schema columns-directory facts)
+                        (d/fill-transactional-columns! conn columns-directory facts))
+              writer (if lazy? (d/open-column-writer store-directory) conn)
               elapsed (- (nanos) start)]
-          (emit! "compact" elapsed (:columns receipt) (:entities receipt)))
-        (passes! conn store-directory queries repeats step))
-      (emit! "done"))))
+          (try
+            (require! (and (= 1 (:revision receipt)) (= facts (:facts receipt)))
+                      "Incorrect base admission" {:expected facts :receipt receipt})
+            (emit! "ready" elapsed)
+            (experiment! writer lazy? store-directory changes-directory queries repeats stages)
+            (finally (when lazy? (d/close-column-writer! writer)))))
+        (finally (when-not lazy? (d/close conn)))))))

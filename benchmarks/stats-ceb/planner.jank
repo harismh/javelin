@@ -1,0 +1,57 @@
+(ns measure-automatic-columns
+  "Compare automatic and explicit typed queries on a compacted STATS-CEB store."
+  (:include "time.h" "cstdio")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]))
+
+(defn nanos []
+  (let [ts (cpp/timespec)]
+    (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn emit [x]
+  (prn x)
+  (cpp/fflush cpp/nullptr))
+
+(defn timed [f]
+  (let [t (nanos)
+        result (f)]
+    [result (- (nanos) t)]))
+
+(let [[path workload] *command-line-args*
+      forms (edn/read-string (slurp workload))]
+  (emit {:phase :opening :queries (count forms)})
+  (d/with-conn [conn (d/create-conn path)]
+    (let [snap (d/db conn)
+          options {:result :count}
+          auto (fn [q] (d/count-query q snap))
+          explicit (fn [q] (d/with-transactional-columns path #(d/count-query q %)))
+          method (fn [report] (or (:typed-fallback-reason report)
+                                 (get-in report [:selected-plan-alternative :method])))]
+      (emit {:phase :classifying :revision (:revision snap) :base (:transactional-base snap)
+             :delta (into {} (map (fn [[k a]] [k (:records a)]))
+                          (get-in snap [:column-delta :attributes]))})
+      (let [labels
+            (d/with-transactional-columns path
+              (fn [view]
+                (mapv (fn [{:keys [id query]}]
+                        {:id id :query query
+                         :explicit (method (d/explain options query view))
+                         :auto (method (d/explain options query snap))})
+                      forms)))
+            fast (filterv #(and (= :weighted-tree (:auto %))
+                                (= :weighted-tree (:explicit %))) labels)
+            chosen (take 24 (take-nth (max 1 (quot (count fast) 24)) fast))]
+        (emit {:phase :classified :automatic (frequencies (map :auto labels))
+               :explicit (frequencies (map :explicit labels)) :sample (mapv :id chosen)})
+        (doseq [{:keys [id query]} chosen]
+          (let [a (auto query) b (explicit query)]
+            (assert (= a b) {:id id :auto a :explicit b})))
+        (dotimes [iteration 3]
+          (doseq [{:keys [id query]} chosen]
+            (let [[a b] (if (odd? iteration)
+                          (let [b (timed #(explicit query)) a (timed #(auto query))] [a b])
+                          [(timed #(auto query)) (timed #(explicit query))])]
+              (assert (= (first a) (first b)) {:id id :auto a :explicit b})
+              (emit {:id id :round iteration :count (first a)
+                     :automatic-ns (second a) :explicit-ns (second b)}))))))))

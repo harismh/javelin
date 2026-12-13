@@ -1,5 +1,6 @@
 (ns core-checks
   (:require [javelin.core :as d]
+            [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]
             [javelin.store :as store]))
 
@@ -29,6 +30,22 @@
         (assert (= value (lmdb/lookup txn key)))
         (when (not= key store/header-key)
           (assert (nil? (lmdb/lookup txn store/header-key))))))))
+
+;; Simulate an external commit without publishing through this process.
+;; The next read must refresh even after two reads of the same transaction.
+(d/with-conn [c (d/create-conn (path "external") schema)]
+  (d/transact! c [{:db/id 1 :person/hidden "before"}])
+  (let [old (d/db c)
+        handle (:handle (:javelin.store/store (meta c)))]
+    (assert (= old (d/db c)))
+    (lmdb/transact handle true
+      (fn [txn]
+        (let [h (edn/read-string (lmdb/lookup txn store/header-key))]
+          (lmdb/store! txn "e/1" (edn/encode {:person/hidden #{"after"}}))
+          (lmdb/store! txn store/header-key (edn/encode (update h :revision inc))))))
+    (assert (= "before" (:person/hidden (d/entity old 1))))
+    (assert (= "after" (:person/hidden (d/entity (d/db c) 1))))
+    (assert (= (inc (:revision old)) (:revision (d/db c))))))
 
 (let [dir (path "records")
       conn (d/create-conn dir schema)

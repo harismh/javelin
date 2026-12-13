@@ -10,7 +10,7 @@
             [javelin.query :as query]
             [javelin.query.branch :as branch]
             [javelin.query.count-tree :as count-tree]
-            [javelin.query.reduce-tree :as tree]
+            [javelin.query.planner :as planner]
             [javelin.remote-client :as remote]
             [javelin.search :as search-engine]
             [javelin.store :as store]
@@ -120,6 +120,11 @@
 
 (def enable-bounded-remote-writes! store/enable-bounded-remote-writes!)
 (def fill-transactional-columns! store/fill-columns!)
+(def fill-columns-lazy! store/fill-columns-lazy!)
+(def open-column-writer store/open-column-writer)
+(def transact-columns! store/transact-columns!)
+(def compact-columns-lazy! store/compact-columns-lazy!)
+(def close-column-writer! store/close-column-writer!)
 
 (defn compact-transactional-columns!
   "Fold committed changes into the typed base atomically. Return the new
@@ -324,9 +329,10 @@
     (if (sequential? database) database
       (throw (ex-info "Expected a database or a sequence of triples" {})))))
 
-(defn- column-minima [form inputs]
-  (when (and (= 1 (count inputs)) (:columns (first inputs)) (:state (first inputs)))
-    (tree/run form (checked (first inputs)))))
+(defn- plan-query [mode count? form inputs binder]
+  (let [database (first inputs)]
+    (when (db? database) (checked database))
+    (planner/dispatch mode count? form inputs binder source)))
 
 (defn q [form & inputs]
   (if (remote/view? (first inputs))
@@ -334,25 +340,14 @@
           {:keys [rows events]} (remote/call! (first inputs) :q form (vec (rest inputs)) (boolean trace))]
       (when trace (doseq [event events] (trace event)))
       rows)
-    (or (column-minima form inputs)
-        (apply query/q form (query/map-sources form source inputs)))))
-
-(defn- column-count [operation form database args binder]
-  (when (and (:columns database) (:state database))
-    (when-let [bound (if (seq args) (when binder (binder args)) form)]
-      (operation bound (checked database)))))
-
-(defn- local-count [form database args binder]
-  (or (column-count count-tree/run form database args binder)
-      (let [inputs (cons database args)]
-        (or (when-let [result (column-minima form inputs)] (count result))
-            (apply query/count-query form (query/map-sources form source inputs))))))
+    (plan-query :execute false form inputs
+                (when (next inputs) (branch/prepare-inputs form)))))
 
 (defn count-query [form & inputs]
   (if (remote/view? (first inputs))
     (remote/call! (first inputs) :count-query form (vec (rest inputs)))
-    (local-count form (first inputs) (vec (rest inputs))
-                 (when (and (next inputs) (:columns (first inputs))) (branch/prepare-inputs form)))))
+    (plan-query :execute true form inputs
+                (when (next inputs) (branch/prepare-inputs form)))))
 
 (defn- count-compiler [options]
   (cond
@@ -365,29 +360,35 @@
 (defn explain [options form & inputs]
   (if (remote/view? (first inputs))
     (remote/call! (first inputs) :explain options form (vec (rest inputs)))
-    (if (= :count (:result options))
+    (cond
+      (= :count (:result options))
       (binding [count-tree/*compiler* (count-compiler options)]
-        (or (column-count count-tree/explain form (first inputs) (vec (rest inputs))
-                          (when (next inputs) (branch/prepare-inputs form)))
-            (apply query/explain {} form (query/map-sources form source inputs))))
-      (apply query/explain options form (query/map-sources form source inputs)))))
+        (plan-query :explain true form inputs
+                    (when (next inputs) (branch/prepare-inputs form))))
+      (= {} options) (plan-query :explain false form inputs
+                                 (when (next inputs) (branch/prepare-inputs form)))
+      :else (throw (ex-info "Unsupported explain options" {:options options})))))
 
 (defn- local-prepare-q [database form options]
   (checked database)
   (let [conn (store/connection database)
         compiler (when (seq options) (count-compiler options))
-        binder (when (seq options) (branch/prepare-inputs form))
+        binder (branch/prepare-inputs form)
+        current (when (and conn (empty? options) (not (neg? (:revision database))))
+                  (planner/prepare-current database form))
         execute (fn [view inputs]
                   (checked view)
                   (when-not (vector? inputs) (throw (ex-info "Expected a vector of query inputs" {})))
                   (if (seq options)
                     (binding [count-tree/*compiler* compiler]
-                      (local-count form view inputs binder))
-                    (apply q form view inputs)))]
+                      (plan-query :execute true form (cons view inputs) binder))
+                    (plan-query :execute false form (cons view inputs) binder)))]
     (fn
       ([inputs]
        (store/check-view database)
-       (execute (if (and conn (not (neg? (:revision database)))) (db conn) database) inputs))
+       (if (and current (vector? inputs))
+         (current conn inputs execute)
+         (execute (if (and conn (not (neg? (:revision database)))) (db conn) database) inputs)))
       ([view inputs] (execute view inputs)))))
 
 (defn prepare-q

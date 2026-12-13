@@ -155,8 +155,9 @@ results on the calling thread inside its callback. The
 [IMDb JOB benchmark](../../benchmarks/JOB-bench/results/2026-12-12-jank-simd/README.md)
 reads an unchanged base, so it borrows every column directly.
 
-After ordinary writes, the reader loads the latest records for changed
-entities and compares them with the imported columns. It can patch private
+For integer and reference edits, the reader can apply a complete
+per-cell delta directly. Other changes require comparing saved entity
+records with the imported columns. The reader can patch private
 copies of affected columns and pools up to 64 MiB per read. Larger changes,
 sparse extensions and values outside the typed encoding can use a merged
 scan through the general evaluator. The budget covers native copies only.
@@ -175,6 +176,46 @@ disjoint attributes and no intervening regular writes. Alternatively, bind
 `d/*transactional-column-fill*` to `true` around `d/fill-db` to build and
 admit a temporary snapshot from datoms. Journaled writes reject binary
 column admission.
+
+### Editing a large import
+
+When a process only needs to update existing entities, it can avoid
+constructing the ordinary connection's full in-memory maps. With the schema
+above and a three-fact export containing customer 1 and order 2, use a
+fresh directory for the first call.
+
+```clojure
+(d/fill-columns-lazy! "./orders" schema "./columns" 3)
+(let [writer (d/open-column-writer "./orders")]
+  (try
+    (d/transact-columns! writer [[:db/add 2 :order/total 48]])
+    (d/with-transactional-columns "./orders"
+      (fn [view] (d/entity view 2)))
+    (d/compact-columns-lazy! writer)
+    (finally (d/close-column-writer! writer))))
+```
+
+Each batch is a vector of four-element `:db/add` or `:db/retract` forms.
+Use existing positive entity IDs, declared scalar attributes and literal
+values. Reference IDs must be positive and within the current ID range.
+The receipt contains `:revision` and `:changed` (the number of affected
+entities). Compaction is optional. Only one writer can hold the path.
+Finish all borrowed reads before closing the writer or reopening the same
+directory as an ordinary connection.
+
+The writer requires a non-journaled import and a cardinality-one schema
+without unique keys, derived tuples, full-text search, documents or
+vectors. Use the ordinary transaction API for schema changes, entity
+creation, tempids, lookup refs and full transaction reports.
+
+### Inspecting query plans
+
+For an ordinary snapshot of imported columns, `d/q`, `d/count-query` and
+prepared queries can use the same typed execution paths as a borrowed
+view. Check the selected method with `d/explain`. Use `{}` for a row query
+and `{:result :count}` for a count. The explanation can include a
+`:typed-fallback-reason` such as `:snapshot-not-current`. Passing an older
+snapshot to `d/execute-prepared` preserves its results across writes.
 
 ## Prepared counts
 

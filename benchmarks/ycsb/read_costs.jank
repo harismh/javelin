@@ -1,0 +1,43 @@
+(ns read-costs
+  "Isolate record decoding and snapshot refresh on a single worker."
+  (:include "time.h" "cstdio")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [ycsb-bench :as y]))
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (assert (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts))))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn- measure! [round [label inputs op]]
+  (let [t (nanos)
+        n (reduce (fn [n x] (+ n (op x))) 0 inputs)
+        elapsed (- (nanos) t)]
+    (assert (= (* 10 (count inputs)) n))
+    (prn {:round round :operation label :calls (count inputs) :ns elapsed})
+    (cpp/fflush cpp/nullptr)))
+
+(let [[input path] *command-line-args*
+      ids (mapv second (edn/read-string (slurp input)))
+      kv (d/open-kv (str path "/kv-c-1-measured") (assoc y/options :mapsize 4096))]
+  (try
+    (d/open-dbi kv "records")
+    (d/with-conn [c (d/create-conn (str path "/datalog-c-1-measured") y/schema
+                     (assoc y/options :kv-opts {:mapsize 4096}))]
+      (let [view (d/db c)
+            point (d/prepare-q view (y/projection false))
+            lookup (d/prepare-get-value kv "records" :string :data)
+            encoded (mapv (fn [k]
+                            (let [values (d/execute-prepared lookup k)]
+                              (assert (= values (d/execute-prepared point [k])))
+                              (edn/encode values))) ids)
+            cases [[:kv ids #(count (d/execute-prepared lookup %))]
+                   [:decode encoded #(count (edn/read-string %))]
+                   [:current ids #(count (d/execute-prepared point [%]))]
+                   [:refresh ids (fn [_] (if (= (:revision view) (:revision (d/db c))) 10 0))]
+                   [:pinned ids #(count (d/execute-prepared point view [%]))]]]
+        (dotimes [r 4]
+          (doseq [spec (if (even? r) cases (reverse cases))]
+            (measure! r spec)))))
+    (finally (d/close-kv kv))))

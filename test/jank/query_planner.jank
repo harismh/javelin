@@ -1,0 +1,82 @@
+(ns query-planner-checks
+  (:include "filesystem")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]))
+
+(def schema {:person/name {:db/valueType :db.type/string}
+             :post/owner {:db/valueType :db.type/ref}
+             :post/rank {:db/valueType :db.type/long}})
+(def minimum
+  '[:find (min ?name) (min ?rank)
+    :where [?post :post/owner ?owner] [?owner :person/name ?name] [?post :post/rank ?rank]])
+(def parameterized-minimum
+  '[:find (min ?rank) :in $ ?cutoff
+    :where [?post :post/rank ?rank] [(<= ?rank ?cutoff)]])
+(def counts
+  '[:find ?post ?owner :in $ ?cutoff
+    :where [?post :post/owner ?owner] [?owner :person/name _] [?post :post/rank ?rank]
+           [(<= ?rank ?cutoff)]])
+(def point
+  '[:find (min ?rank) :where [?post :post/rank ?rank] [?post :post/owner 10]])
+(def options {:result :count})
+(defn- method [report] (get-in report [:selected-plan-alternative :method]))
+
+(let [temp (io/create-staging!
+             (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-plan"))
+      path (str temp "/store")
+      base (str temp "/base")]
+  (try
+    (d/with-conn [writer (d/create-conn path schema)]
+      (d/with-conn [source (d/create-conn nil schema)]
+        (d/transact! source [{:db/id 10 :person/name "Ada"} {:db/id 11 :person/name "Nils"}
+                             {:db/id 20 :post/owner 10 :post/rank 3}
+                             {:db/id 21 :post/owner 11 :post/rank 8}])
+        (d/fill-transactional-columns! writer base (d/export-columns! @source base)))
+      (let [old (d/db writer)
+            rows (d/prepare-q old minimum)
+            count-rows (d/prepare-q old counts options)]
+        (assert (= :semijoin-minima (method (d/explain {} minimum old))))
+        (assert (= :weighted-tree (method (d/explain options counts old 5))))
+        (assert (= [["Ada" 3]] (d/q minimum old) (d/execute-prepared rows [])))
+        (assert (= :semijoin-minima (method (d/explain {} parameterized-minimum old 5))))
+        (assert (= [[3]] (d/q parameterized-minimum old 5)
+                    (d/execute-prepared (d/prepare-q old parameterized-minimum) [5])))
+        (assert (= 1 (d/count-query counts old 5) (d/execute-prepared count-rows [5])))
+        (let [report (d/explain {} point old)]
+          (assert (= :indexed-probe (method report)))
+          (assert (= :selective-indexed-probe (:typed-fallback-reason report))))
+        (assert (= [[3]] (d/q point old)))
+        (let [unsupported '[:find ?name :where [?e :person/name ?name]]
+              report (d/explain {} unsupported old)]
+          (assert (= :indexed-probe (method report)))
+          (assert (= :unsupported-query-shape (:typed-fallback-reason report)))
+          (assert (= #{["Ada"] ["Nils"]} (d/q unsupported old))))
+        (let [simulated (d/db-with old [[:db/add 20 :post/rank 9]])]
+          (assert (= [["Ada" 8]] (d/q minimum simulated)))
+          (assert (= :unpublished-snapshot (:typed-fallback-reason (d/explain {} minimum simulated)))))
+        (d/with-transaction [pending writer]
+          (let [uncommitted (:db-after (d/transact! pending [[:db/add 20 :post/rank 9]]))]
+            (assert (= 0 (d/count-query counts uncommitted 5)))
+            (assert (= :unpublished-snapshot
+                       (:typed-fallback-reason (d/explain options counts uncommitted 5)))))
+          (d/abort-transact pending))
+        (d/transact! writer [[:db/add 20 :post/rank 9]])
+        (let [current (d/db writer)]
+          (assert (= :weighted-tree (method (d/explain options counts current 5))))
+          (assert (= :snapshot-not-current (:typed-fallback-reason (d/explain {} minimum old))))
+          (assert (= [["Ada" 3]] (d/q minimum old) (d/execute-prepared rows old [])))
+          (assert (= [["Ada" 8]] (d/q minimum current) (d/execute-prepared rows [])))
+          (assert (= 1 (d/count-query counts old 5) (d/execute-prepared count-rows old [5])))
+          (assert (= 0 (d/count-query counts current 5) (d/execute-prepared count-rows [5]))))
+        (d/transact! writer [[:db/add 4294967429 :post/owner 10]
+                             [:db/add 4294967429 :post/rank -5]])
+        (let [current (d/db writer)]
+          (assert (= :sparse-column-overlay (:typed-fallback-reason (d/explain {} minimum current))))
+          (assert (= [["Ada" -5]] (d/q minimum current)))
+          (assert (= 1 (d/count-query counts current 5))))
+        (d/transact! writer [[:db/add 11 :person/name "Odin"]])
+        (assert (= :entity-overlay (:typed-fallback-reason (d/explain {} minimum (d/db writer)))))))
+    (finally
+      (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string temp))))))
+
+(println :jank-query-planner-passed)

@@ -49,7 +49,7 @@
 (def ^:private query-keys
   #{:find :where :in :with :having :order-by :limit :offset :keys :strs :syms})
 
-(defn- sections [form]
+(defn sections [form]
   (cond
     (map? form) form
     (sequential? form)

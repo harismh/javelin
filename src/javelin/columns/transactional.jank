@@ -68,23 +68,27 @@
 
 (defn with-snapshot
   "Call f with the current borrowed column view while txn is live.
-  The callback must realize its results before returning."
-  [txn {:keys [revision high-id transactional-base] :as header} f]
-  (io/check (and transactional-base (integer? (:revision transactional-base))
-                 (<= (:revision transactional-base) revision)
-                 (not (:sparse-base header)) (not (:remote-history header)))
-            "Borrowed columns require a transactional base" {:revision revision})
-  (with-groups txn (:groups transactional-base)
-    (fn [views]
-      (let [db (combined-view views)]
-        (io/check (= (:count db) (:facts transactional-base)) "Unexpected column snapshot fact count"
-                  {:actual (:count db) :expected (:facts transactional-base)})
-        (if (= revision (:revision transactional-base))
-          (f db)
-          (let [fallback #(overlay/with-overlay db header (read-replacements txn high-id) f)]
-            (if-let [manifest (delta/current header)]
-              (overlay/with-fixed-deltas db header txn manifest fallback f)
-              (fallback))))))))
+   The callback must realize its results before returning. A typed-only
+   request returns nil if it would require reading entity replacements."
+  ([txn header f] (with-snapshot txn header f false))
+  ([txn {:keys [revision high-id transactional-base] :as header} f typed-only?]
+   (io/check (and transactional-base (integer? (:revision transactional-base))
+                  (<= (:revision transactional-base) revision)
+                  (not (:sparse-base header)) (not (:remote-history header)))
+             "Borrowed columns require a transactional base" {:revision revision})
+   (with-groups txn (:groups transactional-base)
+     (fn [views]
+       (let [db (combined-view views)]
+         (io/check (= (:count db) (:facts transactional-base)) "Unexpected column snapshot fact count"
+                   {:actual (:count db) :expected (:facts transactional-base)})
+         (if (= revision (:revision transactional-base))
+           (f db)
+           (let [fallback (fn []
+                            (when-not typed-only?
+                              (overlay/with-overlay db header (read-replacements txn high-id) f)))]
+             (if-let [manifest (delta/current header)]
+               (overlay/with-fixed-deltas db header txn manifest fallback f)
+               (fallback)))))))))
 
 (defn entities
   "Return {entity {attribute #{value}}} for the specified groups."
@@ -127,6 +131,33 @@
           (reduce-kv (fn [result entity attrs]
                        (assoc! result entity (persistent! attrs)))
                      (transient {}) (persistent! @entities)))))))
+
+(defn entities-at
+  "Return existing entity rows for requested EIDs without scanning other rows."
+  [txn groups ids]
+  (with-groups txn groups
+    (fn [views]
+      (let [db (combined-view views)
+            out (volatile! (transient {}))]
+        (columns/with-read db
+          (fn []
+            (doseq [eid ids]
+              (let [attrs
+                    (reduce
+                      (fn [attrs attr]
+                        (let [{:keys [lo hi bitmap pool] :as col} (get (:columns db) attr)]
+                          (if (and col (pos? (:count col)) (<= lo eid hi))
+                            (let [slot (- eid lo)
+                                  bit (bit-shift-left 1 (bit-and slot 7))
+                                  byte (io/u8 (:ptr bitmap) (quot slot 8))]
+                              (if (pos? (bit-and byte bit))
+                                (assoc attrs attr #{(columns/read-cell (or pool (:pool db)) col slot)})
+                                attrs))
+                            attrs)))
+                      {} (:attribute-order db))]
+                (when (seq attrs)
+                  (vreset! out (assoc! @out eid attrs)))))))
+        (persistent! @out)))))
 
 (defn stage!
   "Publish a validated snapshot's files into the transaction under group."

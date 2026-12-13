@@ -4,7 +4,44 @@ How much does a fresh read cost after a commit? The [read-only benchmark](README
 starts timing queries with columns already available. Here we charge each
 pass for opening a fresh view once and running all 146 counts against it.
 
-## Results
+## Column writer
+
+A separate replay used the [column writer](../../examples/jank/README.md#editing-a-large-import)
+to update existing entities without building full entity or AVE maps.
+Peak physical footprint fell **89.6%** relative to the ordinary Javelin
+connection. The median full batch took 4.42 ms longer. Its 95th percentile
+fell by 175.09 ms, and total commit time fell by 3.30 seconds.
+
+| Measurement | Javelin column writer | Javelin ordinary connection | Datalevin |
+| --- | ---: | ---: | ---: |
+| Load prepared input | 0.298 s | 20.517 s | 5.140 s |
+| Total time in 255 commits | 12.892 s | 16.192 s | 14.252 s |
+| Median commit, 1,024 edits | 54.84 ms | 50.43 ms | 56.24 ms |
+| 95th percentile commit, 1,024 edits | 61.47 ms | 236.57 ms | 61.49 ms |
+| Peak process footprint through 25% | 308 MiB | 2,970 MiB | 3,793 MiB |
+| Fresh view and 146 counts at 25% | 0.532 s | 0.550 s | 5.290 s |
+
+We reused the original Datalevin and ordinary Javelin recordings below.
+The new Javelin run used the same machine, data, queries and 255 batches.
+The load timer includes `d/fill-columns-lazy!` and `d/open-column-writer`
+on a pre-sized empty store. It excludes converting the original data to
+columns. Datalevin starts from prepared binary facts and builds its indexes.
+
+The new writer accepts explicit scalar edits to existing IDs in a
+non-journaled store. The commit timer covers `d/transact-columns!`, which
+returns an acknowledgement. Ordinary connections return full transaction
+reports. We checked each new value or retraction from a fresh column view
+after each checkpoint, outside the timers. All 2,628 timed counts and
+all warm-ups agreed with Datalevin. Compaction took **144.92 ms** and
+retired 257,460 entity records. All 438 additional timed counts matched.
+
+[Summary](results/2026-12-13/transactions/column-writer/summary.csv) ·
+[Compaction](results/2026-12-13/transactions/column-writer/compaction.csv) ·
+[Metadata](results/2026-12-13/transactions/column-writer/javelin.json) ·
+[Observations](results/2026-12-13/transactions/column-writer/javelin.csv) ·
+[Footprint](results/2026-12-13/transactions/column-writer/javelin-memory.csv)
+
+## Ordinary connection results
 
 After changing one integer on each of **257,460 entities**, Javelin
 opened a view and ran the suite in **0.550 seconds**. Datalevin 1.2.11
@@ -195,11 +232,22 @@ python3 -B "$driver" datalevin "$work" --tree "$work/datalevin"
 python3 -B benchmarks/stats-ceb/verify_transactions.py "$work"
 ```
 
+To run the column writer with the same generated batches, use a fresh
+directory and compare against the Datalevin pass from above.
+
+```sh
+writer=$(mktemp -d "$PWD/target/jank/stats-writer.XXXXXX")
+python3 -B "$driver" prepare "$writer"
+python3 -B "$driver" javelin "$writer" --lazy
+python3 -B benchmarks/stats-ceb/verify_transactions.py "$writer" --datalevin "$work"
+```
+
 To check the published runs without a database, use the same verifier.
 
 ```sh
 published=benchmarks/stats-ceb/results/2026-12-13/transactions
 python3 -B benchmarks/stats-ceb/verify_transactions.py "$published"
+python3 -B benchmarks/stats-ceb/verify_transactions.py "$published/column-writer" --datalevin "$published"
 python3 -B benchmarks/stats-ceb/verify_transactions.py "$published/previous" --datalevin "$published"
 ```
 

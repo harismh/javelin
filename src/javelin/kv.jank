@@ -326,12 +326,14 @@
   ([db name k kt vt] (get-value db name k kt vt true))
   ([db name k kt vt ignore-key?]
    (check-user-name name)
-   (let [key (encode-key k kt)]
-     (lmdb/locked
-       #(lmdb/transact (:env (check-live db)) false
-          (fn [txn]
-            (when-let [raw (lmdb/lookup (assoc txn 1 (dbi db name) 3 name) key)]
-              (let [value (dec-value vt raw)] (if ignore-key? value [k value])))))))))
+   ;; lookup returns an owned string. Decoding it no longer needs the
+   ;; environment lock or the read transaction.
+   (let [key (encode-key k kt)
+         raw (lmdb/locked
+               #(lmdb/transact (:env (check-live db)) false
+                  (fn [txn] (lmdb/lookup (assoc txn 1 (dbi db name) 3 name) key))))]
+     (when raw
+       (let [value (dec-value vt raw)] (if ignore-key? value [k value]))))))
 (defn update-kv
   ([db name k f] (update-kv db name k f :data :data))
   ([db name k f kt] (update-kv db name k f kt :data))

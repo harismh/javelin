@@ -135,12 +135,40 @@ changing **25% of entities**, Javelin took **0.550 s** and Datalevin
 **24.90 s** before it tracked changes by cell. All counts agreed at all
 six checkpoints. We measured compaction separately after the final pass.
 
-Peak physical footprint was **2,970 MiB** for Javelin and **3,793 MiB**
-for Datalevin. Writes showed a tradeoff. For batches of
-1,024 operations, Javelin's median commit took **50.43 ms** against
-Datalevin's **56.24 ms**, while its 95th percentile was **236.57 ms**
-against **61.49 ms**. Loading the writable store took **20.52 s** from
-typed columns in Javelin and **5.14 s** from binary facts in Datalevin.
+The [column writer](benchmarks/stats-ceb/transactions.md#column-writer)
+replayed the same edits without materializing full entity and AVE maps.
+It admitted prepared columns in **0.298 s** and used **308 MiB** at peak.
+Opening a view and running the 146 counts at 25% took **0.532 s**.
+All counts agreed with the same Datalevin recording.
+
+| Writer | Peak footprint | Median commit | 95th percentile commit |
+| --- | ---: | ---: | ---: |
+| Javelin column writer | 308 MiB | 54.84 ms | 61.47 ms |
+| Javelin ordinary connection | 2,970 MiB | 50.43 ms | 236.57 ms |
+| Datalevin | 3,793 MiB | 56.24 ms | 61.49 ms |
+
+Commit latencies cover batches of 1,024 edits. The column writer returns
+an acknowledgement and requires an existing, non-journaled column store.
+The ordinary APIs return full transaction reports.
+
+## Performance on embedded YCSB
+
+Datalevin had higher throughput in **all 24 cases** across six
+[record workloads](benchmarks/ycsb/README.md), two APIs and one or
+eight workers. Javelin's peak process footprint was **392 MiB** against
+**1,119 MiB** for Datalevin. Each engine ran 240,000 timed operations
+with write-ahead logging enabled.
+
+| Read-only workload C | Javelin, 1 worker | Javelin, 8 workers | Datalevin, 1 worker | Datalevin, 8 workers |
+| --- | ---: | ---: | ---: | ---: |
+| Datalog reads/s | 39,472 | 35,867 | 253,969 | 956,301 |
+| KV reads/s | 30,029 | 26,052 | 740,860 | 3,610,055 |
+
+Each read fetches ten 100-byte fields from an ordinary store. More
+workers did little for Javelin's throughput. Its read paths share a
+process-wide lock. Each case used one 10,000-request measurement, with
+the shortest taking 2.77 ms. See the [method and latency results](benchmarks/ycsb/README.md#results)
+for the limits of this comparison.
 
 ## How Javelin works
 
@@ -165,10 +193,29 @@ one value per entity.
 
 After validating the counts, the importer publishes the directory with an
 atomic rename. Applications can memory-map the files or load disjoint groups
-of attributes into [DLMDB](src/javelin/columns/transactional.jank). Opening
-a writable store walks the set bits in each bitmap and builds the entity
-and AVE maps with temporary mutable collections. The connection publishes
-immutable maps once the load finishes.
+of attributes into [DLMDB](src/javelin/columns/transactional.jank). An ordinary
+connection walks the set bits in each bitmap and builds immutable
+entity and AVE maps for `@conn` and `d/db`.
+
+For small edits to a large import, `d/fill-columns-lazy!` installs the
+columns directly. A [column writer](src/javelin/store.jank) opens only
+the rows touched by each batch. It reads the current entity replacement
+when one exists, validates the edits and commits the new rows and deltas
+together. It returns a revision and a count of changed entities.
+
+```clojure
+(d/fill-columns-lazy! directory schema columns-directory fact-count)
+(let [writer (d/open-column-writer directory)]
+  (try
+    (d/transact-columns! writer [[:db/add 42 :posts/Score 10]])
+    (d/with-transactional-columns directory #(d/entity % 42))
+    (finally (d/close-column-writer! writer))))
+```
+
+Use this API on a non-journaled column store with a cardinality-one
+schema. It accepts explicit adds and retractions for existing entity IDs.
+Use an ordinary connection for new entities, unique keys, derived tuples
+or search indexes. Close one writer before opening the other.
 
 ### Reading columns after a transaction
 
@@ -199,10 +246,30 @@ views without changing the database.
 
 ### Query planner
 
-The [general evaluator](src/javelin/query.jank) uses bound variables and
-estimated match counts to pick the next clause. For typed columns, the
-[planner](src/javelin/query/semijoin.jank) recognizes queries where the
-references form a tree. The result determines how it evaluates that tree.
+The [planner](src/javelin/query/planner.jank) makes the same choice for
+`d/q`, `d/count-query`, prepared queries and `d/explain`. Given an
+ordinary snapshot of an imported store, it can borrow typed columns for
+a supported minimum or count when the committed revision matches.
+Older snapshots keep their original values. The
+[general evaluator](src/javelin/query.jank) uses bound variables and
+estimated match counts to pick the next clause when a typed plan
+cannot apply. Look for `:typed-fallback-reason` in the explanation.
+
+A selective lookup can also stay on the indexes. A
+[unique-key projection](src/javelin/query/projection.jank) reads a tuple
+directly from the matching entity. An ascending page over a unique
+key can seek to its inclusive lower bound in AVE and stop once it has
+enough complete rows. Both paths check every required attribute.
+
+On a [compacted STATS-CEB store](benchmarks/stats-ceb/results/2026-12-13/planner/README.md),
+both automatic and explicit column reads selected the weighted tree
+for all 146 queries. In 72 timed pairs across 24 queries, every count
+agreed and the median ratio of automatic to explicit time was 1.003×.
+This comparison excludes opening the connection.
+
+The [typed planner](src/javelin/query/semijoin.jank) recognizes queries
+where the references form a tree. The result determines how it
+evaluates that tree.
 
 Given a typed snapshot `db`, this query finds the alphabetically first title
 among films with both an actor credit and a director credit.
@@ -286,14 +353,15 @@ a trusted local machine.
 [STATS-CEB](benchmarks/stats-ceb/README.md) exercise read-only joins
 over imported columns. We also run STATS-CEB after
 [scattered writes](benchmarks/stats-ceb/transactions.md).
-The other 12 suites in [Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
+[YCSB](benchmarks/ycsb/README.md) covers the six embedded KV and Datalog
+workloads. Remote clients and time-based YCSB runs remain open.
+The other 11 suites in [Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
 still need jank runners and result checks.
 
 - **Joins and analytics** — TPC-H and the TPC-DS-derived DSB workload.
 - **Graph queries and rules** — LDBC SNB interactive reads, OpenRuleBench,
   Math Genealogy and DataScript.
-- **Writes and concurrency** — Write, YCSB-style workloads and the
-  TPC-C-derived transaction benchmark.
+- **Writes and concurrency** — Write and the TPC-C-derived transaction benchmark.
 - **Search and access paths** — iDOC, Wikipedia full-text search and the
   access-path benchmark for adaptive limits and top-k queries.
 
@@ -421,5 +489,8 @@ column imports, server configuration and current limits. Run
 - The [STATS-CEB authors](https://github.com/Nathaniel-Han/End-to-End-CardEst-Benchmark/tree/670cb8d4bf4cbfa32f94fdf17f33973d3fd67d1b)
   published the simplified dataset, SQL queries and reference counts.
   Javelin adapts [Datalevin's translation to Datalog](https://github.com/datalevin/datalevin/blob/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks/stats-ceb/scripts/prepare.py).
+- Brian Cooper and the [YCSB contributors](https://github.com/brianfrankcooper/YCSB)
+  defined the record workloads. Javelin replays traces generated with
+  [Datalevin’s YCSB port](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks/ycsb-bench).
 
 [Eclipse Public License 2.0](LICENSE)
