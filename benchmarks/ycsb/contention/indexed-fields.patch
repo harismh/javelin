@@ -1,0 +1,13 @@
+--- a/ycsb_bench.cljc
++++ b/ycsb_bench.cljc
+@@ -67,0 +68,2 @@
++(defn- field? [v] (and (string? v) (= 100 (count v))))
++
+@@ -69 +71,6 @@
+-  (check! (and (= 10 (count fields)) (every? #(and (string? %) (= 100 (count %))) fields))
++  (check! (and (= 10 (count fields))
++               (field? (nth fields 0)) (field? (nth fields 1))
++               (field? (nth fields 2)) (field? (nth fields 3))
++               (field? (nth fields 4)) (field? (nth fields 5))
++               (field? (nth fields 6)) (field? (nth fields 7))
++               (field? (nth fields 8)) (field? (nth fields 9)))

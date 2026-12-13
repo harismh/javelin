@@ -1,0 +1,145 @@
+(ns kv-prepared-costs
+  "Measure native KV cursor, materialization, and codec costs on YCSB C/E."
+  (:include "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.kv :as kv]
+            [javelin.kv-codec :as codec]
+            [javelin.lmdb :as lmdb]
+            [ycsb-bench :as y]))
+
+(defn- worker [trace op width id]
+  (let [n (count trace)]
+    (loop [i id]
+      (when (< i n)
+        (let [[input expected] (nth trace i)]
+          (when-not (= expected (op input expected))
+            (throw (ex-info "Wrong KV result" {:input input :offset i}))))
+        (recur (+ i width))))))
+
+(defn- measure! [round width {:keys [label trace records op]}]
+  (let [ready (atom 0)
+        all-ready (promise)
+        begin (promise)
+        jobs (mapv (fn [id]
+                     (future
+                       (when (= width (swap! ready inc)) (deliver all-ready true))
+                       @begin
+                       (worker trace op width id)))
+                   (range width))]
+    @all-ready
+    (let [prior (long (cpp/GC_get_total_bytes))
+          clock (y/nanos)]
+      (deliver begin true)
+      (doseq [job jobs] @job)
+      (let [elapsed (- (y/nanos) clock)
+            bytes (- (long (cpp/GC_get_total_bytes)) prior)]
+        (y/log! round width label (count trace) records elapsed bytes)))))
+
+(defn- reference-page [rows key limit]
+  (let [start (loop [lo 0 hi (count rows)]
+                (if (< lo hi)
+                  (let [mid (quot (+ lo hi) 2)]
+                    (if (neg? (compare (first (nth rows mid)) key))
+                      (recur (inc mid) hi)
+                      (recur lo mid)))
+                  lo))]
+    (subvec rows start (min (count rows) (+ start limit)))))
+
+(defn- control [_ expected] expected)
+
+(defn- spec [label trace records op]
+  {:label label :trace trace :records records :op op})
+
+(defn- check-codec-dispatch! [f]
+  (assert
+    (try
+      (with-redefs [codec/decode (fn [_ _] (throw (ex-info "Diagnostic reached KV codec" {::reached true})))]
+        (f)
+        false)
+      (catch cpp/jank.runtime.object_ref e (::reached (ex-data e))))))
+
+(let [[inputs path c-count e-count mode] *command-line-args*
+      point-controls? (= mode "point-controls")
+      _ (assert (or (nil? mode) point-controls?))
+      c-count (if c-count (parse-long c-count) 10000)
+      e-count (if e-count (parse-long e-count) 192)
+      base (edn/read-string (slurp (str inputs "/base.edn")))
+      by-key (into {} base)
+      sorted (vec (sort-by first base))
+      c-trace (mapv (fn [[op key]]
+                     (assert (= :read op))
+                     [key (get by-key key)])
+                    (take c-count (edn/read-string (slurp (str inputs "/c-1-measured.edn")))))
+      e-trace (when-not point-controls?
+                (into []
+                  (comp (filter #(= :scan (first %)))
+                        (take e-count)
+                        (map (fn [[_ key limit]]
+                               [[key limit] (reference-page sorted key limit)])))
+                  (edn/read-string (slurp (str inputs "/e-1-measured.edn")))))
+      {:keys [handle put lookup page size close]} (y/open-kv path)]
+  (try
+    (assert (and (seq c-trace) (or point-controls? (seq e-trace))))
+    (doseq [batch (partition-all 100 base)] (put batch))
+    (assert (= (size) (count base)))
+    (let [raw-rows (kv/copy-string-page handle "records" (count base) [:all])
+          _ (assert (= (mapv #(str "s" (first %)) sorted) (mapv first raw-rows)))
+          raw-by-key (into {} (map (fn [[key raw]] [(subs key 1) raw])) raw-rows)
+          by-encoding (into {} (map (fn [[key value]] [(get raw-by-key key) value])) base)
+          cache-decode (fn [type raw]
+                         (assert (= :data type))
+                         (or (get by-encoding raw)
+                             (throw (ex-info "Unexpected KV encoding in diagnostic" {}))))
+          _ (doseq [[key raw] raw-rows]
+              (assert (codec/native? raw))
+              (assert (= (get by-key (subs key 1)) (codec/decode :data raw))))
+          c-decode (mapv (fn [[key value]] [(get raw-by-key key) value]) c-trace)
+          c-ops (count c-trace)
+          e-ops (reduce + 0 (map (comp count second) e-trace))
+          e-keys (mapv (fn [[input rows]]
+                         [input (mapv (fn [[key _]] [key nil]) rows)]) e-trace)
+          e-copy (mapv (fn [[input rows]]
+                         [input (mapv (fn [[key _]]
+                                        [(str "s" key) (get raw-by-key key)]) rows)]) e-trace)
+          e-decode (mapv (fn [[_ rows] [_ raw-page]] [raw-page rows]) e-trace e-copy)
+          real-point (fn [key _] (lookup key))
+          real-page (fn [[key limit] _] (page key limit))
+          point-cases [(spec :c-control c-trace c-ops control)
+                       (spec :c-prepared c-trace c-ops real-point)
+                       (spec :c-cached-codec c-trace c-ops real-point)
+                       (spec :c-codec-only c-decode c-ops (fn [raw _] (codec/decode :data raw)))]
+          cases (into point-cases
+                  (if point-controls?
+                    (let [prepare (constantly nil)
+                          env (:env handle)
+                          encoded (mapv (fn [[key _]] [(str "s" key) (get raw-by-key key)]) c-trace)]
+                      [(spec :c-read-txn c-trace c-ops
+                         (fn [_ expected] (lmdb/read-transaction env prepare (fn [_ _] expected))))
+                       (spec :c-read-dbis c-trace c-ops
+                         (fn [_ expected] (kv/read-dbis handle (fn [open] (open "records") expected))))
+                       (spec :c-raw-lookup encoded c-ops
+                         (fn [key _] (kv/read-dbis handle (fn [open] (lmdb/lookup (open "records") key)))))])
+                    [(spec :e-control e-trace e-ops control)
+                     (spec :e-page e-trace e-ops real-page)
+                     (spec :e-cached-codec e-trace e-ops real-page)
+                     (spec :e-key-only e-keys e-ops
+                       (fn [[key limit] _] (d/get-first-n handle "records" limit [:at-least key] :string :ignore)))
+                     (spec :e-copy e-copy e-ops
+                       (fn [[key limit] _] (kv/copy-string-page handle "records" limit [:at-least key])))
+                     (spec :e-codec-only e-decode e-ops
+                       (fn [raw-page _]
+                         (mapv (fn [[key raw]] [(subs key 1) (codec/decode :data raw)]) raw-page)))]))]
+      (check-codec-dispatch! #(lookup (ffirst c-trace)))
+      (when-not point-controls?
+        (check-codec-dispatch! #(apply page (ffirst e-trace))))
+      (y/log! "round" "workers" "case" "requests" "records" "elapsed_ns" "bdwgc_bytes")
+      (dotimes [round 4]
+        (doseq [width (if (odd? round) [8 4 2] [2 4 8])
+                {:keys [label] :as path} (if (odd? round) (reverse cases) cases)]
+          (if (#{:c-cached-codec :e-cached-codec} label)
+            (with-redefs [codec/decode cache-decode]
+              (measure! round width path))
+            (measure! round width path))))
+      (assert (= (size) (count base))))
+    (finally (close))))

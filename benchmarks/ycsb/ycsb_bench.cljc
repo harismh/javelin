@@ -38,7 +38,7 @@
   (check! (some? values) "Update of a missing key")
   (assoc values index value))
 
-(defn- open-kv [path]
+(defn open-kv [path]
   (let [h (d/open-kv path (assoc options :mapsize 4096))]
     (d/open-dbi h "records")
     (let [point (d/prepare-get-value h "records" :string :data)]
@@ -69,7 +69,7 @@
   (check! (and (= 10 (count fields)) (every? #(and (string? %) (= 100 (count %))) fields))
           "Incomplete record"))
 
-(defn- execute! [{:keys [put lookup change page]} [op k a b]]
+(defn execute! [{:keys [put lookup change page]} [op k a b]]
   (case op
     :read (check-record! (lookup k))
     :insert (put [[k a]])
@@ -109,7 +109,7 @@
       (doseq [job times] (when-let [failure (:failure job)] (throw failure)))
       [elapsed (mapv #(get-in times [(mod % width) (quot % width)]) (range (count requests)))])))
 
-(defn- audit! [{:keys [lookup size page handle]} base requests width scan?]
+(defn audit! [{:keys [lookup size page handle]} base requests width scan?]
   ;; Each worker executes its writes in program order. For a raced field,
   ;; the winning value must be a participating worker's final write to it.
   (let [rows (into (into {} base) (for [[op k vs] requests :when (= :insert op)] [k vs]))

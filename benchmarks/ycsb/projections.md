@@ -29,8 +29,8 @@ the same interval.
   fell 62.2% and Datalog E fell 39.6%. Both workloads scaled up on
   Datalevin on the same machine. These runs leave open how much time
   Javelin spends waiting on reader setup, allocation or scheduling.
-  A useful next test is to profile those costs separately at two, four
-  and eight workers with longer steady-state runs.
+  The [longer comparison](steady.md) measures those worker counts on
+  warm stores and includes separate allocation and contention profiles.
 
 The driver checked **2,880,000 timed requests** across 288 measured
 phases and ran 288 warmups. The shortest measured phase lasted just

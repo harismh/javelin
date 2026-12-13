@@ -160,29 +160,34 @@ The ordinary APIs return full transaction reports.
 
 ### Prepared queries and writes
 
-The [latest YCSB replay](benchmarks/ycsb/projections.md) compares
-Javelin with the previous build and original Datalevin at **1, 2, 4 and
-8 workers**. On workload E at eight workers, Javelin handled **1.71×**
-as many Datalog requests and **3.84×** as many KV requests per second
-as the previous build. Datalevin led
-both APIs at eight workers. The table gives median requests per second
-across three runs with synchronous logging.
+The [sustained YCSB comparison](benchmarks/ycsb/steady.md) ran Javelin
+and original Datalevin at **2, 4 and 8 workers** on the same M4 Pro.
+Javelin led on two-worker Datalog C with **559,416 reads/s** against
+**498,711** for Datalevin. Datalevin led the other 23 comparisons.
+
+Each case used synchronous logging, a five-second warmup and about
+15 seconds of timed requests on the same store. The table gives total
+requests divided by measured seconds. Write throughput varied across
+windows, particularly on KV.
 
 | Mix at 8 workers | Javelin Datalog | Datalevin Datalog | Javelin KV | Datalevin KV |
 | --- | ---: | ---: | ---: | ---: |
-| A · 50% updates | 12,153 | 64,796 | 10,511 | 79,671 |
-| B · 5% updates | 78,686 | 426,514 | 25,199 | 405,302 |
-| C · Reads only | 153,069 | 1,200,156 | 36,698 | 3,619,254 |
-| E · 95% scans | 2,859 | 42,712 | 2,120 | 108,242 |
+| A · 50% updates | 12,487 | 95,242 | 3,629 | 90,339 |
+| B · 5% updates | 43,091 | 437,235 | 15,040 | 386,487 |
+| C · Reads only | 255,866 | 1,549,901 | 36,232 | 5,718,323 |
+| E · 95% scans | 3,709 | 48,742 | 2,206 | 148,492 |
 
-Javelin led Datalevin on read-only Datalog C with one and two workers.
-At two workers it handled **488,329 requests/s** against Datalevin's
-**435,598**. Throughput fell to **153,069** at eight workers. Datalevin
-led the other 30 comparisons. Each measured phase replayed 10,000
-requests on a freshly loaded store. The shortest took only 2 ms.
+The benchmark's field checks affected Datalog C. In the main run Javelin
+peaked at **636,494 reads/s** at four workers. A [second run with indexed
+field checks](benchmarks/ycsb/steady.md#how-the-driver-affected-point-reads)
+kept all ten checks on both engines. At four workers Javelin reached
+**1,167,450 reads/s** and Datalevin reached **842,026**. At eight,
+Javelin fell to **557,765** while Datalevin reached **1,463,473**.
 
-See the [scaling chart and latency tables](benchmarks/ycsb/projections.md),
-[write batching experiment](benchmarks/ycsb/batching.md) and
+See the [chart, latency and CPU results](benchmarks/ycsb/steady.md),
+[allocation controls](benchmarks/ycsb/allocator/README.md),
+[worker profiles](benchmarks/ycsb/contention/prepared-runtime.md),
+[fixed-length comparison](benchmarks/ycsb/projections.md) and
 [original six-workload replay](benchmarks/ycsb/README.md).
 
 ### Snapshot reads
@@ -445,7 +450,8 @@ a trusted local machine.
 over imported columns. We also run STATS-CEB after
 [scattered writes](benchmarks/stats-ceb/transactions.md).
 [YCSB](benchmarks/ycsb/README.md) covers the six embedded KV and Datalog
-workloads. Remote clients and time-based YCSB runs remain open.
+workloads. [Time-based runs](benchmarks/ycsb/steady.md) cover A, B, C
+and E. Remote clients and timed runs of D and F remain open.
 The other 11 suites in [Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
 still need jank runners and result checks.
 

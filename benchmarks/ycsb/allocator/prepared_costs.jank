@@ -1,0 +1,109 @@
+(ns prepared-costs
+  "Measure allocation deltas for prepared Datalog C reads and E scans."
+  (:include "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.index :as index]
+            [javelin.store :as store]
+            [javelin.query.projection :as projection]
+            [ycsb-bench :as y]))
+
+(defn- worker [trace op width id]
+  (let [n (count trace)]
+    (loop [i id]
+      (when (< i n)
+        (let [[input expected] (nth trace i)]
+          (when-not (= expected (op input expected))
+            (throw (ex-info "Wrong prepared result" {:input input :offset i}))))
+        (recur (+ i width))))))
+
+(defn- measure! [round width label trace op]
+  (let [ready (atom 0)
+        all-ready (promise)
+        begin (promise)
+        jobs (mapv (fn [id]
+                     (future
+                       (when (= width (swap! ready inc)) (deliver all-ready true))
+                       @begin
+                       (worker trace op width id)))
+                   (range width))]
+    @all-ready
+    (let [prior (long (cpp/GC_get_total_bytes))
+          clock (y/nanos)]
+      (deliver begin true)
+      (doseq [job jobs] @job)
+      (let [elapsed (- (y/nanos) clock)
+            bytes (- (long (cpp/GC_get_total_bytes)) prior)]
+        (y/log! round width label (count trace) elapsed bytes)))))
+
+(defn- page-result [rows]
+  (mapv (fn [row] [(first row) (subvec row 1)]) rows))
+
+(defn- reference-page [rows key limit]
+  (let [start (loop [lo 0 hi (count rows)]
+                (if (< lo hi)
+                  (let [mid (quot (+ lo hi) 2)]
+                    (if (neg? (compare (first (nth rows mid)) key))
+                      (recur (inc mid) hi)
+                      (recur lo mid)))
+                  lo))]
+    (subvec rows start (min (count rows) (+ start limit)))))
+
+(let [[inputs path c-count e-count] *command-line-args*
+      c-count (if c-count (parse-long c-count) 10000)
+      e-count (if e-count (parse-long e-count) 192)
+      base (edn/read-string (slurp (str inputs "/base.edn")))
+      by-key (into {} base)
+      sorted (mapv (fn [[key fields]] (into [key] fields)) (sort-by first base))
+      c-rows (mapv (fn [[_ key]] [[key] (get by-key key)])
+                   (take c-count (edn/read-string (slurp (str inputs "/c-1-measured.edn")))))
+      e-rows (into []
+               (comp
+                 (filter #(= :scan (first %)))
+                 (take e-count)
+                 (map (fn [[_ key limit]]
+                        [[key limit] (reference-page sorted key limit)])))
+               (edn/read-string (slurp (str inputs "/e-1-measured.edn"))))
+      e-wrapper (mapv (fn [[input rows]] [input (page-result rows)]) e-rows)
+      {:keys [conn put close]} (y/open-datalog path false)]
+  (try
+    (assert (and (seq c-rows) (seq e-rows)))
+    (doseq [batch (partition-all 100 base)] (put batch))
+    (let [db (d/db conn)
+          c-form (y/projection false)
+          e-form (y/projection true)
+          point (d/prepare-q db c-form)
+          page (d/prepare-q db e-form)
+          prefix (index/attr-key :ycsb/key)
+          ids-by-low (into {}
+                       (map (fn [[[key _] _]]
+                              [(str prefix (index/value-key :db.type/string key))
+                               (mapv #(get (:identity-index db) [:ycsb/key (first %)])
+                                     (reference-page sorted key 100))]))
+                       e-rows)
+          cached-cursor (fn [_ f]
+                          [db (f db (fn [_ low _ step init]
+                                     (if-let [ids (get ids-by-low low)]
+                                       (reduce step init ids)
+                                       (throw (ex-info "Missing cursor control" {:low low})))))])
+          fresh-page (fn [input _] (d/execute-prepared page input))
+          specs [[:c-control c-rows (fn [_ expected] expected)]
+                 [:c-freshness c-rows (fn [_ expected] (d/db conn) expected)]
+                 [:c-pinned c-rows (fn [input _] (d/execute-prepared point db input))]
+                 [:c-prepared c-rows (fn [input _] (d/execute-prepared point input))]
+                 [:e-control e-rows (fn [_ expected] expected)]
+                 [:e-prepared e-rows fresh-page]
+                 [:e-ids e-rows fresh-page]
+                 [:e-wrapper e-wrapper (fn [input _] (page-result (fresh-page input nil)))]]]
+      (assert (= :unique-lookup (:method (projection/prepare db c-form))))
+      (assert (= :ave-range (:method (projection/prepare db e-form))))
+      (y/log! "round" "workers" "case" "requests" "elapsed_ns" "bdwgc_bytes")
+      (dotimes [round 4]
+        (doseq [width (if (odd? round) [8 4 2] [2 4 8])
+                [label trace op] (if (odd? round) (reverse specs) specs)]
+          (if (= label :e-ids)
+            (with-redefs [store/with-current-ave cached-cursor]
+              (measure! round width label trace op))
+            (measure! round width label trace op))))
+      (assert (= (:revision db) (:revision (d/db conn)))))
+    (finally (close))))

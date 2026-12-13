@@ -1,0 +1,202 @@
+{
+  "datalevin": "fc56446e29e0384e4ce5e373c29b6c524c263255",
+  "seed": 17,
+  "records": 10000,
+  "trace": 10000,
+  "insert_pool": 524288,
+  "durations_ms": [
+    5000,
+    5000,
+    5000,
+    5000
+  ],
+  "stride": {
+    "c": 257,
+    "e": 13,
+    "a": 13,
+    "b": 41
+  },
+  "schedule": [
+    [
+      "javelin",
+      "datalog",
+      "c",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      "datalevin",
+      "datalog",
+      "c",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      "datalevin",
+      "kv",
+      "c",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      "javelin",
+      "kv",
+      "c",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      "datalevin",
+      "datalog",
+      "e",
+      [
+        8,
+        2,
+        4
+      ]
+    ],
+    [
+      "javelin",
+      "datalog",
+      "e",
+      [
+        8,
+        2,
+        4
+      ]
+    ],
+    [
+      "javelin",
+      "kv",
+      "e",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      "datalevin",
+      "kv",
+      "e",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      "javelin",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      "datalevin",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      "datalevin",
+      "kv",
+      "a",
+      [
+        8,
+        2,
+        4
+      ]
+    ],
+    [
+      "javelin",
+      "kv",
+      "a",
+      [
+        8,
+        2,
+        4
+      ]
+    ],
+    [
+      "datalevin",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      "javelin",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      "javelin",
+      "kv",
+      "b",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      "datalevin",
+      "kv",
+      "b",
+      [
+        4,
+        8,
+        2
+      ]
+    ]
+  ],
+  "footprint_ms": 100,
+  "source_sha256": "8c48058456486c65da6c25ae71f393789a216939402ce4f12c4898a23d7a7437",
+  "driver_sha256": {
+    "steady_bench.cljc": "f53b4242417701f31d40b3f671f5d35eff078c5e4a178bd87f8ea50da125a243",
+    "ycsb_bench.cljc": "1b6e9bb7dd0d1a66b4b63bfeb5f224f2cd9427c34f5d7705da6d95cff728b2e3",
+    "generate.clj": "520881a2100ef1c4aead0d1adb1413078ccc1fae5e1d79f58b07721f227e48bf"
+  },
+  "patterns_sha256": "62b3f0bd1cf5c555d31e547732a9c6a12713a49b35049b25a1e4a980df63ed6b",
+  "sha256": {
+    "a-1-measured.edn": "54de9f902bc439748b67217db8fbb066a33b9d176ad09060746685f6a3c535fa",
+    "a-1-warmup.edn": "94c0345aa7653634669acb3657404edd90d8f440d57a831819384d7135ae40f8",
+    "b-1-measured.edn": "5ad75f8069cdf686f34d9bf512d64dfcdf5eafad5c59b2826a582027783f81fc",
+    "b-1-warmup.edn": "e58dfb0c4bb43f9b0461def09b7e1448989ce9714143912852e2dffd3d343faf",
+    "base.edn": "a389c9c321c86b5145f52617093b5afc99b015f9a7250f28a0946386ade2ea68",
+    "c-1-measured.edn": "c73f1303529d9f5242f0df3630eaa2bb8ac29f7439fa059f689a04fcdfd196bb",
+    "c-1-warmup.edn": "2035922a7362b17ce6927378d4897909b3afd4946c292f5e553feea48b2e5d28",
+    "e-1-measured.edn": "30812608171575f0979398c369d345cf657e7f785bb59550fcc51dd9f9527adf",
+    "e-1-warmup.edn": "2ed50576fb1ab4384f1fbe53e9322fd6ab324a5b0dd49c48d524dfd89f41e569",
+    "insert-keys.edn": "8cc0613fefe3757c9281e2ed88f6f71b83613c7d4564be833073af5ed6ce644b",
+    "workload.clj": "c6c90eb5f439942e53bb4c26e60d964eb359483fb4cc11d527e803a895d9f32f"
+  }
+}

@@ -1,5 +1,11 @@
 # Worker allocation in jank
 
+For the [steady-state YCSB comparison](../steady.md), see the allocation
+controls for [prepared Datalog](prepared-costs.md) and
+[key-value reads and scans](kv-prepared-costs.md). The
+[runtime profiles](../contention/prepared-runtime.md) measure where
+workers spend time at 2, 4 and 8 workers.
+
 The [1–14 worker experiment](../scaling.md) measures allocation at three levels.
 
 - [Point reads](lookup_probe.jank) measure bytes allocated per lookup and per public query.

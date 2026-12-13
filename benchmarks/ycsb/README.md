@@ -6,7 +6,13 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
-The [latest prepared replay](projections.md) compares compiled projections,
+The [steady-state comparison](steady.md) runs A, B, C and E on warm
+stores at **2, 4 and 8 workers**. It measures both APIs for 15 seconds
+per case after a five-second warmup and reports throughput, tail latency
+and CPU time. Separate diagnostics cover [allocation per request](allocator/README.md)
+and [where workers wait](contention/prepared-runtime.md).
+
+The [fixed-length prepared replay](projections.md) compares compiled projections,
 concurrent range reads and binary KV values against the preceding Javelin
 build and original Datalevin. It covers A, B, C and E through both Datalog
 and KV at **1, 2, 4 and 8 workers**, with three runs per configuration.
