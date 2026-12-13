@@ -268,8 +268,15 @@ the general evaluator.
 | Data operations | [Transactions](../../src/javelin/transaction.jank), [pull](../../src/javelin/pull.jank), [document operations](../../src/javelin/idoc.jank) and [text ranking](../../src/javelin/search/ranked_text.jank) run directly in jank. |
 | Native interop | [DLMDB](../../src/javelin/lmdb.jank), [file mapping](../../src/javelin/columns/io.jank) and [journal I/O](../../src/javelin/wal_file.jank) use jank's C and C++ interop. The small raw adapters expose platform constants, errno and atomic publication. |
 
-Javelin does not support group commit, disk spilling or the USearch
-accelerator. The planner uses the general evaluator for shapes outside
+With `{:wal? true}`, compatible concurrent writes can
+[share a durable commit](../../benchmarks/ycsb/batching.md#how-writes-share-a-commit).
+A local `update-kv` callback may run on another submitting thread. It
+retains the caller's dynamic bindings and runs once even if a resize
+requires the storage engine to replay the write. Avoid relying on
+thread identity inside a callback.
+
+Javelin does not support disk spilling or the USearch accelerator.
+The planner uses the general evaluator for shapes outside
 its optimized subset. Very large joins on that path can require substantial
 memory.
 

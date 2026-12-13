@@ -1,0 +1,175 @@
+(ns datalog-batch-checks
+  (:include "unistd.h" "string")
+  (:require [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
+            [javelin.wal :as wal]
+            [javelin.wal-file :as wal-file]))
+
+(def schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :rank {:db/valueType :db.type/long}
+             :note {:db/valueType :db.type/string :db/noindex true}})
+(def opts {:closed-schema? true :wal? true :kv-opts {:mapsize 1}})
+(def root (first *command-line-args*))
+(assert (seq root))
+
+(defn- await! [ready?]
+  (loop [attempts 1000]
+    (when-not (ready?)
+      (assert (pos? attempts) "Concurrent transaction did not arrive")
+      (cpp/usleep 10000)
+      (recur (dec attempts)))))
+
+(defn- result [job]
+  (await! #(realized? job))
+  @job)
+
+(defn- attempt [f]
+  (try [:ok (f)]
+       (catch cpp/jank.runtime.object_ref e [:error (ex-data e)])))
+
+(defn- wal-lsn [conn]
+  (get-in (wal/watermarks (:env (store/datalog-kv conn))) [:last-committed-lsn]))
+
+(defn- grouped! [conn leader followers before-release]
+  (let [queue (:batch (::store/store (meta conn)))]
+    (assert (some? queue))
+    ;; The leader starts its write while the process lock is held here.
+    ;; Admit followers one at a time to give the next batch a known order.
+    (lmdb/locked
+      (fn []
+        (let [first-job (future (attempt leader))]
+          (await! #(some? @queue))
+          (let [jobs (mapv (fn [i operation]
+                             (let [job (future (attempt operation))]
+                               (await! #(= i (count @queue)))
+                               (assert (not (realized? job)))
+                               job))
+                           (range 1 (inc (count followers))) followers)]
+            (before-release)
+            (assert (not (realized? first-job)))
+            (into [first-job] jobs)))))))
+
+(let [path (str root "/ordered")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (d/with-conn [other (d/create-conn path schema opts)]
+      (assert (not (identical? c other)))
+      (d/transact-ack! c [{:db/id 10 :key "base" :rank 0}])
+      (let [old @c revision (:revision old) lsn (wal-lsn c)
+            [one two bad three four]
+            (mapv result
+              (grouped! c
+                #(d/transact-ack! c [[:db/add 10 :rank 1]])
+                [#(d/transact! other [{:db/id -1 :key "created" :rank 2}
+                                      [:db/add 10 :rank 2]])
+                 #(d/transact! c [[:db/add 10 :rank "bad value"]])
+                 #(d/transact! c [[:db/add [:key "created"] :rank 3]
+                                  [:db/add 10 :rank 3]])
+                 #(d/transact-ack! other [[:db/add 10 :rank 4]])]
+                #(assert (= 0 (:rank (d/entity @c 10))))))
+            report2 (second two)
+            report3 (second three)
+            created (get (:tempids report2) -1)]
+        (assert (= [:ok :transacted] one four))
+        (assert (= :error (first bad)))
+        (assert (= :ok (first two) (first three)))
+        (assert (= (+ lsn 2) (wal-lsn c) (wal-lsn other)))
+        (assert (= [(+ revision 1) (+ revision 2) (+ revision 2) (+ revision 3)]
+                   (mapv :revision [(:db-before report2) (:db-after report2)
+                                    (:db-before report3) (:db-after report3)])))
+        (assert (= [(+ revision 3)] (vec (distinct (map :tx (:tx-data report2))))))
+        (assert (= [(+ revision 4)] (vec (distinct (map :tx (:tx-data report3))))))
+        (assert (= [0 1 2 2 3 4 4]
+                   (mapv #(:rank (d/entity % 10))
+                         [old (:db-before report2) (:db-after report2) (:db-before report3)
+                          (:db-after report3) @c @other])))
+        (assert (= 2 (:rank (d/entity (:db-after report2) created))))
+        (assert (= 3 (:rank (d/entity (d/db c) created))))
+        (assert (= (+ revision 4) (:revision (d/db c)))))))
+  (d/with-conn [reopened (d/create-conn path)]
+    (assert (= 4 (:rank (d/entity (d/db reopened) 10))))
+    (assert (= 3 (:rank (d/entity (d/db reopened) [:key "created"]))))
+    (assert (= 3 (wal-lsn reopened)))))
+
+(let [path (str root "/rollback")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (let [put! lmdb/store!
+          lsn (wal-lsn c)
+          initial-revision (:revision @c)
+          [leader good bad]
+          (with-redefs [lmdb/store! (fn [& args]
+                                      (if (= "e/401" (second args))
+                                        (throw (ex-info "Injected persistence failure" {:reason :injected}))
+                                        (apply put! args)))]
+            (mapv result
+              (grouped! c
+                #(d/transact-ack! c [[:db/add 5 :rank 1]])
+                [#(d/transact-ack! c [[:db/add 400 :rank 2]])
+                 #(d/transact-ack! c [[:db/add 401 :rank 3]])]
+                (constantly nil))))]
+      (assert (= [:ok :transacted] leader))
+      (assert (= [:error {:reason :injected}] good bad))
+      (assert (= (+ lsn 1) (wal-lsn c)))
+      (assert (= (inc initial-revision) (:revision (d/db c))))
+      (assert (= 1 (:rank (d/entity @c 5))))
+      (assert (nil? (d/entity @c 400)))
+      (assert (nil? (d/entity @c 401))))))
+
+(let [path (str root "/resize")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (let [other (d/create-conn path schema opts)
+          big (cpp/std.string (cpp/size_t 1250000) (cpp/char 97))
+          before (wal-lsn c)
+          [leader closed resized tail]
+          (try
+            (mapv result
+              (grouped! c
+                #(d/transact-ack! c [[:db/add 7 :rank 1]])
+                [#(d/transact-ack! other [[:db/add 7 :rank 9]])
+                 #(d/transact-ack! c [[:db/add 7 :note big]])
+                 #(d/transact-ack! c [[:db/add 7 :rank 2]])]
+                #(d/close other)))
+            (finally (d/close other)))]
+      (assert (= [:ok :transacted] leader resized tail))
+      (assert (= :error (first closed)))
+      (assert (= (+ before 2) (wal-lsn c)))
+      (assert (= 1250000 (count (:note (d/entity @c 7)))))
+      (assert (= 2 (:rank (d/entity @c 7))))))
+  (d/with-conn [reopened (d/create-conn path)]
+    (assert (= 1250000 (count (:note (d/entity @reopened 7)))))
+    (assert (= 2 (:rank (d/entity @reopened 7))))))
+
+(let [path (str root "/replay")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (let [flush! wal-file/flush!
+          flushes (atom 0)
+          synced (promise)
+          resume (promise)]
+      (with-redefs [wal-file/flush! (fn [fd]
+                                     (flush! fd)
+                                     (when (= 2 (swap! flushes inc))
+                                       (deliver synced true)
+                                       @resume
+                                       (throw (ex-info "Interrupted after WAL fsync" {:reason :after-sync}))))]
+        (let [[leader first-write second-write]
+              (grouped! c
+                #(d/transact-ack! c [[:db/add 6 :rank 1]])
+                [#(d/transact-ack! c [[:db/add 6 :rank 2]])
+                 #(d/transact-ack! c [[:db/add 6 :rank 3]])]
+                (constantly nil))]
+          (try
+            (await! #(realized? synced))
+            (assert (not (realized? first-write)))
+            (assert (not (realized? second-write)))
+            (assert (= 1 (wal-lsn c) (:rank (d/entity @c 6))))
+            (finally (deliver resume true)))
+          (assert (= [:ok :transacted] (result leader)))
+          (assert (= [:error {:reason :after-sync}] (result first-write) (result second-write)))
+          (assert (= 1 (wal-lsn c) (:rank (d/entity @c 6))))))))
+  ;; The batch was durable but unacknowledged. Recovery restores both
+  ;; logical revisions and the final entity values together.
+  (d/with-conn [c (d/create-conn path)]
+    (assert (= 2 (wal-lsn c)))
+    (assert (= 3 (:revision (d/db c)) (:rank (d/entity @c 6))))))
+
+(println :jank-datalog-batch-passed)

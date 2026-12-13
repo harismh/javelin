@@ -1,4 +1,5 @@
 """Draw the median and range of each three-pass prepared YCSB replay."""
+import argparse
 import csv
 from pathlib import Path
 from statistics import median
@@ -9,7 +10,9 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.transforms import blended_transform_factory
 
-ROOT = Path(__file__).resolve().parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--results", type=Path, default=Path(__file__).resolve().parent)
+ROOT = parser.parse_args().results
 SERIES = [("javelin", "Javelin", "o", "#c52e49"),
           ("before", "Previous Javelin", "s", "#687984"),
           ("datalevin", "Datalevin", "^", "#238532")]

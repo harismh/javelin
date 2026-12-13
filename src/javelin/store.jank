@@ -168,7 +168,9 @@
                            (fn [txn]
                              {:id nil :snapshot (materialize txn (initialize! txn schema opts))})))))
             store {:path path :handle active :members (atom []) :published published
-                   :scopes (atom 0) :writing (atom false)}]
+                   :scopes (atom 0) :writing (atom false)
+                   :batch (when (get-in active [:journal :opts :wal?])
+                            (async-writer/batch-queue))}]
         (when path (swap! stores assoc path store))
         (vreset! ready true)
         store)
@@ -373,9 +375,8 @@
   (check-view database)
   (assoc (:after (changes database forms)) :revision -1))
 
-(defn- persist-changes! [txn before forms]
-  (let [{:keys [after changed updates] :as result} (changes before forms)
-        ;; An imported base has no complete on-disk AVE, so ave-range always
+(defn- persist-result! [txn before {:keys [after changed updates] :as result}]
+  (let [;; An imported base has no complete on-disk AVE, so ave-range always
         ;; uses the immutable in-memory index. Persist the column differences
         ;; instead of maintaining a second, partial index of changed values.
         after (if (:transactional-base before)
@@ -395,8 +396,15 @@
           ;; entity (or tombstone) suffices for reopen and the scan fallback.
           (lmdb/store! txn (str "e/" e)
                        (when (or (:transactional-base before) attrs) (edn/encode (or attrs {})))))))
-    (write-header! txn (dissoc after :entities :ave :identity-index))
     (assoc result :after after)))
+
+(defn- persist-header! [txn data]
+  (write-header! txn (dissoc data :entities :ave :identity-index)))
+
+(defn- persist-changes! [txn before forms]
+  (let [result (persist-result! txn before (changes before forms))]
+    (persist-header! txn (:after result))
+    result))
 
 (defn- report [conn before {:keys [after tempids tx-data]}]
   (let [id (inc (:revision after))]
@@ -443,7 +451,7 @@
             after (:after (persist-changes! txn base forms))]
         [(view conn after) after]))))
 
-(defn- transact-operation! [conn forms with-report?]
+(defn- transact-direct! [conn forms with-report?]
   (if-let [{:keys [aborted txn]} (writer conn)]
     (do
       (live conn)
@@ -466,6 +474,57 @@
              (report conn before result)
              :transacted)
            (:after result)])))))
+
+(defn- batchable-snapshot? [data]
+  (and (not (:transactional-base data))
+       (not (:sparse-base data))
+       (not (:remote-history data))))
+
+(defn- single-request [[conn forms report?]]
+  (transact-direct! conn forms report?))
+
+(defn- apply-batch! [txn before requests]
+  (let [[after outcomes]
+        (reduce (fn [[data outcomes] [conn forms report?]]
+                  (let [[ok value] (async-writer/attempt
+                                     (fn []
+                                       (live conn)
+                                       (changes data forms)))]
+                    (if ok
+                      ;; Only pure validation errors are request-local. A
+                      ;; persistence error may have partially changed txn.
+                      (let [result (persist-result! txn data value)
+                            response (if report? (report conn data result) :transacted)]
+                        [(:after result) (conj outcomes (async-writer/success response))])
+                      [data (conj outcomes (async-writer/failure value))])))
+                [before []] requests)]
+    (if (identical? before after)
+      [nil nil outcomes]
+      (do
+        (persist-header! txn after)
+        [after (lmdb/snapshot-id txn) outcomes]))))
+
+(defn- commit-requests! [{:keys [handle members writing] :as store} requests]
+  (lmdb/locked
+    (fn []
+      (let [batch (when (and (seq @members) (not @writing))
+                    (wal/transact-growing handle
+                      (fn [txn]
+                        (let [before (read-current store txn)]
+                          (when (batchable-snapshot? before)
+                            (apply-batch! txn before requests))))))]
+        (if-let [[after id outcomes] batch]
+          (do (when after (publish! store after id)) outcomes)
+          (mapv #(async-writer/attempt (fn [] (single-request %))) requests))))))
+
+(defn- transact-operation! [conn forms with-report?]
+  (if (writer conn)
+    (transact-direct! conn forms with-report?)
+    (let [{:keys [batch published] :as store} (live conn)]
+      (if (and batch (batchable-snapshot? (:snapshot @published)))
+        (async-writer/batch! batch [conn forms with-report?] single-request
+                             #(commit-requests! store %))
+        (transact-direct! conn forms with-report?)))))
 
 (defn transact! [conn forms]
   (transact-operation! conn forms true))

@@ -186,6 +186,7 @@
                                   #(reset! dbis (catalog-init %)))
                _ (vreset! active-handle active)
                db {:env active :path canonical :closed (atom false) :dbis dbis :tail (atom nil)
+                   :batch (when (get-in active [:journal :opts :wal?]) (writer/batch-queue))
                    :flags flags :options opts}]
            db)
          (catch cpp/jank.runtime.object_ref e
@@ -304,7 +305,42 @@
 (defn- encode-key [key type]
   (when (nil? key) (fail "KV key is nil" {}))
   (key-code type key))
-(defn- transact-ops [db get-txn ops]
+(def ^:private update-unset ::update-unset)
+(defn- update-request [name key f vt args]
+  (let [bindings (get-thread-bindings)]
+    {:name name :key key :value-type vt
+     :binding-group (set (keys bindings))
+     :f (fn [prior] (with-bindings bindings (apply f prior args)))
+     :result (volatile! update-unset)}))
+(defn- update-result [request raw]
+  (let [result (:result request)]
+    (if (identical? update-unset @result)
+      (let [outcome (writer/attempt
+                      #(enc-value (:value-type request)
+                                  ((:f request)
+                                   (when raw (dec-value (:value-type request) raw)))))]
+        (vreset! result outcome)
+        outcome)
+      @result)))
+(defn- update-step! [get-txn request]
+  (let [{:keys [name key]} request
+        [dbi-ok dbi] (writer/attempt #(get-txn name))]
+    (if-not dbi-ok
+      (writer/failure dbi)
+      (let [t dbi
+            raw (lmdb/lookup t key)
+            [ok value] (update-result request raw)]
+        (if ok
+          (do (lmdb/store! t key value) (writer/success :transacted))
+          (writer/failure value))))))
+(defn- update-one! [db request]
+  (let [outcome (write-dbis! db #(update-step! % request))]
+    (if (first outcome) (second outcome) (throw (second outcome)))))
+(defn- update-batch! [db requests]
+  (write-dbis! db
+    (fn [get-txn]
+      (mapv #(update-step! get-txn %) requests))))
+(defn- transact-ops [get-txn ops]
   (doseq [[name op key value flags] ops]
     (let [t (get-txn name)]
       (case op
@@ -312,6 +348,25 @@
         :del (lmdb/store! t key nil)
         :put (lmdb/store! t key value flags))))
   :transacted)
+(defn- plain-ops? [ops key-limit]
+  ;; Conditional puts can reject an otherwise valid request after earlier
+  ;; edits. Keep those, catalog operations and oversized keys independent.
+  (and (seq ops)
+       (every? (fn [[_ op key _ flags]]
+                 (and (not= op :clear) (or (nil? flags) (zero? flags))
+                      (<= (count key) key-limit)))
+               ops)))
+(defn- commit-ops! [db requests]
+  (write-dbis! db
+    (fn [get-txn]
+      (let [dbis @(:dbis db)]
+        (mapv (fn [ops]
+                ;; Resolve every name before the first edit in this request.
+                ;; Once mutations start, any native error aborts the group.
+                (let [[ok _ :as outcome]
+                      (writer/attempt #(doseq [[name] ops] (require-dbi dbis name)))]
+                  (if ok (writer/success (transact-ops get-txn ops)) outcome)))
+              requests)))))
 (defn- prepare-op [name kt vt row]
   (let [op (first row) db-name (or name (second row)) i (if name 1 2) k (nth row i nil)]
     (check-user-name db-name)
@@ -328,8 +383,13 @@
   ([db name txs] (transact-kv db name txs :data :data))
   ([db name txs kt] (transact-kv db name txs kt :data))
   ([db name txs kt vt]
-   (let [ops (mapv #(prepare-op name kt vt %) txs)]
-     (write-dbis! db #(transact-ops db % ops)))))
+   (let [ops (mapv #(prepare-op name kt vt %) txs)
+         queue (:batch db)
+         single (fn [rows] (write-dbis! db #(transact-ops % rows)))]
+     (if (and queue (plain-ops? ops (:key-limit (:env db))))
+       (do (check-writable db)
+           (writer/batch! queue ops single #(commit-ops! db %) :plain))
+       (single ops)))))
 (defn transact-kv-async
   ([db txs] (transact-kv-async db nil txs :data :data nil))
   ([db name txs] (transact-kv-async db name txs :data :data nil))
@@ -359,19 +419,27 @@
   ([db name k f kt vt & args]
    (check-user-name name)
    (let [key (encode-key k kt)
-         computed? (volatile! false)
-         encoded (volatile! nil)]
-     (write-dbis! db
-       (fn [get-txn]
-         (let [t (get-txn name)
-               value (if @computed? @encoded
-                         (let [prior (when-let [raw (lmdb/lookup t key)] (dec-value vt raw))
-                               next-value (enc-value vt (apply f prior args))]
-                           (vreset! encoded next-value)
-                           (vreset! computed? true)
-                           next-value))]
-           (lmdb/store! t key value)
-           :transacted))))))
+         batch (:batch db)]
+     (check-writable db)
+     (if (and batch (<= (count key) (:key-limit (:env db))))
+       (let [request (update-request name key f vt args)]
+         (writer/batch! batch request
+           #(update-one! db %)
+           #(update-batch! db %)
+           (:binding-group request)))
+       (let [computed? (volatile! false)
+             encoded (volatile! nil)]
+         (write-dbis! db
+           (fn [get-txn]
+             (let [t (get-txn name)
+                   value (if @computed? @encoded
+                             (let [prior (when-let [raw (lmdb/lookup t key)] (dec-value vt raw))
+                                   next-value (enc-value vt (apply f prior args))]
+                               (vreset! encoded next-value)
+                               (vreset! computed? true)
+                               next-value))]
+               (lmdb/store! t key value)
+               :transacted))))))))
 (defn prepare-get-value
   ([db name] (prepare-get-value db name :data :data true))
   ([db name kt] (prepare-get-value db name kt :data true))

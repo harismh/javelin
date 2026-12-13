@@ -126,12 +126,9 @@ worker count. Both start with identical loads. The `verified` rows in
 and durable positions in the last two fields. These positions do not
 count system calls or isolate the cost of flushing.
 
-The next write experiment should let a single writer drain a bounded
-batch of already waiting requests, keep each caller's outcome separate
-and acknowledge success only after durable commit. Compare with the
-single-request path under A and B. Check single-worker latency, rollback
-and recovery as well as eight-worker throughput. C and E also expose
-read costs that batching alone cannot address.
+The [next experiment](batching.md) lets a single writer drain a bounded
+batch of waiting requests. It checks single-worker latency, rollback
+and recovery alongside eight-worker throughput.
 
 ## Measurement
 

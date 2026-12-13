@@ -6,11 +6,11 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
-The [latest prepared replay](writes.md) compares the updated journal
-and transaction path with the previous Javelin build and original
-Datalevin. It covers A, B, C and E through both Datalog and KV, with
-three runs at one and eight workers. It reports loading time separately
-from individual requests.
+The [latest prepared replay](batching.md) measures concurrent write
+batching against the previous Javelin build and original Datalevin.
+It covers A, B, C and E through both Datalog and KV, with three runs
+at one and eight workers. The [earlier experiment](writes.md) measured
+journal encoding and transaction report costs.
 
 The [snapshot measurements](lifecycle.md) compare three ways to read a
 snapshot at every worker count from 1 to 8. With an atomic handoff of

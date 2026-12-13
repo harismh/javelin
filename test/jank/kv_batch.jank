@@ -1,0 +1,177 @@
+(ns kv-batch-checks
+  (:require [javelin.kv :as kv]
+            [javelin.lmdb :as lmdb]
+            [javelin.wal :as wal]))
+
+(def ^:dynamic *suffix* "")
+(defn- await! [value]
+  (loop [attempts 1000]
+    (if (realized? value)
+      @value
+      (do
+        (assert (pos? attempts) "Timed out waiting for a KV write")
+        (cpp/usleep 10000)
+        (recur (dec attempts))))))
+(defn- outcome [f]
+  (try [:ok (f)]
+       (catch cpp/jank.runtime.object_ref e [:error (ex-data e)])))
+(defn- wait-until! [ready?]
+  (loop [attempts 1000]
+    (when-not (ready?)
+      (assert (pos? attempts) "Timed out waiting for queued KV writes")
+      (cpp/usleep 10000)
+      (recur (dec attempts)))))
+(defn- grouped! [db leader followers before-release]
+  (let [queue (:batch db)]
+    (assert (some? queue))
+    (lmdb/locked
+      (fn []
+        (let [first-job (future (outcome leader))]
+          (wait-until! #(some? @queue))
+          (let [jobs (mapv (fn [i operation]
+                             (let [job (future (outcome operation))]
+                               (wait-until! #(= i (count @queue)))
+                               (assert (not (realized? job)))
+                               job))
+                           (range 1 (inc (count followers))) followers)]
+            (before-release)
+            (assert (not (realized? first-job)))
+            (into [first-job] jobs)))))))
+
+(let [root (first *command-line-args*)
+      path (str root "/updates")
+      db (kv/open-kv path {:mapsize 1 :wal? true})
+      calls (atom 0)]
+  (assert (seq root))
+  (try
+    (kv/open-dbi db "ordered")
+    (kv/transact-kv db "ordered" [[:put "key" "base"]] :string :string)
+    (let [before (:last-committed-lsn (wal/watermarks (:env db)))
+          jobs (grouped!
+                 db
+                 #(binding [*suffix* "L"]
+                    (kv/update-kv db "ordered" "key"
+                      (fn [value] (swap! calls inc) (str value *suffix*)) :string :string))
+                 (mapv (fn [suffix]
+                         (fn []
+                           (binding [*suffix* suffix]
+                             (kv/update-kv db "ordered" "key"
+                               (fn [value] (swap! calls inc) (str value *suffix*))
+                               :string :string))))
+                       ["1" "2" "3" "4"])
+                 #(assert (zero? @calls)))]
+      (assert (= (vec (repeat 5 [:ok :transacted])) (mapv await! jobs)))
+      (assert (= 5 @calls))
+      (assert (= "baseL1234" (kv/get-value db "ordered" "key" :string :string)))
+      ;; One leading commit and one four-request durable batch.
+      (assert (= (+ before 2) (:last-committed-lsn (wal/watermarks (:env db))))))
+    (let [before (:last-committed-lsn (wal/watermarks (:env db)))
+          jobs (grouped!
+                 db
+                 #(kv/update-kv db "ordered" "key" (fn [value] (str value "Z")) :string :string)
+                 [(fn []
+                    (binding [*suffix* "B"]
+                      (kv/update-kv db "ordered" "key"
+                        (fn [value] (str value *suffix*)) :string :string)))
+                  #(kv/update-kv db "ordered" "key"
+                     (fn [value] (str value *suffix*)) :string :string)]
+                 (constantly nil))]
+      (assert (= (vec (repeat 3 [:ok :transacted])) (mapv await! jobs)))
+      ;; The second follower has a different binding key and cannot inherit B.
+      (assert (= "baseL1234ZB" (kv/get-value db "ordered" "key" :string :string)))
+      (assert (= (+ before 3) (:last-committed-lsn (wal/watermarks (:env db))))))
+    (let [before (:last-committed-lsn (wal/watermarks (:env db)))
+          jobs (grouped!
+                 db
+                 #(kv/update-kv db "ordered" "key" (fn [value] (str value "X")) :string :string)
+                 [#(kv/update-kv db "missing" "key" identity :string :string)
+                  #(kv/update-kv db "ordered" "key"
+                     (fn [_] (throw (ex-info "request failed" {:reason :request})))
+                     :string :string)
+                  #(kv/update-kv db "ordered" "key"
+                     (fn [value] (str value "G")) :string :string)]
+                 (constantly nil))
+          results (mapv await! jobs)]
+      (assert (= [:ok :transacted] (first results)))
+      (assert (= :error (first (second results))))
+      (assert (= :error (first (nth results 2))))
+      (assert (= [:ok :transacted] (nth results 3)))
+      (assert (= "baseL1234ZBXG" (kv/get-value db "ordered" "key" :string :string)))
+      (assert (= (+ before 2) (:last-committed-lsn (wal/watermarks (:env db))))))
+    (let [large (cpp/std.string (cpp/size_t 1250000) (cpp/char 97))
+          counts (mapv (fn [_] (atom 0)) (range 3))
+          before (:last-committed-lsn (wal/watermarks (:env db)))
+          jobs (grouped!
+                 db
+                 #(kv/update-kv db "ordered" "leader-resize"
+                    (fn [_] (swap! (nth counts 0) inc) "leader") :string :string)
+                 [#(kv/update-kv db "ordered" "large"
+                    (fn [_] (swap! (nth counts 1) inc) large) :string :string)
+                  #(kv/update-kv db "ordered" "tail-resize"
+                    (fn [_] (swap! (nth counts 2) inc) "tail") :string :string)]
+                 (constantly nil))]
+      (assert (= (vec (repeat 3 [:ok :transacted])) (mapv await! jobs)))
+      (assert (= [1 1 1] (mapv deref counts)))
+      (assert (= 1250000 (count (kv/get-value db "ordered" "large" :string :string))))
+      (assert (= "leader" (kv/get-value db "ordered" "leader-resize" :string :string)))
+      (assert (= "tail" (kv/get-value db "ordered" "tail-resize" :string :string)))
+      (assert (= (+ before 2) (:last-committed-lsn (wal/watermarks (:env db))))))
+    (finally (kv/close-kv db)))
+  (let [reopened (kv/open-kv path {:mapsize 1 :wal? true})]
+    (try
+      (assert (= "baseL1234ZBXG" (kv/get-value reopened "ordered" "key" :string :string)))
+      (assert (= 1250000 (count (kv/get-value reopened "ordered" "large" :string :string))))
+      (assert (= "leader" (kv/get-value reopened "ordered" "leader-resize" :string :string)))
+      (assert (= "tail" (kv/get-value reopened "ordered" "tail-resize" :string :string)))
+      (finally (kv/close-kv reopened)))))
+
+(let [root (first *command-line-args*)
+      path (str root "/close")
+      db (kv/open-kv path {:mapsize 1 :wal? true})]
+  (kv/open-dbi db "ordered")
+  (let [jobs (grouped!
+               db
+               #(kv/update-kv db "ordered" "key" (constantly "leader") :string :string)
+               [#(kv/update-kv db "ordered" "key" (constantly "follower") :string :string)]
+               #(kv/close-kv db))
+        results (mapv await! jobs)]
+    (assert (every? #(= :error (first %)) results))
+    (assert (kv/closed-kv? db))))
+
+(let [path (str (first *command-line-args*) "/plain")
+      db (kv/open-kv path {:wal? true})
+      put! (fn [k v] (kv/transact-kv db "data" [[:put k v]] :string :long))]
+  (try
+    (kv/open-dbi db "data")
+    (kv/open-dbi db "other")
+    (let [before (:last-committed-lsn (kv/txlog-watermarks db))
+          jobs (grouped!
+                 db #(put! "base" 0)
+                 [#(kv/transact-kv db [[:put "data" "a" 1 :string :long]
+                                       [:put "other" "b" 2 :string :long]])
+                  #(kv/transact-kv db [[:put "data" "a" 99 :string :long]
+                                       [:put "missing" "b" 99 :string :long]])
+                  #(kv/transact-kv db "data" [[:del "base"] [:put "c" 3]] :string :long)
+                  #(put! "c" 4)
+                  #(kv/update-kv db "data" "c" inc :string :long)]
+                 (constantly nil))
+          outcomes (mapv await! jobs)]
+      (assert (= [:ok :ok :error :ok :ok :ok] (mapv first outcomes)))
+      (assert (= ["a" 1] (first (kv/get-range db "data" [:all] :string :long))))
+      (assert (= 2 (kv/get-value db "other" "b" :string :long)))
+      (assert (= 5 (kv/get-value db "data" "c" :string :long)))
+      (assert (nil? (kv/get-value db "data" "base" :string :long)))
+      ;; One initial write, one put/delete group, one callback.
+      (assert (= (+ before 3) (:last-committed-lsn (kv/txlog-watermarks db)))))
+    (assert (= :error
+               (first (outcome #(kv/transact-kv db "data"
+                                  [[:put "a" 10] [:put "c" 9 #{:nooverwrite}]]
+                                  :string :long)))))
+    (assert (= 1 (kv/get-value db "data" "a" :string :long)))
+    (finally (kv/close-kv db)))
+  (let [reopened (kv/open-kv path {:wal? true})]
+    (try
+      (assert (= [["a" 1] ["c" 5]] (kv/get-range reopened "data" [:all] :string :long)))
+      (finally (kv/close-kv reopened)))))
+
+(println :jank-kv-batch-passed)

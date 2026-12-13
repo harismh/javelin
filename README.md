@@ -160,23 +160,24 @@ The ordinary APIs return full transaction reports.
 
 ### Prepared queries and writes
 
-We [replayed A, B, C and E](benchmarks/ycsb/writes.md) three times on
-each engine with synchronous write-ahead logging. Javelin led on
-single-worker Datalog reads at **284,762 requests/s** against **237,412**
-for Datalevin. Datalevin led the other 15 comparisons, including all
-eight-worker cases. The table shows median requests per second.
+With [concurrent write batching](benchmarks/ycsb/batching.md), eight
+Datalog workers completed **12,928 requests/s** on the 50% update mix,
+up from 5,240. The 5,025 updates used a median of 1,081 journal frames.
+Datalevin handled **52,360 requests/s** on that mix. The table shows
+median requests per second over three runs with synchronous logging.
 
 | Mix at 8 workers | Javelin Datalog | Datalevin Datalog | Javelin KV | Datalevin KV |
 | --- | ---: | ---: | ---: | ---: |
-| A · 50% updates | 4,244 | 41,131 | 5,846 | 51,227 |
-| B · 5% updates | 41,205 | 238,205 | 14,978 | 458,350 |
-| C · Reads only | 123,834 | 847,715 | 19,944 | 2,715,424 |
-| E · 95% scans | 1,621 | 39,739 | 497 | 107,276 |
+| A · 50% updates | 12,928 | 52,360 | 8,053 | 66,186 |
+| B · 5% updates | 77,443 | 364,918 | 18,967 | 541,062 |
+| C · Reads only | 155,502 | 1,091,897 | 25,880 | 3,091,429 |
+| E · 95% scans | 1,759 | 43,816 | 564 | 123,228 |
 
 Each measurement covers 10,000 requests against a freshly loaded store.
-Loading in batches of 100 took **26.2% less time** through Datalog and
-**34.4% less** through KV than in the previous build. In the timed
-eight-worker A mix, throughput fell 14.6% and 4.7% respectively.
+Javelin led on single-worker Datalog reads at **305,129 requests/s**
+against **237,651** for Datalevin. Datalevin led the other 15 comparisons.
+The [earlier write experiment](benchmarks/ycsb/writes.md) measured
+the cost of loading records in batches of 100.
 The [original six-workload run](benchmarks/ycsb/README.md) also covers
 recent inserts and read-modify-write operations.
 
@@ -384,8 +385,8 @@ of matching terms, then by TF-IDF within each group.
 
 ### Write-ahead journal
 
-With `{:wal? true}`, the [journal](src/javelin/wal.jank) records each
-transaction's key-value mutations in a checksummed frame. The
+With `{:wal? true}`, the [journal](src/javelin/wal.jank) records the
+key-value mutations for each physical commit in one checksummed frame. The
 [encoder](src/javelin/wal_frame.jank) builds the frame in one buffer and
 the journal writes directly from that buffer. It calls `fsync` before
 DLMDB commits. DLMDB stores the last applied sequence number in the same
@@ -394,6 +395,16 @@ transaction as the data.
 Local `d/transact-ack!` shares validation, persistence and snapshot
 publication with `d/transact!`. It skips building the transaction report
 and returns `:transacted`. Both APIs use the same durability settings.
+
+When a writer is idle, it commits immediately. When several callers
+are waiting, the [next writer](src/javelin/writer.jank) can commit up
+to eight compatible requests together. Each successful Datalog request
+advances the revision. Each `d/transact!` report preserves that request's
+before and after snapshots. Readers see the final immutable snapshot
+after commit. KV updates to the same key run in
+queue order. A validation error rejects one request. A storage failure
+fails the entire batch. The [batching experiment](benchmarks/ycsb/batching.md)
+describes the eligible operations and recovery tests.
 
 On reopen, recovery checks the sequence and checksums, replays complete
 frames beyond that marker and trims an incomplete final frame. One process
@@ -453,10 +464,9 @@ with `:db/noindex true`.
 
 ### Large queries and deployment
 
-Javelin keeps query intermediates in memory and journals transactions
-individually. Disk spilling, group commit, read replicas and automatic
-failover remain unported. The [server](#loopback-service) currently serves
-local clients only.
+Javelin keeps query intermediates in memory. Disk spilling, read replicas
+and automatic failover remain unported. The [server](#loopback-service)
+currently serves local clients only.
 
 ## What's next
 

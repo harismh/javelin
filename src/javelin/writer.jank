@@ -1,7 +1,100 @@
 (ns javelin.writer
-  "Order asynchronous commits per handle. Call enqueue! while holding the store lock.")
+  "Hand off concurrent synchronous writes and order asynchronous commits per handle."
+  (:require [javelin.lmdb :as lmdb]))
 
-(defn enqueue! [tail write callback]
+(defn batch-queue
+  "One queue per store and commit function. Nil is idle. A vector holds
+   waiting requests while one of the submitting threads owns the next commit."
+  []
+  (atom nil))
+
+(defn success [value] [true value])
+(defn failure [error] [false error])
+
+(defn attempt [f]
+  (try (success (f))
+       (catch cpp/jank.runtime.object_ref e (failure e))
+       (catch :default _ (failure (ex-info "Native write failed" {})))))
+
+(defn- unwrap [[ok value]] (if ok value (throw value)))
+
+(defn- join! [queue request group]
+  (let [signal (promise) entry [request signal group]]
+    (loop []
+      (let [waiting @queue]
+        (if (compare-and-set! queue waiting (if waiting (conj waiting entry) []))
+          (when waiting @signal)
+          (recur))))))
+
+(defn- handoff! [queue]
+  ;; Only the current owner can remove work. A submitter racing the
+  ;; transition to idle either joins this queue or becomes the next owner.
+  (loop []
+    (let [waiting @queue]
+      (if (seq waiting)
+        (deliver (second (first waiting)) ::lead)
+        (when-not (compare-and-set! queue waiting nil) (recur))))))
+
+(def ^:private batch-limit 8)
+
+(defn- batch-size [waiting]
+  (let [limit (min batch-limit (count waiting))
+        group (nth (first waiting) 2)]
+    (loop [i 1]
+      (if (and (< i limit) (= group (nth (nth waiting i) 2)))
+        (recur (inc i))
+        i))))
+
+(defn- drain! [queue]
+  ;; Detach after waking. Requests arriving during the handoff can still
+  ;; join this commit. Never retain completed requests in the tail.
+  (loop []
+    (let [waiting @queue
+          n (batch-size waiting)
+          overflow? (> (count waiting) n)
+          remaining (if overflow? (vec (drop n waiting)) [])]
+      (if (compare-and-set! queue waiting remaining)
+        (if overflow? (subvec waiting 0 n) waiting)
+        (recur)))))
+
+(defn- commit-group! [batch commit]
+  (let [n (count batch)
+        [ok result] (attempt
+                      (fn []
+                        (let [answers (commit (mapv first batch))]
+                          (when-not (and (vector? answers) (= n (count answers)))
+                            (throw (ex-info "Missing write outcomes" {:expected n})))
+                          answers)))
+        outcomes (if ok result (vec (repeat n (failure result))))]
+    ;; The leader returns directly. The other callers are still parked on
+    ;; their signals until commit, durability and publication have finished.
+    (dotimes [i (dec n)]
+      (let [index (inc i)]
+        (deliver (second (nth batch index)) (nth outcomes index))))
+    (unwrap (first outcomes))))
+
+(defn batch!
+  "Commit immediately when idle. Contending callers form bounded FIFO batches.
+   single takes one request and returns its value. commit accepts a vector of
+   requests and returns one success or failure pair per request, in order.
+   Only consecutive requests with equal group keys can share a commit."
+  ([queue request single commit] (batch! queue request single commit nil))
+  ([queue request single commit group]
+   (if (lmdb/lifecycle-owner?)
+     (single request)
+     (let [answer (when-not (compare-and-set! queue nil []) (join! queue request group))]
+       (cond
+         (nil? answer) (try (single request) (finally (handoff! queue)))
+         (identical? ::lead answer)
+         (try
+           (let [batch (drain! queue)]
+             (if (= 1 (count batch)) (single request) (commit-group! batch commit)))
+           (finally (handoff! queue)))
+         :else (unwrap answer))))))
+
+(defn enqueue!
+  "Call while holding the store lock."
+  [tail write callback]
   (let [previous @tail done (promise)]
     (reset! tail done)
     (future

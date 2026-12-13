@@ -1,19 +1,37 @@
 (ns javelin.lmdb
   "DLMDB handles and copied UTF-8 records. Cursors never escape their transaction."
-  (:include "dlmdb.h" "filesystem" "jtl/immutable_string.hpp" "mutex" "string_view")
+  (:include "dlmdb.h" "filesystem" "jtl/immutable_string.hpp" "mutex" "pthread.h" "string_view")
   (:require [clojure.string :as str]
             [javelin.native-string :as native-string]))
 
 ;; jank's locking macro still expands to the JVM monitor primitives. Re-entering
 ;; is necessary for reads on the parent connection during a write scope.
 (defonce ^:private guard (cpp/box (cpp/new std.recursive_mutex)))
+(defonce ^:private guard-key
+  (let [key (cpp/pthread_key_t)]
+    (when (cpp/!= 0 (cpp/pthread_key_create (cpp/& key) cpp/nullptr))
+      (throw (ex-info "Cannot track the lifecycle lock owner" {})))
+    (long key)))
 (defonce ^:private paths (atom #{}))
 (def ^:dynamic *record-mutation* nil)
 
+(defn lifecycle-owner?
+  "A caller holding the lifecycle lock must never wait on a different writer."
+  []
+  (cpp/!= cpp/nullptr (cpp/pthread_getspecific (cpp/pthread_key_t guard-key))))
+
 (defmacro ^:private with-lifecycle-lock [& body]
-  `(let [mutex# (cpp/unbox (:* std.recursive_mutex) guard)]
+  `(let [mutex# (cpp/unbox (:* std.recursive_mutex) guard)
+         key# (cpp/pthread_key_t guard-key)
+         outer# (cpp/== cpp/nullptr (cpp/pthread_getspecific key#))]
      (.lock mutex#)
-     (try ~@body (finally (.unlock mutex#)))))
+     (try
+       (when (and outer# (cpp/!= 0 (cpp/pthread_setspecific key# (cpp/unsafe-cast (:* void) mutex#))))
+         (throw (ex-info "Cannot mark the lifecycle lock owner" {})))
+       ~@body
+       (finally
+         (when outer# (cpp/pthread_setspecific key# cpp/nullptr))
+         (.unlock mutex#)))))
 
 (defn locked [f] (with-lifecycle-lock (f)))
 

@@ -1,0 +1,94 @@
+(ns writer-batch-checks
+  (:include "unistd.h")
+  (:require [javelin.lmdb :as lmdb]
+            [javelin.writer :as writer]))
+
+(defn- wait-for! [ready?]
+  (loop [left 1000]
+    (when-not (ready?)
+      (assert (pos? left) "Writer made no progress")
+      (cpp/usleep 10000)
+      (recur (dec left)))))
+
+(defn- result [job]
+  (wait-for! #(realized? job))
+  @job)
+
+;; The lifecycle lock can be recursive. An inner call, even on a different
+;; store, cannot wait for a writer blocked on the same lifecycle lock.
+(let [queue (writer/batch-queue)
+      acquire (fn [request] (lmdb/locked (fn [] request)))]
+  (assert (not (lmdb/lifecycle-owner?)))
+  (let [blocked (lmdb/locked
+                  (fn []
+                    (let [job (future (writer/batch! queue :first acquire nil))]
+                      (wait-for! #(some? @queue))
+                      (assert (lmdb/lifecycle-owner?))
+                      (assert (= :nested (writer/batch! queue :nested acquire nil)))
+                      (assert (lmdb/lifecycle-owner?))
+                      (assert (empty? @queue))
+                      job)))]
+    (assert (= :first (result blocked)))
+    (assert (nil? @queue)))
+  (assert (not (first (writer/attempt #(lmdb/locked (fn [] (throw (ex-info "boom" {}))))))))
+  (assert (not (lmdb/lifecycle-owner?))))
+
+;; One failing owner followed by five waiters exercises two consecutive
+;; handoffs and a final singleton. No waiter should see a partial outcome.
+(with-redefs [writer/batch-limit 2]
+  (let [queue (writer/batch-queue)
+        resume (promise)
+        seen (atom [])
+        single (fn [id]
+                 (swap! seen conj [id])
+                 (if (= 0 id)
+                   (do @resume (throw (ex-info "Single failure" {:who id})))
+                   id))
+        commit (fn [ids]
+                 (swap! seen conj ids)
+                 (case (first ids)
+                   1 (throw (ex-info "Commit failure" {:who :batch}))
+                   3 [(writer/failure (ex-info "Invalid" {:who 3})) (writer/success false)]))
+        submit (fn [id]
+                 (future
+                   (try (writer/batch! queue id single commit)
+                        (catch cpp/jank.runtime.object_ref e [:error (:who (ex-data e))]))))
+        leader (submit 0)]
+    (try
+      (wait-for! #(some? @queue))
+      (let [followers (mapv (fn [id]
+                              (let [job (submit id)]
+                                (wait-for! #(= id (count @queue)))
+                                job))
+                            (range 1 6))]
+        (assert (not-any? realized? followers))
+        (deliver resume true)
+        (assert (= [[:error 0] [:error :batch] [:error :batch] [:error 3] false 5]
+                   (mapv result (into [leader] followers))))
+        (assert (= [[0] [1 2] [3 4] [5]] @seen))
+        (assert (nil? @queue))
+        (assert (= 6 (writer/batch! queue 6 single commit))))
+      (finally (deliver resume true)))))
+
+;; Race the idle transition with repeated submissions from eight callers.
+(let [queue (writer/batch-queue)
+      committed (atom [])
+      single (fn [id] (swap! committed conj id) id)
+      commit (fn [ids]
+               (assert (<= 2 (count ids) 8))
+               (swap! committed into ids)
+               (mapv writer/success ids))
+      start (promise)
+      jobs (mapv (fn [worker]
+                   (future
+                     @start
+                     (dotimes [i 100]
+                       (let [id (+ (* worker 100) i)]
+                         (assert (= id (writer/batch! queue id single commit)))))
+                     true)) (range 8))]
+  (deliver start true)
+  (assert (every? true? (mapv result jobs)))
+  (assert (= (range 800) (sort @committed)))
+  (assert (nil? @queue)))
+
+(println :writer-batch-passed)
