@@ -64,6 +64,47 @@
           (finally (deliver resume true)))
         (await! reader)))))
 
+(defn- publication-between-views! [conn other]
+  ;; Stop the writer between member updates. A probe can already see the
+  ;; native commit, but the second connection still holds the old view.
+  (let [published (:published (:javelin.store/store (meta conn)))
+        old-root @published
+        prior @other
+        expected (inc (:revision prior))
+        paused (promise)
+        resume (promise)
+        probed (promise)
+        view store/view
+        probe lmdb/committed-id]
+    (with-redefs [store/view
+                  (fn [member data]
+                    (when (identical? member other)
+                      (deliver paused true)
+                      (await! resume))
+                    (view member data))
+                  lmdb/committed-id
+                  (fn [handle]
+                    (let [id (probe handle)]
+                      (deliver probed id)
+                      id))]
+      (let [writer (future (d/transact! conn [[:db/add 3 :row/value 9100]]))]
+        (try
+          (await! paused)
+          (assert (= expected (:revision @conn)))
+          (assert (identical? prior @other))
+          (let [reader (future (d/db other))]
+            (assert (> (await! probed) (:id old-root)))
+            (assert (identical? old-root @published))
+            (deliver resume true)
+            (let [report (await! writer)
+                  fresh (await! reader)]
+              (assert (= expected (get-in report [:db-after :revision])
+                         (:revision fresh) (:revision @conn) (:revision @other)))
+              (assert (= #{9100} (get-in fresh [:entities 3 :row/value])))
+              (assert (= #{3} (get-in prior [:entities 3 :row/value])))
+              (assert (identical? other (store/connection fresh)))))
+          (finally (deliver resume true)))))))
+
 (d/with-conn [conn (d/create-conn path schema)]
   (d/transact! conn (rows))
   (let [initial (d/db conn)]
@@ -87,6 +128,16 @@
         (assert (= (inc (:revision prior)) (:revision latest)))
         (assert (= #{9000} (get-in latest [:entities 2 :row/value])))
         (assert (= #{2} (get-in prior [:entities 2 :row/value]))))
+      (publication-between-views! conn other)
+      (let [prior (d/db conn)
+            during (change-after-probe! conn #(external-commit! conn 1 9004))
+            fresh (d/db conn)]
+        ;; The read whose ID probe predates this external commit may legally
+        ;; return its old immutable snapshot; the next probe must see it.
+        (assert (= (:revision prior) (:revision during)))
+        (assert (= (inc (:revision prior)) (:revision fresh)))
+        (assert (= 9004 (first (get-in fresh [:entities 1 :row/external]))))
+        (assert (= (:revision fresh) (:revision @conn))))
       ;; The other connections keep the underlying handle open.
       (d/with-conn [closing (d/create-conn path schema)]
         (assert (= "Connection is closed" (change-after-probe! closing #(d/close closing)))))

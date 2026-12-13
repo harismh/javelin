@@ -153,28 +153,28 @@ The ordinary APIs return full transaction reports.
 
 ## Performance on embedded YCSB
 
-Javelin completed **1,080,091 point reads/s** with five workers sharing
+Javelin completed **1,040,457 point reads/s** with five workers sharing
 one immutable snapshot. Checking DLMDB for external commits on every
-request peaked at **797,995 reads/s**. Each query returned ten 100-byte
-fields from the same revision of a warm, 10,000-record database.
+request peaked at **938,142 reads/s** with six workers. Each query
+returned ten 100-byte fields from a warm, unchanged 10,000-record database.
 
-![Point reads per second with one to eight workers on three snapshot paths](benchmarks/ycsb/results/2026-12-13/reader-reuse/scaling.svg)
+![Point reads per second with one to eight workers on three snapshot paths](benchmarks/ycsb/results/2026-12-13/lifecycle/scaling.svg)
 
 | Workload C, reads/s | Javelin, 4 workers | Datalevin, 4 workers | Javelin, 8 workers | Datalevin, 8 workers |
 | --- | ---: | ---: | ---: | ---: |
-| Pinned snapshot | 1,050,602 | 203,872 | 618,223 | 337,647 |
-| Published via `@conn` | 1,052,371 | 204,236 | 610,967 | 333,863 |
-| Fresh via `(d/db conn)` | 757,519 | 203,845 | 666,080 | 343,809 |
+| Pinned snapshot | 1,014,199 | 196,730 | 681,217 | 342,995 |
+| Published via `@conn` | 1,001,876 | 198,181 | 684,876 | 341,549 |
+| Fresh via `(d/db conn)` | 858,995 | 197,425 | 768,335 | 343,353 |
 
-[Reusing a DLMDB reader slot](benchmarks/ycsb/reader-reuse.md) and
-validating the published snapshot outside the lock raised fresh
-throughput at eight workers from 276,000 to **666,080 reads/s**.
-Fresh p99 latency fell from 117 to 77.5 µs. Datalevin's `d/db`
-dereferences the connection and had a p99 of 58.7 µs at that width.
-Peak process footprint across the snapshot runs was **276.6 MiB** for
-Javelin and **1,169.1 MiB** for Datalevin.
+With [atomic reader slot handoff](benchmarks/ycsb/lifecycle.md), fresh
+reads gained **23.3%** at six workers and lost **5.1%** at one against
+the previous build. At eight workers, fresh reads gained 13.9%, though
+the two paths that skip the check also gained about 10%. Fresh p99
+latency fell from 78 to 73 µs. Datalevin's `d/db` dereferences the
+connection and had a p99 of 59.4 µs at that width. Peak process footprint
+was **291.8 MiB** for Javelin and **1,182.0 MiB** for Datalevin.
 
-All three Javelin paths slowed beyond five workers. The
+All three Javelin paths still ran slower at eight workers than at four. The
 [earlier 14-worker experiment](benchmarks/ycsb/scaling.md) also
 measured allocation and contention. In a separate
 [earlier prepared replay](benchmarks/ycsb/identity.md#prepared-ycsb),
@@ -188,13 +188,16 @@ An ordinary [connection](src/javelin/store.jank) keeps entity and attribute
 maps in memory. A writer publishes a new immutable snapshot after commit.
 Readers can keep using the old value. Dereferencing `@conn` reads the last
 locally published snapshot. Calling `d/db` also checks the DLMDB transaction
-ID for commits made outside the connection. For that check, readers take
-turns renewing one native read transaction. Resetting it releases the
-revision and keeps the slot available. Each reader then checks that the
-published snapshot stayed the same while it obtained its view. If the
-database changed, a reader can rebuild the snapshot while other readers
-continue. A concurrent publication makes it retry before replacing the
-shared value.
+ID for commits made outside the connection. A reader can claim a reset
+transaction with one compare-and-set, renew it, read the ID and release
+the revision. If the slot is busy, a second transaction is available under
+the lifecycle lock.
+
+The writer updates each connection's view before publishing the immutable
+record that pairs the snapshot with its transaction ID. Readers verify
+that the ID matches and the record stayed the same while they read their
+view. On a mismatch, a reader can rebuild the snapshot while other readers
+continue. If another publication wins, it retries.
 
 Native readers pin the mapping for the lifetime of their transaction.
 Closing the environment prevents new reads and delays unmapping until

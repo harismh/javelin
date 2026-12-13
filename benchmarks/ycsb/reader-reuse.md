@@ -139,7 +139,7 @@ python3 -B "$suite/benchmark.py" prepare "$work/prepared" --tree "$tree" \
 inputs="$work/prepared/inputs"
 mkdir "$work/before" "$work/javelin"
 git archive 9bf542c6 src | tar -xf - -C "$work/before"
-cp -R src "$work/javelin/"
+git archive eb6be0ff src | tar -xf - -C "$work/javelin"
 for engine in before javelin; do
   script/build-jank-benchmark snapshots "$work/$engine/src" "$work/$engine"
 done
@@ -167,14 +167,14 @@ Run the shorter validation and pool controls separately. Both use
 ```sh
 mkdir "$work/readers"
 cp -R "$work/before/src" "$work/readers/"
-cp src/javelin/lmdb.jank "$work/readers/src/javelin/"
+cp "$work/javelin/src/javelin/lmdb.jank" "$work/readers/src/javelin/"
 script/build-jank-benchmark snapshots "$work/readers/src" "$work/readers"
 for engine in javelin readers; do
   python3 -B "$suite/snapshots.py" "$engine" "$work/validation" \
     --binary "$work/$engine/snapshot-bench" --inputs "$inputs" --repeats 10 --widths 1 4 5 8
 done
 mkdir "$work/pool"
-cp -R src "$work/pool/"
+cp -R "$work/javelin/src" "$work/pool/"
 patch -s -p1 -d "$work/pool" < "$suite/results/2026-12-13/reader-reuse/pool.patch"
 script/build-jank-benchmark snapshots "$work/pool/src" "$work/pool"
 for order in forward reverse; do

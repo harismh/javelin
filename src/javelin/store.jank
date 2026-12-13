@@ -197,13 +197,15 @@
   (group conn))
 
 (defn- publish! [store data id]
-  ;; Publish only after a successful commit, or after validating a reader's
-  ;; root under the same lock. An empty write can leave its candidate ID
-  ;; unused, so in that case the next read must validate the header.
+  ;; Writers and refreshes serialize here, but a committed-ID probe can
+  ;; run concurrently. Publish the immutable root last so a reader that
+  ;; sees its ID will also see the matching view on every connection.
   (let [prior (:snapshot @(:published store))]
-    (reset! (:published store) {:id id :snapshot data})
     (when-not (identical? data prior)
-      (doseq [c @(:members store)] (reset! c (view c data))))))
+      (doseq [c @(:members store)] (reset! c (view c data))))
+    ;; An empty write can leave its candidate ID unused. A nil ID forces
+    ;; the next read to validate the header.
+    (reset! (:published store) {:id id :snapshot data})))
 
 (defn- read-current [store txn]
   (let [h (header txn)
@@ -233,9 +235,9 @@
     (if (writer conn)
       @conn
       (loop []
-        ;; Sample the published root before probing under the lifecycle lock.
-        ;; A concurrent publication replaces it, so validate after reading
-        ;; this connection's own view. A miss takes the guarded refresh path.
+        ;; The probe need not hold the lifecycle lock. Validate the same
+        ;; immutable root around the probe and this connection's view.
+        ;; A miss or a closed connection goes through the guarded refresh.
         (let [root @(:published store)
               id (lmdb/committed-id (:handle store))
               view @conn]

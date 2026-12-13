@@ -55,17 +55,86 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
         info (cpp/MDB_envinfo)]
     (lmdb/check :env-info (cpp/mdb_env_info env (cpp/& info)))
     (try
-      (dotimes [_ (dec (long (.-me_maxreaders info)))]
-        (let [txn (#cpp (:* MDB_txn))]
-          (lmdb/check :begin (cpp/mdb_txn_begin env cpp/nullptr cpp/MDB_RDONLY (cpp/& txn)))
-          (cpp/mdb_txn_reset txn)
-          (vswap! others conj (cpp/box txn))))
+      (let [remaining (- (long (.-me_maxreaders info)) (reserved-reader-slots handle))]
+        (assert (pos? remaining) remaining)
+        (dotimes [_ remaining]
+          (let [txn (#cpp (:* MDB_txn))]
+            (lmdb/check :begin (cpp/mdb_txn_begin env cpp/nullptr cpp/MDB_RDONLY (cpp/& txn)))
+            (cpp/mdb_txn_reset txn)
+            (vswap! others conj (cpp/box txn)))))
+      (assert (= (long (.-me_maxreaders info)) (reserved-reader-slots handle)))
       (assert (= id (lmdb/committed-id handle)))
       (assert (= id (lmdb/transact handle false lmdb/snapshot-id)))
       (assert (= id (lmdb/committed-id handle)))
       (finally
         (doseq [box @others]
           (cpp/mdb_txn_abort (cpp/unbox (:* MDB_txn) box)))))))
+
+(defn- fast-probe-under-lock! []
+  (let [handle (lmdb/open nil 1048576 (bit-or cpp/MDB_INMEMORY cpp/MDB_NOTLS) 0)
+        entered (promise)
+        release (promise)]
+    (try
+      ;; The first guarded probe seeds the non-blocking fast slot.
+      (lmdb/committed-id handle)
+      (let [locker (future
+                     (lmdb/locked
+                       (fn []
+                         (deliver entered true)
+                         @release)))
+            probe (future
+                    (await! entered)
+                    (lmdb/committed-id handle))]
+        (try
+          (await! entered)
+          (assert (integer? (await! probe)))
+          (finally (deliver release true)))
+        (await! locker))
+      (finally (lmdb/close-env handle)))))
+
+(defn- lifecycle-during-probe! [path]
+  (let [handle (lmdb/open path 1048576 cpp/MDB_NOTLS 2)
+        entered (promise)
+        release (promise)
+        original-probe-id lmdb/probe-id]
+    (try
+      (lmdb/committed-id handle)
+      (with-redefs [lmdb/probe-id
+                    (fn [probe-handle probe-slot]
+                      (let [id (original-probe-id probe-handle probe-slot)]
+                        ;; Pause just after reset, before the handoff. Leave
+                        ;; the guarded spare available for another probe.
+                        (when-not (realized? entered)
+                          (deliver entered id)
+                          (await! release))
+                        id))]
+        (let [probe (future (lmdb/committed-id handle))]
+          (try
+            (let [id (await! entered)]
+              (assert (= id (lmdb/committed-id handle)))
+              (assert (= 2 (reserved-reader-slots handle) (reset-reader-slots handle))))
+            (let [open (outcome #(lmdb/transact handle true
+                                   (fn [txn] (lmdb/named-dbi txn "extra" cpp/MDB_CREATE))))
+                  big (cpp/std.string (cpp/size_t 2097152) (cpp/char 122))
+                  growth (outcome #(lmdb/transact-growing handle
+                                     (fn [txn] (lmdb/store! txn "size" big))))]
+              (assert (= :dbi-busy (:op open)) (pr-str open))
+              (assert (= cpp/MDB_MAP_FULL (:code growth)) (pr-str growth))
+              (assert (= 1048576 (lmdb/map-size handle))))
+            (lmdb/close-env handle)
+            (assert @(:closed handle))
+            (assert (= :env-closed (:op (outcome #(lmdb/committed-id handle)))))
+            (let [blocked (outcome #(lmdb/open path 1048576 cpp/MDB_NOTLS 0))]
+              (assert (not= :success blocked))
+              (assert (= (lmdb/directory! path) (:path blocked))))
+            (deliver release true)
+            (assert (integer? (await! probe)))
+            (finally (deliver release true)))))
+      (let [reopened (lmdb/open path 1048576 cpp/MDB_NOTLS 0)]
+        (try
+          (assert (zero? (reserved-reader-slots reopened)))
+          (finally (lmdb/close-env reopened))))
+      (finally (lmdb/close-env handle)))))
 
 (defn- resize-with-reader! [path]
   (let [handle (lmdb/open path 1048576 cpp/MDB_NOTLS 0)
@@ -127,7 +196,8 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
                                       (fn [_] (throw (ex-info "callback failure" {:error :callback})))))]
         (assert (= :callback (:error callback-error)))
         (assert (zero? @(:readers handle)))
-        (assert (= slots-before (reserved-reader-slots handle)))
+        (assert (<= slots-before (reserved-reader-slots handle) 2))
+        (assert (= (reserved-reader-slots handle) (reset-reader-slots handle)))
         (assert (= before (lmdb/committed-id handle))))
       ;; Probe calls released from one barrier must all finish with the same
       ;; committed ID and leave no lifecycle pins behind.
@@ -147,7 +217,9 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
         (let [ids (mapv await! workers)]
           (assert (apply = ids))
           (assert (zero? @(:readers handle)))
-          (assert (= 1 (reserved-reader-slots handle) (reset-reader-slots handle)))))
+          (assert (<= 1 (reserved-reader-slots handle) 2))
+          (assert (= (reserved-reader-slots handle) (reset-reader-slots handle)))))
+      (reader-table-pressure! handle)
       ;; A DBI-exclusive operation is rejected before it can reserve another
       ;; reader, and the write transaction still releases its exclusive mark.
       (let [result
@@ -245,6 +317,8 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
   (try
     (resize-with-reader! (str dir "/resize"))
     (committed-id-pins! (str dir "/probe"))
+    (fast-probe-under-lock!)
+    (lifecycle-during-probe! (str dir "/close-probe"))
     (concurrent-kv! (str dir "/kv"))
     (finally (cpp/std.filesystem.remove_all
                (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))

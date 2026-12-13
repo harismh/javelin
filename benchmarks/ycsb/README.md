@@ -6,13 +6,14 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
-The [latest measurements](reader-reuse.md) compare three ways to read a
-snapshot at every worker count from 1 to 8. At eight workers, reusing
-a DLMDB reader slot and shortening the time under the lock increased
-fresh reads from 276,000 to 666,080 per second. We keep the default
-sweep at eight workers while throughput still falls after the peak.
+The [latest measurements](lifecycle.md) compare three ways to read a
+snapshot at every worker count from 1 to 8. With an atomic handoff of
+the DLMDB reader slot, fresh reads peaked at 938,142 per second with six
+workers. We keep the sweep at eight workers while throughput at eight
+still trails four.
 
-Earlier experiments cover [scaling to 14 workers and allocator choices](scaling.md),
+Earlier experiments cover [reader slot reuse](reader-reuse.md),
+[scaling to 14 workers and allocator choices](scaling.md),
 [unique key lookups and prepared workloads A, C and E](identity.md)
 and [tuple construction and dispatch](allocations.md).
 

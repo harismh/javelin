@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the YCSB C point query against three database views. See reader-reuse.md."""
+"""Replay the YCSB C point query against three database views. See lifecycle.md."""
 import argparse
 import csv
 import gzip
