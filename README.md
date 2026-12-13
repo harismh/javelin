@@ -153,30 +153,30 @@ The ordinary APIs return full transaction reports.
 
 ## Performance on embedded YCSB
 
-Javelin completed **1,068,978 point reads/s** with five workers sharing
-one immutable snapshot. Reading the latest locally published snapshot
-on every request peaked at **1,076,771 reads/s** with four workers.
-Each query returned ten 100-byte fields from a warm, unchanged database
-of 10,000 records. These rates measure reads of an existing revision.
+Javelin completed **1,080,091 point reads/s** with five workers sharing
+one immutable snapshot. Checking DLMDB for external commits on every
+request peaked at **797,995 reads/s**. Each query returned ten 100-byte
+fields from the same revision of a warm, 10,000-record database.
 
-![Point reads per second across 1 to 14 workers on three snapshot paths](benchmarks/ycsb/results/2026-12-13/scaling/scaling.svg)
+![Point reads per second with one to eight workers on three snapshot paths](benchmarks/ycsb/results/2026-12-13/reader-reuse/scaling.svg)
 
-| Workload C, reads/s | Javelin, 5 workers | Datalevin, 5 workers | Javelin, 14 workers | Datalevin, 14 workers |
+| Workload C, reads/s | Javelin, 4 workers | Datalevin, 4 workers | Javelin, 8 workers | Datalevin, 8 workers |
 | --- | ---: | ---: | ---: | ---: |
-| Pinned snapshot | 1,068,978 | 242,041 | 570,738 | 398,644 |
-| Published via `@conn` | 1,062,447 | 245,213 | 566,026 | 411,069 |
-| Fresh via `(d/db conn)` | 344,137 | 244,470 | 206,400 | 408,727 |
+| Pinned snapshot | 1,050,602 | 203,872 | 618,223 | 337,647 |
+| Published via `@conn` | 1,052,371 | 204,236 | 610,967 | 333,863 |
+| Fresh via `(d/db conn)` | 757,519 | 203,845 | 666,080 | 343,809 |
 
-The [six-round comparison](benchmarks/ycsb/scaling.md) found different
-limits as workers increased. Compact result vectors cut allocation from
-800 to **592 bytes per query**, but workers still waited on the allocator.
-At 14 workers, pinned p99 latency was 298.5 µs for Javelin and 171.4 µs
-for Datalevin. Peak process footprint was **278.8 MiB** for Javelin and
-**1,333.1 MiB** for Datalevin across the full snapshot runs.
+[Reusing a DLMDB reader slot](benchmarks/ycsb/reader-reuse.md) and
+validating the published snapshot outside the lock raised fresh
+throughput at eight workers from 276,000 to **666,080 reads/s**.
+Fresh p99 latency fell from 117 to 77.5 µs. Datalevin's `d/db`
+dereferences the connection and had a p99 of 58.7 µs at that width.
+Peak process footprint across the snapshot runs was **276.6 MiB** for
+Javelin and **1,169.1 MiB** for Datalevin.
 
-Javelin's fresh reads check DLMDB for external commits. Datalevin's
-`d/db` dereferences the connection. At 14 workers Javelin spent much
-of its time waiting for native reader slots. In an
+All three Javelin paths slowed beyond five workers. The
+[earlier 14-worker experiment](benchmarks/ycsb/scaling.md) also
+measured allocation and contention. In a separate
 [earlier prepared replay](benchmarks/ycsb/identity.md#prepared-ycsb),
 Datalevin led all 12 Datalog and KV comparisons across workloads A, C
 and E. The [original six-workload run](benchmarks/ycsb/README.md) also
@@ -188,10 +188,13 @@ An ordinary [connection](src/javelin/store.jank) keeps entity and attribute
 maps in memory. A writer publishes a new immutable snapshot after commit.
 Readers can keep using the old value. Dereferencing `@conn` reads the last
 locally published snapshot. Calling `d/db` also checks the DLMDB transaction
-ID for commits made outside the connection. Readers can check that ID
-concurrently while the mapping stays pinned. If the database changed, a
-reader can rebuild the snapshot while other readers continue. A concurrent
-publication makes it retry before replacing the shared value.
+ID for commits made outside the connection. For that check, readers take
+turns renewing one native read transaction. Resetting it releases the
+revision and keeps the slot available. Each reader then checks that the
+published snapshot stayed the same while it obtained its view. If the
+database changed, a reader can rebuild the snapshot while other readers
+continue. A concurrent publication makes it retry before replacing the
+shared value.
 
 Native readers pin the mapping for the lifetime of their transaction.
 Closing the environment prevents new reads and delays unmapping until

@@ -54,7 +54,8 @@ def count_stacks(path, workers):
                         elif any(s.startswith("javelin_query_projection$lookup_prepared_")
                                  for s in stack.values()):
                             counts["allocator_in_lookup_only"] += n
-                    elif any(s.startswith("javelin_lmdb$locked_") for s in stack.values()):
+                    elif any(s.startswith(("javelin_lmdb$locked_", "javelin_lmdb$committed_id_"))
+                             for s in stack.values()):
                         counts["lmdb_lock"] += n
     check(counts["workers"] == len(readers) == workers, f"Unexpected worker threads in {path}")
     return counts

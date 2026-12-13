@@ -57,7 +57,7 @@ for ax, (path, title, subtitle) in zip(axes, PATHS):
     ax.text(0, .985, subtitle, transform=ax.transAxes, color=MUTED, size=10)
     pad = .45 if dense else .14
     ax.set(xlim=(-pad, len(widths) - 1 + pad), ylim=(0, 7.45 * step))
-    ticks = [i for i, w in enumerate(widths) if not dense or i == 0 or w % 2 == 0]
+    ticks = [i for i, w in enumerate(widths) if len(widths) <= 8 or i == 0 or w % 2 == 0]
     ax.set_xticks(ticks, [str(widths[i]) for i in ticks])
     ticks_y = list(range(0, 7 * step, step))
     labels_y = [str(t) if t == 0 or args.latency else

@@ -1,5 +1,8 @@
 # Where point reads stop scaling
 
+The [follow-up experiment](reader-reuse.md) tests reader-slot reuse
+against this build at one through eight workers.
+
 Javelin passed **one million checked reads per second** at four and
 five workers on an unchanged database. Each query returned a persistent
 vector of ten 100-byte strings. All readers saw the same revision.
@@ -141,6 +144,9 @@ highest 100 ms sample from either run, including load and verification.
 
 ## Reproduce
 
+The commands here explicitly select the historical 14-worker sweep. New
+snapshot and allocator runs default to one through eight workers.
+
 Follow the [setup](README.md#reproduce) through JVM compilation. Keep
 `work` and `tree` and run from the repository root. The [patch](results/2026-12-13/scaling/previous.patch)
 reconstructs the earlier source in a scratch copy. The [digests](results/2026-12-13/scaling/source-sha256.csv)
@@ -153,12 +159,12 @@ python3 -B "$suite/benchmark.py" prepare "$work/prepared" --tree "$tree" \
   --workloads a c e --rounds 3 --baseline
 inputs="$work/prepared/inputs"
 mkdir "$work/before" "$work/projection" "$work/javelin"
-cp -R src "$work/before/"
+git archive 9bf542c6 src | tar -xf - -C "$work/javelin"
+cp -R "$work/javelin/src" "$work/before/"
 patch -s -p1 -d "$work/before" < "$saved/previous.patch"
 cp -R "$work/before/src" "$work/projection/"
-cp src/javelin/query/projection.jank "$work/projection/src/javelin/query/"
-cp -R src "$work/javelin/"
-python3 -B "$suite/allocator/leaf_controls.py" src "$work"
+cp "$work/javelin/src/javelin/query/projection.jank" "$work/projection/src/javelin/query/"
+python3 -B "$suite/allocator/leaf_controls.py" "$work/javelin/src" "$work"
 for engine in before projection javelin global; do
   script/build-jank-benchmark snapshots "$work/$engine/src" "$work/$engine"
 done
@@ -177,7 +183,7 @@ for order in forward reverse; do
       set -- --binary "$work/$engine/snapshot-bench"
     fi
     python3 -B "$suite/snapshots.py" "$engine" "$work/snapshots/$order" \
-      --inputs "$inputs" --repeats 12 "$@"
+      --inputs "$inputs" --repeats 12 --widths 1 2 3 4 5 6 7 8 9 10 11 12 13 14 "$@"
   done
 done
 ```
@@ -199,7 +205,7 @@ for engine in javelin before; do
 done
 script/build-jank-benchmark allocator
 python3 -B "$suite/allocator/matrix.py" "$work/matrix.ednl" \
-  --binary target/jank/allocator/allocator.allocator-probe
+  --binary target/jank/allocator/allocator.allocator-probe --max-workers 14
 ```
 
 Verify the saved recordings offline and regenerate the charts with

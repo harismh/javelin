@@ -1,0 +1,153 @@
+--- a/src/javelin/lmdb.jank
++++ b/src/javelin/lmdb.jank
+@@ -13,6 +13,39 @@
+-(defmacro ^:private with-lifecycle-lock [& body]
+-  `(let [mutex# (cpp/unbox (:* std.recursive_mutex) guard)]
+-     (.lock mutex#)
+-     (try ~@body (finally (.unlock mutex#)))))
+-
+-(defn locked [f] (with-lifecycle-lock (f)))
++(defmacro ^:private with-lifecycle-lock [mutex & body]
++  `(do
++     (.lock ~mutex)
++     (try ~@body (finally (.unlock ~mutex)))))
++
++(defn locked [f]
++  (let [mutex (cpp/unbox (:* std.recursive_mutex) guard)]
++    (with-lifecycle-lock mutex (f))))
++
++;; All stack operations run under the existing lifecycle lock. An entry is
++;; inactive (reset), opens no DBIs or cursors, and is owned by one checkout.
++(cpp/raw "
++namespace javelin_lmdb {
++struct probe_pool {
++  MDB_txn *idle[4]{};
++  unsigned count{};
++
++  MDB_txn *take() noexcept {
++    return count ? idle[--count] : nullptr;
++  }
++
++  bool keep(MDB_txn *txn) noexcept {
++    if (count == sizeof(idle) / sizeof(*idle)) { return false; }
++    idle[count++] = txn;
++    return true;
++  }
++
++  bool drain() noexcept {
++    if (!count) { return false; }
++    while (count) { mdb_txn_abort(take()); }
++    return true;
++  }
++};
++}
++")
++
++(defn- drain-probes! [{:keys [probe-pool]}]
++  (when probe-pool
++    (.drain (cpp/unbox (:* javelin_lmdb.probe_pool) probe-pool))))
+@@ -34,8 +66,0 @@
+-;; Only MDB_NOTLS handles can move a reset read transaction across threads.
+-;; Each handle keeps at most one. The lifecycle lock also guards this slot.
+-(defn- drop-probe! [probe]
+-  (when-let [box (when probe @probe)]
+-    (vreset! probe nil)
+-    (cpp/mdb_txn_abort (cpp/unbox (:* MDB_txn) box))
+-    true))
+-
+@@ -47,2 +72,2 @@
+-    ;; A full reader table can still have an idle slot reserved by this handle.
+-    (check :begin (if (and (= rc cpp/MDB_READERS_FULL) (drop-probe! (:probe handle)))
++    ;; A full reader table can still have idle slots owned by our probes.
++    (check :begin (if (and (= rc cpp/MDB_READERS_FULL) (drain-probes! handle))
+@@ -71,15 +95,0 @@
+-(defn- probe-id [{:keys [probe] :as handle}]
+-  (let [box (if-let [cached (when probe @probe)]
+-              (let [rc (cpp/mdb_txn_renew (cpp/unbox (:* MDB_txn) cached))]
+-                (when-not (zero? rc)
+-                  (drop-probe! probe)
+-                  (check :renew rc))
+-                cached)
+-              (let [fresh (begin handle false)]
+-                (when probe (vreset! probe fresh))
+-                fresh))
+-        txn (cpp/unbox (:* MDB_txn) box)]
+-    ;; Reset releases the revision immediately but retains the native slot.
+-    (try (long (cpp/mdb_txn_id txn))
+-         (finally (if probe (cpp/mdb_txn_reset txn) (cpp/mdb_txn_abort txn))))))
+-
+@@ -87,2 +97,2 @@
+-  "Read the latest committed ID. The optional callback consumes the ID under
+-   the same lock, after the read transaction has released its revision."
++  "Probe the committed native transaction ID with a short concurrent lifetime pin.
++   The optional callback runs under the release lock and can consume the ID."
+@@ -90,10 +100,31 @@
+-  ([handle on-id]
+-   (with-lifecycle-lock
+-     (check-open handle)
+-     (check-idle-exclusive handle)
+-     (let [id (probe-id handle)]
+-       (if on-id
+-         ;; A reentrant callback can request a close or a map resize.
+-         (do (swap! (:readers handle) inc)
+-             (try (on-id id) (finally (release-reader! handle))))
+-         id)))))
++  ([{:keys [env probe-pool] :as handle} on-id]
++   (let [txn (cpp/cast (:* MDB_txn) cpp/nullptr)
++         mutex (cpp/unbox (:* std.recursive_mutex) guard)]
++     (with-lifecycle-lock mutex
++       (check-open handle)
++       (check-idle-exclusive handle)
++       (swap! (:readers handle) inc)
++       (when probe-pool
++         (cpp/= txn (.take (cpp/unbox (:* javelin_lmdb.probe_pool) probe-pool)))
++         nil))
++     (let [id (try
++                (check :begin (if (cpp/!= txn cpp/nullptr)
++                                (cpp/mdb_txn_renew txn)
++                                (cpp/mdb_txn_begin (cpp/unbox (:* MDB_env) env) cpp/nullptr
++                                                   cpp/MDB_RDONLY (cpp/& txn))))
++                (let [id (long (cpp/mdb_txn_id txn))]
++                  (if probe-pool
++                    (cpp/mdb_txn_reset txn)
++                    (cpp/mdb_txn_abort txn))
++                  id)
++                (catch :default e
++                  (when (cpp/!= txn cpp/nullptr) (cpp/mdb_txn_abort txn))
++                  (with-lifecycle-lock mutex (release-reader! handle))
++                  (throw e)))]
++       (with-lifecycle-lock mutex
++         (try
++           (when (and probe-pool
++                      (not (.keep (cpp/unbox (:* javelin_lmdb.probe_pool) probe-pool) txn)))
++             (cpp/mdb_txn_abort txn))
++           (if on-id (on-id id) id)
++           (finally (release-reader! handle))))))))
+@@ -115 +146 @@
+-(defn- finish-close! [{:keys [env path closed readers writing probe]}]
++(defn- finish-close! [{:keys [env path closed readers writing probe-pool] :as handle}]
+@@ -119 +150,2 @@
+-    (drop-probe! probe)
++    (drain-probes! handle)
++    (when probe-pool (cpp/delete (cpp/unbox (:* javelin_lmdb.probe_pool) probe-pool)))
+@@ -178 +210 @@
+-    (drop-probe! (:probe handle))
++    (drain-probes! handle)
+@@ -209,3 +240,0 @@
+-                      :probe (when (and (pos? (bit-and flags cpp/MDB_NOTLS))
+-                                        (zero? (bit-and flags cpp/MDB_NOLOCK)))
+-                               (volatile! nil))
+@@ -215 +244,6 @@
+-              id (transact handle (zero? (bit-and flags cpp/MDB_RDONLY)) #(named-dbi % nil 0))]
++              id (transact handle (zero? (bit-and flags cpp/MDB_RDONLY)) #(named-dbi % nil 0))
++              handle (assoc handle :dbi id)
++              handle (if (and (pos? (bit-and flags cpp/MDB_NOTLS))
++                              (zero? (bit-and flags cpp/MDB_NOLOCK)))
++                       (assoc handle :probe-pool (cpp/box (cpp/new javelin_lmdb.probe_pool)))
++                       handle)]
+@@ -217 +251 @@
+-          (assoc handle :dbi id))
++          handle)
+@@ -289 +323 @@
+-                (drop-probe! (:probe handle))
++                (drain-probes! handle)

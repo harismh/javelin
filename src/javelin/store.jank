@@ -233,12 +233,15 @@
     (if (writer conn)
       @conn
       (loop []
-        (or (lmdb/committed-id (:handle store)
-              (fn [id]
-                (live conn)
-                (when (= id (:id @(:published store))) @conn)))
-            (refresh! conn store)
-            (recur))))))
+        ;; Sample the published root before probing under the lifecycle lock.
+        ;; A concurrent publication replaces it, so validate after reading
+        ;; this connection's own view. A miss takes the guarded refresh path.
+        (let [root @(:published store)
+              id (lmdb/committed-id (:handle store))
+              view @conn]
+          (or (when (and (= id (:id root)) (identical? root @(:published store))) view)
+              (refresh! conn store)
+              (recur)))))))
 
 (defn connect [dir schema opts reuse?]
   (when (some? schema) (tx/check-schema schema))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay the YCSB C point query against three database views. See scaling.md."""
+"""Replay the YCSB C point query against three database views. See reader-reuse.md."""
 import argparse
 import csv
 import gzip
@@ -11,7 +11,7 @@ import subprocess
 from benchmark import HERE, ROOT, capture, check, digest
 
 ENGINES = ("before", "readers", "javelin", "datalevin")
-VARIANTS = (*ENGINES, "projection", "dispatch", "owner", "inputs", "global", "local")
+VARIANTS = (*ENGINES, "projection", "dispatch", "owner", "inputs", "global", "local", "pool")
 PATHS = ("pinned", "published", "fresh")
 LEGACY_WIDTHS = [1, 2, 4, 8]
 # Reuse the published trace without generating worker-specific key streams.
@@ -143,8 +143,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--widths", type=int, nargs="+", default=list(range(1, 15)),
-                        help="Increasing worker counts (default 1 through 14)")
+    parser.add_argument("--widths", type=int, nargs="+", default=list(range(1, 9)),
+                        help="Increasing worker counts (default 1 through 8)")
     parser.add_argument("--engines", nargs="+", choices=VARIANTS, default=ENGINES,
                         help="Builds to include when verifying an experiment")
     parser.add_argument("--orders", nargs="+", help="Combine matching recording subdirectories")

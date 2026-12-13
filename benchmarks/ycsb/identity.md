@@ -179,7 +179,7 @@ prep="$work/prepared"
 python3 -B "$suite/benchmark.py" prepare "$prep" --tree "$tree" \
   --workloads a c e --rounds 3 --baseline
 mkdir "$work/before" "$work/owner" "$work/inputs" "$work/javelin"
-cp -R src "$work/javelin/"
+git archive 9bf542c6 src | tar -xf - -C "$work/javelin"
 patch -s -p1 -d "$work/javelin" < "$saved/../scaling/previous.patch"
 cp -R "$work/javelin/src" "$work/before/"
 patch -s -p1 -d "$work/before" < "$saved/previous.patch"

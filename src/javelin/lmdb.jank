@@ -10,10 +10,12 @@
 (defonce ^:private paths (atom #{}))
 (def ^:dynamic *record-mutation* nil)
 
-(defn locked [f]
-  (let [m (cpp/unbox (:* std.recursive_mutex) guard)]
-    (.lock m)
-    (try (f) (finally (.unlock m)))))
+(defmacro ^:private with-lifecycle-lock [& body]
+  `(let [mutex# (cpp/unbox (:* std.recursive_mutex) guard)]
+     (.lock mutex#)
+     (try ~@body (finally (.unlock mutex#)))))
+
+(defn locked [f] (with-lifecycle-lock (f)))
 
 (defn check [op rc]
   (when-not (zero? rc)
@@ -29,10 +31,23 @@
       (cpp/std.filesystem.create_directories p)
       (.string (cpp/std.filesystem.canonical p)))))
 
-(defn- begin [env-box write?]
+;; Only MDB_NOTLS handles can move a reset read transaction across threads.
+;; Each handle keeps at most one. The lifecycle lock also guards this slot.
+(defn- drop-probe! [probe]
+  (when-let [box (when probe @probe)]
+    (vreset! probe nil)
+    (cpp/mdb_txn_abort (cpp/unbox (:* MDB_txn) box))
+    true))
+
+(defn- begin [{:keys [env] :as handle} write?]
   (let [txn (#cpp (:* MDB_txn))
-        env (cpp/unbox (:* MDB_env) env-box)]
-    (check :begin (cpp/mdb_txn_begin env cpp/nullptr (if write? 0 cpp/MDB_RDONLY) (cpp/& txn)))
+        env (cpp/unbox (:* MDB_env) env)
+        flags (if write? 0 cpp/MDB_RDONLY)
+        rc (cpp/mdb_txn_begin env cpp/nullptr flags (cpp/& txn))]
+    ;; A full reader table can still have an idle slot reserved by this handle.
+    (check :begin (if (and (= rc cpp/MDB_READERS_FULL) (drop-probe! (:probe handle)))
+                    (cpp/mdb_txn_begin env cpp/nullptr flags (cpp/& txn))
+                    rc))
     (cpp/box txn)))
 
 (defn snapshot-id
@@ -53,29 +68,35 @@
   (swap! (:readers handle) dec)
   (finish-close! handle))
 
+(defn- probe-id [{:keys [probe] :as handle}]
+  (let [box (if-let [cached (when probe @probe)]
+              (let [rc (cpp/mdb_txn_renew (cpp/unbox (:* MDB_txn) cached))]
+                (when-not (zero? rc)
+                  (drop-probe! probe)
+                  (check :renew rc))
+                cached)
+              (let [fresh (begin handle false)]
+                (when probe (vreset! probe fresh))
+                fresh))
+        txn (cpp/unbox (:* MDB_txn) box)]
+    ;; Reset releases the revision immediately but retains the native slot.
+    (try (long (cpp/mdb_txn_id txn))
+         (finally (if probe (cpp/mdb_txn_reset txn) (cpp/mdb_txn_abort txn))))))
+
 (defn committed-id
-  "Probe the committed native transaction ID with a short concurrent lifetime pin.
-   The optional callback runs under the release lock and can consume the ID."
+  "Read the latest committed ID. The optional callback consumes the ID under
+   the same lock, after the read transaction has released its revision."
   ([handle] (committed-id handle nil))
-  ([{:keys [env] :as handle} on-id]
-   (let [env (locked
-               (fn []
-                 (check-open handle)
-                 (check-idle-exclusive handle)
-                 (swap! (:readers handle) inc)
-                 env))
-         id (try
-              (let [txn (#cpp (:* MDB_txn))]
-                (check :begin (cpp/mdb_txn_begin (cpp/unbox (:* MDB_env) env) cpp/nullptr
-                                                cpp/MDB_RDONLY (cpp/& txn)))
-                (try (long (cpp/mdb_txn_id txn))
-                     (finally (cpp/mdb_txn_abort txn))))
-              (catch :default e
-                (locked (fn [] (release-reader! handle)))
-                (throw e)))]
-     (if on-id
-       (locked (fn [] (try (on-id id) (finally (release-reader! handle)))))
-       (do (locked (fn [] (release-reader! handle))) id)))))
+  ([handle on-id]
+   (with-lifecycle-lock
+     (check-open handle)
+     (check-idle-exclusive handle)
+     (let [id (probe-id handle)]
+       (if on-id
+         ;; A reentrant callback can request a close or a map resize.
+         (do (swap! (:readers handle) inc)
+             (try (on-id id) (finally (release-reader! handle))))
+         id)))))
 
 (defn- with-native-transaction [handle box write? f]
   (let [txn (cpp/unbox (:* MDB_txn) box)
@@ -91,10 +112,11 @@
       (finally
         (when-not @consumed (cpp/mdb_txn_abort txn))))))
 
-(defn- finish-close! [{:keys [env path closed readers writing]}]
+(defn- finish-close! [{:keys [env path closed readers writing probe]}]
   ;; Called under the lifetime lock once when a closed environment loses its
   ;; final native pin. Keep the path reserved until the native close completes.
   (when (and @closed (zero? @readers) (not @writing))
+    (drop-probe! probe)
     (cpp/mdb_env_close (cpp/unbox (:* MDB_env) env))
     (when path (swap! paths disj path))))
 
@@ -114,7 +136,7 @@
               ;; A reentrant prepare is allowed to inspect logical state.
               (check-open handle)
               (check-idle-exclusive handle)
-              (let [box (begin (:env handle) false)]
+              (let [box (begin handle false)]
                 (swap! (:readers handle) inc)
                 [box context]))))]
     (try
@@ -133,7 +155,7 @@
       (check-idle-exclusive handle)
       (when @(:writing handle)
         (throw (ex-info "DLMDB write transaction is already active" {})))
-      (let [box (begin (:env handle) true)]
+      (let [box (begin handle true)]
         (reset! (:writing handle) true)
         (try (with-native-transaction handle box true f)
              (finally
@@ -153,6 +175,7 @@
               (> @readers (if write? 0 1))
               (and (not write?) @writing))
       (throw (ex-info "DLMDB DBI change requires an idle environment" {:op :dbi-busy})))
+    (drop-probe! (:probe handle))
     (reset! exclusive box)))
 
 (defn named-dbi [[box :as tx] name flags]
@@ -183,6 +206,9 @@
                            (cpp/mdb_env_open env cpp/nullptr flags 384)))
         (when (zero? bytes) (check :mapsize (cpp/mdb_env_set_mapsize env 0)))
         (let [handle {:path path :env (cpp/box env) :closed (atom false)
+                      :probe (when (and (pos? (bit-and flags cpp/MDB_NOTLS))
+                                        (zero? (bit-and flags cpp/MDB_NOLOCK)))
+                               (volatile! nil))
                       :borrowed-readers (atom 0) :readers (atom 0)
                       :writing (atom false) :exclusive (atom nil)
                       :key-limit (int (cpp/mdb_env_get_maxkeysize env))}
@@ -260,6 +286,7 @@
                 (throw result))
               (let [size (map-size handle)]
                 (when (> size (quot 9223372036854775807 2)) (throw result))
+                (drop-probe! (:probe handle))
                 (check :mapsize
                        (cpp/mdb_env_set_mapsize (cpp/unbox (:* MDB_env) (:env handle)) (* size 2))))
               (recur))))))))

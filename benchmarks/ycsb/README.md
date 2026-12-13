@@ -6,11 +6,15 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
-The [latest measurements](scaling.md) compare three ways to read a
-snapshot at every worker count from 1 to 14. They include matched runs
-of original Datalevin, allocation controls and worker profiles.
-Earlier experiments cover [unique key lookups and prepared workloads A,
-C and E](identity.md) and [tuple construction and dispatch](allocations.md).
+The [latest measurements](reader-reuse.md) compare three ways to read a
+snapshot at every worker count from 1 to 8. At eight workers, reusing
+a DLMDB reader slot and shortening the time under the lock increased
+fresh reads from 276,000 to 666,080 per second. We keep the default
+sweep at eight workers while throughput still falls after the peak.
+
+Earlier experiments cover [scaling to 14 workers and allocator choices](scaling.md),
+[unique key lookups and prepared workloads A, C and E](identity.md)
+and [tuple construction and dispatch](allocations.md).
 
 ## Results
 

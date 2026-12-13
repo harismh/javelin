@@ -203,7 +203,7 @@ python3 -B "$suite/benchmark.py" prepare "$prep" --tree "$tree" \
   --workloads a c e --rounds 3 --baseline
 mkdir "$work/before" "$work/original"
 git archive 141e39a2 src | tar -xf - -C "$work/before"
-cp -R src "$work/original/"
+git archive 9bf542c6 src | tar -xf - -C "$work/original"
 patch -s -p1 -d "$work/original" < "$saved/../scaling/previous.patch"
 patch -s -p1 -d "$work/original" < "$saved/../identity/previous.patch"
 python3 -B "$saved/controls.py" "$work/before/src" "$work/original/src" "$work"
