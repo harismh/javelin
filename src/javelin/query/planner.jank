@@ -67,7 +67,7 @@
 
 (defn prepare-current [database form]
   (when-let [prepared (projection/prepare database form)]
-    (partial projection/execute-current prepared)))
+    (projection/compile-current prepared)))
 
 (defn- generic-query [mode count? form inputs source reason]
   (let [inputs (query/map-sources form source inputs)]

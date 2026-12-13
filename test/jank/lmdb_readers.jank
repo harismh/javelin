@@ -2,6 +2,7 @@
   (:include "dlmdb.h" "filesystem" "string" "cstdlib" "cstring" "utility" "unistd.h")
   (:require [javelin.columns.io :as io]
             [javelin.kv :as kv]
+            [javelin.kv-codec :as codec]
             [javelin.lmdb :as lmdb]))
 
 (cpp/raw "
@@ -300,7 +301,7 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
             (let [[[id nested] visits] (await! reader)]
               (assert (= id @second-entered))
               (assert (= "old" nested))
-              (assert (= ["\"old\"" "\"next\""] visits)))
+              (assert (= ["old" "next"] (mapv #(codec/decode :string %) visits))))
             (assert (map? (outcome #(get-txn "entries")))))
           (finally (deliver resume true))))
       (let [again (kv/open-kv path)]

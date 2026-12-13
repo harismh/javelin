@@ -1,0 +1,82 @@
+(ns kv-codec-checks
+  (:require [javelin.edn :as edn]
+            [javelin.kv :as kv]
+            [javelin.kv-codec :as codec]
+            [javelin.lmdb :as lmdb]))
+
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+(def root (first *command-line-args*))
+(assert (seq root))
+(def path (str root "/typed"))
+(def text (str "a" (char 0) "東京🍣"))
+(def vector-value ["alpha" "" "東京" text "💠"])
+(def fallback {:nested [1 :two] :members #{"x" "y"}})
+
+(let [raw (codec/encode :data ["ab" "" "tail"])]
+  (assert (codec/native? raw))
+  (assert (= [] (codec/decode :data (codec/encode :data []))))
+  (assert (nil? (codec/encode :data fallback)))
+  (assert (nil? (codec/encode :double 9007199254740993)))
+  (doseq [end (range 5 (count raw))]
+    (assert (fails? #(codec/decode :data (subs raw 0 end)))))
+  (assert (fails? #(codec/decode :data (str raw "x"))))
+  (assert (fails? #(codec/decode :data (str (char 0) "JKV2?")))))
+
+(let [db (kv/open-kv path {:mapsize 2 :wal? true})]
+  (try
+    (kv/open-dbi db "values")
+    (kv/transact-kv db "values" [[:put "string" text]] :string :string)
+    (kv/transact-kv db "values" [[:put "vector" vector-value]] :string :data)
+    (kv/transact-kv db "values" [[:put "fallback" fallback]] :string :data)
+    (kv/transact-kv db "values" [[:put "bool" false]] :string :boolean)
+    (kv/transact-kv db "values" [[:put "long" -9223372036854775808]] :string :long)
+    (kv/transact-kv db "values" [[:put "id" 9223372036854775807]] :string :id)
+    (kv/transact-kv db "values" [[:put "int" -2147483648]] :string :int)
+    (kv/transact-kv db "values" [[:put "short" 32767]] :string :short)
+    (kv/transact-kv db "values" [[:put "byte" -128]] :string :byte)
+    (kv/transact-kv db "values" [[:put "double" -19.25]] :string :double)
+    (kv/transact-kv db "values" [[:put "keyword" :codec/value]] :string :keyword)
+    (kv/transact-kv db "values" [[:put "symbol" 'codec/value]] :string :symbol)
+    ;; Old EDN values remain readable after a codec rollout.
+    (kv/write-dbis! db #(lmdb/store! (% "values") "slegacy" (edn/encode ["old" "format"])))
+    (assert (= text (kv/get-value db "values" "string" :string :string)))
+    (assert (= text (kv/get-value db "values" "string" :string :data)))
+    (assert (= vector-value (kv/get-value db "values" "vector" :string :data)))
+    (assert (= fallback (kv/get-value db "values" "fallback" :string :data)))
+    (assert (= false (kv/get-value db "values" "bool" :string :boolean)))
+    (assert (= -9223372036854775808 (kv/get-value db "values" "long" :string :long)))
+    (assert (= -9223372036854775808 (kv/get-value db "values" "long" :string :data)))
+    (assert (= 9223372036854775807 (kv/get-value db "values" "id" :string :id)))
+    (assert (= -2147483648 (kv/get-value db "values" "int" :string :int)))
+    (assert (= 32767 (kv/get-value db "values" "short" :string :short)))
+    (assert (= -128 (kv/get-value db "values" "byte" :string :byte)))
+    (assert (= -19.25 (kv/get-value db "values" "double" :string :double)))
+    (assert (= :codec/value (kv/get-value db "values" "keyword" :string :keyword)))
+    (assert (= 'codec/value (kv/get-value db "values" "symbol" :string :symbol)))
+    (assert (= ["old" "format"] (kv/get-value db "values" "legacy" :string :data)))
+    (assert (= [["string" text]]
+               (kv/get-range db "values" [:closed "string" "string"] :string :string)))
+    (assert (= [["vector" vector-value]]
+               (kv/get-range db "values" [:closed "vector" "vector"] :string :data)))
+    (let [calls (atom 0)]
+      (assert (= :transacted
+                 (kv/update-kv db "values" "vector"
+                   (fn [prior] (swap! calls inc) (conj prior "updated")) :string :data)))
+      (assert (= 1 @calls))
+      (assert (= (conj vector-value "updated")
+                 (kv/get-value db "values" "vector" :string :data))))
+    (kv/write-dbis! db
+      #(lmdb/store! (% "values") "sbroken" (str (char 0) "JKV2")))
+    (assert (fails? #(kv/get-value db "values" "broken" :string :data)))
+    (assert (fails? #(kv/get-value db "values" "long" :string :string)))
+    (finally (kv/close-kv db))))
+
+(let [db (kv/open-kv path {:mapsize 2 :wal? true})]
+  (try
+    (assert (= text (kv/get-value db "values" "string" :string :string)))
+    (assert (= (conj vector-value "updated")
+               (kv/get-value db "values" "vector" :string :data)))
+    (assert (= :codec/value (kv/get-value db "values" "keyword" :string :keyword)))
+    (finally (kv/close-kv db))))
+
+(println :jank-kv-codec-passed)

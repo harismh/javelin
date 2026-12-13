@@ -26,10 +26,12 @@ WORKLOADS = dict(a={"read", "update"}, b={"read", "update"}, c={"read"},
 WIDTHS = (1, 8)
 
 
-def cases(workloads):
+def cases(workloads, widths=WIDTHS):
     check(workloads and len(set(workloads)) == len(workloads) and set(workloads) <= WORKLOADS.keys(),
           "Choose distinct workloads A–F")
-    return list(itertools.product(("kv", "datalog"), workloads, WIDTHS, ("warmup", "measured")))
+    check(widths and all(type(n) is int and n > 0 for n in widths) and len(set(widths)) == len(widths),
+          "Choose distinct positive worker counts")
+    return list(itertools.product(("kv", "datalog"), workloads, widths, ("warmup", "measured")))
 
 
 def check(ok, msg):
@@ -45,10 +47,10 @@ def label(case):
     return "-".join(map(str, case))
 
 
-def prepare(work, tree, records, warmup, measured, workloads, rounds, baseline):
+def prepare(work, tree, records, warmup, measured, workloads, rounds, baseline, widths=WIDTHS):
     check(tree and min(records, warmup, measured) > 0, "Supply --tree and positive trace sizes")
     check(rounds > 0, "Supply a positive number of rounds")
-    selected = cases(workloads)
+    selected = cases(workloads, widths)
     inputs = work / "inputs"
     inputs.mkdir(parents=True)
     source = inputs / "workload.clj"
@@ -56,7 +58,7 @@ def prepare(work, tree, records, warmup, measured, workloads, rounds, baseline):
         ["git", "show", f"{PIN}:benchmarks/ycsb-bench/src/ycsb_bench/workload.clj"], cwd=ROOT))
     subprocess.run(["clojure", "-J-Xmx4g", "-M:dev", HERE / "generate.clj", source, inputs,
                     str(records), str(warmup), str(measured), ",".join(workloads),
-                    ",".join(map(str, WIDTHS))], cwd=tree, check=True)
+                    ",".join(map(str, widths))], cwd=tree, check=True)
     specs = "\n".join(f"[:{a} :{w} {n} :{p}]" for a, w, n, p in selected)
     (inputs / "cases.edn").write_text(f"[{specs}]\n")
     plan = dict(datalevin=PIN, seed=17, records=records, warmup=warmup, measured=measured,
@@ -64,6 +66,8 @@ def prepare(work, tree, records, warmup, measured, workloads, rounds, baseline):
                 sha256={p.name: digest(p) for p in sorted(inputs.iterdir())})
     if workloads != list(WORKLOADS) or rounds != 1 or baseline:
         plan.update(workloads=workloads, rounds=rounds, baseline=baseline)
+    if tuple(widths) != WIDTHS:
+        plan["widths"] = list(widths)
     (work / "manifest.json").write_text(json.dumps(plan, indent=2) + "\n")
 
 
@@ -118,7 +122,7 @@ def run(engine, work, tree, binary, plan, recording):
     with gzip.open(work / f"{recording}-samples.csv.gz", "xt", compresslevel=6) as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["case", "op", "ns"])
-        for case in cases(plan.get("workloads", WORKLOADS)):
+        for case in cases(plan.get("workloads", WORKLOADS), plan.get("widths", WIDTHS)):
             trace = (inputs / f"{label(case[1:])}.edn").read_text()
             ops = re.findall(r"\[:([a-z]+) ", trace)
             times = (out / f"{label(case)}.ns").read_text().splitlines()
@@ -128,7 +132,7 @@ def run(engine, work, tree, binary, plan, recording):
 
 
 def verify_engine(work, engine, plan, traces):
-    selected = cases(plan.get("workloads", WORKLOADS))
+    selected = cases(plan.get("workloads", WORKLOADS), plan.get("widths", WIDTHS))
     with (work / f"{engine}.csv").open() as log, gzip.open(work / f"{engine}-samples.csv.gz", "rt") as data:
         events = csv.reader(log)
         samples = csv.DictReader(data)
@@ -224,6 +228,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=1000)
     parser.add_argument("--ops", type=int, default=10000)
     parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
+    parser.add_argument("--widths", nargs="+", type=int, help="Worker counts for prepare (default 1 8)")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--baseline", action="store_true", help="Include a separate pre-change build")
     parser.add_argument("--binary", type=Path)
@@ -232,8 +237,10 @@ def main():
     work = args.workdir.resolve()
     if args.action == "prepare":
         prepare(work, args.tree, args.records, args.warmup, args.ops,
-                args.workloads, args.rounds, args.baseline)
+                args.workloads, args.rounds, args.baseline, args.widths or WIDTHS)
         return
+    if args.widths is not None:
+        parser.error("Set --widths during prepare. Later steps use the manifest.")
     plan = json.loads((work / "manifest.json").read_text())
     if args.action == "compare":
         compare(work, args.tree, args.binary, args.before_binary, plan)

@@ -1,0 +1,158 @@
+(ns javelin.kv-codec
+  "Compact tagged encodings for common embedded KV values."
+  (:include "cstddef" "cstdint" "cstring" "string")
+  (:require [javelin.native-string :as native-string]))
+
+(cpp/raw "
+namespace javelin_kv_codec {
+inline constexpr char magic[] = {'\\0', 'J', 'K', 'V', '2'};
+inline bool has_magic(const char *data, size_t size) {
+  return size >= sizeof(magic) && std::memcmp(data, magic, sizeof(magic)) == 0;
+}
+inline void start(std::string *out, uint8_t tag) {
+  out->append(magic, sizeof(magic));
+  out->push_back(static_cast<char>(tag));
+}
+inline void append_byte(std::string *out, uint8_t value) {
+  out->push_back(static_cast<char>(value));
+}
+inline void append_be32(std::string *out, uint32_t value) {
+  for(int shift = 24; shift >= 0; shift -= 8)
+    out->push_back(static_cast<char>(value >> shift));
+}
+inline uint8_t byte_at(const char *data, size_t offset) {
+  return static_cast<uint8_t>(data[offset]);
+}
+inline void append_be64(std::string *out, uint64_t value) {
+  for(int shift = 56; shift >= 0; shift -= 8)
+    out->push_back(static_cast<char>(value >> shift));
+}
+inline void append_text(std::string *out, const char *data, size_t size) {
+  out->append(data, size);
+}
+inline uint32_t read_be32(const char *data, size_t offset) {
+  uint32_t value{};
+  for(int i = 0; i < 4; ++i)
+    value = (value << 8) | static_cast<uint8_t>(data[offset + i]);
+  return value;
+}
+inline uint64_t read_be64(const char *data, size_t offset) {
+  uint64_t value{};
+  for(int i = 0; i < 8; ++i)
+    value = (value << 8) | static_cast<uint8_t>(data[offset + i]);
+  return value;
+}
+}
+")
+
+;; NUL + JKV2 + a one-byte tag. Lengths and numeric bits are big-endian.
+;; Store arbitrary :data as EDN unless it is a vector of strings.
+(defn native? [text]
+  (let [bytes (cpp/cast cpp/jtl.immutable_string text)]
+    (cpp/javelin_kv_codec.has_magic (.data bytes) (.size bytes))))
+
+(defn- invalid! [message]
+  (throw (ex-info message {:format :javelin-kv-v2})))
+
+(defmacro ^:private encoded [[out tag] & body]
+  ;; The native buffer never crosses a function boundary. Return one owned copy.
+  `(let [~out (cpp/std.string)]
+     (cpp/javelin_kv_codec.start (cpp/& ~out) (cpp/cast cpp/uint8_t (int ~tag)))
+     ~@body
+     (native-string/owned (.data ~out) (.size ~out))))
+
+(defmacro ^:private put-field! [out text]
+  `(let [bytes# (cpp/cast cpp/jtl.immutable_string ~text)
+         size# (.size bytes#)]
+     (when (cpp/> size# (cpp/size_t 4294967295))
+       (invalid! "KV string field is too large"))
+     (cpp/javelin_kv_codec.append_be32 (cpp/& ~out) (cpp/cast cpp/uint32_t size#))
+     (cpp/javelin_kv_codec.append_text (cpp/& ~out) (.data bytes#) size#)))
+
+(defn encode
+  "Return a tagged binary value for supported types, or nil for EDN fallback."
+  [type value]
+  (case type
+    :string (encoded [out \S]
+              (let [s (cpp/cast cpp/jtl.immutable_string value)]
+                (cpp/javelin_kv_codec.append_text (cpp/& out) (.data s) (.size s))))
+    :boolean (encoded [out \B]
+               (cpp/javelin_kv_codec.append_byte (cpp/& out) (cpp/uint8_t (if value 1 0))))
+    (:long :id :int :short :byte)
+    (encoded [out \I]
+      (cpp/javelin_kv_codec.append_be64 (cpp/& out) (cpp/cast cpp/uint64_t (cpp/int64_t value))))
+    ;; A :double column accepts other numbers. Keep those exact via EDN.
+    :double (when (double? value)
+              (encoded [out \D]
+                (let [n (cpp/double value) bits (cpp/uint64_t)]
+                  (cpp/memcpy (cpp/& bits) (cpp/& n) 8)
+                  (cpp/javelin_kv_codec.append_be64 (cpp/& out) bits))))
+    (:keyword :symbol)
+    (encoded [out (if (= type :keyword) \K \Y)]
+      (put-field! out (or (namespace value) ""))
+      (put-field! out (name value)))
+    :data (when (and (vector? value) (every? string? value))
+            (encoded [out \V]
+              (when (> (count value) 4294967295) (invalid! "KV vector is too large"))
+              (cpp/javelin_kv_codec.append_be32 (cpp/& out) (cpp/uint32_t (count value)))
+              (doseq [field value] (put-field! out field))))
+    nil))
+
+(defmacro ^:private read-field! [data size at]
+  ;; Check each length before pointer arithmetic. A field can contain NULs.
+  `(do
+     (when (cpp/< (cpp/- ~size ~at) 4) (invalid! "Truncated KV field length"))
+     (let [n# (cpp/size_t (cpp/javelin_kv_codec.read_be32 ~data ~at))
+           start# (cpp/+ ~at 4)]
+       (when (cpp/> n# (cpp/- ~size start#)) (invalid! "Truncated KV string field"))
+       (cpp/= ~at (cpp/+ start# n#))
+       (native-string/owned (cpp/+ ~data start#) n#))))
+
+(defn decode
+  "Decode a tagged value after native? has checked the magic bytes."
+  [type text]
+  (let [bytes (cpp/cast cpp/jtl.immutable_string text)
+        data (.data bytes)
+        size (.size bytes)]
+    (when (cpp/< size 6) (invalid! "Truncated KV value"))
+    (let [tag (char (cpp/javelin_kv_codec.byte_at data 5))]
+      (when-not (or (= type :data)
+                    (= tag (case type
+                             :string \S :boolean \B (:long :id :int :short :byte) \I
+                             :double \D :keyword \K :symbol \Y nil)))
+        (invalid! "KV binary value type mismatch"))
+      (case tag
+        \S (native-string/owned (cpp/+ data 6) (cpp/- size 6))
+        \B (do
+             (when-not (cpp/== size 7) (invalid! "Invalid KV boolean size"))
+             (case (long (cpp/javelin_kv_codec.byte_at data 6))
+               0 false 1 true (invalid! "Invalid KV boolean payload")))
+        \I (do
+             (when-not (cpp/== size 14) (invalid! "Invalid KV integer size"))
+             (long (cpp/cast cpp/int64_t (cpp/javelin_kv_codec.read_be64 data 6))))
+        \D (do
+             (when-not (cpp/== size 14) (invalid! "Invalid KV double size"))
+             (let [bits (cpp/javelin_kv_codec.read_be64 data 6)
+                   n (cpp/double)]
+               (cpp/memcpy (cpp/& n) (cpp/& bits) 8)
+               (double n)))
+        (\K \Y)
+        (let [at (cpp/size_t 6)
+              ns (read-field! data size at)
+              name (read-field! data size at)
+              construct (if (= tag \K) keyword symbol)]
+          (when-not (cpp/== size at) (invalid! "Trailing bytes in KV name"))
+          (if (empty? ns) (construct name) (construct ns name)))
+        \V (do
+             (when (cpp/< size 10) (invalid! "Truncated KV vector"))
+             (let [n (cpp/javelin_kv_codec.read_be32 data 6)
+                   at (cpp/size_t 10)
+                   i (cpp/uint32_t 0)]
+               (loop [out (transient [])]
+                 (if (cpp/== i n)
+                   (do (when-not (cpp/== at size) (invalid! "Trailing bytes in KV vector"))
+                       (persistent! out))
+                   (let [field (read-field! data size at)]
+                     (cpp/= i (cpp/+ i 1))
+                     (recur (conj! out field)))))))
+        (invalid! "Unknown KV binary value tag")))))

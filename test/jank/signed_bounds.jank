@@ -1,12 +1,26 @@
 (ns signed-bounds
   "Exercise signed literals in an AOT binary. JIT alone missed this regression."
   (:require [javelin.int64 :as int64]
+            [javelin.kv-codec :as codec]
             [javelin.query.semijoin :as planner]))
 
 (defn -main []
   (let [db {:columns {:row/score {:type "l" :lo 1 :hi 4 :count 4}}}
         query (fn [n] [:find '?row :where '[?row :row/score ?score] [(list '<= '?score n)]])]
     (assert (= "-9223372036854775808" (str int64/minimum)))
+    (doseq [[value digits] [[int64/minimum "00000000000000000000"]
+                            [-1 "09223372036854775807"]
+                            [0 "09223372036854775808"]
+                            [123 "09223372036854775931"]
+                            [int64/maximum "18446744073709551615"]]]
+      (assert (= digits (int64/ordered-key value)))
+      (assert (= value (int64/key-suffix (str "prefix/" digits))))
+      (assert (= value (codec/decode :long (codec/encode :long value)))))
+    (doseq [[type value] [[:string "x"] [:double -19.25] [:boolean false]
+                          [:data ["a" "" (str "a" (char 0) "東京")]]]]
+      (let [encoded (codec/encode type value)]
+        (assert (codec/native? encoded))
+        (assert (= value (codec/decode type encoded) (codec/decode :data encoded)))))
     (doseq [n [int64/minimum -1 0 1 int64/maximum]]
       (assert (int64/fits? n))
       (assert (planner/count-plan (query n) db)))

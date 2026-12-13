@@ -7,6 +7,7 @@
             [javelin.columns.transactional :as transactional]
             [javelin.edn :as edn]
             [javelin.index :as index]
+            [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]
             [javelin.sparse :as sparse]
             [javelin.wal :as wal]
@@ -740,17 +741,57 @@
 (defn compact-columns! [conn]
   (write! conn compact-store!))
 
-(defn reduce-ave
+(defn- ave-eligible? [database attr low high key-limit]
+  (let [overflow (:ave-overflow database)]
+    (and (not (:transactional-base database))
+         (not (neg? (:revision database)))
+         (not (if attr (get overflow attr) (seq overflow)))
+         (<= (max (count low) (count high)) key-limit))))
+
+(defn- reduce-pinned-ids [txn low high step init]
+  (lmdb/reduce-entries txn low high :keys
+    (fn [acc key _] (step acc (int64/key-suffix key))) init))
+
+(defn with-current-ave
+  "Call f with the immutable view corresponding to a single pinned read.
+   Its entity ID reducer is scoped to f and nil for explicit writer views.
+   Returns [database value]."
+  [conn f]
+  (let [{:keys [handle published] :as store} (live conn)]
+    (if (writer conn)
+      (let [database @conn] [database (f database nil)])
+      (lmdb/read-transaction handle
+        (fn [] (live conn) [@published @conn])
+        (fn [txn [root cached]]
+          (let [id (lmdb/snapshot-id txn)
+                database
+                (if (= id (:id root))
+                  cached
+                  (let [data (read-current store txn)]
+                    (lmdb/locked
+                      (fn []
+                        (when (and (conn? conn) (identical? root @published))
+                          (publish! store data id))))
+                    (view conn data)))
+                active (volatile! true)
+                owner? (owner-check)]
+            (try
+              [database
+               (f database
+                 (fn [attr low high step init]
+                   (when-not (and (owner?) @active)
+                     (throw (ex-info "AVE cursor is outside its read scope" {})))
+                   (when (ave-eligible? database attr low high (:key-limit handle))
+                     (reduce-pinned-ids txn low high step init))))]
+              (finally (vreset! active false)))))))))
+
+(defn- with-ave-range
   "Reduce a live, complete AVE range with early termination. Return nil
    if the supplied immutable snapshot has to be consulted instead."
-  [database attr low high step init]
+  [database attr low high read-range]
   (when-let [conn (connection database)]
-    (let [overflow (:ave-overflow database)
-          {:keys [handle published]} (group conn)]
-      (when (and (conn? conn) (not (:transactional-base database))
-                 (not (neg? (:revision database)))
-                 (not (if attr (get overflow attr) (seq overflow)))
-                 (<= (max (count low) (count high)) (:key-limit handle)))
+    (let [{:keys [handle published]} (group conn)]
+      (when (and (conn? conn) (ave-eligible? database attr low high (:key-limit handle)))
         (try
           (lmdb/read-transaction handle
             (fn [] (when (conn? conn) @published))
@@ -759,12 +800,20 @@
                 (let [h (if (= (lmdb/snapshot-id txn) (:id root))
                           (:snapshot root) (header txn))]
                   (when (= (:revision database) (:revision h))
-                    (lmdb/reduce-entries txn low high :values
-                      (fn [acc _ raw] (step acc (edn/read-string raw))) init))))))
+                    (read-range txn))))))
           (catch cpp/jank.runtime.object_ref error
             ;; Closing between the liveness check and the native pin leaves
             ;; the caller's immutable fallback intact.
             (when-not (= :env-closed (:op (ex-data error))) (throw error))))))))
+
+(defn reduce-ave-ids [database attr low high step init]
+  (with-ave-range database attr low high
+    #(reduce-pinned-ids % low high step init)))
+
+(defn reduce-ave [database attr low high step init]
+  (with-ave-range database attr low high
+    #(lmdb/reduce-entries % low high :values
+       (fn [acc _ raw] (step acc (edn/read-string raw))) init)))
 
 (defn ave-range [database attr low high]
   (reduce-ave database attr low high conj []))

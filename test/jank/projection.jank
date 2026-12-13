@@ -24,7 +24,22 @@
                   {:key "日" :field "five" :required 3}])
   (let [db @c
         lookup (d/prepare-q db point)
-        scan (d/prepare-q db page)]
+        scan (d/prepare-q db page)
+        ;; The sort key may appear anywhere in the tuple. Check collation
+        ;; on the projected field, even when the cursor reads only IDs.
+        reordered (assoc page 1 '?v 2 '?key)
+        by-key (projection/compile-current (projection/prepare db point))
+        by-range (projection/compile-current (projection/prepare db reordered))
+        rejected (fn [view args] [:fallback (:revision view) args])]
+    (assert (nil? (by-key c ["absent"] rejected)))
+    (assert (nil? (by-key c ["b"] rejected)))
+    (assert (= ["one" "a"] (by-key c ["a"] rejected)))
+    (doseq [args [[] [nil] ["a" "b"]]]
+      (assert (= (rejected db args) (by-key c args rejected))))
+    (assert (= [["one" "a"] ["three" "ba"]] (by-range c ["a" 2] rejected)))
+    (assert (= (rejected db ["c" 2]) (by-range c ["c" 2] rejected)))
+    (assert (= (query/q reordered db "c" 2)
+               (d/execute-prepared (d/prepare-q db reordered) ["c" 2])))
     (assert (= :unique-lookup (method point db "a")))
     (assert (= :ave-range (method page db "a" 2)))
     (assert (= ["one" "a"] (d/execute-prepared lookup ["a"])))
@@ -172,8 +187,10 @@
   (let [old (d/db c)
         plan (projection/prepare old point)
         other (assoc-in point [:where 0 1] :other)
-        lookup #(projection/lookup-prepared plan % false)]
-    (assert (= ["first" false] (lookup old) (d/q point old false)))
+        lookup #(projection/lookup-prepared plan % false)
+        current (d/prepare-q old point)]
+    (assert (= ["first" false] (lookup old) (d/q point old false)
+               (d/execute-prepared current [false])))
     (assert (= ["other" false] (d/q other old false)))
     (assert (nil? (d/q point old true)))
     ;; Compatibility with an absent or ambiguous in-memory index.
@@ -191,7 +208,8 @@
         (d/abort-transact w))
       (assert (= ["first" false] (lookup (d/db c))))
       (d/transact! c forms)
-      (assert (= ["other" false] (lookup (d/db c))))
+      (assert (= ["other" false] (lookup (d/db c)) (d/execute-prepared current [false])))
+      (assert (= ["first" false] (d/execute-prepared current old [false])))
       (assert (= ["first" false] (lookup old))))))
 
 ;; A returned tuple must own its projected values after closing the view.

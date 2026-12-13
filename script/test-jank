@@ -45,7 +45,9 @@ def main():
                      "wal", "lmdb_readers", "writer_batch", "search", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")
         jank("test/jank/kv.jank", tmp / "kv")
+        jank("test/jank/kv_codec.jank", tmp / "kv-codec")
         jank("test/jank/core.jank", tmp / "core")
+        jank("test/jank/range_concurrency.jank", tmp / "range-concurrency")
         jank("test/jank/datalog_batch.jank", tmp / "datalog-batch")
         jank("test/jank/kv_batch.jank", tmp / "kv-batch")
         jank("test/jank/snapshot_concurrency.jank", tmp / "snapshots")

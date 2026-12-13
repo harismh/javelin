@@ -1,0 +1,109 @@
+(ns range-concurrency-checks
+  (:include "unistd.h" "string")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.index :as index]
+            [javelin.int64 :as int64]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]))
+
+(def schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :field {:db/valueType :db.type/string :db/noindex true}})
+(def page '[:find ?key ?v :in $ ?start ?n
+            :where [?e :key ?key] [(>= ?key ?start)] [?e :field ?v]
+            :order-by ?key :limit ?n])
+(def root (first *command-line-args*))
+(assert (seq root))
+
+(defn- await! [value]
+  (loop [attempts 1000]
+    (if (realized? value)
+      @value
+      (do
+        (assert (pos? attempts) "Concurrent range operation did not finish")
+        (cpp/usleep 10000)
+        (recur (dec attempts))))))
+
+(defn- error [f]
+  (try (f) nil (catch cpp/jank.runtime.object_ref e (ex-data e))))
+
+(defn- seed! [c]
+  (d/transact-ack! c [{:db/id 1 :key "a" :field "old"}
+                     {:db/id 2 :key "b" :field "old"}]))
+
+(defn- pause-ave! [scan while-paused]
+  (let [read int64/key-suffix
+        target (index/key-of schema :ave [1 :key "a"])
+        selected (atom false)
+        ready (promise)
+        resume (promise)]
+    (with-redefs [int64/key-suffix (fn [raw]
+                                 (when (and (= target raw)
+                                            (compare-and-set! selected false true))
+                                   (deliver ready true)
+                                   @resume)
+                                 (read raw))]
+      (let [reader (future (scan))]
+        (try
+          (await! ready)
+          (while-paused)
+          (finally (deliver resume true)))
+        (await! reader)))))
+
+(let [path (str root "/concurrent")
+      opts {:kv-opts {:mapsize 1}}]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (seed! c)
+    (let [before (d/db c)
+          prepared (d/prepare-q before page)
+          scan #(d/execute-prepared prepared ["a" 2])
+          big (cpp/std.string (cpp/size_t 1250000) (cpp/char 120))]
+      (assert (= :ave-range
+                 (get-in (d/explain {} page before "a" 2) [:selected-plan-alternative :method])))
+      (assert (= [["a" "old"] ["b" "old"]]
+                 (pause-ave! scan
+                   (fn []
+                     ;; Both must finish while the first cursor remains pinned.
+                     (assert (= :transacted
+                                (await! (future
+                                          (d/transact-ack! c [[:db/add 1 :field "new"]
+                                                               [:db/add 2 :field "new"]])))))
+                     (assert (= [["a" "new"] ["b" "new"]] (await! (future (scan)))))
+                     (assert (= cpp/MDB_MAP_FULL
+                                (:code (await! (future
+                                                 (error #(d/transact-ack! c [[:db/add 2 :field big]])))))))))))
+      (assert (= [["a" "old"] ["b" "old"]]
+                 (d/execute-prepared prepared before ["a" 2])))
+      (assert (= :transacted (d/transact-ack! c [[:db/add 2 :field big]])))
+      (assert (= 1250000 (count (get-in (scan) [1 1]))))
+      ;; Write a revision through the native API without publishing a root,
+      ;; equivalent to a revision arriving through another process.
+      (let [prior (d/db c)
+            handle (:env (store/datalog-kv c))]
+        (lmdb/transact handle true
+          (fn [txn]
+            (let [h (edn/read-string (lmdb/lookup txn store/header-key))]
+              (lmdb/store! txn "e/1" (edn/encode {:key #{"a"} :field #{"external"}}))
+              (lmdb/store! txn store/header-key (edn/encode (update h :revision inc))))))
+        (assert (= "new" (get-in (d/execute-prepared prepared prior ["a" 1]) [0 1])))
+        (assert (= [["a" "external"]] (d/execute-prepared prepared ["a" 1])))
+        (assert (= (inc (:revision prior)) (:revision @c))))
+      (let [[_ escaped] (store/with-current-ave c (fn [_ read-range] read-range))]
+        (assert (map? (error #(escaped :key "" "z" conj []))))))))
+
+(let [path (str root "/close")
+      c (d/create-conn path schema)]
+  (try
+    (seed! c)
+    (let [prepared (d/prepare-q (d/db c) page)]
+      (assert (= [["a" "old"] ["b" "old"]]
+                 (pause-ave! #(d/execute-prepared prepared ["a" 2])
+                   (fn []
+                     (await! (future (d/close c)))
+                     (assert (d/closed? c))
+                     (assert (map? (error #(d/create-conn path)))))))))
+    (d/with-conn [reopened (d/create-conn path)]
+      (assert (= [["a" "old"] ["b" "old"]] (d/q page (d/db reopened) "a" 2))))
+    (finally (d/close c))))
+
+(println :jank-range-concurrency-passed)

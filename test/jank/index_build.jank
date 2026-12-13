@@ -1,5 +1,12 @@
 (ns javelin-index-build-checks
-  (:require [javelin.index :as index]))
+  (:require [javelin.index :as index]
+            [javelin.int64 :as int64]))
+
+(doseq [eid [int64/minimum -1 0 1 23 int64/maximum]]
+  (assert (= eid (int64/key-suffix (index/key-of {:a {:db/valueType :db.type/string}}
+                                               :ave [eid :a "長い-key"])))))
+(doseq [bad ["short" "a/18446744073709551616" "a/0000000000000000000x"]]
+  (assert (try (int64/key-suffix bad) false (catch cpp/jank.runtime.object_ref _ true))))
 
 (let [entities
       {1 {:a #{10} :b #{"same"} :tuple #{[1 -2]}}

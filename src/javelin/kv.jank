@@ -4,6 +4,7 @@
   (:refer-clojure :exclude [sync])
   (:require [javelin.int64 :as int64]
             [javelin.edn :as edn]
+            [javelin.kv-codec :as codec]
             [javelin.lmdb :as lmdb]
             [javelin.wal :as wal]
             [javelin.writer :as writer]
@@ -17,7 +18,6 @@
 (def ^:private dbi-bits {:create 0x40000})
 (def ^:private put-bits {:nooverwrite 0x10 :append 0x20000})
 (def ^:private hex-digits "0123456789abcdef")
-(def ^:private zeroes "00000000000000000000")
 
 (defn- fail [message data] (throw (ex-info message data)))
 (defn- check-user-name [name]
@@ -44,12 +44,6 @@
 (defn- encode-u64 [value]
   (apply str (map #(nth hex-digits (bit-and 15 (bit-shift-right value %)))
                   [60 56 52 48 44 40 36 32 28 24 20 16 12 8 4 0])))
-(defn- encode-long [x]
-  (let [s (str (+ (bigint x) 9223372036854775808N))]
-    (str (subs zeroes (count s)) s)))
-(defn- decode-long [s]
-  (- (reduce (fn [n ch] (+ (* n 10) (str/index-of "0123456789" ch))) 0N s)
-     9223372036854775808N))
 (defn- ordered-long [x]
   (when-not (int64/fits? x)
     (fail "Expected a signed 64-bit integer KV key" {:value x}))
@@ -68,10 +62,10 @@
 (defn- key-code [type x]
   (case type
     :string (if (string? x) (str "s" x) (fail "Expected string KV key" {:value x}))
-    :long (str "i" (encode-long (ordered-long x)))
+    :long (str "i" (int64/ordered-key (ordered-long x)))
     :id (do (when-not (and (integer? x) (<= 0 x 9223372036854775807))
               (fail "Expected nonnegative entity id KV key" {:value x}))
-            (str "i" (encode-long x)))
+            (str "i" (int64/ordered-key x)))
     :double (str "d" (encode-u64 (ordered-double x)))
     :boolean (case x true "b2" false "b1" (fail "Expected boolean KV key" {:value x}))
     :keyword (if (keyword? x) (str "k" (or (namespace x) "") (char 0) (name x))
@@ -91,7 +85,7 @@
 (defn- key-decode [type key]
   (case type
     :string (subs key 1)
-    (:long :id) (decode-long (subs key 1))
+    (:long :id) (int64/key-suffix key)
     :double (let [ordered (reduce (fn [n ch] (bit-or (bit-shift-left n 4) (hex-value ch)))
                                   0 (subs key 1))
                   bits (if (neg? ordered) (bit-xor ordered int64/minimum)
@@ -130,14 +124,18 @@
     x))
 (defn- enc-value [type x]
   (value-check type x)
-  (let [encoded (edn/encode x)]
-    (when (= type :data)
-      (when-not (= x (edn/read-string encoded))
-        (fail "Value is not representable as EDN" {:value x})))
-    encoded))
+  (if-let [encoded (codec/encode type x)]
+    encoded
+    (let [encoded (edn/encode x)]
+      (when (= type :data)
+        (when-not (= x (edn/read-string encoded))
+          (fail "Value is not representable as EDN" {:value x})))
+      encoded)))
 (defn- dec-value [type x]
   (let [type (if (= type :ignore) :data type)
-        v (edn/read-string x)]
+        v (if (codec/native? x)
+            (codec/decode type x)
+            (edn/read-string x))]
     (value-check type v)))
 
 (defn- catalog-init [handle]

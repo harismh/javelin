@@ -6,11 +6,12 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
-The [latest prepared replay](batching.md) measures concurrent write
-batching against the previous Javelin build and original Datalevin.
-It covers A, B, C and E through both Datalog and KV, with three runs
-at one and eight workers. The [earlier experiment](writes.md) measured
-journal encoding and transaction report costs.
+The [latest prepared replay](projections.md) compares compiled projections,
+concurrent range reads and binary KV values against the preceding Javelin
+build and original Datalevin. It covers A, B, C and E through both Datalog
+and KV at **1, 2, 4 and 8 workers**, with three runs per configuration.
+Earlier experiments measured [concurrent write batching](batching.md)
+and [journal encoding and transaction report costs](writes.md).
 
 The [snapshot measurements](lifecycle.md) compare three ways to read a
 snapshot at every worker count from 1 to 8. With an atomic handoff of
@@ -150,8 +151,8 @@ is one API call. The engines can group concurrent writes differently.
   separate, freshly loaded databases of 10,000 records. Load batches
   contain 100 records. Loading, preparation and final checks are outside
   request timing.
-- A single worker takes the entire trace in order. With eight workers,
-  worker `i` takes positions `i`, `i + 8`, `i + 16` and so on. A worker
+- A single worker takes the entire trace in order. With `n` workers,
+  worker `i` takes positions `i`, `i + n`, `i + 2n` and so on. A worker
   that needs an inserted key waits until its insert succeeds. Other
   committed inserts can appear in a concurrent scan. Generating requests
   in advance changes the timing and the definition of recency relative
@@ -198,6 +199,9 @@ python3 -B "$driver" verify "$work"
 ```
 
 For a smoke test, add `--records 128 --warmup 24 --ops 100` to `prepare`.
+The default uses one and eight workers. To include the intermediate
+counts, pass `--widths 1 2 4 8` to `prepare`. Later steps read the worker
+counts from the manifest.
 The [recordings](results/2026-12-13) include phase timings, record counts,
 log positions, process memory samples and compressed per-request latencies
 in trace order. In the summary, `all` gives total throughput. Each operation

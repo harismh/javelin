@@ -160,26 +160,30 @@ The ordinary APIs return full transaction reports.
 
 ### Prepared queries and writes
 
-With [concurrent write batching](benchmarks/ycsb/batching.md), eight
-Datalog workers completed **12,928 requests/s** on the 50% update mix,
-up from 5,240. The 5,025 updates used a median of 1,081 journal frames.
-Datalevin handled **52,360 requests/s** on that mix. The table shows
-median requests per second over three runs with synchronous logging.
+The [latest YCSB replay](benchmarks/ycsb/projections.md) compares
+Javelin with the previous build and original Datalevin at **1, 2, 4 and
+8 workers**. On workload E at eight workers, Javelin handled **1.71×**
+as many Datalog requests and **3.84×** as many KV requests per second
+as the previous build. Datalevin led
+both APIs at eight workers. The table gives median requests per second
+across three runs with synchronous logging.
 
 | Mix at 8 workers | Javelin Datalog | Datalevin Datalog | Javelin KV | Datalevin KV |
 | --- | ---: | ---: | ---: | ---: |
-| A · 50% updates | 12,928 | 52,360 | 8,053 | 66,186 |
-| B · 5% updates | 77,443 | 364,918 | 18,967 | 541,062 |
-| C · Reads only | 155,502 | 1,091,897 | 25,880 | 3,091,429 |
-| E · 95% scans | 1,759 | 43,816 | 564 | 123,228 |
+| A · 50% updates | 12,153 | 64,796 | 10,511 | 79,671 |
+| B · 5% updates | 78,686 | 426,514 | 25,199 | 405,302 |
+| C · Reads only | 153,069 | 1,200,156 | 36,698 | 3,619,254 |
+| E · 95% scans | 2,859 | 42,712 | 2,120 | 108,242 |
 
-Each measurement covers 10,000 requests against a freshly loaded store.
-Javelin led on single-worker Datalog reads at **305,129 requests/s**
-against **237,651** for Datalevin. Datalevin led the other 15 comparisons.
-The [earlier write experiment](benchmarks/ycsb/writes.md) measured
-the cost of loading records in batches of 100.
-The [original six-workload run](benchmarks/ycsb/README.md) also covers
-recent inserts and read-modify-write operations.
+Javelin led Datalevin on read-only Datalog C with one and two workers.
+At two workers it handled **488,329 requests/s** against Datalevin's
+**435,598**. Throughput fell to **153,069** at eight workers. Datalevin
+led the other 30 comparisons. Each measured phase replayed 10,000
+requests on a freshly loaded store. The shortest took only 2 ms.
+
+See the [scaling chart and latency tables](benchmarks/ycsb/projections.md),
+[write batching experiment](benchmarks/ycsb/batching.md) and
+[original six-workload replay](benchmarks/ycsb/README.md).
 
 ### Snapshot reads
 
@@ -310,18 +314,21 @@ Older snapshots keep their original values. The
 estimated match counts to pick the next clause when a typed plan
 cannot apply. Look for `:typed-fallback-reason` in the explanation.
 
-A [unique-key projection](src/javelin/query/projection.jank) looks up the
-attribute and then the value in the snapshot's in-memory AVE index. The
-single matching entity supplies the tuple. This avoids allocating a new
-`[attribute value]` key for every read. An ascending page over a unique
-key can seek to its inclusive lower bound in AVE and stop once it has
-enough complete rows. Both paths check every required attribute.
-Each connection remembers one unbound projection. Queries using the
-same form and schema objects reuse a function that reads each output
-field once and returns an immutable tuple. A point lookup supplies the
-key and snapshot directly, so it can skip building a plan map on every
-read. A committed update is visible without replanning, and an older
-snapshot still returns its original fields.
+For a [unique-key projection](src/javelin/query/projection.jank),
+`prepare-q` selects a point lookup or an ascending range scan once.
+The compiler binds the output order and checks for required fields.
+For up to 16 distinct output attributes, a jank macro generates the
+field reads and tuple construction. Wider projections use a loop and
+repeated fields share one lookup. The plan retains no rows.
+
+A point lookup takes the matching entity ID from the snapshot's
+in-memory AVE index. A range scan pins the DLMDB cursor and immutable
+snapshot to the same revision, then walks the index outside the
+connection lock. It reads the entity ID from the end of each index key
+and projects the fields from that snapshot, skipping the EDN payload.
+The scan stops after enough complete rows. If the key order cannot
+guarantee Datalog ordering, the generic query runs on the same snapshot.
+Later executions can see new commits without recompiling.
 
 On a [compacted STATS-CEB store](benchmarks/stats-ceb/results/2026-12-13/planner/README.md),
 both automatic and explicit column reads selected the weighted tree
@@ -405,6 +412,12 @@ after commit. KV updates to the same key run in
 queue order. A validation error rejects one request. A storage failure
 fails the entire batch. The [batching experiment](benchmarks/ycsb/batching.md)
 describes the eligible operations and recovery tests.
+
+The [KV codec](src/javelin/kv_codec.jank) stores common typed scalars and
+vectors of strings as tagged binary values. A vector stores its count
+and the byte length of each field. The decoder checks those lengths
+and builds the result in one pass. Other data uses EDN. Journal frames
+carry the encoded bytes unchanged.
 
 On reopen, recovery checks the sequence and checksums, replays complete
 frames beyond that marker and trims an incomplete final frame. One process

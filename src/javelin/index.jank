@@ -24,10 +24,6 @@
 
 (defn attr-key [a] (str "a/" (keyword-key a)))
 
-(defn- int-key [v]
-  (let [n (str (+ (bigint v) 9223372036854775808N))]
-    (str (subs "00000000000000000000" (count n)) n)))
-
 (defn- double-key [v]
   (let [n (cpp/double (if (zero? v) 0.0 v))
         bits (cpp/int64_t)]
@@ -39,7 +35,7 @@
 (defn- component [v]
   (cond
     (nil? v) "0"
-    (integer? v) (str "1" (int-key v))
+    (int64/fits? v) (str "1" (int64/ordered-key v))
     (double? v) (str "2" (double-key v))
     (string? v) (str "3" (hex v) "!")
     (keyword? v) (str "4" (keyword-key v))
@@ -53,7 +49,7 @@
     :db.type/string (when (string? v) (str (hex v) "!"))
     :db.type/boolean (when (boolean? v) (if v "1!" "0!"))
     :db.type/keyword (when (keyword? v) (keyword-key v))
-    (:db.type/long :db.type/ref) (when (integer? v) (int-key v))
+    (:db.type/long :db.type/ref) (when (int64/fits? v) (int64/ordered-key v))
     :db.type/double (when (number? v) (double-key v))
     nil))
 
@@ -63,7 +59,7 @@
 (defn key-of [schema index [e a v]]
   (let [attr (when a (attr-key a))
         value (when (some? v) (ordered-value schema a v))
-        eid (when (some? e) (int-key e))]
+        eid (when (some? e) (int64/ordered-key e))]
     (case index
       :ave (str attr value eid)
       :eav (str eid attr value))))
@@ -77,7 +73,7 @@
   [txn schema overflow {:keys [e a v added]}]
   (if (get-in schema [a :db/noindex]) overflow
     (let [value (value-key (get-in schema [a :db/valueType]) v)
-          key (when value (str (attr-key a) value (int-key e)))]
+          key (when value (str (attr-key a) value (int64/ordered-key e)))]
       (if (and key (<= (count key) (nth txn 2)))
         (do (lmdb/store! txn key (when added (edn/encode [e a v]))) overflow)
         (let [n (+ (get overflow a 0) (if added 1 -1))]
