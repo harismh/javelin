@@ -2,14 +2,14 @@
 
 [Project overview](../../README.md) · [Roadmap](../../ROADMAP.md)
 
-These drafts distinguish the design in [`cc4dae7a`](https://github.com/harismh/javelin/commit/cc4dae7af7dcf1ccd838836b1e77888cf294e473)
-from proposed changes. The current-design records reconstruct decisions
-from code, tests and benchmark reports as of December 14, 2026.
-The proposals describe what to try and how to judge the result.
+On December 14, 2026, we accepted ADRs 0001–0012 as the record of the
+design implemented in [`cc4dae7a`](https://github.com/harismh/javelin/commit/cc4dae7af7dcf1ccd838836b1e77888cf294e473).
+ADRs 0013–0018 are proposals. Each describes an experiment, the guarantees
+it must preserve and the evidence needed to decide whether to adopt it.
 
 ## Current design
 
-| Draft | Decision | Main consequence |
+| ADR | Accepted decision | Main consequence |
 | --- | --- | --- |
 | [0001](0001-native-jank.md) | Native jank and DLMDB | Native resources have explicit lifetimes. |
 | [0002](0002-row-and-column-storage.md) | Row storage and typed imports | Column size depends on the entity ID span. |
@@ -26,7 +26,7 @@ The proposals describe what to try and how to judge the result.
 
 ## Proposed changes
 
-| Milestone | Draft | Builds on |
+| Milestone | Proposed decision | Builds on |
 | --- | --- | --- |
 | M0 | [0013 · Isolate read contention and write latency](0013-measuring-contention.md) | 0003, 0006, 0007, 0009 |
 | M1 | [0014 · Retain disk-backed revisions and share column blocks](0014-revision-bound-storage.md) | 0002–0006, 0010 |
@@ -38,6 +38,6 @@ The proposals describe what to try and how to judge the result.
 ## Reviewing a proposal
 
 Record the outcome and date when a decision is made. Link the change,
-the correctness tests and any measurements used to reach it. When a
-decision changes, link the earlier and later records in both directions
-so readers can follow which assumptions changed.
+the correctness tests and the measurements used to reach it. If a new
+decision replaces an earlier one, mark the earlier record **Superseded**
+and link the two records with **Superseded by** and **Supersedes**.

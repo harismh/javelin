@@ -1,6 +1,6 @@
 # ADR-0003 · Publish ordinary database values as immutable maps
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

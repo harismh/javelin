@@ -1,6 +1,6 @@
 # ADR-0005 · Overlay cell changes and compact explicitly
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

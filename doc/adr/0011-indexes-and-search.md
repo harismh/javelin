@@ -1,6 +1,6 @@
 # ADR-0011 · Separate ordered keys, value encoding and snapshot search
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

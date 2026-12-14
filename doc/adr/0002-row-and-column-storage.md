@@ -1,6 +1,6 @@
 # ADR-0002 · Store rows and import typed columns
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 
@@ -23,6 +23,10 @@ On a transactional column store the base plus entity replacements supply
 the facts. The ordinary connection builds AVE in memory.
 
 ## Consequences
+
+Each [column catalog](../../src/javelin/columns.jank) accepts 1–256
+attributes. A bulk fact encodes its attribute number in one byte.
+A transactional store can combine several compatible catalogs.
 
 Typed loops can skip absent values and decode strings late. The cost of
 a sparse column depends on its ID span. Column imports require a

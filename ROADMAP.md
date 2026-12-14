@@ -51,10 +51,12 @@ remaining milestones depend on those guarantees. All six are proposals.
 
 ## M0 Measure contention
 
-**First experiment.** Read connection metadata once per `d/db` call.
-Keep the ownership, closed-state and publication checks intact. Separately
-test reader reuse for KV lookups and instrument write latency from queue
-entry through publication. Keep synchronous durability enabled.
+First separate the four connection metadata reads from the two snapshot
+metadata reads in the prepared point path. Measure each optimization
+independently, then together. Track allocator waits for both result APIs.
+Test pooled KV readers against a forced map resize during a range scan.
+Time queued writes through publication, separating journal sync from
+native commit. Keep synchronous durability enabled.
 
 Compare repeated Datalog YCSB C runs at 4, 8 and 14 workers using the
 [matched vector API](benchmarks/ycsb/point-consumer.md#matched-vector-results).
@@ -68,14 +70,15 @@ breaking snapshot or handle lifetime tests.
 
 ## M1 Make snapshots disk-backed
 
-Start with a retained snapshot, a later write and a forced cache miss.
-Prove that point reads and index ranges still agree at each revision.
-Then replace whole-column copies with immutable blocks and compact
-sparse changes in bounded memory.
+Let ordinary snapshots retain immutable storage generations independently
+of the connection. Test the two reports from the group commit above
+after eviction, compaction and close. Compare per-request changes over
+a shared base with persisted versions. Measure retained bytes while a
+reader holds an old revision and after it releases the last reference.
 
 Exercise three sparse [`postLinks` attributes](benchmarks/stats-ceb/overlay-analysis.md#sparse-ranges-and-fallback)
-together with string edits.
-Keep every edit through compaction and reopen. Compare all 146 counts
+together with string edits. Share unchanged blocks and compact in bounded
+memory. Keep every edit through reopen. Compare all 146 counts
 and the changed facts with a reference snapshot. Report copied bytes,
 fresh-view time, opening cost and peak footprint against the
 [transactional STATS-CEB baseline](benchmarks/stats-ceb/transactions.md).
@@ -85,10 +88,11 @@ Scale to IMDb only after testing eviction and reclamation.
 
 ## M2 Make checkpoints recoverable
 
-Define a durable base, its journal position and the records required to
-replay later commits. Test interrupted checkpoint publication and log
-rotation before allowing old records to be discarded. Extend the same
-recovery protocol to column imports, transactions and compaction.
+Compare DLMDB snapshot copies with checksummed external blocks and
+transactional manifests. Prove that each checkpoint and its journal
+can restore an empty directory, including imported and compacted
+columns. Test interrupted publication and log rotation before allowing
+old records to be discarded.
 
 Demonstrate that a restart preserves every acknowledged write across
 row and column reads, with no partially visible batch. Check that the
@@ -101,8 +105,10 @@ with YCSB A/B, then the Write and TPC-C-derived workloads.
 
 ## M3 Maintain transactional indexes
 
-Start with an incoming-reference lookup across attributes. Add full-text
-postings and document path indexes, then evaluate vector indexing.
+Start with incoming references across attributes. Test binary keys
+against Datalog's UTF-16 ordering, including prefix scans. Partition
+text and document postings so a write can update part of a common term.
+Compare an immutable vector graph plus recent changes with exact search.
 Let a selective index supply candidate entity IDs to a typed scan.
 
 Compare exact results with a scan at the requested revision during
@@ -114,10 +120,11 @@ query cost, write amplification and index size on graph and search workloads.
 
 ## M4 Compile more Datalog to jank
 
-Start with a grouped aggregate that can reuse join counts. Extend the
-compiler to multivalued attributes, top-k queries and cyclic joins.
-Test sparse index probes and dense scans on the same query. Add bounded
-intermediates and spill for joins that exceed the memory budget.
+Start with grouped counts across blocks. Merge contributions to shared
+parents and test string dictionaries across groups. Vary batch size
+independently of the storage layout. Extend the compiler to multivalued
+attributes, top-k queries and cyclic joins. Test sparse probes and dense
+scans on the same query. Spill joins that exceed the memory budget.
 
 Check results against the general evaluator or independent reference
 answers. Track compilation time, reuse, execution time and peak footprint
@@ -128,10 +135,12 @@ DSB and LDBC SNB cases. Expand rule and graph coverage as operators land.
 
 ## M5 Replicate and serve snapshots
 
-Restore a verified checkpoint into a fresh store, then follow the journal
-on a read-only replica. Specify how clients request a minimum revision.
-Keep the default service on loopback while designing authenticated,
-encrypted transport and bounded streaming results.
+Restore a verified checkpoint, then follow the journal on a read-only
+replica. Transfer and verify all referenced blocks before exposing a
+revision. Let clients request a minimum revision. Budget retired data
+across sessions as well as limiting individual cursors. Keep the default
+service on loopback while designing authenticated, encrypted transport
+and bounded streaming results.
 
 Exercise interrupted transfers, duplicate records, missing records,
 slow clients and reconnects during writes. Compare the primary and

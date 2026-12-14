@@ -1,6 +1,6 @@
 # ADR-0006 · Validate publication with reusable revision probes
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

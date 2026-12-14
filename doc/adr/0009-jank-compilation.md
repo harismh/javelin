@@ -1,6 +1,6 @@
 # ADR-0009 · Compile reusable query shapes directly to jank
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

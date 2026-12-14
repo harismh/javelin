@@ -1,6 +1,6 @@
 # ADR-0010 · Use one planner for execution and explanation
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

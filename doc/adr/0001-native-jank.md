@@ -1,6 +1,6 @@
 # ADR-0001 · Build the embedded engine in jank
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

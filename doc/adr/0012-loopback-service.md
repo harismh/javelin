@@ -1,6 +1,6 @@
 # ADR-0012 · Keep remote handles scoped to a loopback session
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 

@@ -1,6 +1,6 @@
 # ADR-0017 · Compile more operators directly to jank
 
-**Draft · Proposal for [M4](../../ROADMAP.md#m4-compile-more-datalog-to-jank)** · [Decision records](README.md)
+**Proposed · [M4](../../ROADMAP.md#m4-compile-more-datalog-to-jank)** · [Decision records](README.md)
 
 ## Context
 
@@ -30,13 +30,37 @@ branch weights. Then test three extensions.
 3. Push down ordering and limits only when collation and distinctness
    allow it. Bound intermediate memory and spill partitions when needed.
 
+## Execution across blocks
+
+Pass a block's first entity ID, row count, presence bits and typed values
+to each generated loop. Iterate populated ranges from the
+[generation directory](0014-revision-bound-storage.md). Start with 65,536
+IDs per storage block. Compare smaller execution batches within each
+block and vary the storage size independently. At that starting size a
+byte mask costs 64 KiB, a bitmap 8 KiB and a single array of 64-bit
+weights 512 KiB. Measure the whole working set.
+
+Child rows in different blocks can reference the same parent. Route
+contributions to the parent's block and sum them per parent and branch
+before multiplying independent branch weights. Keep overflow checks and
+bound the number of resident parent blocks. For minima, propagate
+candidate restrictions across block boundaries before reducing results.
+Keep the [current span guards](0008-join-trees.md) until these paths
+can bound memory and agree with the general evaluator.
+
+For grouped strings, compare dictionary IDs with direct string comparisons.
+Two blocks can assign the same ID to different strings. Translate local
+IDs to shared keys or compare the underlying values before merging groups.
+
 ## Acceptance
 
 Compare with the evaluator on small generated datasets and independent
 answers on the [M4 workloads](../../ROADMAP.md#m4-compile-more-datalog-to-jank).
 Cover missing fields, duplicates after projection, empty groups,
-overflow, skew, cancellation and spill cleanup. Show selected operators
-and reasons for fallback in `d/explain`.
+overflow, skew, cancellation and spill cleanup. Include sparse IDs above
+the current span limits, a parent shared across blocks, groups that span
+dictionaries and a partial final block. Show selected operators and
+reasons for fallback in `d/explain`.
 
 Measure cold compilation and warm execution separately. Report how many
 executions repay compilation, plus memory, spill bytes and plan reuse.

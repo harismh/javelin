@@ -1,6 +1,6 @@
 # ADR-0015 · Checkpoint a recoverable base before retiring journal records
 
-**Draft · Proposal for [M2](../../ROADMAP.md#m2-make-checkpoints-recoverable)** · [Decision records](README.md)
+**Proposed · [M2](../../ROADMAP.md#m2-make-checkpoints-recoverable)** · [Decision records](README.md)
 
 ## Problem
 
@@ -28,20 +28,45 @@ from an independent, verified base and the journal.
    successor LSN and apply each later frame once. Reject gaps, corruption
    and mismatched generations. Distinguish an incomplete final frame from
    a corrupt complete frame.
-4. Specify how new column data becomes recoverable before acknowledging
-   an import or compaction. A marker referring to unavailable bytes is
-   insufficient. Keep existing restrictions until replay can restore them.
+
+## Checkpoint experiments
+
+The [frame encoder](../../src/javelin/wal_frame.jank) builds a contiguous
+buffer and limits the body to 2,147,483,647 bytes. Compare two ways to
+make large imports and compactions recoverable without building a frame
+the size of the import.
+
+**DLMDB copy.** Use the [pinned DLMDB copy API](https://github.com/datalevin/dlmdb/blob/32c59dd6e8eae08a7dd17ed8c2f0fa0a022bbec5/libraries/liblmdb/dlmdb.h#L752-L784)
+as the baseline. `mdb_env_copy_prepare` captures a snapshot and releases
+the writer mutex. Execute the copy while other writers commit. Keep the
+environment open and prevent remapping until the copy handle closes.
+Read the applied LSN from the copy, sync the destination explicitly and
+verify it. For large changes between checkpoints, test bounded journal
+frames for staged blocks followed by one atomic publication record.
+
+**External blocks.** Write immutable blocks and pools under unique names.
+Sync their contents and directory entries before committing a manifest
+with the generation, block IDs, byte lengths and checksums. Journal that
+manifest. Checkpoint and restore must also preserve and verify every
+referenced file. Retain blocks needed by older snapshots, recoverable log
+segments, checkpoints and [replicas](0018-replicas-and-transport.md).
+Recover or collect unreferenced files left by interrupted publication.
+
+Keep journaled column operations disabled until the chosen path passes
+the recovery tests.
 
 ## Acceptance
 
 Extend [WAL tests](../../test/jank/wal.jank) across frame flush, native
 commit, checkpoint publication, rotation and deletion. Exercise crashes
 on both sides of each boundary, lost or reordered writes and repeated
-restart. Also restore into an empty directory without the original live
-database.
+restart. Interrupt a block transfer, remove or corrupt a referenced
+block and verify that recovery refuses to expose the incomplete
+generation. Restore into an empty directory without the original store.
 
 Every acknowledged operation must survive. Recovery may include a batch
 whose acknowledgement never reached the caller. Its effects must be
 atomic and appear at most once. Compare rows, AVE, columns, counts and
-revision numbers. Record recovery duration, retained bytes and p99 write
-latency during [M2](../../ROADMAP.md#m2-make-checkpoints-recoverable).
+revision numbers. Compare checkpoint and restore duration, bytes written
+and retained, peak footprint, time blocked on map growth and p99 write
+latency under the same [M2 workload](../../ROADMAP.md#m2-make-checkpoints-recoverable).

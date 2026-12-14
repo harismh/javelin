@@ -604,20 +604,21 @@ immutable revision.** A lookup that starts on an index and finishes on
 typed columns must return the same answer even if a writer commits
 between those steps.
 
-We'll measure contention first while designing how retained snapshots
-can outlive cache eviction and compaction.
+We'll measure contention first while designing how database values
+can retain an older storage generation after eviction, compaction and
+connection close.
 
 | Milestone | What to prove |
 | --- | --- |
-| [M0 · Contention](ROADMAP.md#m0-measure-contention) | Isolate the cost of connection metadata, KV reader setup and durable writes. |
-| [M1 · Storage](ROADMAP.md#m1-make-snapshots-disk-backed) | Read older revisions from disk and compact sparse edits without copying entire columns. |
-| [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Restore rows and columns from a checkpoint and journal after an interrupted commit or compaction. |
+| [M0 · Contention](ROADMAP.md#m0-measure-contention) | Separate connection and snapshot metadata costs, test KV reader reuse and time durable writes. |
+| [M1 · Storage](ROADMAP.md#m1-make-snapshots-disk-backed) | Preserve each transaction report within a batch and compact sparse edits without copying entire columns. |
+| [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Compare DLMDB copies and external blocks by restoring a fresh store after an interrupted commit or compaction. |
 | [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Feed matching entity IDs from reverse-reference and search indexes into the same query plan. |
-| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Generate jank for grouped aggregates, multivalued attributes and cyclic joins. |
-| [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Restore a replica, follow committed changes and let clients request a minimum revision. |
+| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Generate jank for grouped aggregates across blocks, multivalued attributes and cyclic joins. |
+| [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Serve complete revisions on replicas and bound how much old data readers can retain. |
 
 See the [roadmap](ROADMAP.md) for validation plans and the
-[architecture decision records](doc/adr/README.md) for current trade-offs
+[architecture decision records](doc/adr/README.md) for accepted decisions
 and proposed changes.
 
 ## Run locally

@@ -1,6 +1,6 @@
 # ADR-0008 · Reduce join trees before computing minima and counts
 
-**Draft · Current design** · [Decision records](README.md)
+**Accepted · Current design** · [Decision records](README.md)
 
 ## Context
 
@@ -25,6 +25,17 @@ root. Checked integer overflow triggers arbitrary-precision evaluation.
 Counting every entity variable avoids materializing the join. Dropping
 variables may collapse several matches into one distinct result.
 Unsupported projections and cyclic joins use the general evaluator.
+
+The executors budget memory by entity ID **span**, including holes.
+The count planner caps the sum of real node spans at 16,777,216 IDs
+and checks each reference column against that limit. It checks the
+total again after resolving synthetic nodes. The minimum planner allows
+536,870,912 IDs across resolved nodes. Exceeding a budget sends the
+query to the general evaluator. Even a small table can hit a limit if
+its IDs are far apart.
+
+The [block execution proposal](0017-compiled-operators.md) must bound
+parent weights and masks across the join before these guards can change.
 
 [Count tests](../../test/jank/count_tree.jank) exercise multiplicity
 and overflow. The [SIMD comparison](../../benchmarks/JOB-bench/results/2026-12-12-jank-simd/README.md)
