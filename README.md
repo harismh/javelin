@@ -14,6 +14,9 @@ database. The [`javelin.core` API](src/javelin/core.jank) exposes
 transactions, queries, search and named key-value stores. The importer and
 query engine run in jank and access storage through the DLMDB C API.
 
+[How it works](#how-javelin-works) · [Roadmap](ROADMAP.md) ·
+[Architecture decisions](doc/adr/README.md) · [Run locally](#run-locally)
+
 ## Performance on Join Order Benchmark (JOB)
 
 Javelin ran all **113 queries** from the
@@ -241,9 +244,9 @@ An ordinary [connection](src/javelin/store.jank) keeps entity and attribute
 maps in memory. A writer publishes a new immutable snapshot after commit.
 Readers can keep using the old value. Dereferencing `@conn` reads the last
 locally published snapshot. Calling `d/db` also checks the DLMDB transaction
-ID for commits made outside the connection. A reader can claim a reset
-transaction with one compare-and-set, renew it, read the ID and release
-the revision. If the slot is busy, a second transaction is available under
+ID for commits made outside the connection. A reader can claim one of
+eight cached reader slots, renew its transaction, read the ID and release
+the revision. If no slot is available, the reader checks the ID under
 the lifecycle lock.
 
 The writer updates each connection's view before publishing the immutable
@@ -421,6 +424,74 @@ a `:where` clause. Projecting only `?film` requires distinct results.
 That query and other unsupported shapes use the general evaluator, where
 large joins can require substantially more memory.
 
+### Compiling more Datalog directly to jank
+
+The first [compiler](src/javelin/query/count_kernel.jank) handles one
+branch of a join count. Consider a question from STATS-CEB. How many
+pairs of a zero-score comment and a badge belong to the same user,
+counting only badges awarded by a given date?
+
+```clojure
+(def pairs
+  '[:find ?comment ?badge
+    :in $ ?cutoff
+    :where [?comment :comments/Id _] [?comment :comments/UserId ?user]
+           [?comment :comments/Score 0]
+           [?badge :badges/Id _] [?badge :badges/UserId ?user]
+           [?badge :badges/Date ?date] [(<= ?date ?cutoff)]])
+
+(def prepared (d/prepare-q db pairs {:result :count}))
+(d/execute-prepared prepared [1410445986])  ;; 10220614
+```
+
+The [planner](src/javelin/query/branch.jank) recognizes a leaf with three
+required columns, one reference to its parent and one signed integer
+upper bound. The generated loop intersects the three presence bitmaps,
+checks the cutoff and adds one to the matching user's count. It avoids
+allocating a mask and a weight array for every badge. The rest of the
+tree still combines counts in the usual way.
+
+```text
+Datalog query → weighted join tree → jank form → native function
+                                                       ↑
+                                      cutoff + columns at revision N
+```
+
+The cache key describes the operation, column types and reference width.
+The function receives fresh column pointers and the cutoff on each call.
+One shape covers 48 branches in 45 STATS-CEB queries across six tables.
+[Prepared counts and explain plans](examples/jank/README.md#prepared-counts)
+show how to inspect the emitted form and reuse it across snapshots.
+
+The [minimum compiler](src/javelin/query/minimum.jank) handles a second
+case. On a [STATS-CEB snapshot](benchmarks/stats-ceb/README.md#compiled-filtered-minima),
+what is the lowest view count among posts with a score of at least five?
+
+```clojure
+(def fewest-views
+  '[:find (min ?views) :in $ ?cutoff
+    :where [?post :posts/Score ?score] [?post :posts/ViewCount ?views]
+           [(>= ?score ?cutoff)]])
+
+(d/q fewest-views db 5)  ;; ([17])
+(get-in (d/explain {} fewest-views db 5)
+        [:selected-plan-alternative :kernel :shape])  ;; :sparse-pair
+```
+
+The planner chooses among four loops generated when the namespace
+compiles. The filter and minimum can use the same signed integer column
+or two columns on one entity. Dense loops visit every row. Sparse loops
+read packed presence bits and skip missing values. Each loop tests the
+bounds and updates the minimum in one pass. The plan shows the generated
+jank form, and each call supplies its own columns and bounds. Joins and
+additional predicates keep their existing evaluation paths.
+
+Following [Gravity's approach](https://pgrust.com/blog/programming-at-light-speed/),
+the [branch experiment](benchmarks/stats-ceb/README.md#compiled-count-branches)
+measures compilation separately from execution. The
+[compiler roadmap](ROADMAP.md#m4-compile-more-datalog-to-jank) describes
+how selectivity and reuse could guide the next operator choices.
+
 ### Search
 
 [Datalog search](src/javelin/search.jank) reads the same snapshot as the
@@ -527,93 +598,27 @@ currently serves local clients only.
 
 ## What's next
 
-### Compiling more Datalog directly to jank
+The goal is to compile Datalog directly to jank across rows, columns and
+indexes. **Every access path for a database value must see the same
+immutable revision.** A lookup that starts on an index and finishes on
+typed columns must return the same answer even if a writer commits
+between those steps.
 
-The first [compiler](src/javelin/query/count_kernel.jank) handles one
-branch of a join count. Consider a question from STATS-CEB. How many
-pairs of a zero-score comment and a badge belong to the same user,
-counting only badges awarded by a given date?
+We'll measure contention first while designing how retained snapshots
+can outlive cache eviction and compaction.
 
-```clojure
-(def pairs
-  '[:find ?comment ?badge
-    :in $ ?cutoff
-    :where [?comment :comments/Id _] [?comment :comments/UserId ?user]
-           [?comment :comments/Score 0]
-           [?badge :badges/Id _] [?badge :badges/UserId ?user]
-           [?badge :badges/Date ?date] [(<= ?date ?cutoff)]])
+| Milestone | What to prove |
+| --- | --- |
+| [M0 · Contention](ROADMAP.md#m0-measure-contention) | Isolate the cost of connection metadata, KV reader setup and durable writes. |
+| [M1 · Storage](ROADMAP.md#m1-make-snapshots-disk-backed) | Read older revisions from disk and compact sparse edits without copying entire columns. |
+| [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Restore rows and columns from a checkpoint and journal after an interrupted commit or compaction. |
+| [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Feed matching entity IDs from reverse-reference and search indexes into the same query plan. |
+| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Generate jank for grouped aggregates, multivalued attributes and cyclic joins. |
+| [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Restore a replica, follow committed changes and let clients request a minimum revision. |
 
-(def prepared (d/prepare-q db pairs {:result :count}))
-(d/execute-prepared prepared [1410445986])  ;; 10220614
-```
-
-The [planner](src/javelin/query/branch.jank) recognizes a leaf with three
-required columns, one reference to its parent and one signed integer
-upper bound. The generated loop intersects the three presence bitmaps,
-checks the cutoff and adds one to the matching user's count. It avoids
-allocating a mask and a weight array for every badge. The rest of the
-tree still combines counts in the usual way.
-
-```text
-Datalog query → weighted join tree → jank form → native function
-                                                       ↑
-                                      cutoff + columns at revision N
-```
-
-The cache key describes the operation, column types and reference width.
-The function receives fresh column pointers and the cutoff on each call.
-One shape covers 48 branches in 45 STATS-CEB queries across six tables.
-[Prepared counts and explain plans](examples/jank/README.md#prepared-counts)
-show how to inspect the emitted form and reuse it across snapshots.
-
-The [minimum compiler](src/javelin/query/minimum.jank) handles a second
-case. On a [STATS-CEB snapshot](benchmarks/stats-ceb/README.md#compiled-filtered-minima),
-what is the lowest view count among posts with a score of at least five?
-
-```clojure
-(def fewest-views
-  '[:find (min ?views) :in $ ?cutoff
-    :where [?post :posts/Score ?score] [?post :posts/ViewCount ?views]
-           [(>= ?score ?cutoff)]])
-
-(d/q fewest-views db 5)  ;; ([17])
-(get-in (d/explain {} fewest-views db 5)
-        [:selected-plan-alternative :kernel :shape])  ;; :sparse-pair
-```
-
-The planner chooses among four loops generated when the namespace
-compiles. The filter and minimum can use the same signed integer column
-or two columns on one entity. Dense loops visit every row. Sparse loops
-read packed presence bits and skip missing values. Each loop tests the
-bounds and updates the minimum in one pass. The plan shows the generated
-jank form, and each call supplies its own columns and bounds. Joins and
-additional predicates keep their existing evaluation paths.
-
-Following [Gravity's approach](https://pgrust.com/blog/programming-at-light-speed/),
-the [branch experiment](benchmarks/stats-ceb/README.md#compiled-count-branches)
-measures compilation separately from execution. The next step is to use
-selectivity and expected reuse to decide which additional loops to generate.
-
-### Choosing what to compile
-
-- **Index lookup or column scan.** Javelin exposes
-  [Datalevin's `EAV` and `AVE` orders](https://datalevin.org/docs/15-index-architecture).
-  The [typed columns](src/javelin/columns.jank) add an `AEV` layout. For
-  the score filter, the planner could choose an `AVE` seek when few posts
-  qualify or a sequential scan when most do.
-- **Graph traversal.** For `[101 :knows ?x] [?x :knows 104]`, generated
-  code could intersect packed lists of outgoing and incoming references.
-  Adding a reverse index in [Datomic's `VAE` order](https://docs.datomic.com/indexes/index-model.html)
-  would also allow one scan to find incoming references across attributes.
-- **Multiple values and aggregates.** Packed values and per-entity offsets
-  would let the compiler generate loops over `:db.cardinality/many`.
-  For sums and grouped results, generated code could reuse the branch
-  counts from the [film example](#query-planner) to weight each film's
-  contribution. Projecting fewer variables may require deduplication.
-- **Smaller copies.** Today, changing one cell can require copying a whole
-  column. Tracking [changes by block](benchmarks/stats-ceb/overlay-analysis.md)
-  would let generated code scan unchanged blocks directly. The planner
-  could also use the rate of fresh reads to recommend when to compact.
+See the [roadmap](ROADMAP.md) for validation plans and the
+[architecture decision records](doc/adr/README.md) for current trade-offs
+and proposed changes.
 
 ## Run locally
 
