@@ -23,6 +23,8 @@ independent file test and whole-disk measurements on macOS.
 The [eight-worker follow-up](pages.md) compares scalar transactions and
 in-memory index maintenance on A and B. It also tests whether clustering
 row updates saves pages once the cost of merging them is included.
+The [journal and data sync trace](io-stalls.md) checks whether a separate
+process writing another file on the same volume stalls at the same time.
 
 The [M1 revision experiment](revisions.md) compares retaining an
 intermediate report with writing logical versions of rows and AVE

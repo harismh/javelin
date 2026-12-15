@@ -47,6 +47,12 @@ still see revision 100 after the second write changes the same row.
 M0 measures the existing engine. M1 tests snapshot lifetime and paged
 columns. M2 adds recovery for both writers on imported stores.
 
+**Start M3 with the reverse-reference index.** Find incoming references
+to an entity across attributes and check the answers against a scan at
+the same revision. Keep M2 recovery tests running as the index changes.
+Measure the new lookup and its write cost once those checks pass. Save
+full comparisons for milestone reviews or reproducible regressions.
+
 ## M0 Measure contention
 
 First separate the four connection metadata reads from the two snapshot
@@ -108,7 +114,9 @@ to package a compact DLMDB copy, force a write to outgrow a pinned map
 and run Datalog YCSB A and B. The [follow-up](benchmarks/recovery/follow-up.md)
 measures shared column files across two backups and traces writer waits.
 The [data-file sync experiment](benchmarks/ycsb/sync.md) relates those
-waits to DLMDB page writes and disk activity.
+waits to DLMDB page writes and disk activity. The two longest calls in
+the [follow-up trace](benchmarks/ycsb/io-stalls.md) overlapped slow syncs
+in a separate process. Keep synchronous commits while developing M3.
 Next, test sustained reader pressure, power loss and reordered writes.
 Measure live external storage separately from backup reuse. Establish
 how readers, old backups and replicas pin history before automatic

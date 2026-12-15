@@ -1,0 +1,17 @@
+--- a/trace/src/javelin/wal_file.jank
++++ b/trace/src/javelin/wal_file.jank
+@@ -6,4 +6,5 @@
+ (cpp/raw "
++extern \"C\" ssize_t m0_journal_write(int, const void *, size_t);
+ namespace javelin_wal_file {
+ constexpr int open_flags = O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW;
+ constexpr int dir_flags = O_RDONLY | O_CLOEXEC;
+@@ -57,7 +58,7 @@
+   (let [ptr (cpp/unbox (:* char) address)]
+     (loop [at 0]
+       (when (< at size)
+-        (let [written (cpp/write fd (cpp/+ ptr (cpp/cast cpp/size_t at))
++        (let [written (cpp/m0_journal_write fd (cpp/+ ptr (cpp/cast cpp/size_t at))
+                                 (cpp/cast cpp/size_t (- size at)))]
+           (cond
+             (pos? written) (recur (+ at written))

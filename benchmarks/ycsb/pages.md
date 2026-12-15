@@ -89,7 +89,9 @@ on combined A took 3.318 seconds, leaving just 24 requests in that
 [window](results/2026-12-15/pages/trace-updated/windows.csv). Baseline B
 spent 3.929 seconds in data sync during a [4.596-second window](results/2026-12-15/pages/trace-base/phase-windows.csv).
 The traces identify pauses in those processes. They cannot establish
-the cause of a slowdown in a separate uninstrumented run.
+the cause of a slowdown in a separate uninstrumented run. A
+[follow-up trace](io-stalls.md) times the journal write itself and
+checks for simultaneous waits on a separate file.
 
 ## Would clustering writes reduce page traffic?
 

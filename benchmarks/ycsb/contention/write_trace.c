@@ -13,7 +13,12 @@
 enum { limit = 500000, events = 17 };
 #ifdef TRACE_SYNC
 enum { bytes, pages, calls, runs, spill_bytes, spill_pages, spill_calls, spill_runs,
-       skipped, sync_calls, sync_ns, sync_start, io_fields };
+       skipped, sync_calls, sync_ns, sync_start,
+#ifdef TRACE_STALLS
+       sync_cpu, journal_calls, journal_bytes, journal_short, journal_eintr,
+       journal_ns, journal_cpu, journal_longest_start, journal_longest_ns,
+#endif
+       io_fields };
 #endif
 struct request {
     long batch;
@@ -31,11 +36,37 @@ static _Atomic long count;
 static _Thread_local long current;
 static long origin;
 
-static uint64_t now(void) {
+static uint64_t clock_ns(clockid_t clock) {
     struct timespec t;
-    if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
+    if (clock_gettime(clock, &t)) abort();
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+
+static uint64_t now(void) { return clock_ns(CLOCK_MONOTONIC); }
+
+#ifdef TRACE_STALLS
+void m0_journal_sample(uint64_t start, uint64_t wall, uint64_t cpu,
+                       size_t requested, ssize_t result, int error) {
+    if (!current) return;
+    struct request *r = rows + current;
+    /* Only the final commit frame is timed by append0..append1. */
+    if (!r->stamps[5] || r->stamps[6]) return;
+    uint64_t *io = r->io;
+    ++io[journal_calls];
+    if (result > 0) {
+        io[journal_bytes] += (uint64_t)result;
+        if ((size_t)result < requested) ++io[journal_short];
+    } else if (result < 0 && error == EINTR) {
+        ++io[journal_eintr];
+    }
+    io[journal_ns] += wall;
+    io[journal_cpu] += cpu;
+    if (!io[journal_longest_start] || wall > io[journal_longest_ns]) {
+        io[journal_longest_start] = start;
+        io[journal_longest_ns] = wall;
+    }
+}
+#endif
 
 #ifdef TRACE_SYNC
 void m0_data_skip(void) {
@@ -67,10 +98,16 @@ ssize_t m0_data_write(ssize_t result, size_t pagesize, int spill) {
 
 int m0_data_fsync(int fd) {
     if (!current) return fsync(fd);
+#ifdef TRACE_STALLS
+    uint64_t cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+#endif
     uint64_t start = now();
     int rc = fsync(fd);
     int saved_errno = errno;
     uint64_t elapsed = now() - start;
+#ifdef TRACE_STALLS
+    rows[current].io[sync_cpu] += clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu;
+#endif
     if (!rows[current].io[sync_calls]++) rows[current].io[sync_start] = start;
     rows[current].io[sync_ns] += elapsed;
     errno = saved_errno;
@@ -157,6 +194,11 @@ void m0_save(void) {
     fputs(",data_write_bytes,data_write_pages,data_write_calls,data_write_runs,"
           "spill_write_bytes,spill_write_pages,spill_write_calls,spill_write_runs,"
           "skipped_flush_entries,data_fsync_calls,data_fsync_ns,data_fsync_start_ns", out);
+#ifdef TRACE_STALLS
+    fputs(",data_fsync_cpu_ns,journal_write_calls,journal_write_bytes,journal_write_short,"
+          "journal_write_eintr,journal_write_ns,journal_write_cpu_ns,"
+          "journal_longest_start_ns,journal_longest_ns", out);
+#endif
 #endif
     fputc('\n', out);
     for (long i = 1; i <= count; ++i) {

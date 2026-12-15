@@ -131,7 +131,7 @@ def inspect(work, api, mix, trial, outliers, windows, applications, pages, on_sy
             if batch == i:
                 batches[batch] = r
             elif "data_write_pages" in r:
-                check(not any(v for k, v in r.items() if k.startswith(("data_", "spill_", "skipped_"))),
+                check(not any(v for k, v in r.items() if k.startswith(("data_", "spill_", "skipped_", "journal_"))),
                       "Follower counted physical I/O")
             sizes[batch] += 1
             writes.append((batch, times))
