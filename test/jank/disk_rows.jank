@@ -149,4 +149,33 @@
                 [a lo hi] [[:amount -5 4] [:label "a" "c"]]]
           (d/evict-rows! snapshot)
           (assert (= (d/index-range materialized a lo hi) (d/index-range snapshot a lo hi))))))))
+;; A value without an AVE entry is still visible to wildcard scans. Include
+;; base rows, replacements, insertions, tombstones and a retained snapshot.
+(doseq [storage [:memory :disk]]
+  (let [dir (str path "-unindexed-" (name storage))
+        fields {:key {:db/valueType :db.type/string :db/unique :db.unique/value}
+                :flag {:db/valueType :db.type/boolean :db/noindex true}}
+        check (fn [db flags]
+                (assert (not (contains? (:ave db) :flag)))
+                (assert (= flags (set (map (juxt :e :v) (d/datoms db :eav nil :flag)))))
+                (assert (= (inc (count flags)) (d/count-datoms db nil nil nil)))
+                (assert (= #{:key} (set (map :a (d/datoms db :ave)))))
+                (assert (= (set (for [[e v] flags :when (false? v)] [e :flag]))
+                           (d/q '[:find ?e ?a :where [?e ?a false]] db))))
+        old-flags #{[1 true] [2 false] [3 false]}
+        new-flags #{[1 false] [3 false] [4 true]}]
+    (d/with-conn [c (d/create-conn dir fields {:snapshot-storage storage})]
+      (d/transact! c [{:db/id 1 :key "a" :flag true}
+                      {:db/id 2 :flag false} {:db/id 3 :flag false}])
+      (when (= storage :disk) (d/compact-rows! c))
+      (let [before @c]
+        (d/transact-ack! c [[:db/add [:key "a"] :flag false]])
+        (assert (identical? (:ave before) (:ave @c)))
+        (d/transact! c [[:db/retractEntity 2] [:db/add 4 :flag true]])
+        (check @c new-flags)
+        (when (= storage :disk) (d/compact-rows! c))
+        (check before old-flags)))
+    (d/with-conn [c (d/get-conn dir nil {:snapshot-storage storage})]
+      (check @c new-flags))))
+
 (println :jank-disk-rows-passed)

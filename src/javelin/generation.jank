@@ -271,6 +271,12 @@ inline int64_t total(int m) {
     (get (:changes root) eid)
     (base-row (:base root) eid)))
 
+(defn row-ids
+  "Enumerate visible entity IDs lazily, without loading rows or sorting overlays."
+  [{:keys [base changes]}]
+  (concat (remove #(contains? changes %) (mapcat :ids (vals (:blocks base))))
+          (keep (fn [[eid attrs]] (when attrs eid)) changes)))
+
 (defn- lower-bound [ids value]
   (if (nil? value) 0
     (loop [lo 0 hi (count ids)]

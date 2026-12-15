@@ -15,6 +15,20 @@
 (defn- check [ok]
   (when-not ok (throw (ex-info "Wrong restored database" {}))))
 
+(def row-schema (assoc schema :note {:db/valueType :db.type/string :db/noindex true}))
+
+(defn- check-rows! [dir revision]
+  (doseq [storage [:memory :disk]]
+    (d/with-conn [c (d/get-conn dir row-schema {:snapshot-storage storage})]
+      (let [db @c
+            note (if (= revision 1) "old" "new")]
+        (check (= revision (:revision db) (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c)))))
+        (check (= note (:note (d/entity db [:code "a"]))))
+        (check (= #{[1 note] [2 "same"]} (d/q '[:find ?e ?v :where [?e :code _] [?e :note ?v]] db)))
+        (check (= 4 (count (d/datoms db :eav))))
+        (check (= 2 (count (d/datoms db :ave))))
+        (check (not (contains? (:ave db) :note)))))))
+
 (defn- check-bounded! [dir revision]
   ;; Reopen the bounded writer first. A regular connection would replay
   ;; the log before the bounded path has a chance to recover it.
@@ -85,6 +99,9 @@
         journal (str root "/segment")
         columns (str root "/columns")]
     (case action
+      "rows-init"
+      (d/with-conn [c (d/create-conn dir row-schema {:wal? true})]
+        (d/transact! c [{:db/id 1 :code "a" :note "old"} {:db/id 2 :code "b" :note "same"}]))
       ("init" "bounded-init")
       (let [spec (if (= action "init") schema bounded-schema)]
         (d/with-conn [c (d/create-conn nil spec)]
@@ -112,6 +129,7 @@
           "abort-import" (check (try (d/fill-transactional-columns! c columns 6) false
                                      (catch :default _ true)))
           "batch" (update-batch! c)
+          "rows-edit" (d/transact-ack! c [[:db/add [:code "a"] :note "new"]])
           "compact" (d/compact-transactional-columns! c)
           "tail" (d/transact! c [[:db/add 1 :score 40]])
           "copy" (d/checkpoint! c base)
@@ -125,6 +143,7 @@
   (let [stop (fn [phase] (when (= (name phase) arg) (cpp/_exit 77) nil))]
     (case action
       "check" (check-store! root (parse-long arg))
+      "check-rows" (check-rows! root (parse-long arg))
       "check-bounded" (check-bounded! root (parse-long arg))
       "reject" (check (try (exercise! root arg archive) false (catch :default _ true)))
       (binding [wal/*commit-hook* stop

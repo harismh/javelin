@@ -89,7 +89,32 @@ def application_costs(batches, sizes, bounds):
     return totals
 
 
-def inspect(work, api, mix, trial, outliers, windows, applications, on_sync=None):
+def page_costs(batches, sizes, bounds):
+    """Compare physical I/O per update, even if the group size changes."""
+    pages, apply, sync = [], [], []
+    writes = 0
+    for key, r in batches.items():
+        check(r["data_write_pages"] > 0 and r["data_write_bytes"] == 16384 * r["data_write_pages"],
+              "Expected whole 16 KiB DLMDB pages")
+        start, elapsed = r["data_fsync_start_ns"], r["data_fsync_ns"]
+        check(r["data_fsync_calls"] == 1 and r["sync0"] <= start <= start + elapsed <= r["meta0"],
+              "Expected one data sync per physical group")
+        if r["lead"] >= bounds[0] and r["commit1"] <= bounds[-1]:
+            writes += sizes[key]
+            pages.append(r["data_write_pages"])
+            apply.append((r["apply1"] - r["apply0"]) / sizes[key])
+            sync.append(elapsed / sizes[key])
+    check(writes > 0, "No complete measured batches")
+    pages.sort()
+    return dict(groups=len(pages), writes=writes, data_pages=sum(pages),
+                writes_per_group=round(writes / len(pages), 4),
+                pages_per_write=round(sum(pages) / writes, 4),
+                p99_group_pages=pages[ceil(len(pages) * .99) - 1], max_group_pages=pages[-1],
+                median_apply_ns_per_write=round(median(apply), 3),
+                median_fsync_ns_per_write=round(median(sync), 3))
+
+
+def inspect(work, api, mix, trial, outliers, windows, applications, pages, on_sync=None):
     with (work / f"javelin-{api}-{mix}.csv").open() as stream:
         lanes = [r for r in csv.reader(stream) if r[0] == "lane"]
     requests = sum(int(r[5]) for r in lanes if r[3] == "3")
@@ -105,7 +130,7 @@ def inspect(work, api, mix, trial, outliers, windows, applications, on_sync=None
             times = request_times(r)
             if batch == i:
                 batches[batch] = r
-            elif on_sync:
+            elif "data_write_pages" in r:
                 check(not any(v for k, v in r.items() if k.startswith(("data_", "spill_", "skipped_"))),
                       "Follower counted physical I/O")
             sizes[batch] += 1
@@ -130,6 +155,9 @@ def inspect(work, api, mix, trial, outliers, windows, applications, on_sync=None
         if "setup_ns" in prior:
             applications.append(dict(trial=trial, api=api, workload=mix.upper(),
                                      **application_costs(batches, sizes, bounds)))
+        if "data_write_pages" in prior:
+            pages.append(dict(trial=trial, api=api, workload=mix.upper(),
+                              **page_costs(batches, sizes, bounds)))
         if on_sync:
             on_sync(trial, mix.upper(), batches.values(), bounds)
     for batch, times in writes:
@@ -165,14 +193,14 @@ def inspect(work, api, mix, trial, outliers, windows, applications, on_sync=None
 
 
 def main(out, on_sync=None):
-    rows, outliers, windows, applications = [], [], [], []
+    rows, outliers, windows, applications, pages = [], [], [], [], []
     with (out / "summary.csv").open() as stream:
         for row in csv.DictReader(stream):
             if row["build"] != "trace":
                 continue
             trial, api, mix = row["trial"], row["api"], row["workload"]
             path = out / f"{trial}-trace-{api}-{mix.lower()}"
-            for result in inspect(path, api, mix.lower(), trial, outliers, windows, applications, on_sync):
+            for result in inspect(path, api, mix.lower(), trial, outliers, windows, applications, pages, on_sync):
                 rows.append([trial, api, mix, *result])
     check(rows, "Missing write traces")
     with (out / "phases.csv").open("w") as stream:
@@ -184,7 +212,7 @@ def main(out, on_sync=None):
         writer = csv.DictWriter(stream, fieldnames=list(outliers[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(outliers)
-    for name, records in [("phase-windows", windows), ("application", applications)]:
+    for name, records in [("phase-windows", windows), ("application", applications), ("pages", pages)]:
         if not records:
             continue
         with (out / f"{name}.csv").open("w") as stream:

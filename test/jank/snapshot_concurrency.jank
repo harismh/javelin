@@ -162,11 +162,11 @@
             release (promise)
             first-build? (atom true)
             original-build index/build
-            paused-build (fn [entities]
+            paused-build (fn [schema entities]
                            (when (compare-and-set! first-build? true false)
                              (deliver entered true)
                              @release)
-                           (original-build entities))
+                           (original-build schema entities))
             race
             (with-redefs [index/build paused-build]
               (let [reader (future (d/db conn))]

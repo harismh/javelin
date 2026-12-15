@@ -287,21 +287,29 @@
         _ (when (and owner (not= e owner))
             (invalid (str "Cannot add identity value " (pr-str [a v])
                           " because it belongs to entity " owner) form))
-        old (get-in state [:entities e a] #{})
+        {:keys [entities changed tx-data]} state
+        attrs (get entities e {})
+        old (get attrs a #{})
+        many? (= :db.cardinality/many (:db/cardinality spec))
         new (case op
-              :db/retract (disj old v)
-              :db/add (if (= :db.cardinality/many (:db/cardinality spec))
+              :db/retract (if many? (disj old v) (if (contains? old v) #{} old))
+              :db/add (if many?
                         (conj old v)
                         (if (and (= 1 (count old)) (contains? old v)) old #{v})))]
     (if (= old new) state
-        (let [{:keys [entities changed tx-data]} state
-              attrs (get entities e {})
-              attrs (if (seq new) (assoc attrs a new) (dissoc attrs a))
+        (let [attrs (if (seq new) (assoc attrs a new) (dissoc attrs a))
               data (if (::scalar? state)
                      (conj tx-data {:e e :a a})
-                     (-> tx-data
-                         (report-values e a old new false)
-                         (report-values e a new old true)))]
+                     (if many?
+                       (-> tx-data
+                           (report-values e a old new false)
+                           (report-values e a new old true))
+                       (let [data (if-let [s (seq old)]
+                                    (conj tx-data {:e e :a a :v (first s) :added false})
+                                    tx-data)]
+                         (if-let [s (seq new)]
+                           (conj data {:e e :a a :v (first s) :added true})
+                           data))))]
           (assoc state
                  :entities (if (seq attrs) (assoc entities e attrs) (dissoc entities e))
                  :changed (conj changed e)
@@ -488,7 +496,7 @@
                      (nil? (:db/unique spec))
                      (or (eid? raw-e) (lookup-ref? raw-e))
                      (not (some :db/tupleAttrs (vals schema))))
-            (let [e (resolve-entity {} existing-index raw-e)
+            (let [e (if (eid? raw-e) raw-e (resolve-entity {} existing-index raw-e))
                   state (load-row {:entities entities :changed #{} :tx-data [] ::fetch fetch} e)]
               (-> (change-at spec existing-index {} state e form)
                   (dissoc ::fetch)

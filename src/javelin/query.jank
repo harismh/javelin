@@ -11,13 +11,20 @@
     (get entities eid)
     (when-let [root (:row-root database)] (generation/row root eid))))
 
-(defn facts [{:keys [entities ave] :as database} e a v]
+(defn facts [{:keys [entities ave row-root schema] :as database} e a v]
   (cond
     (some? e)
     (let [attrs (row database e)]
       (for [[attr values] (if (some? a) [[a (get attrs a)]] attrs)
             value (if (some? v) (when (contains? values v) [v]) values)]
         [e attr value]))
+
+    ;; An unrestricted EAV scan must also see unindexed attributes. Read
+    ;; the rows from this snapshot, including changes to a disk generation.
+    (and (or entities row-root)
+         (if (some? a) (:db/noindex (get schema a)) (some :db/noindex (vals schema))))
+    (mapcat (fn [eid] (facts database eid a v))
+            (if entities (keys entities) (generation/row-ids row-root)))
 
     (some? ave)
     (for [[attr values] (if (some? a) [[a (get ave a)]] ave)

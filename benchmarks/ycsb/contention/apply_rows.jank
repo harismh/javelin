@@ -1,0 +1,40 @@
+(ns apply-rows
+  "Isolate the pure snapshot step of Datalog updates on the YCSB A input."
+  (:include "time.h")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [ycsb-bench :as y]))
+
+(defn cpu-ns []
+  (let [ts (cpp/timespec)]
+    (when-not (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_PROCESS_CPUTIME_ID (cpp/& ts)))
+      (throw (ex-info "Cannot read process CPU time" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn verify! [db expected]
+  (when-not (= (count expected) (count (:entities db)))
+    (throw (ex-info "Snapshot row count changed" {})))
+  (doseq [[k values] expected]
+    (let [row (d/entity db [:ycsb/key k])]
+      (when-not (and (= k (:ycsb/key row)) (= values (mapv row y/attrs)))
+        (throw (ex-info "Wrong snapshot row" {:key k}))))))
+
+(let [[dir trial build] *command-line-args*
+      base (edn/read-string (slurp (str dir "/base.edn")))
+      trace (edn/read-string (slurp (str dir "/a-1-measured.edn")))
+      updates (filterv #(= :update (first %)) trace)
+      forms (mapv (fn [[_ k i v]] [[:db/add [:ycsb/key k] (nth y/attrs i) v]]) updates)
+      expected (reduce (fn [rows [_ k i v]] (assoc-in rows [k i] v)) (into {} base) updates)]
+  (d/with-conn [conn (d/create-conn nil y/schema)]
+    (doseq [batch (partition-all 100 base)]
+      (d/transact-ack! conn (mapv (fn [[k vs]] (assoc (zipmap y/attrs vs) :ycsb/key k)) batch)))
+    ;; Restart each pass from the original immutable value. Reusing the end
+    ;; state could turn a replacement into a no-op on the next pass.
+    (let [before @conn]
+      (dotimes [pass 6]
+        (let [start (cpu-ns)
+              after (reduce d/db-with before forms)
+              elapsed (- (cpu-ns) start)]
+          (verify! after expected)
+          (when (pos? pass) (y/log! trial build pass (count forms) elapsed))))
+      (verify! before base))))

@@ -20,6 +20,10 @@ The [data-file sync experiment](sync.md) counts the pages DLMDB writes
 per commit group and times the following `fsync`. It includes an
 independent file test and whole-disk measurements on macOS.
 
+The [eight-worker follow-up](pages.md) compares scalar transactions and
+in-memory index maintenance on A and B. It also tests whether clustering
+row updates saves pages once the cost of merging them is included.
+
 The [M1 revision experiment](revisions.md) compares retaining an
 intermediate report with writing logical versions of rows and AVE
 entries. It uses its own trace and synchronous local commits.

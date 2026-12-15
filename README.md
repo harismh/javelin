@@ -181,6 +181,8 @@ the [vector improvement](benchmarks/ycsb/m0.md#which-metadata-access-matters).
 Datalevin led the [A and B write mixes](benchmarks/ycsb/m0.md#mixed-reads-and-updates)
 at all three worker counts on both APIs. [Write traces](benchmarks/ycsb/m0.md#where-synchronous-writes-spend-time)
 separate transaction processing, journal flush, native commit and publication.
+The [eight-worker write study](benchmarks/ycsb/pages.md) measures how
+scalar updates and unindexed fields affect CPU time, memory and page writes.
 
 In the [earlier YCSB C sweep from 1 to 14 workers](benchmarks/ycsb/steady.md#datalog-c-from-1-to-14-workers),
 Javelin peaked at **1.47 million Datalog reads/s with eight workers**.
@@ -407,6 +409,11 @@ and projects the fields from that snapshot, skipping the EDN payload.
 The scan stops after enough complete rows. If the key order cannot
 guarantee Datalog ordering, the generic query runs on the same snapshot.
 Later executions can see new commits without recompiling.
+
+An attribute marked `:db/noindex true` stays on the entity row. Javelin
+omits it from both the persistent and in-memory AVE indexes. Bind the
+entity before querying that attribute. A scan over all attributes
+reads the snapshot's rows so it can still return unindexed values.
 
 On a [compacted STATS-CEB store](benchmarks/stats-ceb/results/2026-12-13/planner/README.md),
 both automatic and explicit column reads selected the weighted tree

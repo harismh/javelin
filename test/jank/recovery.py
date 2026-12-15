@@ -38,10 +38,10 @@ def exercise(binary, tmp):
                   f"{result.stdout[-1500:]}\n{result.stderr[-1500:]}")
         crashes += int(stop)
 
-    def restart(path, revision, *, bounded=False):
+    def restart(path, revision, *, action="check"):
         # A second attach exercises the applied marker, even for an exported suffix.
         for _ in range(2):
-            run(path, "check-bounded" if bounded else "check", revision)
+            run(path, action, revision)
 
     def clone(source, name):
         return shutil.copytree(source, tmp / name)
@@ -52,10 +52,10 @@ def exercise(binary, tmp):
     run(original, "init")
     run(original, "abort-import")
     check((original / "live/javelin.wal").stat().st_size == 0, "Aborted import left chunks")
-    def exercise_commit(source, operation, before, after, *, bounded=False):
+    def exercise_commit(source, operation, before, after, *, action="check"):
         prefix = (source / "live/javelin.wal").read_bytes()
         events = ["before-flush", "after-flush", "after-commit", "ack"]
-        if operation not in ("batch", "bounded-edit"):
+        if operation not in ("batch", "bounded-edit", "rows-edit"):
             events.insert(0, "staged")
         for event in events:
             path = clone(source, f"{operation}-{event}")
@@ -69,25 +69,34 @@ def exercise(binary, tmp):
                 check(data.startswith(prefix) and len(data) > len(prefix), "Missing transaction")
                 journal.write_bytes(data[:-1])
                 if event == "before-flush":
-                    restart(damaged / "live", before, bounded=bounded)
+                    restart(damaged / "live", before, action=action)
                     check(journal.read_bytes() == prefix, "Incomplete commit left staged data")
                 else:
                     # Model a lost native commit after the acknowledgement.
                     # Only the WAL survives at its acknowledged position.
                     redo = clone(source, f"{operation}-lost-pages")
                     (redo / "live/javelin.wal").write_bytes(data)
-                    restart(redo / "live", after, bounded=bounded)
+                    restart(redo / "live", after, action=action)
                     run(damaged, "reject", "tail")
                     check(journal.read_bytes() == data[:-1], "Rewrote a damaged committed log")
                     journal.write_bytes(data + data[len(prefix):])
                     run(damaged, "reject", "tail")
                     journal.write_bytes(data)
-                    restart(damaged / "live", after, bounded=bounded)
+                    restart(damaged / "live", after, action=action)
             # Process exit alone leaves completed writes in the OS page cache.
             # A staged block has no publication record and must be discarded.
-            restart(path / "live", before if event == "staged" else after, bounded=bounded)
+            restart(path / "live", before if event == "staged" else after, action=action)
         run(source, operation)
-        restart(source / "live", after, bounded=bounded)
+        restart(source / "live", after, action=action)
+
+    rows = tmp / "rows"
+    rows.mkdir()
+    run(rows, "rows-init")
+    run(rows, "copy")
+    exercise_commit(rows, "rows-edit", 1, 2, action="check-rows")
+    run(rows, "export")
+    run(rows, "restore")
+    restart(rows / "restored", 2, action="check-rows")
 
     for operation, before, after in [("import", 0, 1), ("batch", 1, 3), ("compact", 3, 4)]:
         exercise_commit(original, operation, before, after)
@@ -109,13 +118,13 @@ def exercise(binary, tmp):
     bounded = tmp / "bounded"
     bounded.mkdir()
     run(bounded, "bounded-init")
-    exercise_commit(bounded, "bounded-import", 0, 1, bounded=True)
+    exercise_commit(bounded, "bounded-import", 0, 1, action="check-bounded")
     run(bounded, "bounded-copy")
-    exercise_commit(bounded, "bounded-edit", 1, 2, bounded=True)
-    exercise_commit(bounded, "bounded-compact", 2, 3, bounded=True)
+    exercise_commit(bounded, "bounded-edit", 1, 2, action="check-bounded")
+    exercise_commit(bounded, "bounded-compact", 2, 3, action="check-bounded")
     run(bounded, "bounded-export")
     run(bounded, "restore")
-    restart(bounded / "restored", 3, bounded=True)
+    restart(bounded / "restored", 3, action="check-bounded")
 
     for fmt in ("copy", "blocks"):
         path = clone(original, fmt)

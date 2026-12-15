@@ -120,7 +120,7 @@
         entities (reduce-stored txn h
                    (fn [rows id attrs] (if (seq attrs) (assoc rows id attrs) (dissoc rows id)))
                    initial)]
-    (assoc h :entities entities :ave (index/build entities)
+    (assoc h :entities entities :ave (index/build (:schema h) entities)
            :identity-index (tx/identity-index (:schema h) entities))))
 
 (defn- open-snapshot [txn h storage store-id]
@@ -136,7 +136,7 @@
                      (reduce-stored txn h
                        (fn [out id attrs]
                          (if (seq attrs)
-                           (do (vreset! ave (index/index-row! @ave id attrs))
+                           (do (vreset! ave (index/index-row! @ave (:schema h) id attrs))
                                (append out id attrs))
                            out))
                        init))
@@ -505,7 +505,7 @@
         updates (remove :report-only tx-data)
         after (assoc before :revision revision :schema schema :high-id high-id
                             :identity-index identity-index
-                            :ave (reduce index/change (:ave before) updates))]
+                            :ave (index/apply-changes (:ave before) schema updates))]
     (assoc result :updates updates
            :after (if root
                     (let [rows (reduce (fn [out e] (assoc out e (get entities e))) {} changed)]

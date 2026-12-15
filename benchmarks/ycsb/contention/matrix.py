@@ -29,13 +29,13 @@ def cases(phase, builds):
         pairs = ["datalog-a", "kv-a", "datalog-b", "kv-b"]
         if phase == "mixed":
             pairs = ["kv-c", "kv-e", *pairs]
-        if phase == "application":
+        if phase in ("application", "pages"):
             pairs = ["datalog-a", "datalog-b"]
         if phase == "stalls":
             # Both mixes crossed a two-worker deadline by over one second.
             pairs = ["kv-a", "datalog-b"]
         # A trace holds one process-wide buffer for a single replay.
-        widths = {"writes": [8], "stalls": [2]}.get(phase, [2, 4, 8])
+        widths = {"writes": [8], "pages": [8], "stalls": [2]}.get(phase, [2, 4, 8])
         if phase == "application" and "trace" in builds:
             widths = [8]
         for i, pair in enumerate(pairs):
@@ -153,7 +153,7 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("output")
     parser.add_argument("phase", choices=["points", "mixed", "writes", "stalls", "profiles", "recovery",
-                                          "application"])
+                                          "application", "pages"])
     parser.add_argument("builds", nargs="+")
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--window-ms", type=int, default=3000)

@@ -97,6 +97,21 @@
           [rows fetch] [[entities nil] [{} #(get entities %)]]]
     (check (outcome #(tx/apply-tx schema rows 2 (list form) index nil fetch))
            (outcome #(tx/apply-tx schema rows 2 [form] index nil fetch))))
+  ;; Cardinality-one replacement emits a retraction before an addition,
+  ;; including false values. Repeated operations see the previous change.
+  (let [updates [[:db/add 0 :active true]
+                 [:db/add 0 :active true]
+                 [:db/retract 0 :active false]
+                 [:db/retract 0 :active true]
+                 [:db/add 0 :active false]]
+        result (tx/apply-tx schema entities 2 updates index)]
+    (check [{:e 0 :a :active :v false :added false}
+            {:e 0 :a :active :v true :added true}
+            {:e 0 :a :active :v true :added false}
+            {:e 0 :a :active :v false :added true}]
+           (:tx-data result))
+    (check #{false} (get-in result [:entities 0 :active]))
+    (check #{false} (get-in entities [0 :active])))
   (let [fetches (atom 0)
         result (tx/apply-tx schema {} 2 [[:db/add [:key "two"] :name "after"]]
                            index nil (fn [eid] (swap! fetches inc) (get entities eid)))]

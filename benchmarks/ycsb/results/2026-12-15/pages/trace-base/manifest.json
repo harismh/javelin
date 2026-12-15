@@ -1,0 +1,66 @@
+{
+  "datalevin": "fc56446e29e0384e4ce5e373c29b6c524c263255",
+  "seed": 17,
+  "records": 10000,
+  "trace": 10000,
+  "insert_pool": 524288,
+  "durations_ms": [
+    5000,
+    3000,
+    3000,
+    3000
+  ],
+  "stride": {
+    "c": 257,
+    "e": 13,
+    "a": 13,
+    "b": 41
+  },
+  "footprint_ms": 100,
+  "sha256": {
+    "a-1-measured.edn": "54de9f902bc439748b67217db8fbb066a33b9d176ad09060746685f6a3c535fa",
+    "a-1-warmup.edn": "94c0345aa7653634669acb3657404edd90d8f440d57a831819384d7135ae40f8",
+    "b-1-measured.edn": "5ad75f8069cdf686f34d9bf512d64dfcdf5eafad5c59b2826a582027783f81fc",
+    "b-1-warmup.edn": "e58dfb0c4bb43f9b0461def09b7e1448989ce9714143912852e2dffd3d343faf",
+    "base.edn": "a389c9c321c86b5145f52617093b5afc99b015f9a7250f28a0946386ade2ea68",
+    "c-1-measured.edn": "c73f1303529d9f5242f0df3630eaa2bb8ac29f7439fa059f689a04fcdfd196bb",
+    "c-1-warmup.edn": "2035922a7362b17ce6927378d4897909b3afd4946c292f5e553feea48b2e5d28",
+    "e-1-measured.edn": "30812608171575f0979398c369d345cf657e7f785bb59550fcc51dd9f9527adf",
+    "e-1-warmup.edn": "2ed50576fb1ab4384f1fbe53e9322fd6ab324a5b0dd49c48d524dfd89f41e569",
+    "insert-keys.edn": "8cc0613fefe3757c9281e2ed88f6f71b83613c7d4564be833073af5ed6ce644b",
+    "workload.clj": "c6c90eb5f439942e53bb4c26e60d964eb359483fb4cc11d527e803a895d9f32f"
+  },
+  "builds": {
+    "trace": {
+      "source_sha256": "93f3aa0b463f9e3d61462bd49c4837db5fc82b097a9b15ee8f0aa4fb0007c9ea",
+      "binary_sha256": "0204aff4bd323f462cb46a2132dbb3efd9034fd6668e4cb05f1f8fea920a7641",
+      "driver_sha256": {
+        "steady_bench.cljc": "a587c3165a1be0842e106e83e4006f48add70649f245924ae5e90876e5d28168",
+        "ycsb_bench.cljc": "2733b511f141eed96a81b4a52834490181b0e02f632f9dd899bccebccdd263db",
+        "generate.clj": "520881a2100ef1c4aead0d1adb1413078ccc1fae5e1d79f58b07721f227e48bf"
+      }
+    }
+  },
+  "order": [
+    [
+      1,
+      "trace",
+      "default",
+      "datalog",
+      "a",
+      [
+        8
+      ]
+    ],
+    [
+      1,
+      "trace",
+      "default",
+      "datalog",
+      "b",
+      [
+        8
+      ]
+    ]
+  ]
+}

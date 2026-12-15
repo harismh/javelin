@@ -100,14 +100,21 @@
           updated (if (seq ids) (assoc values v ids) (dissoc values v))]
       (if (seq updated) (assoc ave a updated) (dissoc ave a)))))
 
-(defn index-row! [index e attrs]
+(defn apply-changes [ave schema datoms]
+  (reduce (fn [index datom]
+            (if (:db/noindex (get schema (:a datom))) index (change index datom)))
+          ave datoms))
+
+(defn index-row! [index schema e attrs]
   (reduce-kv
     (fn [result a values]
-      (reduce (fn [outer v]
-                (let [by-value (or (get outer a) (transient {}))
-                      ids (conj! (or (get by-value v) (transient #{})) e)]
-                  (assoc! outer a (assoc! by-value v ids))))
-              result values))
+      (if (:db/noindex (get schema a))
+        result
+        (reduce (fn [outer v]
+                  (let [by-value (or (get outer a) (transient {}))
+                        ids (conj! (or (get by-value v) (transient #{})) e)]
+                    (assoc! outer a (assoc! by-value v ids))))
+                result values)))
     index attrs))
 
 (defn finish! [index]
@@ -121,5 +128,6 @@
           (assoc! result a values)))
       (transient {}) (persistent! index))))
 
-(defn build [entities]
-  (finish! (reduce-kv index-row! (transient {}) entities)))
+(defn build [schema entities]
+  (finish! (reduce-kv (fn [out e attrs] (index-row! out schema e attrs))
+                      (transient {}) entities)))
