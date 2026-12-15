@@ -135,12 +135,18 @@ are unsupported.
 
 ## Column storage
 
-Use typed cardinality-one attributes for the bulk path. Strings, longs,
-positive references, doubles and pairs of longs have canonical encodings.
+The bulk path accepts single-valued and multivalued attributes. Strings,
+longs, positive references, doubles and pairs of longs have canonical encodings.
 The importer chooses a 32-bit or 64-bit width for each eligible column.
 The [column commands](../../src/javelin/columns/cli.jank) build a snapshot
 from a big-endian fact stream and tab-delimited schema, then prepare
 optional reference indexes.
+
+In `schema.tsv`, append `+` to a type code for `:db.cardinality/many`.
+For example, use `s+` for a set of strings and `r+` for a set of references.
+The other codes are `l+`, `d+` and `t+`. Supply one fact per distinct
+value. The importer rejects repeated facts. `d/export-columns!` writes
+the type and cardinality from the database schema automatically.
 
 ```sh
 script/jank-import facts.bin schema.tsv ./columns
@@ -172,12 +178,13 @@ results on the calling thread inside its callback. The
 [IMDb JOB benchmark](../../benchmarks/JOB-bench/results/2026-12-12-jank-simd/README.md)
 reads an unchanged base, so it borrows every column directly.
 
-For integer and reference edits, the reader can apply a complete
+For single-valued integer and reference edits, the reader can apply a complete
 per-cell delta directly. Other changes require comparing saved entity
 records with the imported columns. The reader borrows untouched ranges
 and builds private pages for edited ranges, including page-local pools
 for strings and tuples. Inspect `(:copy-stats view)` inside the callback.
-The `:bytes` counter covers private values, bitmaps and pools. Replacement
+The `:bytes` counter covers private values, bitmaps, pools and the
+entity IDs and offsets of multivalued pages (`:owner-index-bytes`). Replacement
 records, query results and working memory are additional. Values outside
 the typed encoding use a merged scan through the general evaluator.
 
@@ -272,8 +279,10 @@ fresh directory for the first call.
 ```
 
 Each batch is a vector of four-element `:db/add` or `:db/retract` forms.
-Use existing positive entity IDs, declared scalar attributes and literal
-values. Reference IDs must be positive and within the current ID range.
+Use existing positive entity IDs, declared attributes and literal values.
+Pass one value per operation, even for a set. For example,
+`[:db/retract 42 :film/tag "B"]` leaves all other tags in place.
+Reference IDs must be positive and within the current ID range.
 The receipt contains `:revision` and `:changed` (the number of affected
 entities). Compaction is optional. Only one writer can hold the path.
 Finish all borrowed reads before closing the writer or reopening the same
@@ -285,10 +294,10 @@ changes before returning. On a journaled store, keep the writer open
 during borrowed reads. You can pass it directly to the checkpoint,
 export, rotation and retirement operations above.
 
-The writer requires a cardinality-one schema
-without unique keys, derived tuples, full-text search, documents or
-vectors. Use the ordinary transaction API for schema changes, entity
-creation, tempids, lookup refs and full transaction reports.
+The writer requires a schema without unique keys, derived tuples,
+full-text search, documents or vectors. Use the ordinary transaction
+API for schema changes, entity creation, tempids, lookup refs and full
+transaction reports.
 
 ### Inspecting query plans
 

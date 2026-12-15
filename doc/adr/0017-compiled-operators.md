@@ -25,8 +25,8 @@ branch weights. Then test three extensions.
 
 1. Choose a selective AVE seek or dense scan using cardinality estimates.
    Share the revision and candidate IDs across both operators.
-2. Use offsets and packed values for `:db.cardinality/many`. Compare
-   intersecting sorted postings with ordinary join plans for triangles.
+2. Compare intersecting sorted postings with ordinary join plans for
+   triangles over multivalued references.
 3. Push down ordering and limits only when collation and distinctness
    allow it. Bound intermediate memory and spill partitions when needed.
 
@@ -96,6 +96,22 @@ for each leaf in `:leaf-access`. It reports `:adaptive` when the decision
 depends on running a search or a mask pass. The [differential tests](../../test/jank/group_access.jank)
 compare the resolved choices with forced probes, forced scans and the
 general evaluator.
+
+## Grouped counts on multivalued attributes
+
+The [packed count operator](../../src/javelin/query/many_count.jank)
+accepts up to 12 patterns on one entity or one incoming multivalued
+reference and its target. Group keys belong to the target in a join.
+For a single unfiltered pattern grouped by entity, the operator can
+subtract adjacent offsets to count values. This shortcut excludes doubles.
+`d/explain` reports `:strategy :packed-many` and `:offset-count?`.
+
+Other eligible counts visit the bindings and deduplicate across pages.
+For `count`, retain the group key, counted value and `:with` variables.
+For `count-distinct`, retain just the group key and counted value.
+Stop at 1,048,576 retained bindings or offset groups, or 67,108,864
+visits to entities and values. If the next entry exceeds a limit, discard
+the partial counts and retry with the general evaluator.
 
 ## Execution across blocks
 

@@ -1,0 +1,174 @@
+(ns javelin.query.many-count
+  "Bounded grouped counts over packed cardinality-many columns."
+  (:include "cmath")
+  (:require [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.query.expression :as expr]))
+
+(def ^:private max-patterns 12)
+(def ^:private max-basis 1048576)
+(def ^:private max-work 67108864)
+
+(defn- decline! [reason]
+  (throw (ex-info "Packed grouped count requires ordinary evaluation"
+                  {:javelin.query.block-counts/fallback true :reason reason})))
+
+(defn- literal? [type value]
+  (case type
+    "s" (string? value)
+    "l" (int64/fits? value)
+    "r" (and (int64/fits? value) (pos? value))
+    false))
+
+(defn- pattern? [columns clause]
+  (when (and (vector? clause) (= 3 (count clause)))
+    (let [[e attr value] clause
+          type (:type (get columns attr))]
+      (and (expr/variable? e) (keyword? attr) (contains? #{"l" "r" "s" "d" "t"} type)
+           (or (= '_ value) (expr/variable? value) (literal? type value))))))
+
+(defn- filter? [form bound]
+  (when (seq? form)
+    (let [[op & args] form
+          scalar? (fn [x] (or (and (expr/variable? x) (contains? bound x))
+                              (string? x) (int64/fits? x)))]
+      (case op
+        (and or) (every? #(filter? % bound) args)
+        not (and (= 1 (count args)) (filter? (first args) bound))
+        (= not=) (and (= 2 (count args)) (every? scalar? args))
+        (< <= > >=) (and (<= 2 (count args) 3) (every? scalar? args))
+        (in not-in) (and (= 2 (count args)) (scalar? (first args))
+                         (vector? (second args))
+                         (every? #(or (string? %) (int64/fits? %)) (second args)))
+        (like not-like) (and (= 2 (count args)) (scalar? (first args)) (string? (second args)))
+        false))))
+
+(defn- filter-clause? [clause bound]
+  (and (vector? clause) (= 1 (count clause)) (filter? (first clause) bound)))
+
+(defn plan
+  "Return a pointer-free plan for a root or a single incoming many-reference
+   join. Return nil for unsupported queries."
+  [{:keys [columns]} {:keys [where groups aggregate query ranked]}]
+  (let [patterns (filterv #(pattern? columns %) where)
+        entities (set (map first patterns))
+        bound (into entities (keep (fn [[_ _ v]] (when (expr/variable? v) v))) patterns)
+        [op arg] aggregate
+        with (:with query)
+        others (filterv #(not (pattern? columns %)) where)]
+    (when (and (nil? ranked) (seq groups) (= 2 (count aggregate))
+               (contains? '#{count count-distinct} op) (expr/variable? arg)
+               (<= 1 (count entities) 2) (<= 1 (count patterns) max-patterns)
+               (some #(get-in columns [(second %) :many?]) patterns)
+               ;; Keep doubles and tuples on the unfiltered path. Literal
+               ;; comparisons and expression coercion remain with the evaluator.
+               (or (not-any? #(contains? #{"d" "t"} (get-in columns [(second %) :type])) patterns)
+                   (and (empty? others)
+                        (every? #(or (= '_ (nth % 2)) (expr/variable? (nth % 2))) patterns)))
+               (every? #(filter-clause? % bound) others)
+               (every? #(and (expr/variable? %) (contains? bound %)) (concat groups [arg] with)))
+      (let [links (when (= 2 (count entities))
+                    (filterv (fn [[e attr v]]
+                               (and (not= e v) (contains? entities v)
+                                    (= "r" (get-in columns [attr :type]))
+                                    (get-in columns [attr :many?]))) patterns))
+            [driver root] (if (= 2 (count entities))
+                            (when (= 1 (count links)) [(ffirst links) (nth (first links) 2)])
+                            (let [e (first entities)] [e e]))
+            group-owner (fn [v]
+                          (if (contains? entities v) v
+                            (let [owners (into #{} (keep (fn [[e _ value]] (when (= value v) e))) patterns)]
+                              (when (= 1 (count owners)) (first owners)))))]
+        (when (and driver root (every? #(= root (group-owner %)) groups))
+          (let [driver-patterns (filterv #(= driver (first %)) patterns)
+                root-patterns (when (not= driver root) (filterv #(= root (first %)) patterns))
+                anchor (apply min-key #(get-in columns [(second %) :count]) driver-patterns)
+                ;; Bind the incoming target before probing the target's fields.
+                ordered (if (= driver root) driver-patterns
+                            (let [link (first links)]
+                              (vec (concat (remove #(= link %) driver-patterns) [link] root-patterns))))]
+            {:driver driver :root root :anchor (second anchor) :patterns ordered
+             ;; Each packed owner stores a set. With no other binding or
+             ;; predicate, count and count-distinct are both its slot length.
+             :offset-count? (and (= 1 (count patterns)) (empty? others)
+                                 (= [driver] groups) (not= driver arg) (= arg (nth anchor 2))
+                                 (not= "d" (get-in columns [(second anchor) :type])))
+             :filters (mapv first others) :groups (vec groups) :aggregate aggregate
+             :with (vec with)}))))))
+
+(defn describe [{:keys [driver root anchor patterns groups aggregate with offset-count?]}]
+  {:method :grouped-count :strategy :packed-many :root root :driver driver
+   :offset-count? offset-count?
+   :anchor anchor :patterns patterns :group-fields groups :aggregate aggregate :with with
+   :limits {:basis max-basis :work max-work}})
+
+(defn- count-bindings
+  [{:keys [columns pool] :as db}
+   {:keys [driver anchor patterns filters groups aggregate with]}]
+  (let [[op arg] aggregate
+        tests (mapv expr/compile-call filters)
+        seen (volatile! (transient #{}))
+        counts (volatile! (transient {}))
+        work (volatile! 0)
+        charge! (fn []
+                  (when (> (vswap! work inc) max-work) (decline! :many-work-budget)))
+        emit! (fn [bindings]
+                (when (every? #(% bindings {}) tests)
+                  (let [key (mapv bindings groups)
+                        basis (if (= op 'count-distinct)
+                                [key (get bindings arg)]
+                                [key (get bindings arg) (mapv bindings with)])]
+                    (when-not (contains? @seen basis)
+                      (when (>= (count @seen) max-basis) (decline! :many-basis-budget))
+                      (vswap! seen conj! basis)
+                      (vswap! counts assoc! key (inc (get @counts key 0)))))))]
+    (letfn [(walk! [remaining bindings]
+              (if-let [[entity attr term] (first remaining)]
+                (let [eid (get bindings entity)
+                      bound? (and (not= '_ term) (or (not (expr/variable? term)) (contains? bindings term)))
+                      expected (if (expr/variable? term) (get bindings term) term)]
+                  (when (some? eid)
+                    (columns/reduce-values-at pool (get columns attr) eid
+                      (fn [_ value]
+                        (charge!)
+                        (when (and (= "d" (:type (get columns attr)))
+                                   (not (cpp/std.isfinite (cpp/double value))))
+                          (decline! :many-nonfinite))
+                        (cond
+                          (= '_ term) (do (walk! (next remaining) bindings) (reduced nil))
+                          bound? (if (= expected value)
+                                   (do (walk! (next remaining) bindings) (reduced nil)) nil)
+                          :else (do (walk! (next remaining) (assoc bindings term value)) nil)))
+                      nil)))
+                (emit! bindings)))]
+      (columns/with-read db
+        (fn []
+          (let [col (get columns anchor)
+                visit! (fn [eid] (charge!) (walk! patterns {driver eid}))]
+            (if (:many? col)
+              (doseq [[lo hi physical] (columns/pieces col)]
+                (columns/reduce-owners physical lo hi
+                  (fn [_ eid] (visit! eid) nil) nil))
+              (doseq [[eid _ _] (columns/datoms db anchor)]
+                (visit! eid)))))))
+    (persistent! @counts)))
+
+(defn- count-offsets [db col]
+  (columns/with-read db
+    (fn []
+      (persistent!
+        (reduce (fn [groups [lo hi physical]]
+                  (columns/reduce-owner-ranges physical lo hi
+                    (fn [out eid start end]
+                      (when (>= (count out) max-basis) (decline! :many-basis-budget))
+                      (assoc! out [eid] (- end start)))
+                    groups))
+                (transient {}) (columns/pieces col))))))
+
+(defn execute
+  "Return group-key vectors mapped to exact counts. Budget exhaustion
+   requests fallback before any partial result reaches the caller."
+  [db {:keys [offset-count? anchor] :as plan}]
+  (if offset-count?
+    (count-offsets db (get-in db [:columns anchor]))
+    (count-bindings db plan)))

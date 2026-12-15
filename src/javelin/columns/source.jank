@@ -28,6 +28,22 @@
     (reduce (fn [out [e _ v]] (add-posting out v e))
             (transient {}) (columns/datoms db attr))))
 
+(defn- row-offset [row]
+  (+ header-bytes (* row pair-bytes)))
+
+(defn- has-pair? [ptr n target owner]
+  (loop [lo (identity 0) hi n]
+    (if (= lo hi)
+      false
+      (let [mid (+ lo (quot (- hi lo) 2))
+            at (row-offset mid)
+            value (io/little-value ptr at 8)
+            eid (io/little-value ptr (+ at 8) 8)]
+        (cond
+          (and (= target value) (= owner eid)) true
+          (or (< value target) (and (= target value) (< eid owner))) (recur (inc mid) hi)
+          :else (recur lo mid))))))
+
 (defn- validate-postings! [db {:keys [attr count] :as col} {:keys [ptr size]}]
   (io/check (= (index-size count) size) "Invalid reference index size" {:attribute attr})
   (io/check (and (= index-magic (io/little-value ptr 0 8))
@@ -38,9 +54,22 @@
       (let [value (io/little-value ptr at 8)
             e (io/little-value ptr (+ at 8) 8)]
         (io/check (and (or (< last-value value) (and (= last-value value) (< last-id e)))
-                       (pos? value) (pos? e) (= value (columns/cell-at (:pool db) col e)))
+                       (pos? value) (pos? e)
+                       (or (:many? col) (= value (columns/cell-at (:pool db) col e))))
                   "Stale or invalid reference index row" {:attribute attr :entity e :value value})
-        (recur (+ at pair-bytes) value e)))))
+        (recur (+ at pair-bytes) value e))))
+  ;; The file is sorted by target. Check each packed fact against the file
+  ;; once instead of rebuilding a high-degree owner's set for every target.
+  (when (:many? col)
+    (columns/reduce-owner-ranges col (:lo col) (:hi col)
+      (fn [_ eid start end]
+        (loop [at start]
+          (when (< at end)
+            (let [target (columns/read-cell (:pool db) col at)]
+              (io/check (has-pair? ptr count target eid)
+                        "Stale packed reference index" {:attribute attr :entity eid :value target}))
+            (recur (inc at)))))
+      nil)))
 
 (defn- load-postings [db col]
   (let [index (index-path db col)]
@@ -61,9 +90,6 @@
           ;; The column remains authoritative if the optional index is stale or damaged.
           (columns/check-open! db)
           nil)))))
-
-(defn- row-offset [row]
-  (+ header-bytes (* row pair-bytes)))
 
 (defn- bound [ptr first last skip?]
   (loop [first first last last]
@@ -135,11 +161,15 @@
   (columns/check-open! db)
   (cond
     (some? e)
-    (keep (fn [attr]
-            (let [value (columns/probe db attr e)]
-              (when (and (some? value) (or (nil? v) (= v value)))
-                [e attr value])))
-          (matching-attrs db a))
+    (mapcat (fn [attr]
+              (let [cell (columns/probe db attr e)]
+                (when (some? cell)
+                  (if (get-in db [:columns attr :many?])
+                    (if (nil? v)
+                      (map #(vector e attr %) cell)
+                      (when (contains? cell v) [[e attr v]]))
+                    (when (or (nil? v) (= v cell)) [[e attr cell]])))))
+            (matching-attrs db a))
 
     (some? v)
     (mapcat (fn [attr]
@@ -187,9 +217,9 @@
                           (identical? (:state view) (:state db))
                           (identical? (:columns view) (:columns db))))]
     (assoc db
-      :schema (into {} (map (fn [[attr {:keys [type]}]]
+      :schema (into {} (map (fn [[attr {:keys [type many?]}]]
                               [attr {:db/valueType (get columns/value-types type)
-                                     :db/cardinality :db.cardinality/one}])
+                                     :db/cardinality (if many? :db.cardinality/many :db.cardinality/one)}])
                             (:columns db)))
       :scan (partial scan db cache disk-cache)
       :estimate (partial estimate db cache disk-cache)
@@ -209,7 +239,7 @@
               {:kind :ref-index
                :estimate #(estimate-value db postings %)
                :ids #(seq (matching-ids db postings %))}))))
-      :cardinality-one? true
+      :cardinality-one? (not-any? :many? (vals (:columns db)))
       :ref-bounds-cache (atom {})
       :high-id (reduce max 0 (map :hi (vals (:columns db)))))))
 

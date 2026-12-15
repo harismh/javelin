@@ -44,10 +44,11 @@
   (let [attrs (vec (sort-by str (keys schema)))
         index (zipmap attrs (range))
         types (into {} (map (fn [[a spec]] [a (get columns/type-codes (:db/valueType spec))])) schema)]
-    (io/check (and (<= 1 (count attrs) 256) (every? some? (vals types))
-                   (every? #(not= :db.cardinality/many (:db/cardinality %)) (vals schema)))
-              "Expected a typed cardinality-one schema" {})
-    (io/write-text! manifest (apply str (map #(str % "\t" (types %) "\n") attrs)))
+    (io/check (and (<= 1 (count attrs) 256) (every? some? (vals types)))
+              "Expected a typed schema" {})
+    (io/write-text! manifest (apply str (map #(str % "\t" (types %)
+                                                  (when (= :db.cardinality/many (get-in schema [% :db/cardinality])) "+")
+                                                  "\n") attrs)))
     (let [out (io/open-file file "wbx")]
       (try
         (reduce (fn [n {:keys [e a v added] :as d}]

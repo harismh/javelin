@@ -1,0 +1,171 @@
+(ns many-transaction-checks
+  (:require [javelin.core :as d]
+            [javelin.columns :as columns]
+            [javelin.columns.overlay :as overlay]
+            [javelin.query :as query]
+            [javelin.query.postings :as postings]))
+
+(def root (first *command-line-args*))
+(def path (str root "/db"))
+(def dir (str root "-columns"))
+(def far 4294967329)
+(defn- many [type] {:db/valueType type :db/cardinality :db.cardinality/many})
+(def schema {:film/genre {:db/valueType :db.type/string}
+             :film/tag (many :db.type/string)
+             :film/year (many :db.type/long)
+             :film/rating (many :db.type/double)
+             :film/empty (many :db.type/long)
+             :credit/films (many :db.type/ref)
+             :credit/role (many :db.type/string)})
+
+(def initial
+  [{:db/id 1 :film/genre "Drama" :film/tag ["A" "B" "A"] :film/year [1970 1980]
+    :film/rating [1.25 2.5]}
+   {:db/id 2 :film/genre "Drama" :film/tag ["B"] :film/year [1970]}
+   {:db/id 18 :film/genre "Comedy" :film/tag ["A"] :film/year [1990]}
+   {:db/id 31 :film/genre "Comedy"}
+   {:db/id 100 :credit/films [1 2 18] :credit/role ["actor" "writer"]}
+   {:db/id 120 :credit/films [2 18] :credit/role ["actor"]}
+   {:db/id far :credit/films [1 18] :credit/role ["editor"]}])
+
+(def tags
+  '[:find ?genre (count ?tag)
+    :where [?f :film/genre ?genre] [?f :film/tag ?tag] :order-by [?genre]])
+(def per-film
+  '[:find ?f (count ?tag) :where [?f :film/tag ?tag] :order-by [?f]])
+(def per-credit
+  '[:find ?credit (count-distinct ?film)
+    :where [?credit :credit/films ?film] :order-by [?credit]])
+(def pairs
+  '[:find ?genre (count ?tag) :with ?f ?year :in $ ?min
+    :where [?f :film/genre ?genre] [?f :film/tag ?tag]
+           [?f :film/year ?year] [(>= ?year ?min)] :order-by [?genre]])
+(def incoming
+  '[:find ?tag (count ?c) :with ?f :in $ ?role
+    :where [?c :credit/films ?f] [?c :credit/role ?role] [?f :film/tag ?tag]
+    :order-by [?tag]])
+(def by-tag
+  '[:find ?t (count-distinct ?e) :keys tag artists
+    :where [?e :credit/films ?f] [?f :film/tag ?t]
+    :order-by [?t] :offset 1 :limit 2])
+(defn- check-query [db ref form args]
+  (let [expected (apply d/q form ref args)
+        plan (:selected-plan-alternative (apply d/explain {} form db args))]
+    (assert (= :packed-many (:strategy plan)) [form plan])
+    (assert (= expected (apply d/q form db args)) [form args expected])
+    (assert (= (count expected) (apply d/count-query form db args)))
+    (assert (= expected ((d/prepare-q db form) db args)))))
+
+(defn- check-view [db ref]
+  (doseq [idx [:eav :ave :vae]]
+    (assert (= (d/datoms ref idx) (d/datoms db idx)) [idx (d/datoms db idx)]))
+  (doseq [id [1 2 18 31 100 120 far]]
+    (assert (= (d/entity ref id) (d/entity db id)) [id (d/entity db id)]))
+  (assert (= (d/count-datoms ref nil nil nil) (d/count-datoms db nil nil nil)))
+  (assert (= (d/count-datoms ref nil :film/tag nil) (d/count-datoms db nil :film/tag nil)))
+  (assert (= (d/count-datoms ref 1 :film/tag "A") (d/count-datoms db 1 :film/tag "A")))
+  (assert (= (d/pull ref [:film/tag :film/year] 1) (d/pull db [:film/tag :film/year] 1)))
+  (doseq [[form args] [[tags []] [per-film []] [per-credit []] [pairs [1970]] [pairs [1981]]
+                       [incoming ["actor"]] [incoming ["unknown"]] [by-tag []]]]
+    (check-query db ref form args))
+  ;; A projection collapses repeated owners. Scalar bitmap kernels cannot
+  ;; consume a packed value, even if all current owners have one value.
+  (doseq [form ['[:find ?e :where [?e :film/tag ?tag]]
+                '[:find (min ?y) :where [?e :film/year ?y]]
+                '[:find ?f ?c :where [?c :credit/films ?f] [?f :film/tag "B"]]
+                '[:find ?e ?tag :where [?e :film/tag ?tag] [(like ?tag "A%")]]]]
+    (assert (= (set (d/q form ref)) (set (d/q form db))) form)
+    (assert (= (d/count-query form ref) (d/count-query form db)) form)))
+
+(def edits [[:db/retract 1 :film/tag "A"] [:db/add 1 :film/tag "B"]
+            [:db/add 1 :film/tag "🎬"] [:db/add 1 :film/year 2020]
+            [:db/add 1 :film/rating 4.75] [:db/retract 1 :film/rating 1.25]
+            [:db/add 31 :film/empty -1] [:db/add 31 :film/empty 0]
+            [:db/retract 18 :film/tag "A"] [:db/add 2 :film/genre "Action"]
+            [:db/retract 100 :credit/films 2] [:db/retract far :credit/films 1]
+            [:db/add far :credit/films 2]])
+(def second-edits [[:db/retract 31 :film/empty -1] [:db/retract 31 :film/empty 0]
+                   [:db/add 18 :film/tag "A"] [:db/add 18 :film/tag "C"]
+                   [:db/retract far :credit/films 2] [:db/add 120 :credit/films 1]])
+
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+
+(binding [overlay/*block-size* 8]
+  (d/with-conn [source (d/create-conn nil schema)]
+    (d/transact! source initial)
+    (let [ref @source
+          n (d/export-columns! ref dir)
+          bulk (d/open-column-db dir)]
+      (try
+        (assert (= #{"A" "B"} (:film/tag (d/entity bulk 1))))
+        (check-view bulk ref)
+        (assert (true? (get-in (d/explain {} per-film bulk)
+                               [:selected-plan-alternative :offset-count?])))
+        (with-redefs [columns/read-cell (fn [& _] (throw (ex-info "Decoded tag" {})))
+                      query/q (fn [& _] (throw (ex-info "Unexpected row evaluation" {})))]
+          (assert (= [[1 2] [2 1] [18 1]] (d/q per-film bulk))))
+        (assert (= 7 (:rows (d/prepare-ref-index! bulk))))
+        (finally (d/close-db bulk)))
+      (let [indexed (d/open-column-db dir)]
+        (try
+          (let [index (postings/open-index indexed :credit/films)]
+            (assert (= :ref-index (:kind index)))
+            (assert (= [100 120 far] (vec ((:ids index) 18)))))
+          (assert (= (d/datoms ref :vae 18) (d/datoms indexed :vae 18)))
+          (assert (= (d/datoms ref :vae 2 :credit/films far)
+                     (d/datoms indexed :vae 2 :credit/films far)))
+          (finally (d/close-db indexed))))
+      ;; Admission must reject mismatched cardinality even for an empty field.
+      (d/with-conn [bad (d/create-conn (str root "/bad") (assoc schema :film/empty {:db/valueType :db.type/long}))]
+        (assert (fails? #(d/fill-transactional-columns! bad dir n)))
+        (assert (zero? (:revision @bad))))
+      (d/with-conn [c (d/create-conn path schema {:wal? true})]
+        (d/fill-transactional-columns! c dir n)
+        (d/checkpoint! c (str root "/base") {:format :blocks})
+        (check-view @c ref)
+        (let [before @c run (d/prepare-q before incoming)]
+          (d/with-transactional-columns path
+            (fn [old]
+              (d/transact! source edits)
+              (d/transact! c edits)
+              (check-view @c @source)
+              (assert (= (d/q incoming @source "actor") (run ["actor"])))
+              (assert (= (d/q incoming ref "actor") (run before ["actor"])))
+              (d/with-transactional-columns path
+                (fn [view]
+                  (assert (pos? (get-in view [:copy-stats :owner-index-bytes])))
+                  (check-view view @source)))
+              (let [receipt (d/compact-transactional-columns! c)]
+                (assert (= (d/count-datoms @source nil nil nil) (:facts receipt)))
+                (assert (pos? (get-in receipt [:copy-stats :owner-index-bytes]))))
+              (check-view old ref)))
+          (check-view @c @source)))
+      (d/with-conn [c (d/get-conn path)]
+        (check-view @c @source)
+        (d/with-transactional-columns path #(check-view % @source)))
+      ;; The bounded writer reads only touched owners, including values in
+      ;; already compacted pages. Empty replacement pages mask base values.
+      (let [writer (d/open-column-writer path)]
+        (try
+          (d/transact! source second-edits)
+          (d/transact-columns! writer second-edits)
+          (d/with-transactional-columns path #(check-view % @source))
+          (d/compact-columns-lazy! writer)
+          (d/with-transactional-columns path #(check-view % @source))
+          (d/export-journal! writer (str root "/base") (str root "/changes"))
+          (finally (d/close-column-writer! writer))))
+      ;; Replay both ordinary and bounded writes, including both compactions.
+      (let [restored (str root "/restored")]
+        (d/restore-checkpoint! (str root "/base") (str root "/changes") restored)
+        (d/with-conn [c (d/get-conn restored)]
+          (check-view @c @source)
+          (d/with-transactional-columns restored #(check-view % @source))))
+      (d/with-conn [c (d/get-conn path)]
+        (check-view @c @source)
+        (d/transact! source [[:db/retractEntity 2]])
+        (d/transact! c [[:db/retractEntity 2]])
+        (d/compact-transactional-columns! c)
+        (check-view @c @source)
+        (d/with-transactional-columns path #(check-view % @source))))))
+
+(println :jank-many-transactions-passed)

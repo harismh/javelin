@@ -796,15 +796,17 @@
    any materialized indexes before publishing the header in the same txn."
   [txn {:keys [schema revision transactional-base] :as before} dir expected]
   (when-not (and (not (:row-root before)) (not (:remote-history before)) (not (:sparse-base before))
-                 (or (zero? revision) (= revision (:revision transactional-base)))
-                 (not-any? #(= :db.cardinality/many (:db/cardinality %)) (vals schema)))
-    (throw (ex-info "Column admission requires an unmodified cardinality-one store" {})))
+                 (or (zero? revision) (= revision (:revision transactional-base))))
+    (throw (ex-info "Column admission requires an unmodified store" {})))
   (let [revision (inc revision)
-        {:keys [attributes facts high-id] types :schema :as receipt} (transactional/stage! txn dir revision)]
+        {:keys [attributes facts high-id many-attrs] types :schema :as receipt}
+        (transactional/stage! txn dir revision)]
     (when-not (and (= expected facts)
-                   (every? (fn [[a t]] (= t (get-in schema [a :db/valueType]))) types)
+                   (every? (fn [[a t]]
+                             (and (= t (get-in schema [a :db/valueType]))
+                                  (= (tx/many? schema a) (contains? many-attrs a)))) types)
                    (not-any? #(contains? (:attributes transactional-base) %) (keys attributes)))
-      (throw (ex-info "Column count, type or overlap mismatch" {:expected expected :receipt receipt})))
+      (throw (ex-info "Column count, type, cardinality or overlap mismatch" {:expected expected :receipt receipt})))
     (let [base (merge (select-keys transactional-base [:paged])
                       {:revision revision :facts (+ facts (:facts transactional-base 0))
                 :groups (conj (:groups transactional-base []) revision)
@@ -874,8 +876,7 @@
                  (and (not (:db/unique spec))
                       (not (:db/tupleAttrs spec))
                       (not (:db/fulltext spec))
-                      (not (#{:db.type/idoc :db.type/vec} (:db/valueType spec)))
-                      (not= :db.cardinality/many (:db/cardinality spec))))
+                      (not (#{:db.type/idoc :db.type/vec} (:db/valueType spec)))))
                schema)))
 
 (defn fill-columns-lazy!
@@ -886,7 +887,7 @@
    (tx/check-schema schema)
    (writer-options! opts)
    (when-not (lazy-schema? schema)
-     (throw (ex-info "Lazy column writer requires a schema without unique, tuple or many attributes" {})))
+     (throw (ex-info "Lazy column writer does not support unique, derived tuple, fulltext, document or vector attributes" {})))
    (let [initialize (fn [handle]
                       (when (:wal? opts)
                         (wal/transact-growing handle #(initialize! % schema opts))))
@@ -933,12 +934,10 @@
                                 (pos-int? (nth form 1)) (<= (nth form 1) high-id)
                                 (keyword? (nth form 2))
                                 (contains? schema (nth form 2))
-                                (not= :db.cardinality/many
-                                      (get-in schema [(nth form 2) :db/cardinality]))
                                 (or (not= :db.type/ref (get-in schema [(nth form 2) :db/valueType]))
                                     (and (pos-int? (nth form 3)) (<= (nth form 3) high-id)))))
                          forms))
-    (throw (ex-info "Column writer accepts only scalar add/retract forms for existing entity IDs" {})))
+    (throw (ex-info "Column writer accepts only add/retract forms for existing entity IDs" {})))
   forms)
 
 (defn- writer-rows [txn before ids]
@@ -952,15 +951,16 @@
             base ids)))
 
 (defn transact-columns!
-  "Commit scalar edits to existing entities. Return the revision and number of changed rows."
+  "Commit single-datom edits to existing entities. Return the revision and number of changed rows."
   [writer forms]
   (write-columns! writer
     (fn [txn {:keys [schema high-id] :as before}]
       (writer-forms! schema high-id forms)
       (let [rows (writer-rows txn before (distinct (map second forms)))
             {:keys [entities changed tx-data]}
-            (if (some :db/tupleTypes (vals schema))
-              ;; Typed tuple components may contain transaction-local refs.
+            (if (some #(or (:db/tupleTypes %) (= :db.cardinality/many (:db/cardinality %)))
+                      (vals schema))
+              ;; Use ordinary set updates for many and resolve refs in typed tuples.
               (tx/apply-tx schema rows high-id forms {} nil)
               (tx/apply-scalar-tx schema rows forms))
             partial-before (assoc before :entities rows)

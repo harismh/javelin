@@ -40,8 +40,9 @@
     query))
 
 (defn- column-type [columns attr]
-  (let [{:keys [type lo hi count]} (get columns attr)]
-    (when-not (and (contains? #{"s" "l" "r"} type)
+  (let [{:keys [type lo hi count many?]} (get columns attr)]
+    ;; Scalar masks assume a bitmap and exactly one value slot per owner.
+    (when-not (and (not many?) (contains? #{"s" "l" "r"} type)
                    (every? integer? [lo hi count]) (<= 0 lo hi) (<= 0 count))
       (decline))
     type))

@@ -1,5 +1,5 @@
 (ns javelin.columns.overlay
-  "Present current entity replacements over borrowed cardinality-one columns."
+  "Present current entity replacements over borrowed typed columns."
   (:include "cstdint" "cstring" "string" "sys/mman.h")
   (:require [javelin.columns :as columns]
             [javelin.columns.io :as io]
@@ -20,10 +20,11 @@ void *const map_failed = MAP_FAILED;
      (fn [patches eid attrs]
        (reduce
         (fn [patches attr]
-          (let [value (columns/probe base attr eid)
-                old-count (if (some? value) 1 0)
+          (let [cell (columns/probe base attr eid)
+                old-count (cond (nil? cell) 0 (set? cell) (count cell) :else 1)
                 new (get attrs attr #{})]
-            (if (and (= old-count (count new)) (or (zero? old-count) (contains? new value)))
+            (if (and (= old-count (count new))
+                     (or (zero? old-count) (if (set? cell) (= cell new) (contains? new cell))))
               patches
               (assoc-in patches [attr eid] {:old-count old-count :values new}))))
         patches
@@ -54,9 +55,10 @@ void *const map_failed = MAP_FAILED;
         probe (fn [eid attr value]
                 (if-let [change (get-in patches [attr eid])]
                   (map #(vector eid attr %) (matching (:values change) value))
-                  (let [v (columns/probe base attr eid)]
-                    (when (and (some? v) (or (nil? value) (= v value)))
-                      [[eid attr v]]))))
+                  (when-some [cell (columns/probe base attr eid)]
+                    (if (set? cell)
+                      (map #(vector eid attr %) (matching cell value))
+                      (when (or (nil? value) (= cell value)) [[eid attr cell]])))))
         remaining (fn [attr]
                     (let [rows (columns/datoms base attr)]
                       (if-let [changes (get patches attr)]
@@ -194,15 +196,53 @@ void *const map_failed = MAP_FAILED;
 (defn physical-at [prior at]
   (if (:pages prior) (get (:pages prior) at (:base prior)) prior))
 
-(defn- page-values [physical at size changes]
+(defn- page-values [physical at size changes many?]
   (let [last-id (min 9223372036854775807 (+' at (dec size)))
         old (columns/physical-values (:pool physical) physical (max 0 at) last-id)]
     (reduce-kv (fn [rows eid {:keys [values]}]
-                 (if (seq values) (assoc rows eid (first values)) (dissoc rows eid)))
+                 (if (seq values) (assoc rows eid (if many? values (first values))) (dissoc rows eid)))
                (or old {}) changes)))
 
+(defn- write-slot! [cells pool width type slot offset value]
+  (let [pooled? (or (= "s" type) (= "t" type))
+        raw (cond pooled? offset (= "d" type) (double-bits value) :else value)]
+    (io/write-value! (:ptr cells) (* slot width) width raw)
+    (if pooled? (write-pooled! pool offset type value) offset)))
+
+(defn- encode-many! [allocations physical attr type at size changes]
+  ;; Rewrite just this owner interval. The last offset is always present,
+  ;; including on empty pages that mask retracted base values.
+  (let [rows (page-values physical at size changes true)
+        ids (vec (sort (keys rows)))
+        n (count ids)
+        facts (reduce +' 0 (map count (vals rows)))
+        pooled? (contains? #{"s" "t"} type)
+        width (if pooled? 4 8)
+        pool-size (if pooled? (reduce +' 0 (map #(pooled-size type %) (mapcat identity (vals rows)))) 0)]
+    (io/check (and (<= pool-size u32-max) (<= facts (quot 9223372036854775807 width)))
+              "Packed column page is too large" {:attribute attr :page at})
+    (let [cells (allocate! allocations (* width facts))
+          owners (allocate! allocations (* 8 n))
+          offsets (allocate! allocations (* 8 (inc n)))
+          pool (allocate! allocations (long pool-size))]
+      (loop [i 0 slot (identity 0) offset (identity 0)]
+        (io/write-value! (:ptr offsets) (* 8 i) 8 slot)
+        (when (< i n)
+          (let [eid (nth ids i)
+                values (get rows eid)
+                end (loop [xs (seq values) pos slot off offset]
+                      (if xs
+                        (recur (next xs) (inc pos)
+                               (write-slot! cells pool width type pos off (first xs)))
+                        off))]
+            (io/write-value! (:ptr owners) (* 8 i) 8 eid)
+            (recur (inc i) (+ slot (count values)) end))))
+      {:attr attr :type type :width width :many? true :count facts :owner-count n
+       :lo (or (first ids) 0) :hi (or (peek ids) 0) :patched? true
+       :values cells :owners owners :offsets offsets :pool pool})))
+
 (defn- encode-page! [allocations physical attr type at size changes]
-  (let [rows (page-values physical at size changes)
+  (let [rows (page-values physical at size changes false)
         lo (reduce min 9223372036854775807 (keys rows))
         hi (reduce max 0 (keys rows))
         n (count rows)
@@ -212,18 +252,15 @@ void *const map_failed = MAP_FAILED;
     (io/check (<= pool-size u32-max) "Column page pool is too large" {:attribute attr :page at})
     (let [cells (allocate! allocations (* width span))
           bitmap (allocate! allocations (quot (+ span 7) 8))
-          pool (allocate! allocations (long pool-size))
-          pooled? (contains? #{"s" "t"} type)]
+          pool (allocate! allocations (long pool-size))]
       (reduce-kv
         (fn [offset eid value]
           (let [i (- eid lo)
                 byte (quot i 8)
                 flag (bit-shift-left 1 (bit-and i 7))
-                bits (io/u8 (:ptr bitmap) byte)
-                raw (cond pooled? offset (= "d" type) (double-bits value) :else value)]
-            (io/write-value! (:ptr cells) (* i width) width raw)
+                bits (io/u8 (:ptr bitmap) byte)]
             (io/write-byte! (:ptr bitmap) byte (bit-or bits flag))
-            (if pooled? (write-pooled! pool offset type value) offset)))
+            (write-slot! cells pool width type i offset value)))
         0 rows)
       {:attr attr :type type :width width :count n :lo (if (pos? n) lo 0) :hi hi
        :values cells :bitmap bitmap :pool pool :patched? true})))
@@ -282,15 +319,17 @@ inline int64_t population(char const *bits, size_t n) {
              :values (if (pos? n) cells {:size 0})
              :bitmap (if (pos? n) bitmap {:size 0})}))))))
 
-(defn- build-page! [allocations physical attr type at size changes]
-  (or (copy-fixed! allocations physical attr type at size changes)
-      (encode-page! allocations physical attr type at size changes)))
+(defn- build-page! [allocations physical attr type many? at size changes]
+  (if many?
+    (encode-many! allocations physical attr type at size changes)
+    (or (copy-fixed! allocations physical attr type at size changes)
+        (encode-page! allocations physical attr type at size changes))))
 
 (defn with-page
   "Build one private page over a physical source borrowed by the caller."
-  [physical attr type at size rows f]
+  [physical attr type many? at size rows f]
   (let [allocations (volatile! {:blocks [] :used 0})]
-    (try (f (build-page! allocations physical attr type at size rows))
+    (try (f (build-page! allocations physical attr type many? at size rows))
          (finally (free-all! allocations)))))
 
 (defn update-columns
@@ -300,6 +339,7 @@ inline int64_t population(char const *bits, size_t n) {
     (fn [cols attr changes]
       (let [prior (get cols attr)
             type (get columns/type-codes (get-in header [:schema attr :db/valueType]))
+            many? (= :db.cardinality/many (get-in header [:schema attr :db/cardinality]))
             {:keys [page-size page-offset] :as layout} (page-layout prior)
             work (if-let [starts (:page-starts changes)]
                    (map (fn [at] [at changes]) starts)
@@ -307,7 +347,7 @@ inline int64_t population(char const *bits, size_t n) {
                         (group-by #(columns/block-start (key %) page-size page-offset) changes)))
             pages (reduce
                     (fn [pages [at rows]]
-                      (assoc pages at (patch-page (physical-at prior at) attr type at page-size rows)))
+                      (assoc pages at (patch-page (physical-at prior at) attr type many? at page-size rows)))
                     (or (:pages prior) (sorted-map)) work)
             occupied (filter #(pos? (:count %)) (vals pages))
             original (if (:pages prior) (:base prior) prior)
@@ -316,7 +356,7 @@ inline int64_t population(char const *bits, size_t n) {
             lo (reduce min (if original? (:lo original) 9223372036854775807) (map :lo occupied))
             hi (reduce max (if original? (:hi original) 0) (map :hi occupied))]
         (assoc cols attr
-          (merge layout (select-keys prior [:id :group])
+          (merge layout (select-keys prior [:id :group]) (when many? {:many? true})
                  {:attr attr :name (str attr) :type type :count n :lo (if (pos? n) lo 0)
                   :hi (if (pos? n) hi 0) :patched? true :base original :pages pages}))))
     columns patches))
@@ -327,16 +367,18 @@ inline int64_t population(char const *bits, size_t n) {
 
 (defn measure-page [stats block-size page reuse?]
   (let [values (or (:copied-value-bytes page) (get-in page [:values :size]))
-        bits (or (:copied-bitmap-bytes page) (get-in page [:bitmap :size]))
+        bits (or (:copied-bitmap-bytes page) (get-in page [:bitmap :size]) 0)
+        packed (+ (get-in page [:owners :size] 0) (get-in page [:offsets :size] 0))
         pool (get-in page [:pool :size])
         sizes (conj (:block-sizes stats) block-size)
-        bytes (+ values bits pool)
+        bytes (+ values bits pool packed)
         total (+ (:bytes stats) bytes)]
     (-> stats
         (update :pages inc)
         (assoc :block-sizes sizes :block-size (when (= 1 (count sizes)) block-size)
                :bytes total :peak-bytes (if reuse? (max (:peak-bytes stats) bytes) total))
         (update :value-bytes + values)
+        (cond-> (pos? packed) (update :owner-index-bytes (fnil + 0) packed))
         (update :bitmap-bytes + bits)
         (update :pool-bytes + pool))))
 
@@ -344,8 +386,8 @@ inline int64_t population(char const *bits, size_t n) {
   (let [allocations (volatile! {:blocks [] :used 0})
         stats (volatile! empty-copy-stats)]
     (try
-      (let [patch-page (fn [physical attr type at size rows]
-                         (let [page (build-page! allocations physical attr type at size rows)]
+      (let [patch-page (fn [physical attr type many? at size rows]
+                         (let [page (build-page! allocations physical attr type many? at size rows)]
                            (vswap! stats measure-page size page false)
                            page))
             patched (columns/with-read base
@@ -362,12 +404,14 @@ inline int64_t population(char const *bits, size_t n) {
   (every? (fn [[attr changes]]
             (let [prior (get-in base [:columns attr])
                   spec (get-in header [:schema attr])
+                  many? (= :db.cardinality/many (:db/cardinality spec))
                   type (get columns/type-codes (:db/valueType spec))]
-              (and type (or (nil? prior) (= type (:type prior)))
-                   (not= :db.cardinality/many (:db/cardinality spec))
-                   (or (:page-starts changes)
+              (and type (or (nil? prior) (and (= type (:type prior))
+                                               (= many? (boolean (:many? prior)))))
+                   (or (and (not many?) (:page-starts changes))
                        (every? (fn [{:keys [values]}]
-                                 (and (<= (count values) 1) (every? #(eligible-value? type %) values)))
+                                 (and (or many? (<= (count values) 1))
+                                      (every? #(eligible-value? type %) values)))
                                (vals changes))))))
           patches))
 

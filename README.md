@@ -296,22 +296,28 @@ column format from memory-mapped files.
 
 ### Typed column importer
 
-The [importer](src/javelin/columns.jank) uses a schema to convert a stream of
-entity–attribute–value facts into columns. It accepts attributes with at most
-one value per entity.
+The [importer](src/javelin/columns.jank) makes two passes over a stream of
+entity–attribute–value facts. It measures each attribute first, then writes
+fixed-width cells. References and offsets into the shared pool of strings
+and integer pairs use 32 bits when they fit and 64 bits otherwise.
 
-1. The first pass counts facts and finds each attribute's entity ID range.
-   References and pool offsets use 32 bits when they fit and 64 bits otherwise.
-2. The second pass writes fixed-width cells at positions relative to the
-   column's lowest entity ID. A presence bitmap distinguishes missing values
-   from zero and catches duplicates. Strings and pairs of integers live in
-   a shared pool.
+For a single-valued attribute, the entity ID determines the cell position.
+A bitmap distinguishes missing values from zero. For `:db.cardinality/many`,
+the importer packs each entity's values together. It records only entity
+IDs that have values, in sorted order, with one more offset than IDs.
+For example, these offsets give film 7 two tags and film 42 one.
+
+```text
+Entity IDs   [7, 42]
+Offsets      [0, 2, 3]
+Tags         ["A", "B", "B"]
+```
 
 After validating the counts, the importer publishes the directory with an
 atomic rename. Applications can memory-map the files or load disjoint groups
 of attributes into [DLMDB](src/javelin/columns/transactional.jank). An ordinary
-connection walks the set bits in each bitmap and builds immutable
-entity and AVE maps for `@conn` and `d/db`.
+connection walks the populated cells and builds immutable entity and
+AVE maps for `@conn` and `d/db`.
 
 For small edits to a large import, `d/fill-columns-lazy!` installs the
 columns directly. A [column writer](src/javelin/store.jank) opens only
@@ -329,8 +335,9 @@ together. It returns a revision and a count of changed entities.
 ```
 
 The column writer accepts explicit adds and retractions for existing
-entity IDs under a cardinality-one schema. The example enables journaling
-at import. Reopening the writer recovers the store before serving reads.
+entity IDs. Each operation on a multivalued attribute adds or removes
+one member of the set. The example enables journaling at import.
+Reopening the writer recovers the store before serving reads.
 Use an ordinary connection for new entities, unique keys, derived tuples
 or search indexes. Close one writer before opening the other.
 
@@ -350,7 +357,8 @@ the delta. The reader groups those records by attribute and entity ID.
 If the delta cannot describe the full revision, the
 [overlay](src/javelin/columns/overlay.jank) compares the entity records
 with the base. Both paths build private pages for changed ranges and
-borrow the remaining ranges. Strings and tuples use page-local pools.
+borrow the remaining ranges. For multivalued edits the reader uses entity
+records and repacks only the affected pages. Strings and tuples use page-local pools.
 A gap between sparse IDs costs no intervening pages. A query can still
 exceed the execution mask budget and use the general evaluator.
 
@@ -612,6 +620,27 @@ typed join tree. Prepared queries reuse input slots and compiled loops.
 Other shapes use the general evaluator. The [STATS-CEB check](benchmarks/stats-ceb/README.md#grouped-counts)
 regroups all 146 joins and checks each total against its SQL answer.
 
+### Counting multivalued attributes
+
+```clojure
+[:find ?genre (count ?tag)
+ :where [?f :film/genre ?genre]
+        [?f :film/tag ?tag]]
+```
+
+Suppose two dramas have tags `#{"A" "B"}` and `#{"B"}`. The query returns
+`["Drama" 2]` because both films produce the same genre and tag for
+`"B"`. Adding `:with ?f` before `:where` keeps the film ID in each
+binding, so the count becomes 3. With `count-distinct` it stays 2.
+
+The [packed count path](src/javelin/query/many_count.jank) handles one
+entity variable or a join through one incoming multivalued reference.
+For `[:find ?f (count ?tag) :where [?f :film/tag ?tag]]`, it subtracts
+adjacent offsets without decoding tags. Look for `:strategy :packed-many`
+and `:offset-count? true` under `:selected-plan-alternative` in `d/explain`.
+Unsupported shapes and counts that exceed the execution limits use the
+general evaluator.
+
 ### Search
 
 [Datalog search](src/javelin/search.jank) reads the same revision as the
@@ -795,7 +824,7 @@ logical revision of its rows and index entries.
 | [M1 · Storage](ROADMAP.md#m1-make-snapshots-disk-backed) | Preserve each transaction report within a batch and compact sparse edits without copying entire columns. |
 | [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Compare DLMDB copies and external blocks by restoring a fresh store after an interrupted commit or compaction. |
 | [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Extend hybrid queries to document paths and reverse references. Measure search recall, write cost and retained memory. |
-| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Extend [grouped counts](#grouped-counts-across-blocks) to multivalued attributes, bound group memory and compile cyclic joins. |
+| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Bound memory for [grouped counts](#counting-multivalued-attributes), spill large partitions and compile cyclic joins. |
 | [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Serve complete revisions on replicas and bound how much old data readers can retain. |
 
 See the [roadmap](ROADMAP.md) for validation plans and the

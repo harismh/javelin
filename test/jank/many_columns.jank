@@ -1,0 +1,74 @@
+(ns many-column-checks
+  (:require [javelin.columns :as columns]
+            [javelin.columns.ingest :as ingest]
+            [javelin.columns.io :as io]))
+
+(def far 4294967329)
+(def schema {:ref {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+             :text {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :number {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+             :pair {:db/valueType :db.type/tuple :db/cardinality :db.cardinality/many}
+             :empty {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+             :scalar {:db/valueType :db.type/long}})
+(def triples [[far :ref 43] [1 :text ""] [far :text "café"]
+              [1 :ref far] [far :ref 45] [1 :text (str "a" (char 0) "b")]
+              [1 :number -9] [far :number 9] [1 :number 0]
+              [far :pair [-999 0]] [far :pair [-5 far]] [7 :scalar 23]])
+(defn datoms [rows]
+  (mapv (fn [[e a v]] {:e e :a a :v v :added true}) rows))
+
+(ingest/with-columns schema (datoms triples)
+  (fn [path n]
+    (assert (= n (count triples)))
+    (let [db (columns/open-db path)]
+      (try
+        (assert (= (set triples) (set (columns/datoms db))))
+        (assert (= [[1 :ref far] [far :ref 43] [far :ref 45]]
+                   (vec (columns/datoms db :ref))))
+        (assert (= #{far} (columns/probe db :ref 1)))
+        (assert (= #{43 45} (columns/probe db :ref far)))
+        (assert (= #{"" (str "a" (char 0) "b")} (columns/probe db :text 1)))
+        (assert (= 23 (columns/probe db :scalar 7)))
+        (assert (nil? (columns/probe db :empty 1)))
+        (assert (nil? (columns/probe db :ref 2)))
+        (let [col (get-in db [:columns :ref])]
+          (assert (= [2 3 1 far] (mapv col [:owner-count :count :lo :hi])))
+          (assert (= [1 3] (columns/owner-range col far)))
+          (assert (= 16 (get-in col [:owners :size])))
+          (assert (= 24 (get-in col [:offsets :size])))
+          (assert (= {:many-attrs #{:ref :text :pair :number :empty}}
+                     (select-keys (columns/summary db) [:many-attrs])))
+          (columns/with-read db
+            (fn []
+              (assert (= [1 far] (columns/reduce-owners col 0 far conj [])))
+              (assert (= [far] (columns/reduce-owners col 2 far
+                                 (fn [acc e] (reduced (conj acc e))) [])))
+              (assert (= [43 45] (columns/values-at (:pool db) col far)))
+              (assert (= [43] (columns/reduce-values-at (:pool db) col far
+                                  (fn [acc v] (reduced (conj acc v))) [])))
+              (assert (= {far #{43 45}} (columns/physical-values (:pool db) col 2 far)))
+              (let [paged (assoc col :base col :pages (sorted-map) :page-size 8 :page-offset 1)]
+                (assert (= [43 45] (columns/values-at (:pool db) paged far)))
+                (assert (= {far #{43 45}} (columns/physical-values (:pool db) paged 2 far)))))))
+        (finally (columns/close-db db))))))
+
+(assert
+  (try (ingest/with-columns schema (datoms (conj triples [1 :text ""])) (fn [_ _] nil))
+       false
+       (catch cpp/jank.runtime.object_ref e
+         (= "Duplicate packed fact" (ex-message e)))))
+
+(ingest/with-columns {:ref (:ref schema)} (datoms [[1 :ref 3] [far :ref 3]])
+  (fn [path _]
+    (let [offsets (str path "/0.o")]
+      (io/remove-file! offsets)
+      (let [mapping (io/write-map offsets 24)]
+        (try
+          ;; First owner would point outside the two available slots.
+          (io/write-value! (:ptr mapping) 8 8 3)
+          (io/write-value! (:ptr mapping) 16 8 2)
+          (finally (io/unmap! mapping))))
+      (assert (try (columns/close-db (columns/open-db path)) false
+                   (catch cpp/jank.runtime.object_ref e
+                     (= "Invalid packed owner or offset" (ex-message e))))))))
+(println :jank-many-columns-passed)

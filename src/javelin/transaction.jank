@@ -318,7 +318,7 @@
 
 (defn apply-scalar-tx
   "Apply prevalidated scalar forms to a bounded working set of existing rows.
-   The column writer excludes unique, tuple and cardinality-many schemas.
+   This fast path excludes unique, tuple and cardinality-many schemas.
    Only touched attribute pairs are needed for delta persistence."
   [schema entities forms]
   (when (some #(or (:db/unique %) (:db/tupleAttrs %) (:db/tupleTypes %)

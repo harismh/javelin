@@ -1,0 +1,98 @@
+(ns many-count-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.query :as query]
+            [javelin.query.group-plan :as group-plan]
+            [javelin.query.many-count :as many]))
+
+(defn- be [width value]
+  (let [out (cpp/std.string)]
+    (dotimes [i width]
+      (.push_back out (cpp/cast cpp/char
+                        (cpp/int (bit-and 255 (unsigned-bit-shift-right value (* 8 (- width i 1))))))))
+    out))
+
+(defn- encoded [[eid attr value]]
+  (let [payload (if (string? value)
+                  (let [s (cpp/cast cpp/std.string value)] (str (be 4 (.size s)) s))
+                  (if (vector? value)
+                    (str (be 8 (first value)) (be 8 (second value)))
+                    (str (be 8 value))))]
+    (str (be 8 eid) (be 1 attr) payload)))
+
+(defn- check! [db form expected]
+  (let [prepared (group-plan/prepare form)
+        request (group-plan/request prepared [db] identity)
+        plan (many/plan db request)
+        facts (vec (columns/datoms db))
+        oracle (into {} (map (fn [[group n]] [[group] n])) (query/q form facts))]
+    (assert plan)
+    (assert (= :packed-many (:strategy (many/describe plan))))
+    (let [actual (many/execute db plan)]
+      (when-not (= expected oracle actual)
+        (println :form form :expected expected :oracle oracle :actual actual :plan plan))
+      (assert (= expected oracle actual)))))
+
+(let [dir (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-many-count"))
+      facts (str dir "/facts") schema (str dir "/schema") target (str dir "/snapshot")
+      rows [[1 0 "red"] [2 0 "blue"] [3 0 "red"]
+            [1 1 "a"] [1 1 "b"] [2 1 "a"] [3 1 "a"]
+            [10 2 1] [10 2 2] [11 2 1] [12 2 3] [13 2 999]
+            [10 3 7] [11 3 7] [12 3 9] [13 3 1]
+            [10 4 "x"] [10 4 "y"] [11 4 "x"] [12 4 "y"]
+            [1 5 0x3ff0000000000000] [2 5 0x4000000000000000] [3 5 0x3ff0000000000000]
+            [1 6 [3 4]] [2 6 [5 6]] [3 6 [3 4]]]]
+  (try
+    (io/write-text! schema (str ":parent/color s\n:parent/tag s+\n:child/parents r+\n"
+                                ":child/score l\n:child/label s+\n:parent/weight d\n:parent/tuple t\n"))
+    (io/write-text! facts (apply str (map encoded rows)))
+    (columns/import! facts schema target)
+    (let [db (columns/open-db target)]
+      (try
+        ;; Equal values on different entities collapse unless :with retains
+        ;; the entity in the aggregate basis.
+        (check! db '[:find ?color (count ?tag)
+                     :where [?p :parent/color ?color] [?p :parent/tag ?tag]]
+                {["red"] 2 ["blue"] 1})
+        (check! db '[:find ?color (count ?tag) :with ?p
+                     :where [?p :parent/color ?color] [?p :parent/tag ?tag]]
+                {["red"] 3 ["blue"] 1})
+        (check! db '[:find ?color (count-distinct ?tag) :with ?p
+                     :where [?p :parent/color ?color] [?p :parent/tag ?tag]]
+                {["red"] 2 ["blue"] 1})
+        ;; Independent many fields form bindings before projection dedup.
+        (check! db '[:find ?color (count ?tag) :with ?p
+                     :where [?p :parent/color ?color] [?p :parent/tag ?tag] [(not= ?tag "b")]]
+                {["red"] 2 ["blue"] 1})
+        ;; Incoming many refs join by each target, including repeated child
+        ;; values and dangling references that lack a required parent color.
+        (check! db '[:find ?color (count ?score)
+                     :where [?p :parent/color ?color] [?c :child/parents ?p] [?c :child/score ?score]]
+                {["red"] 2 ["blue"] 1})
+        (check! db '[:find ?color (count ?label) :with ?c
+                     :where [?p :parent/color ?color] [?c :child/parents ?p]
+                            [?c :child/label ?label] [(in ?label ["x" "y"])]]
+                {["red"] 4 ["blue"] 2})
+        (check! db '[:find ?p (count ?score)
+                     :where [?c :child/parents ?p] [?c :child/score ?score] [(<= 7 ?score 9)]]
+                {[1] 1 [2] 1 [3] 1})
+        (check! db '[:find ?color (count ?tag) :with ?p
+                     :where [?p :parent/color ?color] [?p :parent/tag ?tag] [?p :parent/tag "a"]]
+                {["red"] 3 ["blue"] 1})
+        (check! db '[:find ?weight (count ?tag) :with ?p
+                     :where [?p :parent/weight ?weight] [?p :parent/tag ?tag]]
+                {[1.0] 3 [2.0] 1})
+        (check! db '[:find ?pair (count ?tag) :with ?p
+                     :where [?p :parent/tuple ?pair] [?p :parent/tag ?tag]]
+                {[[3 4]] 3 [[5 6]] 1})
+        (let [request (group-plan/request
+                        (group-plan/prepare '[:find ?color (count ?tag)
+                                              :where [?p :parent/color ?color] [?p :parent/tag ?tag]])
+                        [db] identity)]
+          (assert (nil? (many/plan db (assoc request :ranked {:unsupported true}))))
+          (assert (nil? (many/plan db (update request :where conj '[(unknown ?tag)])))))
+        (finally (columns/close-db db))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+
+(println :jank-many-count-passed)

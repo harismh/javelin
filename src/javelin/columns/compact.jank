@@ -6,23 +6,26 @@
             [javelin.columns.transactional :as transactional]
             [javelin.lmdb :as lmdb]))
 
-(defn- persist-page! [txn prefix prior {:keys [values bitmap pool] :as page}]
+(defn- page-blobs [page]
+  (if (:many? page)
+    [[".v" :values] [".e" :owners] [".o" :offsets] [".pool" :pool]]
+    [[".v" :values] [".b" :bitmap] [".pool" :pool]]))
+
+(defn- persist-page! [txn prefix prior page]
   ;; Only the new private mappings are read after the first LMDB write.
-  (lmdb/store-mapping! txn (str prefix ".v") values)
-  (lmdb/store-mapping! txn (str prefix ".b") bitmap)
-  (lmdb/store-mapping! txn (str prefix ".pool") pool)
+  (doseq [[suffix field] (page-blobs page)]
+    (lmdb/store-mapping! txn (str prefix suffix) (get page field)))
   (when-let [old (:prefix prior)]
     ;; Readers of the previous generation retain its pages via MVCC.
-    (lmdb/store! txn (str old ".v") nil)
-    (lmdb/store! txn (str old ".b") nil)
-    (lmdb/store! txn (str old ".pool") nil))
-  (assoc (select-keys page [:attr :type :width :count :lo :hi]) :prefix prefix))
+    (doseq [[suffix _] (page-blobs prior)]
+      (lmdb/store! txn (str old suffix) nil)))
+  (assoc (select-keys page [:attr :type :width :count :lo :hi :many? :owner-count]) :prefix prefix))
 
 (defn- page-manifest [before patched attributes]
   (reduce (fn [manifest attr]
             (assoc manifest attr
               (select-keys (get patched attr)
-                [:attr :name :id :group :page-size :page-offset :type :count :lo :hi :pages])))
+                [:attr :name :id :group :page-size :page-offset :type :count :lo :hi :many? :pages])))
           before attributes))
 
 (defn compact!
@@ -36,10 +39,10 @@
           next-revision (inc revision)
           stats (volatile! overlay/empty-copy-stats)
           patch-page
-          (fn [prior attr type at size rows]
+          (fn [prior attr type many? at size rows]
             (let [prefix (str "column-page/" next-revision "/" (:pages @stats))
                   physical (transactional/borrow-physical txn prior)]
-              (overlay/with-page physical attr type at size rows
+              (overlay/with-page physical attr type many? at size rows
                 (fn [page]
                   (vswap! stats overlay/measure-page size page true)
                   (persist-page! txn prefix prior page)))))

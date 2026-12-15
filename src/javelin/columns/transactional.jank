@@ -30,7 +30,8 @@
   (reduce-kv (fn [known attr {:keys [type count] :as col}]
                (if-let [old (get known attr)]
                  (do
-                   (io/check (and (= type (:type old)) (or (zero? count) (zero? (:count old))))
+                   (io/check (and (= type (:type old)) (= (:many? col) (:many? old))
+                                  (or (zero? count) (zero? (:count old))))
                              "Overlapping or incompatible attribute groups" {:attribute attr})
                    (if (pos? count) (assoc known attr col) known))
                  (assoc known attr col)))
@@ -52,16 +53,17 @@
       :attribute-order (vec (sort (keys cols)))
       :count (reduce + 0 (map :count (vals cols))))))
 
-(defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi] :as page}]
+(defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi many? owner-count] :as page}]
   (io/check (and (string? prefix) (re-matches #"column-page/[0-9]+/[0-9]+" prefix)
                  (= type (:type page))
                  (= width (get {"l" 8 "r" 8 "s" 4 "t" 4 "d" 8} type))
                  (integer? count) (integer? lo) (integer? hi)
+                 (or (not many?) (and (integer? owner-count) (<= 0 owner-count count)))
                  (if (zero? count)
                    (= 0 lo hi)
                    (and (<= 0 lo hi)
                         (<= at lo hi (+' at (dec block-size)))
-                        (<= 1 count (inc (- hi lo))))))
+                        (<= 1 (if many? owner-count count) (inc (- hi lo))))))
             "Invalid compacted column page descriptor" {:attribute attr :page at})
   (let [span (if (pos? count) (inc (- hi lo)) 0)
         borrow (fn [file expected]
@@ -69,8 +71,14 @@
                    (io/check (and blob (or (nil? expected) (= expected (:size blob))))
                              "Invalid compacted column page" {:attribute attr :file file})
                    blob))]
-    (assoc page :attr attr :values (borrow ".v" (* width span))
-           :bitmap (borrow ".b" (quot (+ span 7) 8)) :pool (borrow ".pool" nil))))
+    (let [page (assoc page :attr attr :pool (borrow ".pool" nil))]
+      (if many?
+        (let [page (assoc page :values (borrow ".v" nil)
+                         :owners (borrow ".e" nil) :offsets (borrow ".o" nil))]
+          (columns/validate-many! page)
+          page)
+        (assoc page :values (borrow ".v" (* width span))
+                    :bitmap (borrow ".b" (quot (+ span 7) 8)))))))
 
 (defn- with-base [txn generation f]
   (let [generation (if (vector? generation) {:groups generation} generation)]
@@ -78,8 +86,9 @@
       (fn [views]
         (let [original (combined-view views)
               cols (reduce-kv
-                     (fn [out attr {:keys [pages type page-size page-offset] :as descriptor}]
+                     (fn [out attr {:keys [pages type page-size page-offset many?] :as descriptor}]
                        (io/check (and (integer? page-size) (<= 8 page-size 1048576)
+                                      (or (nil? (get out attr)) (= many? (get-in out [attr :many?])))
                                       (zero? (bit-and page-size (dec page-size)))
                                       (integer? page-offset) (<= 0 page-offset (dec page-size)))
                                  "Invalid compacted column layout" {:attribute attr})
@@ -87,7 +96,7 @@
                          (columns/cache-pieces (assoc descriptor :base (get out attr)
                                 :pages (into (sorted-map)
                                          (map (fn [[at page]]
-                                                (io/check (and (integer? at)
+                                                (io/check (and (integer? at) (= many? (:many? page))
                                                                (= at (columns/block-start at page-size page-offset)))
                                                           "Unaligned compacted column page" {:attribute attr :page at})
                                                 [at (load-page txn attr type page-size at page)]))
@@ -117,7 +126,7 @@
     (overlay/attribute-patches db (read-replacements txn (:high-id header)))))
 
 (defn- detach-physical [col]
-  (when col (dissoc col :values :bitmap :pool :piece-cache)))
+  (when col (dissoc col :values :bitmap :owners :offsets :pool :piece-cache)))
 
 (defn- detach-column [col]
   (if (:pages col)
@@ -148,14 +157,21 @@
           blob-prefix (or page-prefix (str group-prefix id))
           pooled? (contains? #{"s" "t"} type)
           values (lmdb/borrowed txn (str blob-prefix ".v"))
-          bitmap (lmdb/borrowed txn (str blob-prefix ".b"))
+          borrow #(lmdb/borrowed txn (str blob-prefix %))
           pool (cond
                  page-prefix (lmdb/borrowed txn (str blob-prefix ".pool"))
                  pooled? (or (lmdb/borrowed txn (str blob-prefix ".pool"))
                              (lmdb/borrowed txn (str group-prefix "strings.bin"))))]
-      (io/check (and values bitmap (or pool (not pooled?)))
+      (io/check (and values (or pool (not pooled?)))
                 "Missing physical column page during compaction" {:attribute (:attr col)})
-      (assoc col :values values :bitmap bitmap :pool pool))))
+      (let [col (assoc col :values values :pool pool)]
+        (if (:many? col)
+          (let [col (assoc col :owners (borrow ".e") :offsets (borrow ".o"))]
+            (columns/validate-many! col)
+            col)
+          (let [bitmap (borrow ".b")]
+            (io/check bitmap "Missing physical bitmap during compaction" {:attribute (:attr col)})
+            (assoc col :bitmap bitmap)))))))
 
 (defn- with-checked-base [txn {:keys [revision transactional-base] :as header} f]
   (io/check (and transactional-base (integer? (:revision transactional-base))
@@ -230,6 +246,11 @@
          (overlay/with-patches db header (current-patches txn db header)
            (fn [view] (when (or (not typed-only?) (:columns view)) (f view)))))))))
 
+(defn- add-values! [entities eid attr values]
+  (let [rows @entities
+        attrs (or (get rows eid) (transient {}))]
+    (vreset! entities (assoc! rows eid (assoc! attrs attr values)))))
+
 (defn entities
   "Return {entity {attribute #{value}}} for the specified groups."
   [txn generation]
@@ -242,30 +263,29 @@
         (columns/with-read db
           (fn []
             (doseq [attr (:attribute-order db)
-                    [start end {:keys [lo bitmap pool] :as col}]
+                    [start end {:keys [lo bitmap pool many?] :as col}]
                     (columns/pieces (get-in db [:columns attr]))]
-              (let [first-slot (- start lo)
-                    last-slot (- end lo)
-                    last-byte (quot last-slot 8)
-                    bitmap-ptr (:ptr bitmap)]
-                (loop [byte-index (quot first-slot 8)]
-                  (when (<= byte-index last-byte)
-                        (let [bits (io/u8 bitmap-ptr byte-index)]
-                          (loop [remaining bits]
-                            (when (pos? remaining)
-                              (let [bit-index (cpp/std.countr_zero (cpp/cast cpp/uint32_t remaining))
-                                    slot (+ (* byte-index 8) bit-index)]
-                                (when (<= first-slot slot last-slot)
-                                  (let [value (columns/read-cell (or pool (:pool db)) col slot)
-                                        entity (+ lo slot)
-                                        outer @entities
-                                        attrs (get outer entity)
-                                        attrs (if attrs
-                                                (assoc! attrs attr #{value})
-                                                (transient {attr #{value}}))]
-                                    (vreset! entities (assoc! outer entity attrs))))
-                                (recur (bit-and remaining (dec remaining))))))
-                          (recur (inc byte-index)))))))))
+              (if many?
+                (columns/reduce-owner-ranges col start end
+                  (fn [_ eid from to]
+                    (add-values! entities eid attr (columns/packed-set (:pool db) col from to))
+                    nil) nil)
+                (let [first-slot (- start lo)
+                      last-slot (- end lo)
+                      last-byte (quot last-slot 8)
+                      bitmap-ptr (:ptr bitmap)]
+                  (loop [byte-index (quot first-slot 8)]
+                    (when (<= byte-index last-byte)
+                      (let [bits (io/u8 bitmap-ptr byte-index)]
+                        (loop [remaining bits]
+                          (when (pos? remaining)
+                            (let [bit-index (cpp/std.countr_zero (cpp/cast cpp/uint32_t remaining))
+                                  slot (+ (* byte-index 8) bit-index)]
+                              (when (<= first-slot slot last-slot)
+                                (let [value (columns/read-cell (or pool (:pool db)) col slot)]
+                                  (add-values! entities (+ lo slot) attr #{value})))
+                              (recur (bit-and remaining (dec remaining))))))
+                        (recur (inc byte-index))))))))))
         (persistent!
           (reduce-kv (fn [result entity attrs]
                        (assoc! result entity (persistent! attrs)))
@@ -292,7 +312,7 @@
           ;; probing every attribute for every entity.
           (let [ids (vec (sort ids))
                 out (volatile! (transient {}))]
-            (doseq [[attr {:keys [lo hi count bitmap pool pages] :as col}] (:columns db)]
+            (doseq [[attr {:keys [lo hi count bitmap pool pages many?] :as col}] (:columns db)]
               (when (pos? count)
                 (let [start (bound ids lo false)
                       end (bound ids hi true)
@@ -300,7 +320,7 @@
                   (loop [i start]
                     (when (< i end)
                       (let [eid (nth ids i)
-                            value (if pages
+                            value (if (or pages many?)
                                     (columns/cell-at pool col eid)
                                     (let [slot (- eid lo)
                                           bit (bit-shift-left 1 (bit-and slot 7))
@@ -308,10 +328,7 @@
                                       (when (pos? (bit-and byte bit))
                                         (columns/read-cell pool col slot))))]
                         (when (some? value)
-                          (let [rows @out
-                                attrs (get rows eid)]
-                            (vreset! out
-                              (assoc! rows eid (assoc! (or attrs (transient {})) attr #{value})))))
+                          (add-values! out eid attr (if many? value #{value})))
                         (recur (inc i))))))))
             (persistent!
               (reduce-kv (fn [rows eid attrs] (assoc! rows eid (persistent! attrs)))

@@ -8,7 +8,11 @@
             [javelin.query.group-plan :as plan]
             [javelin.query.grouped :as grouped]
             [javelin.query.hybrid :as hybrid]
+            [javelin.query.many-count :as many]
             [javelin.store :as store]))
+
+(defn- selected [report]
+  {:access-path-selected? true :preferred-access-plan report :selected-plan-alternative report})
 
 (defn- describe [db {:keys [tree root mode aggregate group-fields exists-only ranked]} leaves access]
   (let [scans (apply dissoc leaves (keys (:indexes access)))
@@ -19,7 +23,14 @@
                          :branches (branch/describe scans (:columns db)))
                  ranked (assoc :searches (:reports ranked))
                  (or ranked (:vae db)) (assoc :index-revision (:revision db)))]
-    {:access-path-selected? true :preferred-access-plan report :selected-plan-alternative report}))
+    (selected report)))
+
+(defn- packed-count [mode db request]
+  (if-let [physical (many/plan db request)]
+    (if (= :explain mode)
+      [:result (selected (many/describe physical))]
+      [:groups (many/execute db physical)])
+    [:fallback :unsupported-multivalued-group]))
 
 (defn- reduce-groups [db {:keys [root mode group-fields]} leaves {:keys [tree ids] :as access}]
   (if (and ids (empty? ids))
@@ -44,12 +55,14 @@
         (let [{:keys [attrs ranked] :as request} (plan/request prepared inputs source)
               ids (when (and ranked (= :execute mode)) (hybrid/candidate-ids ranked))
               run (fn [db]
-                    (let [{:keys [root tree] :as physical} (plan/plan db request)
-                          leaves (branch/leaves tree root (:columns db))
-                          selected (access/plan db physical ids (= :explain mode))]
-                      (if (= :explain mode)
-                        [:result (describe db physical leaves selected)]
-                        [:groups (reduce-groups db physical leaves selected)])))
+                    (if (some #(get-in db [:columns % :many?]) attrs)
+                      (packed-count mode db request)
+                      (let [{:keys [root tree] :as physical} (plan/plan db request)
+                            leaves (branch/leaves tree root (:columns db))
+                            selected (access/plan db physical ids (= :explain mode))]
+                        (if (= :explain mode)
+                          [:result (describe db physical leaves selected)]
+                          [:groups (reduce-groups db physical leaves selected)]))))
               [status result]
               (cond
                 (:columns database) (run database)

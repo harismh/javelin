@@ -1,5 +1,5 @@
 (ns javelin.columns
-  "Import and read immutable cardinality-one bulk snapshots."
+  "Import and read immutable typed columns with scalar or multivalued attributes."
   (:require [clojure.string :as str]
             [javelin.columns.io :as io]))
 
@@ -39,9 +39,12 @@
   (let [tokens (words (io/read-text schema))]
     (io/check (even? (count tokens)) "Incomplete attribute schema" {:path schema})
     (check-attributes
-      (mapv (fn [[name type]]
-              (io/check (contains? value-types type) "Unknown column type" {:name name :type type})
-              {:name name :attr (attr-key name) :type type :lo 0 :hi 0 :count 0 :maximum 0})
+      (mapv (fn [[name code]]
+              (let [many? (str/ends-with? code "+")
+                    type (if many? (subs code 0 (dec (count code))) code)]
+                (io/check (contains? value-types type) "Unknown column type" {:name name :type type})
+                (cond-> {:name name :attr (attr-key name) :type type :lo 0 :hi 0 :count 0 :maximum 0}
+                  many? (assoc :many? true :owner-counts (sorted-map)))))
             (partition 2 tokens)))))
 
 (defn- width-valid? [type width]
@@ -114,18 +117,51 @@
       (update :lo #(if (zero? %) e (min % e)))
       (update :hi max e)
       (update :maximum max value)
-      (update :count inc)))
+      (update :count inc)
+      (cond-> (:many? column) (update-in [:owner-counts e] (fnil inc 0)))))
 
 (defn- track-map! [mappings mapping]
   (swap! mappings conj mapping)
   mapping)
 
+(defn- packed-sizes [{:keys [count owner-count width]}]
+  (io/check (and (<= count (quot i64-max width))
+                 (< owner-count (quot i64-max 8)))
+            "Packed column is too large" {})
+  [(* count width) (* owner-count 8) (* (inc owner-count) 8)])
+
 (defn- allocate-column! [staging mappings force-wide? id col]
   (let [col (assoc col :width (value-width col force-wide?))
-        [vals-size bits-size] (column-sizes col)
-        values (track-map! mappings (io/write-map (column-path staging id "v") vals-size))
-        bitmap (track-map! mappings (io/write-map (column-path staging id "b") bits-size))]
-    (assoc col :values values :bitmap bitmap)))
+        allocate (fn [extension size]
+                   (track-map! mappings (io/write-map (column-path staging id extension) size)))]
+    (if (:many? col)
+      (let [n (count (:owner-counts col))
+            col (assoc col :owner-count n)
+            [vals-size owners-size offsets-size] (packed-sizes col)
+            values (allocate "v" vals-size)
+            owners (allocate "e" owners-size)
+            offsets (allocate "o" offsets-size)
+            cursors (loop [rows (seq (:owner-counts col)) i (identity 0) start (identity 0)
+                           out (transient {})]
+                      (io/write-value! (:ptr offsets) (* i 8) 8 start)
+                      (if-let [[eid n] (first rows)]
+                        (do (io/write-value! (:ptr owners) (* i 8) 8 eid)
+                            (recur (next rows) (inc i) (+ start n)
+                                   (assoc! out eid [start (+ start n)])))
+                        (persistent! out)))]
+        (assoc (dissoc col :owner-counts) :values values :owners owners :offsets offsets
+               :cursors (volatile! cursors)))
+      (let [[vals-size bits-size] (column-sizes col)]
+        (assoc col :values (allocate "v" vals-size) :bitmap (allocate "b" bits-size))))))
+
+(defn- write-packed! [{:keys [name width values cursors]} eid raw]
+  (let [[slot end] (get @cursors eid)]
+    (io/check (and slot (< slot end) (or (= width 8) (<= 0 raw u32-max)))
+              "Packed fact stream changed during import" {:attribute name :entity eid})
+    (io/write-value! (:ptr values) (* slot width) width raw)
+    (vswap! cursors assoc eid [(inc slot) end])))
+
+(declare validate-packed-values!)
 
 (defn- write-cell! [{:keys [name lo hi width values bitmap]} e raw]
   (io/check (<= lo e hi) "Entity domain changed during import" {:attribute name :entity e})
@@ -145,14 +181,17 @@
   "Encode column descriptors in their on-disk slot order."
   [facts cols]
   (str catalog-magic "\t" facts "\n"
-       (apply str (map (fn [{:keys [name type width lo hi count]}]
-                         (str (str/join "\t" [name type width lo hi count]) "\n"))
+       (apply str (map (fn [{:keys [name type width lo hi count many? owner-count]}]
+                         (str (str/join "\t" (cond-> [name type width lo hi count]
+                                                many? (conj owner-count))) "\n"))
                        cols))))
 
 (defn- clear-staging! [staging n]
   (dotimes [id n]
     (io/remove-file! (column-path staging id "v"))
-    (io/remove-file! (column-path staging id "b")))
+    (io/remove-file! (column-path staging id "b"))
+    (io/remove-file! (column-path staging id "e"))
+    (io/remove-file! (column-path staging id "o")))
   (io/remove-file! (path staging "strings.bin"))
   (io/remove-file! (path staging "catalog.tsv"))
   (io/remove-dir! staging))
@@ -169,7 +208,9 @@
         (try
           (let [[written counts] (walk-facts input schema
                                    (fn [counts e a _ raw offset length]
-                                     (write-cell! (nth cols a) e raw)
+                                     (let [col (nth cols a)]
+                                       (if (:many? col) (write-packed! col e raw)
+                                           (write-cell! col e raw)))
                                      (when (pos? length)
                                        (io/copy-bytes! pool (:ptr input) offset length))
                                      (update counts a inc))
@@ -177,6 +218,14 @@
             (io/check (= counts (mapv :count cols)) "Fact counts changed during import" {})
             (io/check (= facts written) "Fact stream changed during import" {}))
           (finally (io/close-file pool)))
+        (when (some :many? cols)
+          (let [pool (io/read-map (path staging "strings.bin"))]
+            (try
+              (doseq [col cols :when (:many? col)]
+                (io/check (every? (fn [[_ [slot end]]] (= slot end)) @(:cursors col))
+                          "Packed fact stream changed during import" {:attribute (:attr col)})
+                (validate-packed-values! pool col))
+              (finally (io/unmap! pool)))))
         (doseq [mapping @mappings] (io/flush-map! mapping))
         (io/write-text! (path staging "catalog.tsv") (format-catalog facts cols))
         facts)
@@ -209,15 +258,19 @@
 
 (defn- parse-column [id line]
   (let [fields (words line)]
-    (io/check (= 6 (count fields)) "Invalid attribute catalog" {:line line})
+    (io/check (#{6 7} (count fields)) "Invalid attribute catalog" {:line line})
     (let [[name type & nums] fields
-          [width lo hi n] (mapv catalog-int nums)]
+          [width lo hi n owners] (mapv catalog-int nums)]
       (io/check (width-valid? type width) "Invalid column width" {:attribute name :width width})
       (io/check (if (zero? n)
-                  (= 0 lo hi)
-                  (and (<= 1 lo hi) (<= n (inc (- hi lo)))))
+                  (and (= 0 lo hi) (or (nil? owners) (zero? owners)))
+                  (and (<= 1 lo hi)
+                       (if (some? owners)
+                         (and (<= 1 owners n) (<= owners (inc (- hi lo))))
+                         (<= n (inc (- hi lo))))))
                 "Invalid attribute range" {:attribute name :lo lo :hi hi :count n})
-      {:id id :attr (attr-key name) :name name :type type :width width :lo lo :hi hi :count n})))
+      (cond-> {:id id :attr (attr-key name) :name name :type type :width width :lo lo :hi hi :count n}
+        (some? owners) (assoc :many? true :owner-count owners)))))
 
 (defn- read-catalog [{:keys [ptr size]}]
   (let [lines (str/split (io/slice-string ptr 0 size) #"\r?\n" -1)
@@ -236,13 +289,47 @@
       (io/check (zero? unaccounted) "Incomplete bulk catalog" {:count facts})
       [facts cols])))
 
-(defn- read-column [load-blob {:keys [id name] :as col}]
-  (let [[vals-size bits-size] (column-sizes col)
-        values (load-blob (str id ".v"))
-        bitmap (load-blob (str id ".b"))]
-    (io/check (and (= vals-size (:size values)) (= bits-size (:size bitmap)))
-              "Invalid bulk column size" {:attribute name})
-    (assoc col :values values :bitmap bitmap)))
+(defn- packed-index [mapping at]
+  (io/little-value (:ptr mapping) (* 8 at) 8))
+
+(defn validate-many!
+  "Validate the sizes, owner ordering, and offsets of a packed physical column."
+  [{:keys [attr count owner-count lo hi owners offsets values type width] :as col}]
+  (io/check (and (width-valid? type width)
+                 (nat-int? count) (nat-int? owner-count)
+                 (nat-int? lo) (nat-int? hi) (<= lo hi)
+                 (if (zero? count) (= 0 owner-count lo hi) (<= 1 owner-count count)))
+            "Invalid packed column descriptor" {:attribute attr})
+  (let [[vals-size owners-size offsets-size] (packed-sizes col)]
+    (io/check (and (= vals-size (:size values)) (= owners-size (:size owners))
+                   (= offsets-size (:size offsets)))
+              "Invalid packed column size" {:attribute attr}))
+  (io/check (= 0 (packed-index offsets 0)) "Invalid packed column start" {:attribute attr})
+  (loop [i (identity 0) prev (identity -1) start (identity 0)]
+    (if (= i owner-count)
+      (io/check (and (= count start) (or (zero? i) (= hi prev)))
+                "Invalid packed column end" {:attribute attr :hi hi :last-owner prev
+                                             :count count :end start})
+      (let [eid (packed-index owners i)
+            end (packed-index offsets (inc i))]
+        (io/check (and (< prev eid) (<= lo eid hi)
+                       (or (pos? i) (= lo eid)) (< start end) (<= end count))
+                  "Invalid packed owner or offset" {:attribute attr :owner-slot i})
+        (recur (inc i) eid end)))))
+
+(defn- read-column [load-blob {:keys [id name many?] :as col}]
+  (let [values (load-blob (str id ".v"))]
+    (if many?
+      (let [owners (load-blob (str id ".e"))
+            offsets (load-blob (str id ".o"))
+            col (assoc col :values values :owners owners :offsets offsets)]
+        (validate-many! col)
+        col)
+      (let [[vals-size bits-size] (column-sizes col)
+            bitmap (load-blob (str id ".b"))]
+        (io/check (and (= vals-size (:size values)) (= bits-size (:size bitmap)))
+                  "Invalid bulk column size" {:attribute name})
+        (assoc col :values values :bitmap bitmap)))))
 
 (defn- open-blobs [load-blob mappings]
   (io/check (io/little-endian?) "Bulk layout requires a little-endian host" {})
@@ -399,15 +486,98 @@
                 end)]
       (if (< start end) (subvec sections start end) []))))
 
+(defn- owner-bound [{:keys [owner-count owners]} eid]
+  (loop [lo (identity 0) hi owner-count]
+    (if (= lo hi) lo
+      (let [mid (+ lo (quot (- hi lo) 2))]
+        (if (< (packed-index owners mid) eid)
+          (recur (inc mid) hi)
+          (recur lo mid))))))
+
+(defn owner-range
+  "Find the half-open value slot range for an entity in a physical many column."
+  [{:keys [owners offsets owner-count lo hi] :as col} eid]
+  (when (and (pos? owner-count) (<= lo eid hi))
+    (let [at (owner-bound col eid)]
+      (when (and (< at owner-count) (= eid (packed-index owners at)))
+        [(packed-index offsets at) (packed-index offsets (inc at))]))))
+
+(defn reduce-owner-ranges
+  "Call f with accumulator, owner and half-open value slots for each owner
+   in [start, end]. The caller holds the physical column open."
+  [{:keys [owners offsets owner-count] :as col} start end f init]
+  (loop [at (owner-bound col start) acc init]
+    (if (< at owner-count)
+      (let [eid (packed-index owners at)]
+        (if (<= eid end)
+          (let [acc (f acc eid (packed-index offsets at) (packed-index offsets (inc at)))]
+            (if (reduced? acc) @acc (recur (inc at) acc)))
+          acc))
+      acc)))
+
+(defn reduce-owners
+  "Reduce owners in an inclusive interval of a borrowed physical many column."
+  [col start end f init]
+  (reduce-owner-ranges col start end (fn [acc eid _ _] (f acc eid)) init))
+
+(defn packed-set
+  "Materialize a single owner's values while its physical column is pinned."
+  [pool col start end]
+  (let [pool (or (:pool col) pool)]
+    (loop [at start vs (transient #{})]
+      (if (< at end)
+        (recur (inc at) (conj! vs (read-cell pool col at)))
+        (persistent! vs)))))
+
+(defn- validate-packed-values! [pool {:keys [offsets owner-count attr] :as col}]
+  (dotimes [i owner-count]
+    (let [start (packed-index offsets i)
+          end (packed-index offsets (inc i))]
+      (loop [at start seen (transient #{})]
+        (when (< at end)
+          (let [v (read-cell pool col at)]
+            (io/check (not (contains? seen v)) "Duplicate packed fact"
+                      {:attribute attr :entity (packed-index (:owners col) i)})
+            (recur (inc at) (conj! seen v))))))))
+
+(defn- physical-column [{:keys [pages base page-size page-offset] :as col} e]
+  (if pages (get pages (block-start e page-size page-offset) base) col))
+
+(defn- scalar-cell [pool {:keys [lo hi bitmap count] :as col} e]
+  (when (and (pos? (or count 0)) (<= lo e hi))
+    (let [i (- e lo)]
+      (when (occupied? (:ptr bitmap) i)
+        (read-cell (or (:pool col) pool) col i)))))
+
+(defn reduce-values-at
+  "Reduce an entity's owned values while the caller holds the mappings."
+  [pool col e f init]
+  (let [physical (physical-column col e)]
+    (if (:many? physical)
+      (if-let [[start end] (owner-range physical e)]
+        (let [pool (or (:pool physical) pool)]
+          (loop [i start acc init]
+            (if (= i end) acc
+              (let [acc (f acc (read-cell pool physical i))]
+                (if (reduced? acc) @acc (recur (inc i) acc))))))
+        init)
+      (if-some [value (scalar-cell pool physical e)]
+        (unreduced (f init value))
+        init))))
+
+(defn values-at
+  "Read all owned values for an entity while the caller holds the mappings."
+  [pool col e]
+  (not-empty (reduce-values-at pool col e conj [])))
+
 (defn cell-at
-  "Read a cell while the caller holds the mappings open."
-  [pool {:keys [pages base page-size page-offset] :as col} e]
-  (let [{:keys [lo hi bitmap count] :as physical}
-        (if pages (get pages (block-start e page-size page-offset) base) col)]
-    (when (and (pos? (or count 0)) (<= lo e hi))
-      (let [i (- e lo)]
-        (when (occupied? (:ptr bitmap) i)
-          (read-cell (or (:pool physical) pool) physical i))))))
+  "Read a scalar value or set of values while the caller holds the mappings."
+  [pool col e]
+  (let [physical (physical-column col e)]
+    (if (:many? physical)
+      (when-let [[start end] (owner-range physical e)]
+        (packed-set pool physical start end))
+      (scalar-cell pool physical e))))
 
 (defn probe
   "Return the value for the supplied attribute and entity, or nil if absent."
@@ -430,7 +600,7 @@
             (zero? (bit-and byte (bit-shift-left 1 (bit-and i 7)))) (recur (inc i))
             :else [i (read-cell (or (:pool col) pool) col i)]))))))
 
-(defn physical-values
+(defn- scalar-physical-values
   "Copy values from a physical interval while the caller owns its borrow."
   [pool {:keys [lo hi count] :as col} start end]
   (if (and (pos? (or count 0)) (<= (max lo start) (min hi end)))
@@ -440,6 +610,22 @@
           (recur (inc i) (assoc! out (+ lo i) value))
           (persistent! out))))
     {}))
+
+(defn physical-values
+  "Read one physical column interval into a map of EIDs to values."
+  [pool col start end]
+  (cond
+    (:pages col)
+    (reduce (fn [out [lo hi physical]]
+              (into out (physical-values pool physical (max start lo) (min end hi))))
+            {} (pieces-between col start end))
+
+    (:many? col)
+    (persistent!
+      (reduce-owner-ranges col start end
+        (fn [out eid from to] (assoc! out eid (packed-set pool col from to)))
+        (transient {})))
+    :else (scalar-physical-values pool col start end)))
 
 (defn- next-cell [{:keys [pool state] :as db} col start]
   (begin-read! state)
@@ -451,13 +637,34 @@
     (when-let [[i value] (next-cell db col start)]
       (cons [(+ lo i) attr value] (scan-column db col (inc i))))))
 
+(defn- next-packed-cell [{:keys [pool] :as db}
+                         {:keys [owners offsets owner-count hi] :as col} i slot]
+  (with-read db
+    (fn []
+      (when (< i owner-count)
+        (let [eid (packed-index owners i)]
+          (when (<= eid hi)
+            (let [slot (or slot (packed-index offsets i))
+                  end (packed-index offsets (inc i))]
+              [eid (read-cell (or (:pool col) pool) col slot)
+               (if (= (inc slot) end) (inc i) i)
+               (when (< (inc slot) end) (inc slot))])))))))
+
+(defn- scan-packed [db col owner slot]
+  (lazy-seq
+    (when-let [[eid value next-owner next-slot] (next-packed-cell db col owner slot)]
+      (cons [eid (:attr col) value] (scan-packed db col next-owner next-slot)))))
+
 (defn datoms
   "Lazily scan EAV triples, optionally restricted to one attribute."
   ([db] (mapcat #(datoms db %) (:attribute-order db)))
   ([db attr]
    (when-let [col (get (:columns db) attr)]
      (mapcat (fn [[lo hi physical]]
-               (scan-column db (assoc physical :hi hi) (- lo (:lo physical))))
+               (if (:many? physical)
+                 (scan-packed db (assoc physical :hi hi)
+                              (with-read db #(owner-bound physical lo)) nil)
+                 (scan-column db (assoc physical :hi hi) (- lo (:lo physical)))))
              (pieces col)))))
 
 (defn blob-mappings
@@ -465,33 +672,44 @@
   [db]
   (check-open! db)
   (into [["catalog.tsv" (:catalog db)] ["strings.bin" (:pool db)]]
-        (mapcat (fn [{:keys [id values bitmap]}]
-                  [[(str id ".v") values] [(str id ".b") bitmap]])
+        (mapcat (fn [{:keys [id values bitmap many? owners offsets]}]
+                  (if many?
+                    [[(str id ".v") values] [(str id ".e") owners] [(str id ".o") offsets]]
+                    [[(str id ".v") values] [(str id ".b") bitmap]]))
                 (vals (:columns db)))))
 
 (defn summary
-  "Describe a snapshot after verifying the presence bitmap of every column."
+  "Describe a snapshot after verifying each column's occupancy layout."
   [db]
   (with-read db
     (fn []
       (reduce
-        (fn [receipt {:keys [attr type count lo hi bitmap]}]
-          (let [{:keys [ptr size]} bitmap
-                used (when (pos? count) (rem (inc (- hi lo)) 8))]
-            (when (and used (pos? used))
-              (io/check (zero? (bit-shift-right (io/u8 ptr (dec size)) used))
-                        "Invalid occupancy tail" {:attribute attr}))
-            (let [words-end (- size (rem size 8))
-                  occupied (loop [at 0 total 0]
-                             (cond
-                               (< at words-end) (recur (+ at 8) (+ total (io/popcount-word ptr at)))
-                               (< at size) (recur (inc at) (+ total (io/popcount-byte ptr at)))
-                               :else total))]
-              (io/check (= count occupied) "Invalid occupancy count" {:attribute attr})
-              (cond-> (-> receipt
-                          (update :facts + count)
-                          (update :high-id max hi)
-                          (assoc-in [:schema attr] (get value-types type)))
-                (pos? count) (assoc-in [:attributes attr] count)))))
+        (fn [receipt {:keys [attr type count lo hi bitmap many?] :as col}]
+          (if many?
+            (do (validate-many! col)
+                (validate-packed-values! (or (:pool col) (:pool db)) col)
+                (cond-> (-> receipt
+                            (update :facts + count)
+                            (update :high-id max hi)
+                            (assoc-in [:schema attr] (get value-types type))
+                            (update :many-attrs (fnil conj #{}) attr))
+                  (pos? count) (assoc-in [:attributes attr] count)))
+            (let [{:keys [ptr size]} bitmap
+                  used (when (pos? count) (rem (inc (- hi lo)) 8))]
+              (when (and used (pos? used))
+                (io/check (zero? (bit-shift-right (io/u8 ptr (dec size)) used))
+                          "Invalid occupancy tail" {:attribute attr}))
+              (let [words-end (- size (rem size 8))
+                    occupied (loop [at 0 total 0]
+                               (cond
+                                 (< at words-end) (recur (+ at 8) (+ total (io/popcount-word ptr at)))
+                                 (< at size) (recur (inc at) (+ total (io/popcount-byte ptr at)))
+                                 :else total))]
+                (io/check (= count occupied) "Invalid occupancy count" {:attribute attr})
+                (cond-> (-> receipt
+                            (update :facts + count)
+                            (update :high-id max hi)
+                            (assoc-in [:schema attr] (get value-types type)))
+                  (pos? count) (assoc-in [:attributes attr] count))))))
         {:facts 0 :high-id 0 :schema {} :attributes {}}
         (vals (:columns db))))))

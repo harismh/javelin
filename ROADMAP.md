@@ -54,9 +54,10 @@ Keep M2 recovery tests running as indexes change. Measure each new
 lookup and its write cost once its results match a scan. Save full
 comparisons for milestone reviews or reproducible regressions.
 
-M4 compiles [grouped counts across blocks](README.md#grouped-counts-across-blocks)
-and chooses an access path for each incoming leaf. Next, preserve the
-multiplicity of multivalued attributes through grouping.
+M4 compiles [grouped counts across blocks](README.md#grouped-counts-across-blocks),
+chooses an access path for each incoming leaf and handles
+[multivalued attributes](README.md#counting-multivalued-attributes).
+Next, bound group memory and spill oversized partitions.
 
 ## M0 Measure contention
 
@@ -176,11 +177,16 @@ scans, skewed references, sparse IDs and changes after preparation.
 The [STATS-CEB comparison](benchmarks/stats-ceb/README.md#probes-and-scans-for-grouped-counts)
 varies parent selectivity and child filters on bulk and transactional columns.
 
-Next, encode multivalued attributes with offsets and packed values. Check
-counts with and without `:with` against the general evaluator. Vary the
-4,096-row execution batch independently of storage layout. Bound group
-memory and spill oversized partitions. Extend compilation to top-k queries
-and cyclic joins.
+[Packed counts](src/javelin/query/many_count.jank) read offsets directly
+for eligible per-entity counts. [Differential tests](test/jank/many_count.jank)
+cover projection, `:with`, distinct counts and incoming multivalued references.
+[Transaction tests](test/jank/many_transactions.jank) compare with a row
+store through edits, compaction, reopen and checkpoint restore.
+
+Next, bound the memory used by group keys and distinct bindings. Spill
+oversized partitions and check duplicates across partitions. Vary the
+4,096-row execution batch independently of storage layout. Extend
+compilation to top-k queries and cyclic joins.
 
 Check results against the general evaluator or independent reference
 answers. Track compilation time, reuse, execution time and peak footprint

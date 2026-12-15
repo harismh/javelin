@@ -26,6 +26,12 @@ interval, including any absent cells. An empty page hides a deleted
 interval. Untouched intervals still refer to the original buffers.
 String and tuple offsets are local to the physical page that owns them.
 
+For a [multivalued edit](../../test/jank/many_transactions.jank), the
+writer saves the entity's updated set in its replacement record. The
+reader repacks the affected page's entity IDs, offsets and values together.
+Removing the last value drops that ID from the page. Compaction publishes
+all three buffers in the same transaction.
+
 Each borrowed view builds an ordered list of visible intervals for a
 paged column on first use. Scans seek to the intervals that overlap
 their entity range and write directly into the query's candidate mask.
