@@ -191,12 +191,38 @@ the projected basis across runs. Averages divide the merged sum by
 the merged count. Completed groups feed the existing result window.
 Explicit ordering takes precedence over group keys used to break ties.
 
-This path still allocates row vectors and accumulator states. It
-assembles reusable functions at runtime. It does not generate a single
-native loop for the whole query. Cycles, repeated field bindings,
-unsupported expressions and `:having` remain with other operators or
-the evaluator. [Integration tests](../../test/jank/pipeline.jank) cover
-prepared inputs, snapshots, compaction, spills and fallback.
+Cycles, repeated field bindings, unsupported expressions and `:having`
+remain with other operators or the evaluator.
+
+## Fusing arithmetic and aggregation
+
+The [batch planner](../../src/javelin/query/fusion.jank) checks whether
+the projected basis preserves every row. It then asks both the source
+and the aggregate to lower their operations to typed slots. A successful
+plan reports `:kernel :fused-batch` in `d/explain`. The planner still uses
+the row path for distinct projection, extrema and unsupported predicates.
+
+The [scan](../../src/javelin/query/fused_rows.jank) walks a directed
+reference tree, checking filters when their operands are available.
+Each matching binding occupies a row in a reusable batch of up to 4,096
+rows. Integer and reference slots contain their values. String slots
+point to length-prefixed bytes in the current snapshot. The read lease
+covers the last group emitted, so string keys remain valid after the
+reader recycles a batch. Returned strings own their bytes.
+
+The [reducer](../../src/javelin/query/fused_aggregate.jank) executes
+arithmetic and updates group state in one pass over each batch. A sum
+and an average of the same expression share a total. The group table
+uses open addressing and compares strings by content. The aggregate
+budget covers the table, its occupied bucket list and the arithmetic
+workspace. The scan buffer and returned relation are separate.
+
+If a calculation needs wider arithmetic or the group table exceeds its
+load limit, the reducer discards the entire attempt. The row path restarts
+on the same revision and can spill groups or promote integers. Other
+errors propagate. [Integration tests](../../test/jank/pipeline.jank)
+force a retry after accepting the last batch, run prepared queries across
+revisions and check results after compaction.
 
 ## Reference cycles
 

@@ -13,6 +13,7 @@ ROOT = HERE.parents[1]
 WORKLOAD = HERE / "composition.edn"
 CASES = ("q1", "q3", "two", "hub", "three")
 FIELDS = ("engine", "round", "query", "ns", "rows", "plan", "source", "allocated_bytes", "collections")
+FUSION_FIELDS = (*FIELDS, "kernel", "gc_ns", "trial", "input_rows")
 
 
 def digest(path):
@@ -39,12 +40,18 @@ def run(cmd, cwd, data, phase, native):
             for r, name in order:
                 line = proc.stdout.readline()
                 fields = next(csv.reader([line]))
+                extra = []
                 if native:
-                    if len(fields) != 8 or fields[:2] != [str(r), name]:
+                    fusion = phase in ("fusion", "unfused")
+                    if len(fields) != (10 if fusion else 8) or fields[:2] != [str(r), name]:
                         raise RuntimeError(f"{phase} expected {r} {name}, got {line}")
-                    _, _, ns, count, plan, source, allocated, gc = fields
+                    _, _, ns, count, plan, source, allocated, gc, *extra = fields
                     if not plan or not allocated.isdecimal() or not gc.isdecimal():
                         raise RuntimeError(f"Malformed measurement {line}")
+                    if fusion:
+                        expected = "fused-batch" if phase == "fusion" else "row"
+                        if extra[0] != expected or not extra[1].isdecimal() or int(extra[1]) > int(ns):
+                            raise RuntimeError(f"Expected {expected} and GC time, got {line}")
                 else:
                     if len(fields) != 3 or fields[0] != name:
                         raise RuntimeError(f"JVM expected {r} {name}, got {line}")
@@ -52,7 +59,7 @@ def run(cmd, cwd, data, phase, native):
                     plan = source = allocated = gc = ""
                 if int(ns) <= 0 or int(count) <= 0:
                     raise RuntimeError(f"Empty measurement {line}")
-                yield r, name, int(ns), int(count), plan, source, allocated, gc
+                yield r, name, int(ns), int(count), plan, source, allocated, gc, *extra
             extra = proc.stdout.read()
             if proc.wait() != 0 or extra.strip():
                 raise RuntimeError(f"Unexpected output or failure {extra}")
@@ -69,6 +76,8 @@ def main():
     parser.add_argument("out", type=Path, help="New results directory")
     parser.add_argument("--binary", type=Path, default=ROOT / "target/jank/composition/composition-bench")
     parser.add_argument("--preloaded", action="store_true", help="Reuse both completed loads")
+    parser.add_argument("--fusion", action="store_true",
+                        help="Run three rotating trials against Datalevin and the unfused row path")
     args = parser.parse_args()
     data = args.data.resolve()
     binary = args.binary.resolve()
@@ -79,28 +88,39 @@ def main():
     args.out.mkdir(parents=True)
     hashes = {"source": fingerprint(), "binary": digest(binary), "workload": digest(WORKLOAD),
               "facts": digest(data / "facts.bin"), "manifest": digest(data / "manifest.edn")}
+    if args.fusion:
+        inputs = json.loads((data / "input-rows.json").read_text())
+        if set(inputs) != set(CASES) or any(n <= 0 for n in inputs.values()):
+            raise ValueError("Missing or empty aggregation inputs")
+        hashes["input_rows"] = digest(data / "input-rows.json")
     (args.out / "hashes.json").write_text(json.dumps(hashes, indent=2) + "\n")
     if not args.preloaded:
         for runner in (native, jvm):
             list(run(*runner, data, "load", runner == native))
     sizes = {}
     times = {}
+    runs = [("Javelin", native, "fusion" if args.fusion else "composition"),
+            ("Datalevin", jvm, "composition"),
+            ("Unfused", native, "unfused") if args.fusion else ("Control", native, "without")]
     with (args.out / "results.csv").open("x", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(FIELDS)
-        for engine, runner, phase in (("Javelin", native, "composition"),
-                                      ("Datalevin", jvm, "composition"),
-                                      ("Control", native, "without")):
-            print(engine, flush=True, file=sys.stderr)
-            for row in run(*runner, data, phase, runner == native):
-                r, name, ns, count, plan = row[:5]
-                if sizes.setdefault(name, count) != count:
-                    raise RuntimeError(f"Cardinality changed for {name}")
-                if r:
-                    times.setdefault((engine, name), []).append(ns)
-                print(f"{r} {name:6} {ns / 1e6:10.3f} ms {plan}", flush=True, file=sys.stderr)
-                writer.writerow((engine, *row))
-                stream.flush()
+        writer.writerow(FUSION_FIELDS if args.fusion else FIELDS)
+        for trial in range(len(runs) if args.fusion else 1):
+            for engine, runner, phase in runs[trial:] + runs[:trial]:
+                print(f"Trial {trial + 1} {engine}", flush=True, file=sys.stderr)
+                for row in run(*runner, data, phase, runner == native):
+                    r, name, ns, count, plan = row[:5]
+                    if sizes.setdefault(name, count) != count:
+                        raise RuntimeError(f"Cardinality changed for {name}")
+                    if r:
+                        times.setdefault((engine, name), []).append(ns)
+                    print(f"{r} {name:6} {ns / 1e6:10.3f} ms {plan}", flush=True, file=sys.stderr)
+                    if args.fusion:
+                        if runner == jvm:
+                            row += ("", "")
+                        row += (trial + 1, inputs[name])
+                    writer.writerow((engine, *row))
+                    stream.flush()
     if fingerprint() != hashes["source"] or digest(binary) != hashes["binary"] or digest(WORKLOAD) != hashes["workload"]:
         raise RuntimeError("Source, binary or workload changed during measurement")
     for (engine, name), samples in times.items():

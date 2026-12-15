@@ -603,8 +603,15 @@ Which rows should count twice? For scalar references, the reading ID
 determines the joined values. Traversing a multivalued reference adds
 the destination to that key. If the query drops part of the key, the
 reducer deduplicates the projected bindings before aggregating them.
+
+When the key survives, the [batch planner](src/javelin/query/fusion.jank)
+can fuse integer arithmetic with grouped sums, averages and counts.
+The scan fills a reusable buffer of up to 4,096 rows. The reducer
+updates group totals directly from that buffer. If a value overflows
+or the group table fills, Javelin discards the partial totals and
+restarts the query on the same snapshot with the spillable reducer.
 See the [worked tests](test/jank/pipeline.jank) and the
-[composition experiment](benchmarks/analytics/composition.md).
+[operator fusion results](benchmarks/analytics/fusion.md).
 
 ### Grouped counts across blocks
 

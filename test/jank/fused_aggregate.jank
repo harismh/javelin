@@ -1,0 +1,78 @@
+(ns fused-aggregate-checks
+  (:include "cstdint" "cstdlib")
+  (:require [javelin.query.aggregate :as aggregate]
+            [javelin.query.fused-aggregate :as fused]
+            [javelin.query.spill :as spill]))
+
+(cpp/raw "
+int64_t fused_fixture(int which) {
+  static const char s0[] = {0, 0, 0, 3, 'a', 0, 'b'};
+  static const char s1[] = {0, 0, 0, 3, 'a', 0, 'b'};
+  static const char s2[] = {0, 0, 0, 1, 'z'};
+  return reinterpret_cast<int64_t>(which == 0 ? s0 : which == 1 ? s1 : s2);
+}
+")
+
+(defn produces
+  ([rows] (produces rows 2))
+  ([rows batch-size]
+  (fn [accept!]
+    (doseq [batch (partition-all batch-size rows)]
+      (let [values (vec (mapcat identity batch))
+            p (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t (count values)) 8))]
+        (try
+          (doseq [[i v] (map-indexed vector values)]
+            (cpp/= (cpp/aget p (cpp/int64_t i)) (cpp/int64_t v)))
+          (accept! (cpp/box p) (count batch))
+          (finally (cpp/free p))))))))
+
+(defn check-retry [plan rows]
+  (assert (try (nil? (fused/execute plan false (produces rows)))
+               (catch cpp/jank.runtime.object_ref e (:javelin.query.fusion/retry (ex-data e))))))
+
+(let [source '{:variables [?e ?tag ?key ?x ?y]
+               :types {?e "r" ?tag "s" ?key "l" ?x "l" ?y "l"} :basis #{?e}}
+      form '{:find [?tag ?key (sum ?net) (sum ?x) (avg ?net) (count ?e)]
+             :keys [tag key net x average n] :order-by [2 :desc] :offset 1 :limit 2}
+      bindings '[[(+ ?x 2) ?adjusted] [(- 100 ?y) ?rate] [(*' ?adjusted ?rate) ?net]]
+      sink (aggregate/plan form bindings source)
+      fast (fused/plan source sink)
+      label (str "a" (char 0) "b")
+      raw [[1 (long (cpp/fused_fixture 0)) 0 70 8]
+           [2 (long (cpp/fused_fixture 1)) 0 11 1]
+           [3 (long (cpp/fused_fixture 0)) 4294967311 23 4]
+           [4 (long (cpp/fused_fixture 2)) 0 1 1]
+           [5 (long (cpp/fused_fixture 1)) 4294967311 3000000000 0]]
+      rows [[1 label 0 70 8] [2 label 0 11 1] [3 label 4294967311 23 4]
+            [4 "z" 0 1 1] [5 label 4294967311 3000000000 0]]]
+  (assert fast)
+  (doseq [count? [false true]]
+    (assert (= (aggregate/execute sink count? #(doseq [row rows] (% row)))
+               (fused/execute fast count? (produces raw)))))
+  (assert (= [] (fused/execute fast false (produces []))))
+  (let [unwindowed (fused/plan source (aggregate/plan (dissoc form :limit :offset) bindings source))]
+    (assert (= 3 (count (fused/execute unwindowed false (produces raw)))))
+    (binding [spill/*options* {:budget-bytes 256}]
+      (check-retry unwindowed raw)))
+  (assert (nil? (fused/plan source (assoc sink :unique? false)))))
+
+(let [source '{:variables [?e ?a ?b] :types {?e "r" ?a "l" ?b "l"} :basis #{?e}}
+      form '{:find [(sum ?x)] :with [?e]}]
+  (let [fast (fused/plan source (aggregate/plan form '[[(+ ?a ?b) ?x]] source))]
+    (check-retry fast [[1 2147483647 1]])
+    (check-retry fast [[1 9223372036854775807 0] [2 1 0]]))
+  (let [fast (fused/plan source (aggregate/plan form '[[(*' ?a ?b) ?x]] source))]
+    (assert (= [[2500000000]] (fused/execute fast false (produces [[1 50000 50000]]))))
+    (check-retry fast [[1 9223372036854775807 2]])))
+
+(let [source '{:variables [?id ?key ?v] :types {?id "r" ?key "l" ?v "l"} :basis #{?id}}
+      sink (aggregate/plan '{:find [?key (sum ?v) (count ?id)]
+                             :order-by [1 :desc] :offset 9 :limit 7} [] source)
+      plan (fused/plan source sink)
+      rows (mapv (fn [i] [i (+ 4294967296 (mod i 6000)) (mod i 11)])
+                 (reverse (range 12000)))
+      expected (aggregate/execute sink false #(doseq [row rows] (% row)))]
+  (assert (= 7 (count expected)))
+  (assert (= expected (fused/execute plan false (produces rows 4096))))
+  (assert (= 7 (fused/execute plan true (produces rows 4096)))))
+(println :jank-fused-aggregate-passed)

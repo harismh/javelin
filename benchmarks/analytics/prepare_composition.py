@@ -1,5 +1,6 @@
 """Build the composition workload from raw tables and check it independently in SQLite."""
 import argparse
+import json
 from pathlib import Path
 import sqlite3
 
@@ -62,22 +63,24 @@ def prepare(tbl, snb, out):
     ids = lookup("SELECT src,count(*) FROM knows GROUP BY src ORDER BY count(*),src")
     median, hub = ids[len(ids) // 2], ids[-1]
     print("Median and largest positive degrees", median, hub)
-    two = """SELECT y.dst, count(*) FROM knows x JOIN knows y ON y.src=x.dst
+    # The window sees every group before LIMIT. Strip its count from the
+    # answer so only the reporting script sees the input cardinality.
+    two = """SELECT sum(count(*)) OVER (),y.dst,count(*) FROM knows x JOIN knows y ON y.src=x.dst
              WHERE x.src=? AND y.dst<>x.src
              GROUP BY y.dst ORDER BY count(*) DESC,y.dst LIMIT 10"""
     answers = {
-        "q1": lookup("""SELECT flag,status,sum(qty),sum(price),sum(price*(100-discount)),
+        "q1": lookup("""SELECT sum(count(*)) OVER (),flag,status,sum(qty),sum(price),sum(price*(100-discount)),
                         sum(price*(100-discount)*(100+tax)),avg(qty),avg(price),
                         avg(discount),count(*)
                         FROM lines WHERE shipped<=19980902
                         GROUP BY flag,status ORDER BY flag,status"""),
-        "q3": lookup("""SELECT o.id,sum(l.price*(100-l.discount)) AS revenue,o.placed,o.priority
+        "q3": lookup("""SELECT sum(count(*)) OVER (),o.id,sum(l.price*(100-l.discount)) AS revenue,o.placed,o.priority
                         FROM lines l JOIN orders o ON o.id=l.ord JOIN customers c ON c.id=o.customer
                         WHERE c.segment='BUILDING' AND o.placed<19950315 AND l.shipped>19950315
                         GROUP BY o.id,o.placed,o.priority ORDER BY revenue DESC,o.placed,o.id LIMIT 10"""),
         "two": lookup(two, median[0]),
         "hub": lookup(two, hub[0]),
-        "three": lookup("""SELECT p.city,count(*) FROM knows x
+        "three": lookup("""SELECT sum(count(*)) OVER (),p.city,count(*) FROM knows x
                            JOIN people a ON a.id=x.dst JOIN knows y ON y.src=a.id
                            JOIN people b ON b.id=y.dst JOIN knows z ON z.src=b.id
                            JOIN people p ON p.id=z.dst
@@ -87,6 +90,9 @@ def prepare(tbl, snb, out):
     }
     if not all(answers.values()):
         raise ValueError(f"Empty results: {[k for k, v in answers.items() if not v]}")
+    input_rows = {name: rows[0][0] for name, rows in answers.items()}
+    answers = {name: [row[1:] for row in rows] for name, rows in answers.items()}
+    (out / "input-rows.json").write_text(json.dumps(input_rows, indent=2) + "\n")
     finish(patch, median[0], answers, {"two": [median[0]], "hub": [hub[0]], "three": [median[0]]})
 
 

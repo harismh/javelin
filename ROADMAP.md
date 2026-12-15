@@ -62,7 +62,8 @@ sums, cross-column existence checks, packed triangle counts, grouped
 spilling, ordered limits and generated paged minima.
 The [composition experiment](benchmarks/analytics/composition.md)
 checks how the same row source and aggregate handle several combinations
-of joins, arithmetic and top-k.
+of joins, arithmetic and top-k. [Operator fusion](benchmarks/analytics/fusion.md)
+reduces median execution time and allocation on all five cases.
 
 ## M0 Measure contention
 
@@ -206,13 +207,17 @@ before and after writes and compaction. The
 [frozen workload](benchmarks/analytics/composition.edn) adds multiple
 aggregates, a three-way join, and two- and three-hop graph traversals.
 
-The [first comparison](benchmarks/analytics/composition.md) found lower
-median times on all five cases with composition enabled. Datalevin was
-still faster on each. Next, fuse scalar reads, arithmetic and accumulator
-updates in a batch loop. Track allocation per input row and time spent
-in garbage collection. Vary the 4,096-row batch independently of storage
-layout. Repeat these cases and reserve new queries for a second comparison
-with the engine frozen and the same operators disabled in the control.
+The [batch path](src/javelin/query/fusion.jank) reads up to 4,096 rows
+at a time and fuses arithmetic with accumulator updates. In the
+[comparison with Datalevin](benchmarks/analytics/fusion.md), the median
+five-query pass took 48 ms against Datalevin’s 224 ms. Two long garbage
+collections put Javelin behind in cumulative query time.
+
+Next, run longer trials and track the live heap from snapshot open through
+repeated queries. Account separately for managed allocations, native
+buffers and retained indexes. Vary batch size independently of storage
+layout. Reserve new queries for a comparison with the engine frozen and
+the same operators disabled in the control.
 
 Check results against the general evaluator or independent reference
 answers. Track compilation time, reuse, execution time and peak footprint

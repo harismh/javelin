@@ -1,5 +1,8 @@
 # Can the compiler combine joins, arithmetic and aggregation?
 
+This experiment records the row-based implementation at `5203daff`.
+The [batch comparison](fusion.md) reruns these cases with operator fusion.
+
 **The same two operators handled all five cases.** We froze the engine
 before running TPC-H Q1 and Q3 and three graph traversals on SNB data.
 Javelin selected `:compiled-aggregate` over `:typed-row-source` for all
@@ -143,7 +146,9 @@ local, unaudited measurements on one input per scale factor.
 ## Reproduce
 
 Use the [pilot prerequisites](README.md#reproduce) and run from the
-repository root. The runner records the binary, workload, source and data
+repository root. To build the exact engine used here, use `5203daff`.
+On later revisions the command below disables fusion for this comparison.
+The runner records the binary, workload, source and data
 hashes in the results directory. The source hash covers the sorted SHA-256
 listing of all `src/**/*.jank` files relative to the repository root.
 

@@ -12,8 +12,10 @@ LDBC SNB Interactive queries for one person at SF 0.1 and four additional
 operator checks. The triangle ranking is one of those extra checks.
 The sample cannot establish performance across either suite.
 
-The [composition experiment](composition.md) uses a frozen engine to
-compare Q1, Q3 and multihop graph queries with and without composition.
+The [composition experiment](composition.md) used the engine at
+`5203daff` to compare Q1, Q3 and multihop graph queries with and
+without composition. The [operator fusion comparison](fusion.md) reruns
+those queries and the eight cases below against Datalevin.
 
 ## Results on December 16, 2026
 

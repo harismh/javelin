@@ -1,0 +1,25 @@
+(ns javelin.query.fusion
+  "Join a typed batch producer to a grouped reducer for one snapshot."
+  (:require [javelin.columns :as columns]
+            [javelin.query.fused-aggregate :as aggregate]
+            [javelin.query.fused-rows :as rows]))
+
+(defn plan [db source sink]
+  ;; A row may contribute directly only if the projected bindings and :with
+  ;; retain the source's complete row key. Otherwise spill must deduplicate.
+  (when (:unique? sink)
+    (when-let [reducer (aggregate/plan source sink)]
+      (when-let [scan (rows/plan db source)]
+        {:scan scan :reducer reducer}))))
+
+(defn execute
+  "Consume borrowed buffers synchronously. Keep the mapping pinned through
+   group finalization because string keys may reference the column pool.
+   A rejected batch discards the entire reduction before the caller retries."
+  [db {:keys [scan reducer]} count?]
+  (columns/with-read db
+    (fn []
+      (try
+        (aggregate/execute reducer count? #(rows/produce! db scan %))
+        (catch cpp/jank.runtime.object_ref ex
+          (when-not (::retry (ex-data ex)) (throw ex)))))))

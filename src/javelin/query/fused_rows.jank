@@ -1,0 +1,338 @@
+(ns javelin.query.fused-rows
+  "Borrowed typed row batches for compiled aggregate consumers."
+  (:include "cstdint" "cstring" "memory" "vector")
+  (:require [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.expression :as expr]))
+
+;; These descriptors borrow mappings only for the duration of produce!.
+;; Native reads use memcpy so mapped offsets need not be aligned.
+(cpp/raw "
+namespace javelin_fused_rows {
+struct piece {
+  int64_t lo{}, hi{}, base{}, owners_count{};
+  int width{};
+  bool many{}, text{};
+  const char *values{}, *bitmap{}, *owners{}, *offsets{}, *pool{};
+  size_t values_size{}, bitmap_size{}, owners_size{}, offsets_size{}, pool_size{};
+};
+struct column { std::vector<piece> pieces; };
+struct cursor { piece const *p{}; int64_t at{}, end{}; };
+struct operand { int slot; int64_t value; };
+struct test { int op; operand a, b; bool text; };
+struct step {
+  int col{}, owner{}, dest{}, kind{};
+  int64_t literal{};
+  std::vector<test> tests;
+};
+struct engine {
+  std::vector<column> cols;
+  std::vector<step> steps;
+  std::vector<int64_t> row, batch;
+  std::vector<cursor> frames;
+  std::vector<std::unique_ptr<char[]>> strings;
+  size_t root_piece{};
+  int64_t root_at{};
+  engine(int c, int s, int r, int batch_size)
+    : cols(c), steps(s), row(r), batch(size_t(r)*batch_size), frames(s) {}
+};
+inline int64_t number(char const *p, size_t n, int width) {
+  if (width == 4) { uint32_t v; std::memcpy(&v,p+4*n,4); return v; }
+  int64_t v; std::memcpy(&v,p+8*n,8); return v;
+}
+inline uint32_t be_length(char const *p) {
+  auto b = reinterpret_cast<unsigned char const *>(p);
+  return (uint32_t(b[0])<<24)|(uint32_t(b[1])<<16)|(uint32_t(b[2])<<8)|b[3];
+}
+inline int value(piece const *p, int64_t at, int64_t &out) {
+  if (!p || at < 0 || (p->width != 4 && p->width != 8) ||
+      size_t(at) >= p->values_size / p->width) return -1;
+  out = number(p->values, size_t(at), p->width);
+  if (p->text) {
+    if (out < 0 || size_t(out) > p->pool_size || p->pool_size-size_t(out)<4) return -1;
+    auto ptr = p->pool + out;
+    if (be_length(ptr) > p->pool_size-size_t(out)-4) return -1;
+    out = int64_t(reinterpret_cast<uintptr_t>(ptr));
+  }
+  return 1;
+}
+inline piece const *find(column const &c, int64_t id) {
+  size_t lo=0, hi=c.pieces.size();
+  while (lo<hi) {
+    auto mid=lo+(hi-lo)/2;
+    auto const &p=c.pieces[mid];
+    if (id < p.lo) hi=mid;
+    else if (id > p.hi) lo=mid+1;
+    else return &p;
+  }
+  return nullptr;
+}
+inline int open(cursor &f, column const &c, int64_t id) {
+  f={};
+  auto p=find(c,id);
+  if (!p) return 0;
+  if (p->many) {
+    int64_t lo=0, hi=p->owners_count;
+    if (lo<0 || p->owners_size/8 < size_t(hi) || p->offsets_size/8 <= size_t(hi)) return -1;
+    while (lo<hi) {
+      auto m=lo+(hi-lo)/2, owner=number(p->owners,m,8);
+      if (owner<id) lo=m+1; else hi=m;
+    }
+    if (lo==p->owners_count || number(p->owners,lo,8)!=id) return 0;
+    f={p,number(p->offsets,lo,8),number(p->offsets,lo+1,8)};
+  } else {
+    auto at=id-p->base;
+    if (at<0 || size_t(at)/8 >= p->bitmap_size) return -1;
+    if (!(static_cast<unsigned char>(p->bitmap[at/8]) & (1u<<(at%8)))) return 0;
+    f={p,at,at+1};
+  }
+  if (f.at<0 || f.end<f.at || !p->width || size_t(f.end)>p->values_size/p->width) return -1;
+  return f.at<f.end ? 1 : 0;
+}
+inline int compare(int64_t a, int64_t b, bool text) {
+  if (!text) return a<b ? -1 : a>b ? 1 : 0;
+  auto x=reinterpret_cast<char const *>(uintptr_t(a));
+  auto y=reinterpret_cast<char const *>(uintptr_t(b));
+  auto nx=be_length(x), ny=be_length(y);
+  auto n=nx<ny ? nx : ny;
+  int c=std::memcmp(x+4,y+4,n);
+  return c ? c : nx<ny ? -1 : nx>ny ? 1 : 0;
+}
+inline int64_t operand_value(engine const &e, operand o) { return o.slot<0 ? o.value : e.row[o.slot]; }
+inline bool matches(engine const &e, test const &t) {
+  auto c=compare(operand_value(e,t.a),operand_value(e,t.b),t.text);
+  switch(t.op) {
+    case 0:return c==0; case 1:return c!=0; case 2:return c<0;
+    case 3:return c<=0; case 4:return c>0; case 5:return c>=0;
+  }
+  return false;
+}
+inline void *create(int c,int s,int r,int n) { return new engine(c,s,r,n); }
+inline void destroy(void *p) { delete static_cast<engine *>(p); }
+inline void pieces(void *p,int c,int n) { static_cast<engine *>(p)->cols[c].pieces.resize(n); }
+inline void piece_init(void *p,int c,int i,int64_t lo,int64_t hi,int64_t base,int64_t owners,int width,bool many,bool text) {
+  auto &v=static_cast<engine *>(p)->cols[c].pieces[i];
+  v.lo=lo; v.hi=hi; v.base=base; v.owners_count=owners; v.width=width; v.many=many; v.text=text;
+}
+inline void data(void *p,int c,int i,int kind,char const *ptr,size_t n) {
+  auto &v=static_cast<engine *>(p)->cols[c].pieces[i];
+  switch(kind) {
+    case 0:v.values=ptr;v.values_size=n;break;
+    case 1:v.bitmap=ptr;v.bitmap_size=n;break;
+    case 2:v.owners=ptr;v.owners_size=n;break;
+    case 3:v.offsets=ptr;v.offsets_size=n;break;
+    case 4:v.pool=ptr;v.pool_size=n;break;
+  }
+}
+inline int64_t string(void *p,char const *s,size_t n) {
+  auto &e=*static_cast<engine *>(p);
+  if (n>UINT32_MAX) return 0;
+  auto b=std::make_unique<char[]>(n+4);
+  for (int i=0;i<4;++i) b[i]=char((n>>(24-8*i))&255);
+  std::memcpy(b.get()+4,s,n);
+  auto address=int64_t(reinterpret_cast<uintptr_t>(b.get()));
+  e.strings.push_back(std::move(b));
+  return address;
+}
+inline void step_init(void *p,int i,int col,int owner,int dest,int kind,int64_t literal) {
+  auto &s=static_cast<engine *>(p)->steps[i];
+  s.col=col;s.owner=owner;s.dest=dest;s.kind=kind;s.literal=literal;
+}
+inline void test_add(void *p,int step,int op,int a,int64_t av,int b,int64_t bv,bool text) {
+  static_cast<engine *>(p)->steps[step].tests.push_back({op,{a,av},{b,bv},text});
+}
+inline int root_next(void *p,int col) {
+  auto &e=*static_cast<engine *>(p);
+  auto const &pieces=e.cols[col].pieces;
+  while (e.root_piece<pieces.size()) {
+    auto const &v=pieces[e.root_piece];
+    auto n=v.many ? v.owners_count : v.hi-v.base+1;
+    while (e.root_at<n) {
+      auto at=e.root_at++;
+      if (v.many) {
+        if (size_t(at)>=v.owners_size/8) return -1;
+        auto id=number(v.owners,at,8);
+        if (id<v.lo) continue;
+        if (id>v.hi) break;
+        e.row[0]=id; return 1;
+      }
+      if (at<v.lo-v.base) { e.root_at=v.lo-v.base; continue; }
+      if (at<0 || size_t(at)/8>=v.bitmap_size) return -1;
+      if (static_cast<unsigned char>(v.bitmap[at/8]) & (1u<<(at%8))) {
+        e.row[0]=v.base+at; return 1;
+      }
+      if (at%8==0 && v.bitmap[at/8]==0) e.root_at=at+8;
+    }
+    ++e.root_piece; e.root_at=0;
+  }
+  return 0;
+}
+inline int begin_step(void *p,int i) {
+  auto &e=*static_cast<engine *>(p);
+  auto const &s=e.steps[i];
+  return open(e.frames[i],e.cols[s.col],e.row[s.owner]);
+}
+inline int advance(void *p,int i) {
+  auto &e=*static_cast<engine *>(p);
+  auto const &s=e.steps[i]; auto &f=e.frames[i];
+  while (f.at<f.end) {
+    int64_t v;
+    if (value(f.p,f.at++,v)<0) return -1;
+    if (s.kind==1 && compare(v,s.literal,f.p->text)!=0) continue;
+    if (s.kind!=2) f.at=f.end;
+    if (s.kind==2) e.row[s.dest]=v;
+    bool ok=true;
+    for (auto const &t:s.tests) if (!matches(e,t)) { ok=false; break; }
+    if (ok) return 1;
+  }
+  return 0;
+}
+inline void copy_row(void *p,int n) {
+  auto &e=*static_cast<engine *>(p);
+  std::memcpy(e.batch.data()+size_t(n)*e.row.size(),e.row.data(),e.row.size()*8);
+}
+inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); }
+}")
+
+(def ^:private op-codes {'= 0 'not= 1 '< 2 '<= 3 '> 4 '>= 5})
+
+(defn- retry! []
+  (throw (ex-info "Fused row source requires ordinary evaluation" {:javelin.query.fusion/retry true})))
+
+(defn- comparison [types form]
+  (when (and (seq? form) (contains? op-codes (first form))
+             (<= 3 (count form) 4)
+             (or (= 3 (count form)) (contains? '#{< <= > >=} (first form))))
+    (let [[op & args] form
+          type-of #(if (expr/variable? %) (get types %)
+                       (cond (string? %) "s" (int64/fits? %) "l" :else nil))
+          ts (mapv type-of args)
+          text? (= "s" (first ts))]
+      (when (and (every? some? ts)
+                 (if text?
+                   (and (every? #(= "s" %) ts) (contains? '#{= not=} op))
+                   (every? #(contains? #{"l" "r"} %) ts)))
+        (mapv (fn [[a b]] [(get op-codes op) a b text?]) (partition 2 1 args))))))
+
+(defn plan
+  "Compile a row-source plan using only metadata. No mappings are retained."
+  [db {:keys [variables types root anchor steps schema] :as source}]
+  (when (and (seq variables) (= root (first variables)) (seq steps)
+             (every? #(contains? #{"l" "r" "s"} %) (vals types)))
+    (let [instructions
+          (mapv (fn [[[owner attr term] checks]]
+                  (let [tests (mapv #(comparison types %) checks)]
+                    (when (every? some? tests)
+                      {:owner owner :attr attr :term term :tests (vec (mapcat identity tests))})))
+                steps)]
+      (when (every? some? instructions)
+        {:variables variables :types types :root root :anchor anchor :schema schema
+         :instructions instructions :source source}))))
+
+(defn- native-literal [engine value]
+  (if (string? value)
+    (let [s (cpp/cast cpp/jtl.immutable_string value)
+          ptr (cpp/javelin_fused_rows.string (cpp/unbox (:* void) engine) (.data s) (.size s))]
+      (when (cpp/== ptr 0) (retry!))
+      (long ptr))
+    (long value)))
+
+(defn- add-buffer! [engine ci pi kind buffer]
+  (when-let [{:keys [ptr size]} buffer]
+    (when (and ptr (pos? size))
+    (cpp/javelin_fused_rows.data (cpp/unbox (:* void) engine) (cpp/int ci) (cpp/int pi) (cpp/int kind)
+                                 (cpp/unbox (:* char) ptr) (cpp/size_t size)))))
+
+(defn- configure-column! [engine ci db attr]
+  (let [col (get-in db [:columns attr])
+        pieces (columns/pieces col)]
+    (cpp/javelin_fused_rows.pieces (cpp/unbox (:* void) engine) (cpp/int ci) (cpp/int (count pieces)))
+    (doseq [[pi [lo hi physical]] (map-indexed vector pieces)]
+      (cpp/javelin_fused_rows.piece_init (cpp/unbox (:* void) engine) (cpp/int ci) (cpp/int pi)
+        (cpp/int64_t lo) (cpp/int64_t hi) (cpp/int64_t (:lo physical)) (cpp/int64_t (or (:owner-count physical) 0))
+        (cpp/int (:width physical)) (cpp/bool (boolean (:many? physical)))
+        (cpp/bool (= "s" (:type physical))))
+      (add-buffer! engine ci pi 0 (:values physical))
+      (add-buffer! engine ci pi 1 (:bitmap physical))
+      (add-buffer! engine ci pi 2 (:owners physical))
+      (add-buffer! engine ci pi 3 (:offsets physical))
+      (add-buffer! engine ci pi 4 (or (:pool physical) (:pool db))))))
+
+(defn- operand [engine slots v]
+  (if (expr/variable? v)
+    [(get slots v) 0]
+    [-1 (native-literal engine v)]))
+
+(defn- configure! [engine db {:keys [variables types anchor instructions]} attrs]
+  (let [slots (zipmap variables (range))
+        cols (zipmap attrs (range))]
+    (doseq [[ci attr] (map-indexed vector attrs)]
+      (configure-column! engine ci db attr))
+    (doseq [[i {:keys [owner attr term tests]}] (map-indexed vector instructions)]
+      (let [kind (cond (= '_ term) 0 (expr/variable? term) 2 :else 1)
+            dest (if (= kind 2) (get slots term) -1)
+            literal (if (= kind 1) (native-literal engine term) 0)]
+        (cpp/javelin_fused_rows.step_init (cpp/unbox (:* void) engine) (cpp/int i) (cpp/int (get cols attr))
+          (cpp/int (get slots owner)) (cpp/int dest) (cpp/int kind) (cpp/int64_t literal))
+        (doseq [[op a b text?] tests]
+          (let [[ai av] (operand engine slots a)
+                [bi bv] (operand engine slots b)]
+            (cpp/javelin_fused_rows.test_add (cpp/unbox (:* void) engine) (cpp/int i) (cpp/int op)
+              (cpp/int ai) (cpp/int64_t av) (cpp/int bi) (cpp/int64_t bv) (cpp/bool text?))))))
+    (get cols anchor)))
+
+(defn produce!
+  "Under the caller's read lease, emit borrowed row-major int64 batches.
+   String slots are addresses of checked length-prefixed pool entries."
+  [db {:keys [variables anchor instructions schema] :as plan} accept!]
+  (when-not (every? (fn [[a [type many?]]]
+                      (let [c (get-in db [:columns a])]
+                        (and (= type (:type c)) (= many? (boolean (:many? c))))))
+                    schema)
+    (retry!))
+  (let [attrs (vec (distinct (cons anchor (map :attr instructions))))
+        ptr (cpp/box (cpp/javelin_fused_rows.create (cpp/int (count attrs))
+                       (cpp/int (count instructions)) (cpp/int (count variables))
+                       (cpp/int blocks/block-rows)))
+        engine ptr]
+    (try
+      (let [root-col (cpp/int (configure! engine db plan attrs))
+            total (cpp/int (count instructions))
+            depth (cpp/int -1)
+            n (cpp/int 0)
+            running (cpp/bool true)
+            batch-limit (cpp/int blocks/block-rows)]
+        (loop []
+          (when running
+            (if (cpp/< depth 0)
+              (do
+                (let [status (cpp/javelin_fused_rows.root_next (cpp/unbox (:* void) engine) root-col)]
+                  (when (cpp/< status 0) (retry!))
+                  (if (cpp/== status 0)
+                    (cpp/= running false)
+                    (let [opened (cpp/javelin_fused_rows.begin_step (cpp/unbox (:* void) engine) 0)]
+                      (when (cpp/< opened 0) (retry!))
+                      (when (cpp/> opened 0) (cpp/= depth 0)))))
+                nil)
+              (do
+                (let [status (cpp/javelin_fused_rows.advance (cpp/unbox (:* void) engine) depth)]
+                  (when (cpp/< status 0) (retry!))
+                  (if (cpp/== status 0)
+                    (cpp/= depth (cpp/- depth 1))
+                    (if (cpp/== depth (cpp/- total 1))
+                      (do
+                        (cpp/javelin_fused_rows.copy_row (cpp/unbox (:* void) engine) n)
+                        (cpp/= n (cpp/+ n 1))
+                        (when (cpp/== n batch-limit)
+                          (accept! (cpp/box (cpp/javelin_fused_rows.batch (cpp/unbox (:* void) engine))) (long n))
+                          (cpp/= n 0)))
+                      (let [next (cpp/+ depth 1)
+                            opened (cpp/javelin_fused_rows.begin_step (cpp/unbox (:* void) engine) next)]
+                        (when (cpp/< opened 0) (retry!))
+                        (when (cpp/> opened 0) (cpp/= depth next))))))
+                nil))
+            (recur)))
+        (when (cpp/> n 0)
+          (accept! (cpp/box (cpp/javelin_fused_rows.batch (cpp/unbox (:* void) engine))) (long n))))
+      (finally (cpp/javelin_fused_rows.destroy (cpp/unbox (:* void) engine))))))

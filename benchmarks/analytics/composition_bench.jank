@@ -1,19 +1,53 @@
 (ns composition-bench
   "Compare the same executable with and without the composable planner."
-  (:include "gc/gc.h" "cstdio")
+  (:include "gc/gc.h" "cstdio" "atomic" "time.h")
   (:require [analytics-bench :as bench]
             [javelin.core :as d]
             [javelin.edn :as edn]
+            [javelin.query :as query]
+            [javelin.query.aggregate :as aggregate]
+            [javelin.query.fusion :as fusion]
             [javelin.query.pipeline :as pipeline]))
 
-(defn- measure! [db {:keys [facts inputs answers]} workload control?]
+;; The collector's own cumulative timer can exceed elapsed time on this
+;; host. Measure START to END on the query clock. The collector calls this
+;; hook while holding its lock, so it must never allocate jank objects.
+(cpp/raw "
+namespace javelin_bench_gc {
+inline std::atomic<int64_t> total{};
+inline int64_t start{};
+inline GC_on_collection_event_proc previous{};
+inline int64_t now() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+inline void GC_CALLBACK observe(GC_EventType event) {
+  if (event == GC_EVENT_START) start = now();
+  if (event == GC_EVENT_END && start) {
+    total.fetch_add(now() - start, std::memory_order_relaxed);
+    start = 0;
+  }
+  if (previous) previous(event);
+}
+inline void install() {
+  previous = GC_get_on_collection_event();
+  GC_set_on_collection_event(observe);
+}
+inline void restore() { GC_set_on_collection_event(previous); }
+inline int64_t elapsed() { return total.load(std::memory_order_relaxed); }
+}")
+
+(defn- measure! [db {:keys [facts inputs answers]} workload phase]
   (assert (= (inc facts) (d/count-datoms db nil nil nil)))
   (let [entries (edn/read-string (slurp workload))
-        forms (into {} entries)]
+        forms (into {} entries)
+        compare? (#{"fusion" "unfused"} phase)]
     (doseq [round (range 4)
             [id spec] (concat (drop round entries) (take round entries))]
       (let [form (if (keyword? spec) (forms spec) spec)
             args (get inputs id [])
+            gc-start (when compare? (long (cpp/javelin_bench_gc.elapsed)))
             prior (long (cpp/GC_get_total_bytes))
             gc (long (cpp/GC_get_gc_no))
             start (bench/nanos)
@@ -21,15 +55,25 @@
             ns (- (bench/nanos) start)
             bytes (-' (long (cpp/GC_get_total_bytes)) prior)
             collections (- (long (cpp/GC_get_gc_no)) gc)
+            gc-ns (when compare? (-' (long (cpp/javelin_bench_gc.elapsed)) gc-start))
             plan (:selected-plan-alternative (apply d/explain {} form db args))]
         (when-not (= (answers id) actual)
           (throw (ex-info "Answer differs from SQLite" {:id id :actual actual :expected (answers id)})))
-        (when (and control? (= :compiled-aggregate (:method plan)))
+        (when (and (= "without" phase) (= :compiled-aggregate (:method plan)))
           (throw (ex-info "Composition remained active in control" {:id id})))
+        (when (and compare?
+                   (not (and (= :compiled-aggregate (:method plan))
+                             (= :typed-row-source (get-in plan [:source :method]))
+                             (= (when (= phase "fusion") :fused-batch) (:kernel plan)))))
+          (throw (ex-info "Unexpected aggregation plan" {:id id :plan plan})))
         (println (str round "," (name id) "," ns "," (count actual) ","
                       (name (:method plan)) "," (or (some-> plan :source :method name) "") ","
-                      bytes "," collections))
+                      bytes "," collections
+                      (when compare? (str "," (name (or (:kernel plan) :row)) "," gc-ns))))
         (cpp/fflush cpp/nullptr)))))
+
+(defn- reject-fallback [& _]
+  (throw (ex-info "Execution fell back during the fusion measurement" {})))
 
 (defn -main [dir workload phase]
   (let [meta (edn/read-string (slurp (str dir "/manifest.edn")))
@@ -37,7 +81,14 @@
     (if (= "load" phase)
       (bench/load! dir path meta)
       (d/with-conn [c (d/get-conn path)]
-        (case phase
-          "composition" (measure! @c meta workload false)
-          "without" (with-redefs [pipeline/dispatch (constantly nil)]
-                      (measure! @c meta workload true)))))))
+        (let [run #(measure! @c meta workload phase)]
+          (case phase
+            ("fusion" "unfused")
+            (do (cpp/javelin_bench_gc.install)
+                (try
+                  (if (= phase "fusion")
+                    (with-redefs [aggregate/execute reject-fallback query/q reject-fallback] (run))
+                    (with-redefs [fusion/plan (constantly nil) query/q reject-fallback] (run)))
+                  (finally (cpp/javelin_bench_gc.restore))))
+            "composition" (with-redefs [fusion/plan (constantly nil)] (run))
+            "without" (with-redefs [pipeline/dispatch (constantly nil)] (run))))))))

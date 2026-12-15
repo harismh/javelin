@@ -45,7 +45,8 @@ def main():
                      "semijoin", "branch", "count_kernel", "count_tree",
                      "grouped", "block_counts", "postings", "probe_leaf", "many_columns", "many_count",
                      "spill", "group_spill", "top_k", "mask_simd", "minimum", "paged_minimum",
-                     "filtered_sum", "group_exists", "aggregate", "row_source", "csv",
+                     "filtered_sum", "group_exists", "aggregate", "row_source",
+                     "fused_aggregate", "fused_rows", "csv",
                      "wal", "lmdb_readers", "writer_batch", "search", "fulltext_index",
                      "vector_index", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")

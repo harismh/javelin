@@ -7,6 +7,7 @@
             [javelin.query.aggregate :as aggregate]
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
+            [javelin.query.fusion :as fusion]
             [javelin.query.row-source :as rows]
             [javelin.store :as store]))
 
@@ -78,14 +79,17 @@
 (defn- run [mode count? db {:keys [query patterns predicates bindings]}]
   (when-let [source (rows/plan db patterns predicates)]
     (when-let [sink (aggregate/plan query bindings source)]
-      (if (= :explain mode)
-        (let [window (query/describe-window query {})
-              report (cond-> (assoc (aggregate/describe sink) :source (rows/describe source))
-                       window (assoc :window window))]
-          [:result {:access-path-selected? true
-                    :preferred-access-plan report :selected-plan-alternative report}])
-        (when-some [answer (aggregate/execute sink count? #(rows/produce! db source %))]
-          [:result answer])))))
+      (let [batch (fusion/plan db source sink)]
+        (if (= :explain mode)
+          (let [window (query/describe-window query {})
+                report (cond-> (assoc (aggregate/describe sink) :source (rows/describe source))
+                         batch (assoc :kernel :fused-batch :batch-rows blocks/block-rows)
+                         window (assoc :window window))]
+            [:result {:access-path-selected? true
+                      :preferred-access-plan report :selected-plan-alternative report}])
+          (when-some [answer (or (when batch (fusion/execute db batch count?))
+                                 (aggregate/execute sink count? #(rows/produce! db source %)))]
+            [:result answer]))))))
 
 (defn dispatch [mode count? form inputs template]
   (let [db (first inputs)]

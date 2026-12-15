@@ -1,6 +1,7 @@
 (ns pipeline-checks
   (:require [javelin.core :as d]
             [javelin.query :as query]
+            [javelin.query.fused-rows :as batches]
             [javelin.query.pipeline :as pipeline]
             [javelin.query.row-source :as rows]
             [javelin.query.spill :as spill]))
@@ -48,6 +49,13 @@
            [?end :site/region ?region] [?end :site/active ?active]
     :order-by [1 :desc 0 :asc] :limit 2])
 
+(def charges
+  (assoc (query/sections totals)
+    :find '[?region (sum ?net) (avg ?net) (count ?r)] :keys '[region total average count]))
+
+(def destinations
+  (assoc (query/sections paths) :find '[?region (count ?end) (sum ?active)]))
+
 (defn report [db form args]
   (:selected-plan-alternative (apply d/explain {} form db args)))
 
@@ -63,12 +71,44 @@
       (with-redefs [pipeline/prepare (fn [_] (throw (ex-info "Reparsed a prepared query" {})))]
         (assert (= expected (prepared db args)))))))
 
+(defn check-fusion [db ref]
+  ;; The same shapes must work on imported, transactional and compacted pages.
+  (with-redefs [rows/produce! (fn [& _] (throw (ex-info "Unexpected row fallback" {})))]
+    (doseq [[form args] [[charges [0 1 1 2]] [charges [50001 0 1 2]]
+                         [destinations ["east"]] [destinations ["missing"]]]]
+      (let [plan (report db form args)]
+        (assert (= :fused-batch (:kernel plan)) plan)
+        (check db ref form args))))
+  (let [args [0 1 1 2]
+        original batches/produce!
+        retries (atom 0)]
+    ;; Abort *after* delivering the last batch. Retrying the same scan must
+    ;; start with empty state and must not count its prior groups twice.
+    (with-redefs [batches/produce!
+                  (fn [db plan accept!]
+                    (original db plan accept!)
+                    (swap! retries inc)
+                    (throw (ex-info "Retry" {:javelin.query.fusion/retry true})))]
+      (check db ref charges args))
+    (assert (= 3 @retries))
+    ;; Unrelated errors must propagate instead of returning an answer.
+    (with-redefs [batches/produce! (fn [& _] (throw (ex-info "Source error" {:bad-data true})))]
+      (assert (try (apply d/q charges db args) false
+                   (catch cpp/jank.runtime.object_ref e (:bad-data (ex-data e)))))))
+  ;; A promoted result wider than a slot must survive the real retry.
+  (let [wide '[:find (sum ?wide) (count ?r)
+               :where [?r :reading/value ?v] [(*' ?v 9223372036854775807) ?wide]]]
+    (assert (= :fused-batch (:kernel (report db wide []))))
+    (check db ref wide [])))
+
 (defn verify [db ref]
   (let [args [0 1 1 2]
         totals-map (query/sections totals)
         distinct-form (assoc totals-map :find '[?region (sum ?net)] :keys '[region total])]
     (doseq [params [args [10 2 1 1] [50001 0 1 2] [-5 0 0 1]]]
       (check db ref totals params))
+    (check-fusion db ref)
+    (assert (nil? (:kernel (report db distinct-form args))))
     (assert (= 2 (get-in (report db totals args) [:window :capacity])))
     (binding [spill/*options* {:budget-bytes 768 :fan-in 2}]
       (check db ref distinct-form args)
@@ -93,16 +133,21 @@
     (d/with-conn [conn (d/create-conn root schema)]
       (d/fill-transactional-columns! conn dir n)
       (verify @conn @reference)
-      (let [before @conn run (d/prepare-q before totals)
-            params [0 1 1 3] baseline (run params)
+      (let [before @conn
+            params [0 1 1 3]
+            prepared (mapv (fn [form]
+                             (let [run (d/prepare-q before form)]
+                               [form run (run params)]))
+                           [totals charges])
             edits [[:db/add 21 :sensor/scale 2] [:db/retract 2 :site/linked 4]
                    [:db/add 1 :site/linked 4] [:db/add 3 :site/region "west"]
                    {:db/id 4294967302 :reading/sensor 22 :reading/value 81}]]
         (d/transact! conn edits)
         (d/transact! reference edits)
-        (assert (= baseline (run before params)))
-        (assert (= (apply d/q totals @reference params) (run params)))
-        (assert (not= baseline (run params)))
+        (doseq [[form run baseline] prepared]
+          (assert (= baseline (run before params)))
+          (assert (= (apply d/q form @reference params) (run params)))
+          (assert (not= baseline (run params))))
         (verify @conn @reference)
         (d/compact-transactional-columns! conn)
         (verify @conn @reference)))))
