@@ -628,12 +628,14 @@
 (defn- column-index [columns key]
   (if (integer? key)
     (when (<= 0 key (dec (count columns))) key)
-    (first (keep-indexed (fn [i column]
-                           (when (or (= column key)
-                                     (and (pull-form? column) (= (second (pull-arguments column)) key))
-                                     (and (aggregate? column) (= (aggregate-variable column) key)))
-                             i))
-                         columns))))
+    ;; A projected group key can also occur inside an earlier aggregate.
+    ;; Prefer the key itself before considering an aggregate or pull alias.
+    (or (first (keep-indexed #(when (= %2 key) %1) columns))
+        (first (keep-indexed (fn [i column]
+                               (when (or (and (pull-form? column) (= (second (pull-arguments column)) key))
+                                         (and (aggregate? column) (= (aggregate-variable column) key)))
+                                 i))
+                             columns)))))
 
 (defn- ordering [columns items]
   (when (seq items)
@@ -688,6 +690,15 @@
       (throw (ex-info "Query return-map key count must match find columns" {:keys names})))
     (let [labels (case key :keys (mapv keyword names) :strs (mapv str names) names)]
       (fn [row] (zipmap labels row)))))
+
+(defn finish-groups
+  "Apply the same ordering, pagination and map labels as the evaluator
+   to an already grouped relation. A count measures the resulting groups."
+  [query inputs rows count?]
+  (let [columns (:find query)
+        result ((window query columns inputs) rows)]
+    (if count? (count result)
+      (if-let [as-map (return-maps query columns)] (mapv as-map result) result))))
 
 (defn- execute [{:keys [query context] :as prepared}]
   (let [[shape columns] (find-shape query)

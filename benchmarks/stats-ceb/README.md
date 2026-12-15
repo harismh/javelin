@@ -75,6 +75,71 @@ pass. The summary also checks the answers in Datalevin's eight archived
 warm JVM passes with plan reuse enabled and reports their median.
 Omit `--prime --runs 8` for a single pass.
 
+## Grouped counts
+
+The [grouped driver](grouped_counts.jank) turns each join into a count by
+parent ID. It counts the first projected entity and puts the remaining
+entities in `:with`, excluding the grouping key. This preserves the original
+join multiplicity. It checks that the planner selects `:grouped-count`,
+each key occurs once and the sum matches the independent SQL count.
+
+After [preparing the data](#run-javelin), run the four examples or the
+whole workload from the repository root.
+
+```sh
+script/jank run benchmarks/stats-ceb/grouped_counts.jank -- target/jank/stats-ceb
+script/jank run benchmarks/stats-ceb/grouped_counts.jank -- target/jank/stats-ceb --all
+```
+
+All 146 totals matched. The default cases cover a direct parent, a shared
+reference key, a high fan-out join and a parent with an outgoing reference.
+
+| Query | Groups | Sum of counts |
+| ---: | ---: | ---: |
+| 1 | 25,078 | 79,851 |
+| 2 | 12,047 | 10,220,614 |
+| 58 | 824 | 17,849,233,970 |
+| 146 | 4,683 | 1,570,429 |
+
+The [SQLite check](check_groups.py) rebuilds the tables in memory from
+`facts.bin` and checks every key and count in these four queries. All
+**42,632 groups** matched. Query 58 aggregates each branch in SQL before
+joining the counts. [Small fixtures](../../test/jank/group_count.jank)
+also compare individual groups with the general evaluator.
+
+```sh
+python3 benchmarks/stats-ceb/check_groups.py
+```
+
+### Compilation and reuse on query 2
+
+The [reuse driver](grouped_reuse.jank) counts each user's pairs of
+zero-score comments and badges awarded by a cutoff date. It varies
+only how Javelin reads the filtered badge branch. All three paths
+returned the same 12,047 groups on every call.
+
+```sh
+script/jank -O 3 --eager run benchmarks/stats-ceb/grouped_reuse.jank -- target/jank/stats-ceb
+```
+
+In one [local run on December 15, 2026](results/2026-12-15/grouped/reuse.ednl),
+each implementation ran once with a fresh branch cache, then nine more
+times in rotating order. The timers cover the prepared call including
+result construction. The first call includes loop selection or compilation.
+The database was already open. Verification ran outside the timers.
+
+| Badge branch | First call | Loop setup within first call | Warm median |
+| --- | ---: | ---: | ---: |
+| Block masks | 191.5 ms | — | 190.8 ms |
+| Generated ahead of time | 166.3 ms | 0.002 ms | 148.2 ms |
+| Generated at runtime | 271.4 ms | 109.4 ms | 146.6 ms |
+
+Each generated path reused its loop on all nine warm calls. The
+ahead-of-time loop saved **22%** of warm query time against masks. The
+two generated paths had overlapping warm times. This single query gives
+little reason to pay the extra compilation cost by default. The full
+STATS-CEB timings elsewhere on this page use ungrouped counts.
+
 ## Compiled count branches
 
 On December 13, 2026, the native build finished the

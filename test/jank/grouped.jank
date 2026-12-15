@@ -1,0 +1,46 @@
+(ns grouped-count-checks
+  (:require [javelin.columns :as columns]
+            [javelin.columns.overlay :as overlay]
+            [javelin.query.grouped :as grouped]))
+
+(def far 4294967395)
+(def max-id 9223372036854775807)
+
+(defn produce [contributions]
+  (fn [emit!] (doseq [[eid weight] contributions] (emit! eid weight))))
+
+(let [base {:columns {} :attribute-order [] :count 0 :state (atom [true 0]) :mappings (atom [])}
+      header {:schema {:title {:db/valueType :db.type/string}
+                       :rank {:db/valueType :db.type/long}}}
+      edits (fn [values] (into {} (map (fn [[eid value]] [eid {:old-count 0 :values #{value}}])) values))
+      patches {:title (edits {0 "same" 1 "alias" 32 "same" 33 "different"
+                              far "same" (inc far) "" max-id "different"})
+               :rank (edits {0 0 1 1 32 0 far 1 (inc far) 0 max-id 0})}
+      rows [[0 2] [0 3] [1 0] [32 7] [33 11] [far 13]
+            [(inc far) 4] [max-id 17] [42 999]]]
+  (binding [overlay/*block-size* 8]
+    (overlay/with-patches base header patches
+      (fn [db]
+        (assert (= {["same"] 25 ["different"] 28 [""] 4}
+                   (grouped/aggregate db [:title] :multiplicity (produce rows))))
+        (assert (= {["same"] 3 ["different"] 2 [""] 1}
+                   (grouped/aggregate db [:title] :distinct-root (produce rows))))
+        (assert (= {["same" 0] 12 ["same" 1] 13 ["" 0] 4 ["different" 0] 17}
+                   (grouped/aggregate db [:title :rank] :multiplicity (produce rows))))
+        (assert (= {[0] 5 [32] 7 [33] 11 [far] 13 [(inc far)] 4 [max-id] 17 [42] 999}
+                   (grouped/aggregate db [:db/id] :multiplicity (produce rows))))
+        (assert (= {[0 "same"] 1 [far "same"] 1}
+                   (grouped/aggregate db [:db/id :title] :distinct-root
+                     (produce [[0 10] [far 2] [0 20]]))))
+        (assert (= {["same"] 9223372036854775813N}
+                   (grouped/aggregate db [:title] :multiplicity
+                     (produce [[0 max-id] [far 6]]))))
+        (assert (= {} (grouped/aggregate db [:missing] :multiplicity (produce rows))))
+        (assert (= {} (grouped/aggregate db [:title] :multiplicity (produce []))))
+        (let [closed (assoc db :state (atom [false 0]))]
+          (assert (try (grouped/aggregate closed [:title] :multiplicity (produce rows)) false
+                       (catch cpp/jank.runtime.object_ref _ true))))
+        (with-redefs [columns/cell-at (fn [_ _ _] false)]
+          (assert (= {[false] 1}
+                     (grouped/aggregate db [:title] :multiplicity (produce [[0 1]])))))))))
+(println :jank-grouped-passed)

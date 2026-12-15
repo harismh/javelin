@@ -190,6 +190,33 @@
                    (when-let [col (get columns attr)]
                      (columns/cell-at pool col eid)))))))))))
 
+(defn with-fields
+  "Borrow a private typed projection for a grouped join. Unrelated search
+   fields need no typed representation. Only the selected replacement cells
+   are needed, even when a changed entity contains a large embedding."
+  [txn header entities attrs f]
+  (with-checked-base txn header
+    (fn [db clean?]
+      (let [cols (select-keys (:columns db) attrs)
+            view (assoc db :columns cols :attribute-order (vec (sort (keys cols)))
+                           :count (reduce +' 0 (map :count (vals cols))))
+            patches
+            (cond
+              clean? {}
+              (delta/current header)
+              (delta/patches txn (update (delta/current header) :attributes select-keys attrs)
+                             cols (overlay/block-size))
+              :else
+              ;; The store verified the identity of this revision's rows.
+              ;; A missing row still has an e/ key marking a tombstone.
+              (overlay/attribute-patches view
+                (lmdb/reduce-prefix txn "e/" :keys
+                  (fn [out key _]
+                    (let [eid (parse-long (subs key 2))]
+                      (assoc out eid (select-keys (get entities eid) attrs)))) {})))]
+        (when (overlay/page-eligible? view header patches)
+          (overlay/with-patches view header patches f))))))
+
 (defn with-snapshot
   "Call f with the current borrowed column view while txn is live.
    The callback must realize its results before returning. A typed-only

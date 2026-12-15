@@ -13,6 +13,7 @@
             [javelin.query.branch :as branch]
             [javelin.query.count-tree :as count-tree]
             [javelin.query.expression :as expr]
+            [javelin.query.group-plan :as group-plan]
             [javelin.query.planner :as planner]
             [javelin.remote-client :as remote]
             [javelin.search :as search-engine]
@@ -400,10 +401,11 @@
     (remote/call! (first inputs) :count-query form (vec (rest inputs)))
     (plan-query :execute true form inputs :auto)))
 
-(defn- count-compiler [options]
+(defn- count-compiler [form options]
   (cond
     (= {:result :count} options) count-tree/*compiler*
-    (= {:result :count :compile :jit} options)
+    (or (= {:result :count :compile :jit} options)
+        (and (= {:compile :jit} options) (group-plan/candidate? form)))
     (or count-tree/jit-compiler
         (throw (ex-info "Runtime compilation requires a dynamic jank runtime" {})))
     :else (throw (ex-info "Unsupported prepared query options" {:options options}))))
@@ -412,9 +414,9 @@
   (if (remote/view? (first inputs))
     (remote/call! (first inputs) :explain options form (vec (rest inputs)))
     (cond
-      (= :count (:result options))
-      (binding [count-tree/*compiler* (count-compiler options)]
-        (plan-query :explain true form inputs :auto))
+      (or (= :count (:result options)) (= {:compile :jit} options))
+      (binding [count-tree/*compiler* (count-compiler form options)]
+        (plan-query :explain (= :count (:result options)) form inputs :auto))
       (= {} options) (plan-query :explain false form inputs :auto)
       :else (throw (ex-info "Unsupported explain options" {:options options})))))
 
@@ -432,8 +434,8 @@
 (defn- local-prepare-q [database form options]
   (checked database)
   (let [conn (store/connection database)
-        compiler (when (seq options) (count-compiler options))
-        binder (branch/prepare-inputs form)
+        compiler (when (seq options) (count-compiler form options))
+        binder (or (group-plan/prepare form) (branch/prepare-inputs form))
         current (when (and conn (empty? options) (not (neg? (:revision database))))
                   (planner/prepare-current database form))
         point? (and current (vector? (first (:find (query/sections form)))))
@@ -443,7 +445,7 @@
                   (when-not (vector? inputs) (throw (ex-info "Expected a vector of query inputs" {})))
                   (if (seq options)
                     (binding [count-tree/*compiler* compiler]
-                      (plan-query :execute true form (cons view inputs) binder))
+                      (plan-query :execute (= :count (:result options)) form (cons view inputs) binder))
                     (plan-query :execute false form (cons view inputs) binder)))]
     (fn
       ([inputs]
@@ -474,7 +476,7 @@
 
 (defn prepare-q
   "Prepare a row query, or use {:result :count} for count-query semantics.
-   A prepared count can use :compile :jit on a dynamic jank runtime.
+   A prepared count or grouped count can use :compile :jit on a dynamic jank runtime.
    For local unique point tuples of 1–10 fields, {:consume f} passes the
    fields to f as positional arguments in find order and returns its result.
    A missing row returns nil without calling f."

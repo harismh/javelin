@@ -33,13 +33,23 @@
             (recur (if (and (= type :db.type/ref) (expr/variable? v)) (conj entities v) entities)
                    (remove #{pattern} pending) (conj steps terms))))))))
 
+(defn ranked-plan
+  "Resolve independent search inputs once per snapshot without executing them."
+  [{:keys [clauses context] :as prepared}]
+  (let [searches (filterv #(= :search (:kind %)) clauses)
+        entity (first (:terms (first searches)))]
+    (when (expr/variable? entity)
+      (let [reports (mapv #(search-plan context entity %) searches)]
+        (when (every? some? reports)
+          {:prepared prepared :searches searches :entity entity :reports reports})))))
+
 (defn plan [database form inputs source]
   (when (:search-indexes database)
     (let [{:keys [where in]} (query/sections form)]
       (when (and (next where)
                  (or (nil? in) (and (= '$ (first in)) (every? expr/variable? (rest in))))
                  (some #(and (vector? %) (seq? (first %)) (operators (ffirst %))) where))
-        (let [{:keys [clauses context] :as prepared}
+        (let [{:keys [clauses] :as prepared}
               (query/prepare form (cons (source database) (rest inputs)))
               {:keys [search pattern expression]} (group-by :kind clauses)
               entity (first (:terms (first search)))
@@ -48,13 +58,12 @@
           (when (and (expr/variable? entity)
                      (= (count clauses) (+ (count search) (count pattern) (count expression)))
                      (or columns? (> (count search) 1)))
-            (let [reports (mapv #(search-plan context entity %) search)
-                  steps (when columns? (probe-order database entity pattern))]
-              (when (and (or (seq steps) (> (count search) 1)) (every? some? reports))
-                {:prepared prepared :searches search :entity entity :steps steps
-                 :remaining (if (seq steps) (vec expression)
-                              (filterv #(not= :search (:kind %)) clauses))
-                 :reports reports}))))))))
+            (let [steps (when columns? (probe-order database entity pattern))]
+              (when (or (seq steps) (> (count search) 1))
+                (when-let [plan (ranked-plan prepared)]
+                  (assoc plan :steps steps
+                              :remaining (if (seq steps) (vec expression)
+                                           (filterv #(not= :search (:kind %)) clauses))))))))))))
 
 (defn- intersect [entity rows hits]
   ;; Indexed search attributes are cardinality-one. The same entity can
@@ -71,6 +80,9 @@
     (reduce (fn [rows search]
               (if (seq rows) (intersect entity rows (hits search)) (reduced [])))
             (vec (hits (first searches))) (rest searches))))
+
+(defn candidate-ids [plan]
+  (into #{} (map #(get % (:entity plan))) (candidates plan)))
 
 (defn- match-columns [steps probe rows]
   (let [reads (mapv (fn [[e a v]]

@@ -56,6 +56,8 @@
 
 (defn verify-words [db]
   (doseq [form [words (into words '[:offset 1 :limit 1])
+                '[:find (count ?e) :in $ ?word ?min
+                  :where [(fulltext $ :body ?word) [[?e _ _]]] [?e :rank ?r] [(>= ?r ?min)]]
                 '[:find (min ?r) :in $ ?word ?min
                   :where [(fulltext $ :body ?word) [[?e _ _]]] [?e :rank ?r] [(>= ?r ?min)]]]]
     (verify db form ["red" 10]))

@@ -1,0 +1,71 @@
+(ns javelin.query.block-branch
+  "Compile incoming count leaves by physical reference width. The cache
+   owns code only. Columns, bounds and cutoffs always come from the call."
+  (:require [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.branch :as branch]
+            [javelin.query.count-kernel :as kernel]
+            [javelin.query.count-tree :as tree]))
+
+(defn- leaf [{:keys [attrs filters]} ref cols]
+  (let [[op attr cutoff :as predicate] (first filters)
+        presence (disj attrs ref attr)
+        required (or (first presence) ref)]
+    (when (and (<= (count presence) 1) (contains? attrs ref)
+               (or (empty? filters)
+                   (and (= 1 (count filters)) (= 3 (count predicate))
+                        (= '<= op) (keyword? attr) (contains? attrs attr)
+                        (= "l" (:type (get cols attr))) (int64/fits? cutoff))))
+      {:columns (cond-> [required ref] attr (conj attr))
+       :cutoff cutoff
+       :shape {:op :block-count-leaf :ref-type "r"
+               :presence-type (:type (get cols required))
+               :filter-type (when attr "l") :filter-op (or op :present)}})))
+
+(defn leaves [{:keys [nodes edges]} root cols]
+  (when tree/*compiler*
+    (let [degree (frequencies (mapcat (fn [[a _ b]] [a b]) edges))]
+      (into {}
+        (keep (fn [[alias ref parent]]
+                (when (and (not= root alias) (= 1 (get degree alias)))
+                  (when-let [spec (leaf (get nodes alias) ref cols)]
+                    [alias (assoc spec :parent parent)]))))
+        edges))))
+
+(defn describe [leaves cols]
+  (let [{:keys [kind cache]} tree/*compiler*]
+    (vec (for [[alias {:keys [columns shape] :as spec}] (sort-by first leaves)
+               width (sort (set (map #(get-in % [2 :width]) (columns/pieces (get cols (second columns))))))
+               :let [shape (assoc shape :ref-width width)]]
+           (assoc spec :leaf alias :shape shape :implementation kind
+                  :cached? (boolean (branch/cached? cache shape))
+                  :jank (kernel/generated-form shape))))))
+
+(defn- intersections! [lo hi pieces selected run!]
+  (if-let [col (first pieces)]
+    (doseq [[start end physical] (columns/pieces-between col lo hi)]
+      (let [from (max lo start) through (min hi end)]
+        (when (<= from through)
+          (intersections! from through (next pieces) (conj selected physical) run!))))
+    (run! lo hi selected)))
+
+(defn executor [leaves cols]
+  (when (seq leaves)
+    (let [{:keys [cache compile]} tree/*compiler*]
+      (fn [alias {:keys [lo hi]} _ref add! charge!]
+        (when-let [{:keys [columns cutoff shape]} (get leaves alias)]
+          (let [resolved (volatile! {})]
+            (intersections! lo hi (mapv cols columns) []
+              (fn [from through physical]
+                (let [width (:width (second physical))
+                      f (or (get @resolved width)
+                            (let [f (branch/resolve! cache (assoc shape :ref-width width) compile)]
+                              (vswap! resolved assoc width f)
+                              f))]
+                  (loop [start from]
+                    (let [stop (min through (+' start (dec blocks/block-rows)))]
+                      (charge! (inc (- stop start)))
+                      (f start stop physical cutoff add!)
+                      (when (< stop through) (recur (inc stop)))))))))
+          true)))))

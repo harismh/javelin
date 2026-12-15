@@ -1,0 +1,81 @@
+(ns block-count-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.semijoin :as plan]))
+
+(defn- be [width value]
+  (let [out (cpp/std.string)]
+    (dotimes [i width]
+      (.push_back out (cpp/cast cpp/char
+                        (cpp/int (bit-and 255 (unsigned-bit-shift-right value (* 8 (- width i 1))))))))
+    out))
+
+(defn- counts [db shape root candidates leaf]
+  (let [out (atom {})]
+    (columns/with-read db
+      #(blocks/produce! db shape root candidates leaf
+         (fn [eid weight] (swap! out update eid (fnil +' 0) weight))))
+    @out))
+
+(let [dir (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-block-counts"))
+      facts (str dir "/facts")
+      schema (str dir "/schema")
+      target (str dir "/snapshot")
+      rows [[1 0 11] [2 0 22]
+            [100 1 1] [101 1 1] [5001 1 1] [9002 1 1] [9003 1 2] [9004 1 999]
+            [200 2 1] [6000 2 1] [9005 2 2] [9006 2 999]
+            [200 3 100] [6000 3 5001] [9005 3 9003]
+            [100 4 5] [5001 4 9] [9002 4 1] [9003 4 2]]]
+  (try
+    (io/write-text! schema ":user/id l\n:post/user r\n:comment/user r\n:comment/post r\n:post/score l\n")
+    (io/write-text! facts (apply str (map (fn [[e a v]] (str (be 8 e) (be 1 a) (be 8 v))) rows)))
+    (columns/import! facts schema target)
+    (let [db (columns/open-db target)]
+      (try
+        (let [form '[:find ?u ?p ?c :where [?u :user/id _] [?p :post/user ?u] [?c :comment/user ?u]]
+              shape (plan/count-plan form db)
+              shared '[:find ?p ?c :where [?p :post/user ?u] [?c :comment/user ?u]]
+              chain '[:find ?u ?p ?c :where [?u :user/id _] [?p :post/user ?u] [?c :comment/post ?p]]
+              filtered '[:find ?u ?p ?c :where [?u :user/id _] [?p :post/user ?u]
+                         [?p :post/score ?s] [(<= ?s 5)] [?c :comment/user ?u]]]
+          ;; Parent 1 has four posts and two comments in different blocks.
+          ;; Summing per block after multiplying would miss cross-block pairs.
+          (assert (= {1 8 2 1} (counts db shape '?u nil nil)))
+          (assert (= {1 8} (counts db shape '?u #{1 77} nil)))
+          (assert (= {} (counts db shape '?u #{} nil)))
+          (assert (= 9 (reduce +' 0 (vals (counts db shape '?u nil nil)))))
+          (assert (= (count (d/q form db)) (reduce +' 0 (vals (counts db shape '?p nil nil)))))
+          (assert (= 10 (reduce +' 0 (vals (counts db (plan/count-plan shared db) '?p nil nil)))))
+          (assert (= 3 (reduce +' 0 (vals (counts db (plan/count-plan chain db) '?u nil nil)))))
+          (assert (= 5 (reduce +' 0 (vals (counts db (plan/count-plan filtered db) '?u nil nil)))))
+          ;; An incoming leaf can emit its own checked sum contributions.
+          (let [calls (atom [])
+                leaf (fn [alias node attr add! charge!]
+                       (if (and (= alias '?c) (= attr :comment/user) (empty? (:filters node)))
+                         (do (swap! calls conj alias)
+                             (charge! (get-in db [:columns attr :count]))
+                             (doseq [[_ _ parent] (columns/datoms db attr)]
+                               (add! parent 1))
+                             true)
+                         false))]
+            (assert (= {1 8 2 1} (counts db shape '?u nil leaf)))
+            (assert (= ['?c] @calls)))
+          (let [exists (assoc-in shape [:nodes '?c :exists-only?] true)]
+            (assert (= {1 4 2 1} (counts db exists '?u nil nil))))
+          ;; Repeated independent branches exceed signed 64-bit weights.
+          (let [aliases (mapv #(symbol (str "?p" %)) (range 64))
+                node (assoc (get-in shape [:nodes '?p]) :lo 100 :hi 101)
+                product {:nodes (assoc (zipmap aliases (repeat node)) '?u (get-in shape [:nodes '?u]))
+                         :edges (mapv (fn [a] [a :post/user '?u]) aliases)}]
+            (assert (= 18446744073709551616N
+                       (get (counts db product '?u nil nil) 1))))
+          (let [failure (try (counts db shape '?absent nil nil) nil
+                             (catch cpp/jank.runtime.object_ref e e))]
+            (assert (blocks/fallback? failure))))
+        (finally (columns/close-db db))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+
+(println :jank-block-counts-passed)

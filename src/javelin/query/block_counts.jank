@@ -1,0 +1,177 @@
+(ns javelin.query.block-counts
+  "Sparse, block-bounded sum/product reductions for typed column join trees."
+  (:require [javelin.columns :as columns]
+            [javelin.query.masks :as masks]
+            [javelin.query.reduce-tree :as tree]))
+
+;; The budget counts live parent entries across all simultaneously retained
+;; branches. Row masks never exceed one block, regardless of entity ID span.
+(def block-rows 4096)
+(def ^:private max-live-entries 1048576)
+(def ^:private max-scanned-rows 67108864)
+(def limits {:live-entries max-live-entries :candidate-ids max-live-entries
+             :scanned-rows max-scanned-rows})
+
+(defn fallback?
+  "Whether an exception requests ordinary query evaluation."
+  [error]
+  (boolean (::fallback (ex-data error))))
+
+(defn- decline! [reason]
+  (throw (ex-info "Column block count requires ordinary evaluation"
+                  {::fallback true :reason reason})))
+
+(defn- adjacency [edges]
+  (reduce (fn [out [from attr to]]
+            (-> out
+                (update from (fnil conj []) {:other to :attr attr :out? true})
+                (update to (fnil conj []) {:other from :attr attr :out? false})))
+          {} edges))
+
+(defn- connected? [graph nodes root]
+  (loop [pending [root] seen #{}]
+    (if-let [node (peek pending)]
+      (if (contains? seen node)
+        (recur (pop pending) seen)
+        (recur (into (pop pending) (map :other (get graph node))) (conj seen node)))
+      (= (count seen) (count nodes)))))
+
+(defn- collect
+  "Collect independent child contributions by their parent key. An existential
+   branch retains one even when several qualifying children reference it."
+  [budget exists? produce]
+  (let [out (volatile! (transient {}))
+        add! (fn [eid weight]
+               (when (and (some? eid) (pos? weight))
+                 (let [prior (get @out eid)]
+                   (if (some? prior)
+                     (when-not exists?
+                       (vswap! out assoc! eid (+' prior weight)))
+                     (do
+                       (when (> (vswap! budget inc) max-live-entries)
+                         (decline! :entry-budget))
+                       (vswap! out assoc! eid (if exists? 1 weight)))))))]
+    (produce add!)
+    (persistent! @out)))
+
+(defn- release-map! [budget weights]
+  (vswap! budget - (count weights)))
+
+(defn- scan-interval!
+  [db charge! {:keys [attrs filters]} start end candidates accept]
+  (charge! (inc (-' end start)))
+  (let [cols (:columns db)
+        mask (masks/allocate {:lo start :hi end} (if candidates 0 1))]
+    (try
+      (when candidates
+        (let [active (cpp/unbox (:* char) (:ptr mask))]
+          (doseq [eid candidates]
+            (cpp/= (cpp/aget active (cpp/long (-' eid start))) (cpp/char 1)))))
+      (doseq [attr attrs]
+        (masks/presence! mask (get cols attr) false))
+      (doseq [predicate filters]
+        (when (masks/nonempty? mask)
+          (tree/restrict! mask cols predicate true)))
+      (let [active (cpp/unbox (:* char) (:ptr mask))]
+        (masks/active-rows [i (masks/size mask)] active
+          (accept (+' start (long i)))))
+      (finally (masks/release! mask)))))
+
+(defn- scan-node!
+  "Visit qualifying real rows using bounded masks over physical intervals."
+  [db charge! {:keys [lo hi attrs] :as node} candidates accept]
+  (when (<= lo hi)
+    (if (some? candidates)
+      (do
+        (when (> (count candidates) max-live-entries) (decline! :candidate-budget))
+        (doseq [group (partition-by #(quot % block-rows)
+                                   (sort (filter #(and (integer? %) (<= lo % hi)) candidates)))]
+          (scan-interval! db charge! node (first group) (last group) group accept)))
+      (let [anchor (first (sort-by :count (map (:columns db) attrs)))]
+        (when-not anchor (decline! :missing-anchor))
+        (doseq [[from through _] (columns/pieces-between anchor lo hi)]
+          (loop [start (max lo from)]
+            (when (<= start (min hi through))
+              (let [end (min hi through (+' start (dec block-rows)))]
+                (scan-interval! db charge! node start end nil accept)
+                (when (< end (min hi through))
+                  (recur (+' end 1)))))))))))
+
+(defn- cell [db attr eid]
+  (columns/cell-at (:pool db) (get-in db [:columns attr]) eid))
+
+(defn- multiply [eid db children]
+  ;; A reduce accumulator remains boxed when the product grows past int64.
+  (reduce (fn [weight [{:keys [out? attr]} child]]
+            (let [key (if out? (cell db attr eid) eid)
+                  factor (get child key 0)]
+              (if (zero? factor) (reduced 0) (*' weight factor))))
+          1 children))
+
+(defn- scan-subtree!
+  [db charge! nodes alias parent-edge children candidates accept]
+  (let [{:keys [synthetic?]} (get nodes alias)
+        visit (fn [eid]
+                (when (or (nil? candidates) (contains? candidates eid))
+                  (let [weight (multiply eid db children)]
+                    (when (pos? weight)
+                      (let [key (if (and parent-edge (not (:out? parent-edge)))
+                                  (cell db (:attr parent-edge) eid)
+                                  eid)]
+                        (when (some? key) (accept key weight)))))))]
+    (if synthetic?
+      (if-let [[_ first-child] (first children)]
+        ;; A synthetic alias is a reference target. Its incoming children
+        ;; already enumerate exactly the possible IDs without scanning gaps.
+        (doseq [[eid _] first-child] (visit eid))
+        (decline! :synthetic-leaf))
+      (scan-node! db charge! (get nodes alias) candidates visit))))
+
+(defn- subtree!
+  [{:keys [db nodes adjacency budget charge! leaf!]} alias parent-edge candidates accept]
+  (let [edges (remove #(= (:other %) (:other parent-edge)) (get adjacency alias))
+        children (volatile! [])]
+    (try
+      ;; Keep each independent branch's sum separate until multiplication.
+      (doseq [{:keys [other out? attr] :as edge} edges]
+        (let [child-edge {:other alias :out? out? :attr attr}
+              node (get nodes other)
+              leaf? (empty? (remove #(= (:other %) alias) (get adjacency other)))
+              weights (collect budget (:exists-only? node)
+                        (fn [add!]
+                          (when-not (and leaf! leaf? (not out?)
+                                         (leaf! other node attr add! charge!))
+                            (subtree! {:db db :nodes nodes :adjacency adjacency
+                                       :budget budget :charge! charge! :leaf! leaf!}
+                                      other child-edge nil add!))))]
+          (vswap! children conj [edge weights])))
+      (scan-subtree! db charge! nodes alias parent-edge @children candidates accept)
+      (finally
+        (doseq [[_ weights] @children] (release-map! budget weights))))))
+
+(defn produce!
+  "Emit [root-eid weight] as two arguments for a typed count-plan tree.
+
+   The caller holds columns/with-read for the entire call. candidates is nil
+   or a set of permitted root IDs. leaf!, when supplied, may handle an
+   incoming leaf as (leaf! alias node attr add! charge!). It adds
+   [parent-eid weight] through add! and charges scanned rows through charge!.
+   Return truthy only after handling the whole leaf. Unsupported shapes or
+   excess live entries throw a tagged fallback exception."
+  [db {:keys [nodes edges]} root candidates leaf! emit!]
+  (when-not (and (contains? nodes root)
+                 (or (nil? candidates) (set? candidates)))
+    (decline! :root))
+  (let [graph (adjacency edges)
+        work (volatile! 0)
+        charge! (fn [n]
+                  (when-not (and (integer? n) (not (neg? n))) (decline! :invalid-charge))
+                  (when (> (vswap! work +' n) max-scanned-rows) (decline! :scan-budget)))]
+    (when-not (and (= (dec (count nodes)) (count edges))
+                   (every? (fn [[a _ b]] (and (contains? nodes a) (contains? nodes b) (not= a b))) edges)
+                   (connected? graph nodes root))
+      (decline! :not-tree))
+    (subtree! {:db db :nodes nodes :adjacency graph :budget (volatile! 0)
+               :charge! charge! :leaf! leaf!}
+              root nil candidates emit!)
+    true))

@@ -13,11 +13,12 @@
 
 (defn- normalized-shape [shape]
   (when (and (map? shape)
-             (= :count-tree-leaf (:op shape))
+             (contains? #{:count-tree-leaf :block-count-leaf} (:op shape))
              (contains? presence-types (:presence-type shape))
              (= "r" (:ref-type shape))
-             (= "l" (:filter-type shape))
-             (= '<= (:filter-op shape))
+             (or (and (= "l" (:filter-type shape)) (= '<= (:filter-op shape)))
+                 (and (= :block-count-leaf (:op shape))
+                      (nil? (:filter-type shape)) (= :present (:filter-op shape))))
              (contains? #{4 8} (:ref-width shape)))
     (select-keys shape shape-keys)))
 

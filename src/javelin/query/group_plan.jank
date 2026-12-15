@@ -1,0 +1,117 @@
+(ns javelin.query.group-plan
+  "Prove which tree branches contribute multiplicity to a grouped Datalog count."
+  (:require [clojure.set :as set]
+            [javelin.query :as query]
+            [javelin.query.branch :as branch]
+            [javelin.query.expression :as expr]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.semijoin :as semijoin]))
+
+(defn- count-form? [form]
+  (and (seq? form) (contains? '#{count count-distinct} (first form))))
+
+(defn- grouped-query [form]
+  (let [items (if (map? form) (:find form) form)]
+    (when (and (sequential? items) (some count-form? items))
+      (let [{:keys [find] :as q} (query/sections form)]
+        (when (and (some count-form? find) (some expr/variable? find)) q)))))
+
+(defn candidate? [form] (some? (grouped-query form)))
+
+(defn- reject! [reason]
+  (throw (ex-info "Grouped count requires general evaluation" {::reason reason})))
+
+(defn rejection [error] (::reason (ex-data error)))
+
+(defn- search? [clause]
+  (and (vector? clause) (seq? (first clause))
+       (contains? '#{fulltext vec-neighbors} (ffirst clause))))
+
+(defn prepare
+  "Capture only the logical projection and substitution slots. Search
+   results and physical column descriptors belong to one execution."
+  [form]
+  (when-let [{:keys [find where] :as q} (grouped-query form)]
+    (let [params (vec (rest (:in q)))
+          body (filterv (complement search?) where)
+          used (filterv (expr/variables body) params)
+          bind (when (seq used) (branch/prepare-inputs {:in (into '[$] used) :where body}))]
+      {:query q :groups (filterv expr/variable? find) :aggregate (first (filter count-form? find))
+       :params params :search? (some search? where)
+       :attrs (into #{} (filter keyword?) (tree-seq sequential? seq body))
+       :bind (if (empty? used) (constantly body)
+               (fn [values] (when bind (:where (bind (mapv values used))))))})))
+
+(defn request [{:keys [query groups aggregate params search? attrs bind]} inputs source]
+  (let [{:keys [find where with]} query
+        [_ arg] aggregate
+        bindings (get query :in '[$])
+        values (zipmap params (rest inputs))]
+    (when-not (and (seq groups) (= (count find) (inc (count groups)))
+                   (= 2 (count aggregate)) (expr/variable? arg)
+                   (every? #{:find :where :with :in :order-by :limit :offset :keys :strs :syms} (keys query))
+                   (sequential? where) (or (nil? with) (sequential? with))
+                   (every? expr/variable? with))
+      (reject! :unsupported-group-projection))
+    (when-not (and (= (count bindings) (count inputs)) (= '$ (first bindings))
+                   (every? expr/variable? params) (= (count params) (count values))
+                   (not-any? #(contains? values %) (concat groups [arg] with)))
+      (reject! :unsupported-inputs))
+    (let [ranked (when search?
+                   (let [prepared (query/prepare query (cons (source (first inputs)) (rest inputs)))
+                         plan (hybrid/ranked-plan prepared)]
+                     ;; Search may constrain the root. Other search bindings
+                     ;; could change the grouping basis or create a new join.
+                     (when-not (and plan (not (contains? values (:entity plan)))
+                                    (every? #(every? #{'_} (rest (:terms %))) (:searches plan)))
+                       (reject! :unsupported-group-search))
+                     plan))
+          body (bind values)]
+      (when-not body (reject! :unsupported-inputs))
+      (when (some #(get-in (first inputs) [:schema % :db/noindex]) attrs)
+        (reject! :unindexed-group-field))
+      {:query query :values values :groups groups :aggregate aggregate
+       :where body :attrs attrs :ranked ranked})))
+
+(defn- determined
+  "Cardinality-one edges determine the target from the source. A group
+   label alone never proves the identity of the entity holding the label."
+  [initial edges]
+  (loop [known initial]
+    (let [more (reduce (fn [out [a _ b]] (if (contains? out a) (conj out b) out)) known edges)]
+      (if (= known more) known (recur more)))))
+
+(defn- connected? [aliases edges]
+  ;; A subgraph of a tree is connected exactly when it has n-1 edges.
+  (= (dec (count aliases))
+     (count (filter (fn [[a _ b]] (and (aliases a) (aliases b))) edges))))
+
+(defn plan [db {:keys [where query groups aggregate ranked] :as request}]
+  (let [{:keys [nodes edges] :as shape} (semijoin/count-plan {:where where} db)]
+    (when-not shape (reject! :unsupported-group-tree))
+    (let [[op arg] aggregate
+          aliases (set (keys nodes))
+          fields (into {} (keep (fn [clause]
+                                  (when (and (vector? clause) (= 3 (count clause))
+                                             (expr/variable? (nth clause 2)))
+                                    [(nth clause 2) [(first clause) (second clause)]])))
+                       where)
+          positions (mapv #(if (aliases %) [% :db/id] (get fields %)) groups)
+          root (ffirst positions)
+          basis (into (conj (set groups) arg) (when (= op 'count) (:with query)))
+          known (determined (set/intersection basis aliases) edges)]
+      (when-not (and root (every? #(= root (first %)) positions)
+                     (or (nil? ranked) (= root (:entity ranked))))
+        (reject! :unsupported-group-root))
+      ;; An unobserved branch is existential only if every observed alias
+      ;; on the other side is determined. Otherwise separate children could
+      ;; project the same tuple, and multiplying their counts would overcount.
+      (when-not (and (aliases arg) (known root) (connected? known edges)
+                     (every? #(or (aliases %) (contains? fields %)) (:with query))
+                     (every? #(or (known %) (known (first (get fields %)))) basis))
+        (reject! :unsupported-group-basis))
+      (let [exists (set/difference aliases known)
+            nodes (reduce #(assoc-in %1 [%2 :exists-only?] true) nodes exists)]
+        (assoc request :root root :group-fields (mapv second positions)
+               :mode (if (= known #{root}) :distinct-root :multiplicity)
+               :exists-only exists :tree (assoc shape :nodes nodes))))))

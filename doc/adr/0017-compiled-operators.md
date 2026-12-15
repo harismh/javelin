@@ -30,6 +30,40 @@ branch weights. Then test three extensions.
 3. Push down ordering and limits only when collation and distinctness
    allow it. Bound intermediate memory and spill partitions when needed.
 
+## Grouped count prototype
+
+The [planner](../../src/javelin/query/group_plan.jank) accepts one
+`count` or `count-distinct` over an entity variable. Group keys must
+come from a single root. The planner starts with the group keys, counted
+entity and, for `count`, the `:with` variables. It follows cardinality-one
+references from each known entity. If the resulting subtree is connected
+and determines the root and all required values, the remaining branches
+only test existence. Otherwise the general evaluator deduplicates tuples.
+
+[Generated loops](../../src/javelin/query/count_kernel.jank) read incoming
+reference leaves with an optional presence field and an optional signed
+integer upper bound. The shape includes reference width and predicate.
+Prepared queries cache scalar binding slots. Each invocation obtains the
+columns, cutoff and any ranked root IDs from the requested revision.
+Dynamic runtimes can use `(d/prepare-q db form {:compile :jit})` to compile
+the loop on demand. The default implementation selects an ahead-of-time
+loop generated from the same form.
+
+The [block reducer](../../src/javelin/query/block_counts.jank) visits up to
+4,096 positions per batch and sums incoming contributions in a sparse map
+per branch. Independent branches multiply only after all their batches
+finish. Counts promote beyond 64 bits. [Grouping](../../src/javelin/query/grouped.jank)
+compares decoded strings across pools. Ordering, offsets and limits apply
+after grouping.
+
+`d/explain` reports `:grouped-count`, the chosen branches and their cache
+state, existence checks, search indexes and execution limits. Planning
+failures carry `:typed-fallback-reason`. At runtime, exceeding 1,048,576
+live parent entries, 1,048,576 candidate IDs or 67,108,864 scanned
+positions discards partial results and retries in the general evaluator.
+These limits cover the join reducer. The final groups, search hits and
+general evaluator can still grow with the data. Spilling is open work.
+
 ## Execution across blocks
 
 Pass a block's first entity ID, row count, presence bits and typed values

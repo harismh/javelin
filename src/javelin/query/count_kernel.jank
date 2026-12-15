@@ -142,11 +142,72 @@
                    (add-reference! key# base# size# out#))))
              nil))))))
 
+(defn- stream-width [shape]
+  (when (and (= :block-count-leaf (:op shape))
+             (or (and (= :present (:filter-op shape)) (nil? (:filter-type shape)))
+                 (and (= '<= (:filter-op shape)) (= "l" (:filter-type shape))))
+             (contains? #{"l" "r" "s" "t" "d"} (:presence-type shape))
+             (= "r" (:ref-type shape)) (contains? #{4 8} (:ref-width shape)))
+    (:ref-width shape)))
+
+(defn- stream-input [lo hi [presence reference filter :as cols] width cutoff filtered?]
+  ;; Only physical intervals from a pinned snapshot enter the native loop.
+  (when-not (and (int64/fits? lo) (int64/fits? hi) (<= 0 lo hi)
+                 (< (- hi lo) max-domain)
+                 (= "r" (:type reference)) (= width (:width reference))
+                 (= (if filtered? 3 2) (count cols))
+                 (or (not filtered?) (and (int64/fits? cutoff) (= "l" (:type filter))
+                                          (= 8 (:width filter))))
+                 (every? #(<= (:lo %) lo hi (:hi %)) cols))
+    (throw (ex-info "Invalid block count kernel input" {:lo lo :hi hi})))
+  {:rows (inc (- hi lo))
+   :existence (bitmap-input presence lo hi)
+   :reference (bitmap-input reference lo hi)
+   :ref-values (value-input reference lo hi)
+   :filter (when filtered? (bitmap-input filter lo hi))
+   :filter-values (when filtered? (value-input filter lo hi))})
+
+(defmacro ^:private emit-parent! [width native-type refs row emit!]
+  `(let [key# (~native-type 0)]
+     (cpp/memcpy (cpp/& key#) (cpp/+ ~refs (cpp/* ~row ~width)) ~width)
+     (~emit! (long key#) 1)
+     nil))
+
+(defn- emit-stream [width filtered?]
+  ;; Emit contributions instead of indexing a sum array by the parent ID.
+  ;; Different blocks may point at the same parent, arbitrarily far away.
+  (let [ref-type (case width 4 'cpp/uint32_t 8 'cpp/uint64_t)]
+    `(fn [lo# hi# cols# cutoff# emit!#]
+       (let [input# (stream-input lo# hi# cols# ~width cutoff# ~filtered?)
+             n# (cpp/int64_t (:rows input#))
+             existence# (cpp/unbox (:* char) (first (:existence input#)))
+             ei# (cpp/int64_t (second (:existence input#)))
+             ref-bits# (cpp/unbox (:* char) (first (:reference input#)))
+             ri# (cpp/int64_t (second (:reference input#)))
+             refs# (cpp/+ (cpp/unbox (:* char) (first (:ref-values input#)))
+                          (cpp/int64_t (second (:ref-values input#))))]
+         (if ~filtered?
+           (let [filter-bits# (cpp/unbox (:* char) (first (:filter input#)))
+                 fi# (cpp/int64_t (second (:filter input#)))
+                 filters# (cpp/+ (cpp/unbox (:* char) (first (:filter-values input#)))
+                                 (cpp/int64_t (second (:filter-values input#))))
+                 limit# (cpp/int64_t cutoff#)]
+             (masks/present-rows [row# n#] [existence# ei# ref-bits# ri# filter-bits# fi#]
+               (let [value# (cpp/int64_t 0)]
+                 (cpp/memcpy (cpp/& value#) (cpp/+ filters# (cpp/* row# 8)) 8)
+                 (when (cpp/<= value# limit#)
+                   (emit-parent! ~width ~ref-type refs# row# emit!#)))
+               nil))
+           (masks/present-rows [row# n#] [existence# ei# ref-bits# ri#]
+             (emit-parent! ~width ~ref-type refs# row# emit!#)))
+         nil))))
+
 (defn generated-form
   "Return a printable jank form for a whitelisted kernel shape, or nil."
   [shape]
-  (when-let [width (shape-width shape)]
-    (emit-leaf width)))
+  (if-let [width (stream-width shape)]
+    (emit-stream width (= '<= (:filter-op shape)))
+    (when-let [width (shape-width shape)] (emit-leaf width))))
 
 (defmacro ^:private static-leaf [width]
   (emit-leaf width))
@@ -154,10 +215,22 @@
 (def ^:private ref4 (static-leaf 4))
 (def ^:private ref8 (static-leaf 8))
 
+(defmacro ^:private static-stream [width filtered?]
+  (emit-stream width filtered?))
+
+(def ^:private stream4 (static-stream 4 false))
+(def ^:private stream8 (static-stream 8 false))
+(def ^:private filtered4 (static-stream 4 true))
+(def ^:private filtered8 (static-stream 8 true))
+
 (defn aot-kernel
   "Select a width-specialized, ahead-of-time-emittable native function."
   [shape]
-  (case (shape-width shape) 4 ref4 8 ref8 nil))
+  (if-let [width (stream-width shape)]
+    (if (= '<= (:filter-op shape))
+      (if (= width 4) filtered4 filtered8)
+      (if (= width 4) stream4 stream8))
+    (case (shape-width shape) 4 ref4 8 ref8 nil)))
 
 (defn compile-kernel
   "Compile the audited form on a dynamic runtime, or use its AOT equivalent."

@@ -1,0 +1,66 @@
+(ns grouped-reuse
+  "Compare one filtered leaf of grouped STATS-CEB query 2 with and without compilation."
+  (:include "time.h")
+  (:require [javelin.core :as d]
+            [javelin.query.branch :as branch]
+            [javelin.query.count-kernel :as kernel]
+            [javelin.query.count-tree :as tree]))
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read monotonic clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(def pairs
+  '[:find ?user (count ?comment) :with ?badge :in $ ?cutoff
+    :where [?comment :comments/Id _] [?comment :comments/UserId ?user]
+           [?comment :comments/Score 0]
+           [?badge :badges/Id _] [?badge :badges/UserId ?user]
+           [?badge :badges/Date ?date] [(<= ?date ?cutoff)]])
+
+(def cutoff 1410445986)
+
+(defn- variant [db [mode build]]
+  (let [setup (atom 0)
+        compiler (when build
+                   (tree/compiler mode
+                     (fn [shape]
+                       (let [start (nanos)
+                             compiled (build shape)]
+                         (swap! setup + (- (nanos) start))
+                         compiled))))
+        run (d/prepare-q db pairs)]
+    {:mode mode :setup setup :cache (:cache compiler) :samples (atom [])
+     :run (fn [] (binding [tree/*compiler* compiler] (run [cutoff])))}))
+
+(defn- compare! [db]
+  (let [runners (mapv #(variant db %)
+                  (cond-> [[:masks nil] [:generated kernel/aot-kernel]]
+                    (kernel/dynamic-runtime?) (conj [:jit kernel/compile-kernel])))
+        reference (atom nil)]
+    (assert (= :grouped-count (get-in (d/explain {} pairs db cutoff)
+                                [:selected-plan-alternative :method])))
+    ;; One cold call, then nine warm calls in rotating order. Check every
+    ;; group against the mask path and the total against SQL outside the timer.
+    (doseq [round (range 10)]
+      (dotimes [i (count runners)]
+        (let [{:keys [run samples]} (nth runners (mod (+ i round) (count runners)))
+              start (nanos)
+              result (run)
+              elapsed (- (nanos) start)]
+          (when-not @reference (reset! reference (into {} result)))
+          (assert (= 12047 (count result)))
+          (assert (= 10220614 (reduce +' 0 (map second result))))
+          (assert (= @reference (into {} result)))
+          (swap! samples conj elapsed))))
+    (doseq [{:keys [mode samples setup cache]} runners]
+      (let [stats (when cache (branch/cache-stats cache))]
+        (when cache (assert (= [1 9] [(:compiles stats) (:hits stats)])))
+        (println {:mode mode :first-ns (first @samples) :setup-ns @setup
+                  :warm-median-ns (nth (sort (rest @samples)) 4)
+                  :warm-ns (vec (rest @samples)) :cache stats})))))
+
+(let [data (or (first *command-line-args*) "target/jank/stats-ceb")
+      db (d/open-column-db (str data "/columns"))]
+  (try (compare! db) (finally (d/close-db db))))

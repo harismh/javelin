@@ -54,6 +54,10 @@ Keep M2 recovery tests running as indexes change. Measure each new
 lookup and its write cost once its results match a scan. Save full
 comparisons for milestone reviews or reproducible regressions.
 
+M4 starts with [grouped counts across blocks](README.md#grouped-counts-across-blocks).
+Use the same queries to compare sparse probes with scans before extending
+the compiler to more join shapes.
+
 ## M0 Measure contention
 
 First separate the four connection metadata reads from the two snapshot
@@ -160,11 +164,17 @@ query cost, write amplification and index size on graph and search workloads.
 
 ## M4 Compile more Datalog to jank
 
-Start with grouped counts across blocks. Merge contributions to shared
-parents and test string dictionaries across groups. Vary batch size
-independently of the storage layout. Extend the compiler to multivalued
-attributes, top-k queries and cyclic joins. Test sparse probes and dense
-scans on the same query. Spill joins that exceed the memory budget.
+The first [grouped count path](src/javelin/query/group_count.jank) combines
+weights for shared parents across blocks. [Differential tests](test/jank/group_count.jank)
+cover multiplicity, prepared queries, revision changes and ranked search.
+[Group keys](test/jank/grouped.jank) use decoded values across string pools.
+The [regrouped STATS-CEB workload](benchmarks/stats-ceb/README.md#grouped-counts)
+checks totals for all 146 joins.
+
+Next, vary the 4,096-row execution batch independently of storage layout.
+Measure when probing incoming references for a few matching parents beats
+scanning all children. Bound group memory and spill oversized partitions.
+Extend the compiler to multivalued attributes, top-k queries and cyclic joins.
 
 Check results against the general evaluator or independent reference
 answers. Track compilation time, reuse, execution time and peak footprint

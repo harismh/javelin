@@ -1,0 +1,36 @@
+(ns javelin.query.grouped
+  "Reduce weighted root contributions into groups within one column snapshot."
+  (:require [javelin.columns :as columns]))
+
+(defn- group-key [fields pool eid]
+  (loop [at 0 key (transient [])]
+    (if (= at (count fields))
+      (persistent! key)
+      (let [field (nth fields at)
+            value (if (= field :db/id) eid (columns/cell-at pool field eid))]
+        (when (some? value)
+          (recur (inc at) (conj! key value)))))))
+
+(defn aggregate
+  "Return a map of group-value vectors to exact counts. :db/id denotes the
+   root entity. Call produce! synchronously with an emitter taking a root
+   ID and a nonnegative integer weight. Missing fields and zero weights
+   do not contribute. :distinct-root counts each matched root once."
+  [{:keys [columns pool] :as db} attrs mode produce!]
+  (when-not (and (seq attrs) (#{:multiplicity :distinct-root} mode))
+    (throw (ex-info "Invalid grouped count specification" {:attributes attrs :mode mode})))
+  (let [fields (mapv #(if (= % :db/id) :db/id (get columns %)) attrs)
+        counts (volatile! (transient {}))
+        distinct? (= mode :distinct-root)
+        seen (when distinct? (volatile! (transient #{})))]
+    (letfn [(emit! [eid weight]
+              (when-not (and (integer? eid) (<= 0 eid 9223372036854775807)
+                             (integer? weight) (not (neg? weight)))
+                (throw (ex-info "Invalid grouped count contribution" {:eid eid :weight weight})))
+              (when (and (pos? weight) (or (not distinct?) (not (contains? @seen eid))))
+                (when-let [key (group-key fields pool eid)]
+                  (when distinct? (vswap! seen conj! eid))
+                  (vreset! counts (assoc! @counts key (+' (get @counts key 0)
+                                                          (if distinct? 1 weight)))))))]
+      (columns/with-read db #(produce! emit!))
+      (persistent! @counts))))

@@ -1,0 +1,58 @@
+(ns javelin.query.group-count
+  "Execute grouped counts on typed blocks, keeping all physical data inside
+   the current read scope and applying the result window after grouping."
+  (:require [javelin.query :as query]
+            [javelin.query.block-branch :as branch]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.group-plan :as plan]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.store :as store]))
+
+(defn- describe [db {:keys [tree root mode aggregate group-fields exists-only ranked]} leaves]
+  (let [report (cond-> {:method :grouped-count :root root :aggregate aggregate
+                        :group-fields group-fields :weight-mode mode :exists-only exists-only
+                        :batch-rows blocks/block-rows :limits blocks/limits :joins (:edges tree)
+                        :branches (branch/describe leaves (:columns db))}
+                 ranked (assoc :searches (:reports ranked) :index-revision (:revision db)))]
+    {:access-path-selected? true :preferred-access-plan report :selected-plan-alternative report}))
+
+(defn- reduce-groups [db {:keys [root tree mode group-fields]} leaves ids]
+  (if (and ids (empty? ids))
+    {}
+    (grouped/aggregate db group-fields mode
+      (fn [emit!]
+        (blocks/produce! db tree root ids (branch/executor leaves (:columns db)) emit!)))))
+
+(defn- finish [{:keys [query values groups]} counts count?]
+  (let [indices (zipmap groups (range))
+        slots (mapv indices (:find query))
+        rows (mapv (fn [[key n]] (mapv #(if (nil? %) n (nth key %)) slots)) counts)]
+    (query/finish-groups query values rows count?)))
+
+(defn dispatch [mode count? form inputs binder source]
+  (let [database (first inputs)
+        prepared (when (or (:columns database) (:transactional-base database))
+                   (cond (map? binder) binder (= :auto binder) (plan/prepare form)))]
+    (when prepared
+      (try
+        (let [{:keys [attrs ranked] :as request} (plan/request prepared inputs source)
+              ids (when (and ranked (= :execute mode)) (hybrid/candidate-ids ranked))
+              run (fn [db]
+                    (let [{:keys [root tree] :as physical} (plan/plan db request)
+                          leaves (branch/leaves tree root (:columns db))]
+                      (if (= :explain mode)
+                        [:result (describe db physical leaves)]
+                        [:groups (reduce-groups db physical leaves ids)])))
+              [status result]
+              (cond
+                (:columns database) (run database)
+                (:scan database) [:fallback :sparse-column-overlay]
+                (or (neg? (:revision database)) (not (store/connection database)))
+                [:fallback :unpublished-snapshot]
+                :else (store/with-query-fields database attrs #(vector :fallback %) run))]
+          (if (= :groups status) [:result (finish request result count?)] [status result]))
+        (catch cpp/jank.runtime.object_ref e
+          (if-let [reason (or (plan/rejection e) (when (blocks/fallback? e) (:reason (ex-data e))))]
+            [:fallback reason]
+            (throw e)))))))

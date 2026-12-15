@@ -104,13 +104,20 @@
           (let [h (header txn)]
             (if-let [reject (accept txn h)]
               [:fallback reject]
-              (if (= :probes mode)
+              (cond
+                (set? mode)
+                (or (transactional/with-fields txn h (:entities lease) mode
+                      (fn [raw]
+                        [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))]))
+                    [:fallback :sparse-column-overlay])
+                (= :probes mode)
                 [:result (transactional/with-probes txn h (:entities lease)
                            (fn [probe]
                              (f (fn [eid attr]
                                   (when-not (and @active (owner?))
                                     (throw (ex-info "Column probe outside its reader scope" {})))
                                   (probe eid attr)))))]
+                :else
                 (or (transactional/with-snapshot txn h
                       (fn [raw]
                         [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))])
@@ -548,6 +555,9 @@
 
 (defn with-query-columns [database fallback f]
   (with-current-columns database :typed fallback f))
+
+(defn with-query-fields [database attrs fallback f]
+  (with-current-columns database (set attrs) fallback f))
 
 (defn with-query-probes
   "Run a candidate join with a scoped (probe eid attr) for this revision.

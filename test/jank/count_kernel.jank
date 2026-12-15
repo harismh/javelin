@@ -83,8 +83,29 @@
                        (catch cpp/jank.runtime.object_ref _ true)))))
       (finally (cpp/free sum-ptr) (release! allocations)))))
 
+(defn- check-stream! [width filtered?]
+  (let [allocations (volatile! [])
+        descriptor (cond-> (assoc (shape width) :op :block-count-leaf)
+                     (not filtered?) (assoc :filter-op :present :filter-type nil))
+        high (if (= width 4) 4294967295 9223372036854775807)]
+    (try
+      (let [p (make-column! allocations 0 180 "l" 8 {1 2 65 5 70 13 128 1})
+            r (make-column! allocations 1 180 "r" width {1 high 65 0 66 7 70 8 128 high})
+            f (make-column! allocations 1 170 "l" 8 {1 15 65 -7 128 2})
+            cols (if filtered? [p r f] [p r])]
+        (doseq [compiled [(kernel/aot-kernel descriptor) (kernel/compile-kernel descriptor)]]
+          (let [out (volatile! [])
+                emit! (fn [eid n] (vswap! out conj [eid n]))]
+            (compiled 1 126 cols 5 emit!)
+            (compiled 127 170 cols 5 emit!)
+            (assert (= (if filtered? [[0 1] [high 1]] [[high 1] [0 1] [8 1] [high 1]]) @out))
+            (assert (try (compiled 1 170 (assoc-in cols [1 :values :size] 1) 5 emit!) false
+                         (catch :default _ true))))))
+      (finally (release! allocations)))))
+
 (defn verify! []
   (doseq [width [4 8]]
+    (doseq [filtered? [true false]] (check-stream! width filtered?))
     (let [desc (shape width)
           generated (kernel/generated-form (assoc desc :untrusted '(throw "never evaluate this")))]
       (assert (seq? generated))

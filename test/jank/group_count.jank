@@ -1,0 +1,154 @@
+(ns group-count-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.branch :as branch]
+            [javelin.query.count-kernel :as kernel]
+            [javelin.query.count-tree :as tree]))
+
+(def root (first *command-line-args*))
+(def path (str root "/db"))
+(def dir (str root "-columns"))
+(def schema {:movie/genre {:db/valueType :db.type/string}
+             :movie/title {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+             :actor/film {:db/valueType :db.type/ref}
+             :actor/year {:db/valueType :db.type/long}
+             :review/actor {:db/valueType :db.type/ref}
+             :director/film {:db/valueType :db.type/ref}})
+(def rows
+  (into [{:db/id 1 :movie/genre "Drama" :movie/title "Red sky"}
+         {:db/id 2 :movie/genre "Drama" :movie/title "Blue sky"}
+         {:db/id 3 :movie/genre "Comedy" :movie/title "Red sea"}
+         {:db/id 4 :movie/genre "Uncredited" :movie/title "Blue sea"}
+         {:db/id 50 :director/film 1} {:db/id 5000 :director/film 1}
+         {:db/id 51 :director/film 2} {:db/id 52 :director/film 3}
+         {:db/id 91 :actor/film 2 :actor/year 2001} {:db/id 92 :actor/film 3 :actor/year 2005}
+         {:db/id 93 :actor/film 4 :actor/year 2004} {:db/id 94 :actor/film 3}
+         {:db/id 201 :review/actor 100} {:db/id 8200 :review/actor 100}
+         {:db/id 203 :review/actor 102} {:db/id 204 :review/actor 91}
+         {:db/id 205 :review/actor 92}]
+        (map (fn [i] {:db/id (if (< i 10) (+ 100 i) (+ 9000 i))
+                      :actor/film 1 :actor/year (+ 2000 i)}) (range 20))))
+
+(def pairs '[:find ?genre (count ?a) :with ?d :in $ ?cut
+             :where [?film :movie/genre ?genre]
+                    [?a :actor/film ?film] [?a :actor/year ?year] [(<= ?year ?cut)]
+                    [?d :director/film ?film]
+             :order-by [?genre]])
+(def query-map (query/sections pairs))
+(def actors (dissoc query-map :with))
+(def films (assoc query-map :find '[?genre (count-distinct ?film)]))
+(def shared '[:find ?film (count ?a) :with ?d
+              :where [?a :actor/film ?film] [?d :director/film ?film]
+              :order-by [?film]])
+(def mixed (-> query-map
+               (assoc :in '[$ ?cut ?word ?vec])
+               (update :where into
+                 '[[(fulltext $ :movie/title ?word) [[?film _ _]]]
+                   [(vec-neighbors $ :embedding ?vec {:top 2}) [[?film _ _]]]])))
+
+(defn- plan [db form args]
+  (:selected-plan-alternative (apply d/explain {} form db args)))
+
+(defn- verify [db ref form args]
+  (let [expected (apply d/q form ref args)
+        report (plan db form args)
+        actual (apply d/q form db args)]
+    (assert (= :grouped-count (:method report)) [form report])
+    (assert (= expected actual) [form args expected actual])
+    (assert (= actual ((d/prepare-q db form) db args)))
+    (assert (= (count actual) (apply d/count-query form db args)
+               ((d/prepare-q db form {:result :count}) db args)))
+    actual))
+
+(defn- verify-base [db ref]
+  (assert (= [["Comedy" 1] ["Drama" 41]] (verify db ref pairs [2050])))
+  (assert (= [["Comedy" 1] ["Drama" 21]] (verify db ref actors [2050])))
+  (assert (= [["Comedy" 1] ["Drama" 2]] (verify db ref films [2050])))
+  (assert (= [["Drama" 5]] (verify db ref pairs [2001])))
+  (assert (= [] (verify db ref pairs [1900])))
+  (assert (= [[1 40] [2 1] [3 2]] (verify db ref shared [])))
+  (assert (= [["Drama" 41]]
+             (verify db ref (assoc query-map :in '[$ ?cut ?n ?skip] :limit '?n :offset '?skip)
+                     [2050 1 1])))
+  (assert (= '#{?d} (:exists-only (plan db actors [2050]))))
+  (assert (= :distinct-root (:weight-mode (plan db films [2050]))))
+  (assert (= blocks/limits (:limits (plan db pairs [2050]))))
+  ;; The same grandchild branch can qualify the actor, multiply the
+  ;; director pairs or count distinct reviews independently of directors.
+  (let [reviews (update query-map :where conj '[?r :review/actor ?a])]
+    (assert (= [["Comedy" 1] ["Drama" 5]] (verify db ref reviews [2050])))
+    (assert (= [["Comedy" 1] ["Drama" 7]]
+               (verify db ref (assoc reviews :find '[?genre (count ?r)]) [2050])))
+    (assert (= [["Comedy" 1] ["Drama" 4]]
+               (verify db ref (assoc reviews :find '[?genre (count-distinct ?r)]) [2050]))))
+  ;; A partial aggregate must be discarded if a later branch exceeds its budget.
+  (with-redefs [blocks/produce! (fn [_ _ _ _ _ emit!]
+                                 (emit! 1 999)
+                                 (throw (ex-info "Test budget"
+                                          {:javelin.query.block-counts/fallback true :reason :entry-budget})))]
+    (assert (= (d/q pairs ref 2050) (d/q pairs db 2050))))
+  (assert (= [{:pairs 1 :genre "Drama" :movie 2} {:pairs 1 :genre "Comedy" :movie 3}]
+             (verify db ref (assoc query-map :find '[(count ?film) ?genre ?film] :with '[?a ?d]
+                                              :order-by '[0 :desc ?film] :limit 2 :offset 1
+                                              :keys '[pairs genre movie]) [2050])))
+  (let [unsupported '[:find ?genre (count ?title) :where
+                      [?film :movie/genre ?genre] [?film :movie/title ?title] :order-by [?genre]]]
+    (assert (= :unsupported-group-basis (:typed-fallback-reason (d/explain {} unsupported db))))
+    (assert (= (d/q unsupported ref) (d/q unsupported db)))))
+
+(d/with-conn [src (d/create-conn nil schema)]
+  (d/transact! src rows)
+  (let [n (d/export-columns! @src dir)
+        db (d/open-column-db dir)]
+    (try
+      (let [compiler (tree/compiler :generated kernel/aot-kernel)
+            stats #(branch/cache-stats (:cache compiler))]
+        (binding [tree/*compiler* compiler]
+          (let [run (d/prepare-q db pairs)
+                branches (:branches (plan db pairs [2004]))]
+            (assert (= 2 (count branches)))
+            (assert (every? #(and (seq? (:jank %)) (not (:cached? %))) branches))
+            (assert (zero? (:compiles (stats))))
+            (with-redefs [branch/prepare-inputs (fn [_] (throw (ex-info "Reanalyzed input slots" {})))]
+              (assert (= [["Drama" 11]] (run [2004])))
+              (assert (= [["Comedy" 1] ["Drama" 41]] (run [2050]))))
+            (assert (= 2 (:compiles (stats))))
+            (assert (every? :cached? (:branches (plan db pairs [2050])))))))
+      (when tree/jit-compiler
+        (assert (= [["Drama" 11]] ((d/prepare-q db pairs {:compile :jit}) [2004]))))
+      (verify-base db @src)
+      (finally (d/close-db db)))
+    (d/with-conn [c (d/create-conn path (assoc schema :embedding {:db/valueType :db.type/vec})
+                      {:wal? true :vector-opts {:dimensions 2}})]
+      (d/fill-transactional-columns! c dir n)
+      (verify-base @c @src)
+      (let [before @c
+            run (d/prepare-q before pairs)
+            far 4294967301]
+        (d/transact! c [{:db/id far :movie/genre "Drama" :movie/title "Far sky"}
+                        {:db/id (inc far) :actor/film far :actor/year 2002}
+                        {:db/id (+ far 2) :director/film far}
+                        {:db/id (+ far 3) :actor/film 1 :actor/year 2001}
+                        [:db/retract 51 :director/film 2]])
+        (assert (= [["Comedy" 1] ["Drama" 43]] (run [2050])))
+        (assert (= [["Comedy" 1] ["Drama" 41]] (run before [2050])))
+        (assert (= :snapshot-not-current (:typed-fallback-reason (d/explain {} pairs before 2050))))
+        (doseq [form [pairs actors films]]
+          (verify @c (dissoc @c :transactional-base) form [2050]))
+        (d/compact-transactional-columns! c)
+        (verify @c (dissoc @c :transactional-base) pairs [2050])
+        (d/transact! c [[:db/add 1 :embedding [0 0]] [:db/add 2 :embedding [1 1]]
+                        [:db/add 3 :embedding [3 3]] [:db/add far :embedding [2 2]]])
+        (let [db @c ref (dissoc db :transactional-base :search-indexes)]
+          (assert (= [["Drama" 42]] (verify db ref mixed [2050 "red" [0 0]])))
+          (assert (= [["Comedy" 1]] (verify db ref mixed [2050 "red" [3 3]])))
+          (assert (empty? (verify db ref mixed [2050 "absent" [0 0]])))
+          (assert (= [:fulltext :vector] (mapv :method (:searches (plan db mixed [2050 "red" [0 0]])))))
+          (with-redefs [query/facts (fn [& _] (throw (ex-info "Unexpected row access" {})))]
+            (assert (= [["Drama" 42]] (d/q mixed db 2050 "red" [0 0])))))))))
+
+(d/with-conn [c (d/get-conn path)]
+  (verify @c (dissoc @c :transactional-base :search-indexes) mixed [2050 "red" [0 0]]))
+
+(println "JANK-GROUP-COUNT-PASSED")

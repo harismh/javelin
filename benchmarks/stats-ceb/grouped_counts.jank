@@ -1,0 +1,42 @@
+(ns grouped-stats-checks
+  "Regroup STATS-CEB joins and verify their totals against the SQL answers."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query :as query]
+            [javelin.query.semijoin :as semijoin]))
+
+(def data (or (first *command-line-args*) "target/jank/stats-ceb"))
+;; Direct parent, shared reference without a user pattern, high fan-out
+;; across a nested join, and a group with an outgoing reference.
+(def roots '{1 ?row_u 2 ?join_c_UserId 58 ?row_u 146 ?row_p})
+(def all? (= "--all" (second *command-line-args*)))
+(def rows? (= "--rows" (second *command-line-args*)))
+
+(defn- busiest-parent [db query]
+  (let [edges (:edges (semijoin/count-plan query db))
+        incoming (frequencies (map last edges))]
+    (first (sort-by (fn [entity] [(- (incoming entity)) (str entity)]) (keys incoming)))))
+
+(let [db (d/open-column-db (str data "/columns"))]
+  (try
+    (let [forms (edn/read-string (slurp (str data "/queries.edn")))
+          cases (if all? forms (filter #(contains? roots (:id %)) forms))]
+      (assert (= (if all? (set (range 1 147)) (set (keys roots))) (set (map :id cases))))
+      (doseq [{:keys [id expected-count query]} cases]
+        (let [{:keys [find where]} (query/sections query)
+              root (or (get roots id) (busiest-parent db query))
+              form {:find [root (list 'count (first find))]
+                    :with (vec (remove #{root} (rest find))) :where where}
+              report (:selected-plan-alternative (d/explain {} form db))]
+          ;; Never materialize the multi-billion-row reference join.
+          (assert (= :grouped-count (:method report)) [id report])
+          (let [rows (d/q form db)
+                total (reduce +' 0 (map second rows))]
+            (assert (= (count rows) (count (set (map first rows)))) id)
+            (assert (= expected-count total) [id expected-count total])
+            (if rows?
+              (doseq [[key n] rows] (println id key n))
+              (println :query id :groups (count rows) :total total))))))
+    (finally (d/close-db db))))
+
+(when-not rows? (println "JANK-GROUPED-STATS-PASSED"))
