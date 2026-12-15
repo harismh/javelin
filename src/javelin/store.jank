@@ -234,8 +234,14 @@
           @conn)))))
 
 (defn db [conn]
-  (let [store (live conn)]
-    (if (writer conn)
+  (let [m (meta conn)
+        closed (::closed m)
+        w (::writer m)
+        store (::store m)]
+    (when (or (nil? closed) @closed) (throw (ex-info "Connection is closed" {})))
+    (when (and w (not ((:owner? w))))
+      (throw (ex-info "Write connection belongs to another thread" {})))
+    (if w
       @conn
       (loop []
         ;; The probe need not hold the lifecycle lock. Validate the same

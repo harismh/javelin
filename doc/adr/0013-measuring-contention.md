@@ -4,11 +4,11 @@
 
 ## Evidence
 
-The common local [prepared point lookup](../../src/javelin/core.jank)
-with no explicit view reads metadata six times. In
-[`store/db`](../../src/javelin/store.jank), the closed check, two writer
-lookups and store lookup read the connection four times. `check-view`
-reads the original snapshot twice for its scope and owner checks.
+At [`7e744274`](https://github.com/harismh/javelin/tree/7e74427491c321fde10c886155df671cb6dc0b82/src/javelin),
+the common local prepared point lookup with no explicit view read
+metadata six times. In `store/db`, the closed check, two writer lookups
+and store lookup read the connection four times. `check-view` read the
+original snapshot twice for its scope and owner checks.
 
 Reclassifying the saved [YCSB C profiles](../../benchmarks/ycsb/point-consumer.md#allocation-and-contention)
 at 14 workers gives these shares of sampled worker stacks.
@@ -18,7 +18,7 @@ at 14 workers gives these shares of sampled worker stacks.
 | Vector | 12,586 | 5,262 (41.81%) | 209 (1.66%) | 1,793 (14.25%) |
 | Callback | 14,532 | 7,359 (50.64%) | 292 (2.01%) | 2 (0.01%) |
 
-The [profiler](../../benchmarks/ycsb/contention/profile_steady.py) attributes
+The original [profiler](../../benchmarks/ycsb/contention/profile_steady.py) attributed
 `jank::runtime::meta` under `closed?`, `writer` and `group` to the connection.
 The snapshot column counts the same frame under `check-view` in the
 original local stack samples. The archived CSV omits that breakdown.
@@ -73,5 +73,7 @@ that holds a pooled KV range cursor open while an insert forces
 reader sees a stable page, and a retry after release succeeds exactly
 once. Check ordered scans and the journal position after reopening.
 
-Defer changes to the connection representation until the first experiment
-shows what repeated metadata reads cost.
+The [M0 measurements](../../benchmarks/ycsb/m0.md) isolate these costs
+without changing the connection representation. The revised profiler
+identifies the nearest engine caller of `meta`, including a direct read
+in `store/db`, and records the snapshot and connection samples separately.

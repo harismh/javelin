@@ -43,6 +43,20 @@
         (lmdb/store! txn store/header-key
                      (edn/encode (update h :revision inc)))))))
 
+;; Each prepared executor must discover an unpublished native commit on its
+;; own first call. Executing against the original explicit view stays fixed.
+(d/with-conn [c (d/create-conn (str root "/prepared")
+                  (assoc schema :row/key {:db/valueType :db.type/long :db/unique :db.unique/identity}))]
+  (d/transact! c [{:db/id 1 :row/key 42 :row/external 0}])
+  (let [initial (d/db c)
+        form '[:find [?v] :in $ ?key :where [?e :row/key ?key] [?e :row/external ?v]]
+        vector-query (d/prepare-q initial form)
+        consumer (d/prepare-q initial form {:consume (fn [v] [v])})]
+    (doseq [[prepared value] [[vector-query 11] [consumer 22]]]
+      (external-commit! c 1 value)
+      (assert (= [value] (d/execute-prepared prepared [42])))
+      (assert (= [0] (d/execute-prepared prepared initial [42]))))))
+
 (defn- change-after-probe! [conn change!]
   ;; Pause between releasing the native reader slot and validating the view.
   (let [probe lmdb/committed-id

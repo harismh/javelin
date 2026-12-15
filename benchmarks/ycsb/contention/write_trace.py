@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Validate the M0 write traces and correlate slow requests with batch timings."""
+import csv
+from collections import Counter
+from math import ceil
+from pathlib import Path
+import sys
+
+# These intervals are nested inside commit.
+NATIVE = {"pages": ("pages0", "sync0"), "data_sync": ("sync0", "meta0"), "metadata": ("meta0", "meta1")}
+MAIN = ("apply", "encode", "append", "wal", "commit", "publish")
+INTERVALS = {stage: (stage + "0", stage + "1") for stage in MAIN} | NATIVE
+
+
+def check(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def request_times(r):
+    stamps = [r["enter"], r["lead"]]
+    stamps.extend(ts for name, ts in r.items() if name.endswith(("0", "1")) and ts)
+    stamps.append(r["exit"])
+    check(stamps[0] > 0 and stamps == sorted(stamps), "Out-of-order trace")
+    check(r["apply0"] and r["commit0"], "Missing transaction")
+    for start, end in INTERVALS.values():
+        check(bool(r[start]) == bool(r[end]), f"Incomplete phase {start}")
+    check(bool(r["encode0"]) == bool(r["append0"]) == bool(r["wal0"]), "Partial journal write")
+    times = {k: r[b] - r[a] for k, (a, b) in INTERVALS.items()}
+    times.update(total=r["exit"] - r["enter"], queue=r["lead"] - r["enter"])
+    times["other"] = times["total"] - times["queue"] - sum(times[s] for s in MAIN)
+    check(times["other"] >= 0, "Overlapping phases")
+    return times
+
+
+def inspect(work, api, mix, trial, outliers):
+    with (work / f"javelin-{api}-{mix}.csv").open() as stream:
+        lanes = [r for r in csv.reader(stream) if r[0] == "lane"]
+    requests = sum(int(r[5]) for r in lanes if r[3] == "3")
+    sizes = Counter()
+    batches = {}
+    writes = []
+    with (work / "write-trace.csv").open() as stream:
+        for i, row in enumerate(csv.DictReader(stream), 1):
+            r = {k: int(v) for k, v in row.items()}
+            check(i == r["request"], "Non-contiguous request IDs")
+            batch = r["batch"]
+            times = request_times(r)
+            if batch == i:
+                batches[batch] = r
+            sizes[batch] += 1
+            writes.append((batch, times))
+    check(len(writes) == requests > 0, f"Trace count differs from worker writes in {work}")
+    check(set(sizes) == set(batches) and max(sizes.values()) <= 8, "Missing leader or oversized batch")
+
+    # Only one batch can be committing per handle. While this request
+    # waited, how much of its delay coincided with the preceding commit?
+    previous = {}
+    prior = None
+    for batch, r in sorted(batches.items(), key=lambda item: item[1]["lead"]):
+        if prior is not None:
+            check(prior["commit1"] <= r["lead"], "Overlapping commits")
+            previous[batch] = prior
+        prior = r
+    for batch, times in writes:
+        times["size"] = sizes[batch]
+        p = previous.get(batch)
+        start = batches[batch]["lead"] - times["queue"]
+        for phase in ("commit", "wal", "apply"):
+            times["previous_" + phase] = (max(0, p[phase + "1"] - max(start, p[phase + "0"])) if p else 0)
+    # Preserve the actual request and predecessor IDs. Independent maxima
+    # across phases need not have occurred on the same request.
+    for phase in ("total", "queue", "wal", "data_sync"):
+        i, (batch, times) = max(enumerate(writes, 1), key=lambda item: item[1][1][phase])
+        outliers.append(dict(trial=trial, api=api, workload=mix.upper(), slowest_by=phase,
+                             request=i, batch=batch, previous_batch=previous.get(batch, {}).get("batch"),
+                             size=sizes[batch],
+                             **{k + "_us": v / 1000 for k, v in times.items() if k != "size"}))
+    slow = sorted(writes, key=lambda x: x[1]["total"], reverse=True)[:ceil(requests / 100)]
+    for kind, records in [("batch", [dict(request_times(r), size=sizes[i]) for i, r in batches.items()]),
+                          ("write", [t for _, t in writes]), ("slowest_1pct", [t for _, t in slow])]:
+        for phase in records[0]:
+            if kind == "batch" and phase in ("queue", "total", "other"):
+                continue
+            values = sorted(t[phase] for t in records)
+            n = len(values)
+            scale = 1 if phase == "size" else 1000
+            yield [kind, phase, n, "requests" if phase == "size" else "us",
+                   round(sum(values) / n / scale, 3),
+                   *(round(values[ceil(n * q / 100) - 1] / scale, 3) for q in (50, 99, 100))]
+
+
+def main(out):
+    rows, outliers = [], []
+    with (out / "summary.csv").open() as stream:
+        for row in csv.DictReader(stream):
+            if row["build"] != "trace":
+                continue
+            trial, api, mix = row["trial"], row["api"], row["workload"]
+            path = out / f"{trial}-trace-{api}-{mix.lower()}"
+            for result in inspect(path, api, mix.lower(), trial, outliers):
+                rows.append([trial, api, mix, *result])
+    check(rows, "Missing write traces")
+    with (out / "phases.csv").open("w") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(["trial", "api", "workload", "population", "phase", "count", "unit",
+                         "mean", "p50", "p99", "max"])
+        writer.writerows(rows)
+    with (out / "outliers.csv").open("w") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(outliers[0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(outliers)
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

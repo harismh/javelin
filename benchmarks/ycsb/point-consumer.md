@@ -1,5 +1,8 @@
 # How much does returning a Datalog tuple cost?
 
+The [M0 follow-up](m0.md#datalog-c) repeats the point-loop runs with
+fewer metadata reads. The measurements here establish the earlier baseline.
+
 At eight workers Javelin reached **2.74 million reads/s** when it passed
 the ten fields directly to a function, 17.4% above the 2.33 million
 reads/s with a result vector. At 14 workers both paths delivered about

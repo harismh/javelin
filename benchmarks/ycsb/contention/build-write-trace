@@ -1,0 +1,20 @@
+#!/bin/sh
+# Build a separate diagnostic engine, library and driver. Leave normal builds intact.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+work=$(cd "${1:?Expected the matrix build directory}" && pwd)
+dlmdb="$root/target/jank/dlmdb"
+test "$(git -C "$dlmdb" rev-parse HEAD)" = 32c59dd6e8eae08a7dd17ed8c2f0fa0a022bbec5
+lib="$work/trace-lib"
+mkdir "$lib" "$work/trace" "$work/trace-drivers"
+cp -R "$work/full/src" "$work/trace/"
+cp "$work/drivers/"*.clj* "$work/trace-drivers/"
+cp "$dlmdb/libraries/liblmdb/"*.h "$dlmdb/libraries/liblmdb/mdb.c" \
+   "$dlmdb/libraries/liblmdb/midl.c" "$here/write_trace.h" "$lib/"
+patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace.patch"
+"${CC:-cc}" -O2 -fPIC -pthread -dynamiclib "$lib/mdb.c" "$lib/midl.c" "$here/write_trace.c" \
+  -o "$lib/libdlmdb.dylib"
+DLMDB_INCLUDE_DIR="$lib" DLMDB_LIBRARY="$lib/libdlmdb.dylib" JAVELIN_YCSB_BENCH="$work/trace-drivers" \
+  "$root/script/build-jank-benchmark" steady "$work/trace/src" "$work/bin-trace"
+otool -L "$work/bin-trace/steady-bench" | grep -F "$lib/libdlmdb.dylib"

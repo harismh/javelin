@@ -238,8 +238,8 @@
 (defn- require-dbi [dbis name]
   (or (get dbis name) (fail "DBI is not open" {:dbi name})))
 
-(defn- read-dbi [db name f]
-  (lmdb/read-transaction (:env db)
+(defn- read-dbi [read-scope db name f]
+  (read-scope (:env db)
     (fn [] (check-live db) (require-dbi @(:dbis db) name))
     (fn [txn id] (f (assoc txn 1 id 3 name)))))
 
@@ -287,7 +287,7 @@
 (defn stat
   ([db] (lmdb/read-transaction (:env db) #(check-live db) (fn [txn _] (lmdb/stats txn))))
   ([db name] (check-user-name name)
-   (read-dbi db name lmdb/stats)))
+   (read-dbi lmdb/read-transaction db name lmdb/stats)))
 (defn entries [db name] (:entries (stat db name)))
 (defn get-env-flags [db]
   (lmdb/locked
@@ -408,7 +408,7 @@
    ;; lookup returns an owned string. Decoding it no longer needs the
    ;; read transaction.
    (let [key (encode-key k kt)
-         raw (read-dbi db name #(lmdb/lookup % key))]
+         raw (read-dbi lmdb/read-stable-transaction db name #(lmdb/lookup % key))]
      (when raw
        (let [value (dec-value vt raw)] (if ignore-key? value [k value]))))))
 (defn update-kv
@@ -470,7 +470,7 @@
 (defn- scan-with [db name n r kt projection row]
   (check-user-name name)
   (let [[forward? start include-start? stop include-stop?] (endpoints r kt)]
-    (read-dbi db name
+    (read-dbi lmdb/read-stable-transaction db name
       (fn [txn]
         (if (and n (not (pos? n))) []
           (lmdb/reduce-range txn forward? start include-start? stop include-stop? projection

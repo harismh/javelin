@@ -22,9 +22,12 @@ A guarded path remains available when no slot can be claimed.
 
 ## Consequences
 
-The probe releases its revision immediately. A KV read or range cursor
-needs a live transaction for longer. Close, remapping and changes to
-named databases must account for active readers and cached slots.
+The probe releases its revision immediately. [KV point and range reads](../../src/javelin/kv.jank)
+can use the same bounded pool. They resolve the named DBI under the
+lease and keep the revision through the final value copy or cursor
+access. A busy slot prevents native close, remapping or DBI replacement.
+The [KV measurements](../../benchmarks/ycsb/m0.md#kv-reader-reuse)
+show the tradeoff between lifecycle and allocator waits at eight workers.
 
 See [reader lifecycle tests](../../test/jank/lmdb_readers.jank),
 [publication tests](../../test/jank/snapshot_concurrency.jank) and

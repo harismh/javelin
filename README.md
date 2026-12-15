@@ -163,13 +163,22 @@ The ordinary APIs return full transaction reports.
 
 ### Prepared queries and writes
 
-With the [dedicated YCSB C point loop](benchmarks/ycsb/point-consumer.md),
-Javelin returned **2.33 million vectors/s** at eight workers against
-Datalevin's **1.51 million**. Passing the ten fields directly to a
-callback raised Javelin to **2.74 million reads/s** and lowered p99
-latency from 13 to 8 µs. At 14 workers both Javelin paths handled
-1.09 million reads/s. Datalevin led with 1.49 million in the matched
-vector comparison.
+In [two YCSB C runs](benchmarks/ycsb/m0.md#datalog-c), Javelin averaged
+**2.76 million vectors/s** at eight workers and **2.16 million** at 14.
+Datalevin averaged 1.69 million and 2.08 million respectively. At 14
+workers each engine won one pass on throughput. Datalevin had lower p99
+latency in both, at 12–13 µs against Javelin's 132–133 µs.
+
+Javelin can also pass ten projected fields directly to a callback.
+This separate result mode reached **4.50 million reads/s** at 14 workers
+with a 7 µs p99 in both runs. Each request acquired a fresh view,
+executed the prepared query and checked all ten fields.
+
+Reading connection metadata once per snapshot accounted for most of
+the [vector improvement](benchmarks/ycsb/m0.md#which-metadata-access-matters).
+Datalevin led the [A and B write mixes](benchmarks/ycsb/m0.md#mixed-reads-and-updates)
+at all three worker counts on both APIs. [Write traces](benchmarks/ycsb/m0.md#where-synchronous-writes-spend-time)
+separate transaction processing, journal flush, native commit and publication.
 
 In the [earlier YCSB C sweep from 1 to 14 workers](benchmarks/ycsb/steady.md#datalog-c-from-1-to-14-workers),
 Javelin peaked at **1.47 million Datalog reads/s with eight workers**.
@@ -254,6 +263,12 @@ record that pairs the snapshot with its transaction ID. Readers verify
 that the ID matches and the record stayed the same while they read their
 view. On a mismatch, a reader can rebuild the snapshot while other readers
 continue. If another publication wins, it retries.
+
+KV point and range reads can reuse the same slots. They resolve the
+named database after claiming a slot and hold the transaction until the
+value has been copied or the cursor closes. [Reader reuse](benchmarks/ycsb/m0.md#kv-reader-reuse)
+improved two-worker KV point throughput by 48.7%. At eight workers,
+allocator waits dominated and throughput fell 6.1% against the prior build.
 
 Native readers pin the mapping for the lifetime of their transaction.
 Closing the environment prevents new reads and delays unmapping until
@@ -604,9 +619,10 @@ immutable revision.** A lookup that starts on an index and finishes on
 typed columns must return the same answer even if a writer commits
 between those steps.
 
-We'll measure contention first while designing how database values
-can retain an older storage generation after eviction, compaction and
-connection close.
+The [contention measurements](benchmarks/ycsb/m0.md) identify allocation
+and durable writes as areas for further work. The [snapshot design](doc/snapshot-lifetime.md)
+describes how database values could retain an older storage generation
+after eviction, compaction and connection close.
 
 | Milestone | What to prove |
 | --- | --- |

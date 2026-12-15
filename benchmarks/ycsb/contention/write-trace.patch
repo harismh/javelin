@@ -1,0 +1,148 @@
+--- a/trace/src/javelin/lmdb.jank
++++ b/trace/src/javelin/lmdb.jank
+@@ -1,5 +1,5 @@
+ (ns javelin.lmdb
+   "DLMDB handles and copied UTF-8 records. Cursors never escape their transaction."
+-  (:include "dlmdb.h" "filesystem" "jank/runtime/obj/opaque_box.hpp" "jank/runtime/rtti.hpp"
++  (:include "write_trace.h" "dlmdb.h" "filesystem" "jank/runtime/obj/opaque_box.hpp" "jank/runtime/rtti.hpp"
+             "jtl/immutable_string.hpp" "mutex" "pthread.h" "string_view")
+   (:require [clojure.string :as str]
+@@ -33,4 +33,9 @@
+ }
+ ")
++
++(defn trace-enter [] (long (cpp/m0_enter)))
++(defn trace-member [id] (cpp/m0_member (cpp/int64_t id)))
++(defn trace-mark [event] (cpp/m0_mark (cpp/int event)))
++(defn trace-exit [] (cpp/m0_exit))
+
+ (defn lifecycle-owner?
+@@ -204,5 +209,8 @@
+           ;; Commit consumes the native transaction even on error.
+           (vreset! consumed true)
+-          (check :commit (cpp/mdb_txn_commit txn)))
++          (cpp/m0_mark 9)
++          (let [rc (cpp/mdb_txn_commit txn)]
++            (cpp/m0_mark 14)
++            (check :commit rc)))
+         result)
+       (finally
+--- a/trace/src/javelin/writer.jank
++++ b/trace/src/javelin/writer.jank
+@@ -19,6 +19,6 @@
+ (defn- unwrap [[ok value]] (if ok value (throw value)))
+
+-(defn- join! [queue request group]
+-  (let [signal (promise) entry [request signal group]]
++(defn- join! [queue request group id]
++  (let [signal (promise) entry [request signal group id]]
+     (loop []
+       (let [waiting @queue]
+@@ -83,13 +83,19 @@
+    (if (lmdb/lifecycle-owner?)
+      (single request)
+-     (let [answer (when-not (compare-and-set! queue nil []) (join! queue request group))]
+-       (cond
+-         (nil? answer) (try (single request) (finally (handoff! queue)))
++     (let [id (lmdb/trace-enter)
++           answer (when-not (compare-and-set! queue nil []) (join! queue request group id))]
++       (try
++         (cond
++         (nil? answer) (try (lmdb/trace-mark 0) (single request) (finally (handoff! queue)))
+          (identical? ::lead answer)
+          (try
+            (let [batch (drain! queue)]
++             (lmdb/trace-mark 0)
++             (dotimes [i (dec (count batch))]
++               (lmdb/trace-member (nth (nth batch (inc i)) 3)))
+              (if (= 1 (count batch)) (single request) (commit-group! batch commit)))
+            (finally (handoff! queue)))
+-         :else (unwrap answer))))))
++         :else (unwrap answer))
++         (finally (lmdb/trace-exit)))))))
+
+ (defn enqueue!
+--- a/trace/src/javelin/wal.jank
++++ b/trace/src/javelin/wal.jank
+@@ -121,15 +121,23 @@
+                                      result)
+                                  (let [mutations (volatile! [])
++                                       _ (lmdb/trace-mark 1)
+                                        result (binding [lmdb/*record-mutation*
+                                                         (fn [op name k v] (vswap! mutations conj [op name k v]))]
+                                                 (f txn))]
++                                   (lmdb/trace-mark 2)
+                                    (when (seq @mutations)
++                                     (lmdb/trace-mark 3)
+                                      (frame/with-encoded lsn @mutations
+                                        (fn [ptr size]
++                                         (lmdb/trace-mark 4)
+                                          (lmdb/store! txn applied-key (str lsn))
+                                          (vreset! publishing? true)
++                                         (lmdb/trace-mark 5)
+                                          (file/append-bytes! fd ptr size)
++                                         (lmdb/trace-mark 6)
+                                          (swap! state assoc :appended lsn)
++                                         (lmdb/trace-mark 7)
+                                          (file/flush! fd)
++                                         (lmdb/trace-mark 8)
+                                          (swap! state assoc :durable lsn)
+                                          (vreset! ready [@mutations result]))))
+--- a/trace/src/javelin/store.jank
++++ b/trace/src/javelin/store.jank
+@@ -201,4 +201,5 @@
+
+ (defn- publish! [store data id]
++  (lmdb/trace-mark 15)
+   ;; Writers and refreshes serialize here, but a committed-ID probe can
+   ;; run concurrently. Publish the immutable root last so a reader that
+@@ -209,5 +210,7 @@
+     ;; An empty write can leave its candidate ID unused. A nil ID forces
+     ;; the next read to validate the header.
+-    (reset! (:published store) {:id id :snapshot data})))
++    (let [published (reset! (:published store) {:id id :snapshot data})]
++      (lmdb/trace-mark 16)
++      published)))
+
+ (defn- read-current [store txn]
+--- a/trace-drivers/steady_bench.cljc
++++ b/trace-drivers/steady_bench.cljc
+@@ -1,5 +1,5 @@
+ (ns steady-bench
+   "Run the prepared YCSB operations continuously on one warm store per case."
+-  #?(:jank (:include "time.h"))
++  #?(:jank (:include "time.h" "write_trace.h"))
+   (:require [clojure.string :as str]
+             [ycsb-bench :as y]
+@@ -187,5 +187,7 @@
+       (require! (= (count base) (size)) "Load count mismatch")
+       (y/log! "loaded" label (size))
++      (cpp/m0_start)
+       (let [jobs (replay! db trace keys width stride durations point-mode)]
++        (cpp/m0_save)
+         (doseq [id (range width)
+                 step (range (count durations))]
+--- a/trace-lib/mdb.c
++++ b/trace-lib/mdb.c
+@@ -264,4 +264,5 @@
+
+ #include "dlmdb.h"
++#include "write_trace.h"
+ #include "midl.h"
+
+@@ -8042,11 +8043,15 @@
+ #endif
+
++	m0_mark(10);
+     if ((rc = mdb_page_flush(txn, 0)))
+         goto fail;
++	m0_mark(11);
+     if (!F_ISSET(txn->mt_flags, MDB_TXN_NOSYNC) &&
+         (rc = mdb_env_sync0(env, 0, txn->mt_next_pgno)))
+         goto fail;
++	m0_mark(12);
+     if ((rc = mdb_env_write_meta(txn)))
+         goto fail;
++	m0_mark(13);
+     end_mode = MDB_END_COMMITTED|MDB_END_UPDATE;
+     if (env->me_flags & MDB_PREVSNAPSHOT) {

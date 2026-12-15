@@ -66,7 +66,8 @@ workers. Publish throughput, p50, p99, CPU time per operation and variation
 between runs. Keep changes that improve the measured bottleneck without
 breaking snapshot or handle lifetime tests.
 
-[ADR-0013 · Experiments and controls](doc/adr/0013-measuring-contention.md)
+[ADR-0013 · Experiments and controls](doc/adr/0013-measuring-contention.md) ·
+[M0 measurements](benchmarks/ycsb/m0.md)
 
 ## M1 Make snapshots disk-backed
 
@@ -84,7 +85,8 @@ fresh-view time, opening cost and peak footprint against the
 [transactional STATS-CEB baseline](benchmarks/stats-ceb/transactions.md).
 Scale to IMDb only after testing eviction and reclamation.
 
-[ADR-0014 · Snapshot lifetime and paged columns](doc/adr/0014-revision-bound-storage.md)
+[ADR-0014 · Snapshot lifetime and paged columns](doc/adr/0014-revision-bound-storage.md) ·
+[Generation ownership and batch visibility](doc/snapshot-lifetime.md)
 
 ## M2 Make checkpoints recoverable
 

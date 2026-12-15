@@ -365,6 +365,17 @@
       (= {} options) (plan-query :explain false form inputs :auto)
       :else (throw (ex-info "Unsupported explain options" {:options options})))))
 
+(defn- prepared-source [database conn point?]
+  ;; A following query needs the connection and any scope checks, not the
+  ;; original snapshot. Metadata is immutable; scoped guards still refer to
+  ;; the live scope and owner checks in that metadata.
+  (let [m (meta database)
+        follow? (and conn (not (neg? (:revision database))))
+        guarded? (or (not point?) (:javelin.store/scope m) (:javelin.store/column-owner? m))]
+    [(when follow? conn)
+     (when-not follow? database)
+     (when guarded? (if follow? (with-meta {} m) database))]))
+
 (defn- local-prepare-q [database form options]
   (checked database)
   (let [conn (store/connection database)
@@ -372,6 +383,8 @@
         binder (branch/prepare-inputs form)
         current (when (and conn (empty? options) (not (neg? (:revision database))))
                   (planner/prepare-current database form))
+        point? (and current (vector? (first (:find (query/sections form)))))
+        [conn saved guard] (prepared-source database conn point?)
         execute (fn [view inputs]
                   (checked view)
                   (when-not (vector? inputs) (throw (ex-info "Expected a vector of query inputs" {})))
@@ -381,10 +394,10 @@
                     (plan-query :execute false form (cons view inputs) binder)))]
     (fn
       ([inputs]
-       (store/check-view database)
+       (when guard (store/check-view guard))
        (if (and current (vector? inputs))
          (current conn inputs execute)
-         (execute (if (and conn (not (neg? (:revision database)))) (db conn) database) inputs)))
+         (execute (if conn (db conn) saved) inputs)))
       ([view inputs] (execute view inputs)))))
 
 (defn- local-prepare-consumer [database form consumer]
@@ -393,7 +406,7 @@
     (throw (ex-info "Expected a callable point query consumer" {})))
   (let [point (or (planner/prepare-consumer database form consumer)
                   (throw (ex-info "Consumer requires a unique point tuple of one to ten fields" {})))
-        conn (when-not (neg? (:revision database)) (store/connection database))
+        [conn saved guard] (prepared-source database (store/connection database) true)
         fallback (fn [view inputs]
                    (when-let [tuple (plan-query :execute false form (cons view inputs) :auto)]
                      (apply consumer tuple)))
@@ -402,8 +415,8 @@
                   (point view inputs fallback))]
     (fn
       ([inputs]
-       (store/check-view database)
-       (execute (if conn (store/db conn) database) inputs))
+       (when guard (store/check-view guard))
+       (execute (if conn (store/db conn) saved) inputs))
       ([view inputs] (execute (checked view) inputs)))))
 
 (defn prepare-q

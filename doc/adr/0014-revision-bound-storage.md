@@ -18,6 +18,9 @@ through that root. A cache miss must reach data for the requested
 revision. A logical revision can fall inside a group commit, so a native
 transaction ID alone cannot identify every transaction report.
 
+The [prototype design](../snapshot-lifetime.md) specifies ownership,
+cache misses, batch visibility and reclamation for the first experiment.
+
 ### Generation ownership
 
 The connection owns write access and publication. Each ordinary database

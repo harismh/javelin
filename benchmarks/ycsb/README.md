@@ -6,6 +6,11 @@ write-ahead logging enabled. The tests exercise individual records,
 ordered scans and contention on a shared handle. The Datalog store starts
 with ordinary transactions and uses no imported columns.
 
+The [M0 contention experiments](m0.md) compare two changes to prepared
+Datalog reads, bounded reader reuse for KV and the phases of a durable
+write. The matched Datalog C comparison returns vectors on both engines.
+Javelin's callback measurements are separate.
+
 The [steady-state comparison](steady.md) runs A, B, C and E on warm
 stores at **2, 4 and 8 workers**. It measures both APIs for 15 seconds
 per case after a five-second warmup and reports throughput, tail latency

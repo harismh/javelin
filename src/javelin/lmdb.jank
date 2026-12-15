@@ -141,18 +141,24 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (try (long (cpp/mdb_txn_id txn))
          (finally (if probe (cpp/mdb_txn_reset txn) (cpp/mdb_txn_abort txn))))))
 
-(defn- try-probe-slot [handle slot]
+(defn- claim-probe! [slot]
   (let [idle @slot]
     (when (and idle (not (identical? idle ::busy))
                (compare-and-set! slot idle ::busy))
-      (try
-        (check-open handle)
-        (probe-id handle idle)
-        (finally
-          ;; A failed renewal destroyed the transaction. Leave the slot
-          ;; empty for a guarded begin. Close may have deferred to us.
-          (reset! slot (when @idle idle))
-          (when @(:closed handle) (locked #(finish-close! handle))))))))
+      idle)))
+
+(defn- release-probe! [handle slot idle]
+  ;; A failed renewal may have removed the transaction. Close may be waiting
+  ;; for this owner even when the slot is now empty.
+  (reset! slot (when @idle idle))
+  (when @(:closed handle) (locked #(finish-close! handle))))
+
+(defn- try-probe-slot [handle slot]
+  (when-let [idle (claim-probe! slot)]
+    (try
+      (check-open handle)
+      (probe-id handle idle)
+      (finally (release-probe! handle slot idle)))))
 
 (defn- try-probe [{:keys [probe-slots] :as handle}]
   (loop [i 0]
@@ -160,12 +166,15 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
       (or (try-probe-slot handle (nth probe-slots i))
           (recur (inc i))))))
 
-(defn- seed-probe! [probe slots]
+(defn- stash-probe! [box slots]
   (when-let [slot (first (filter #(nil? @%) slots))]
     ;; A fresh wrapper keeps stale CAS attempts from claiming a replacement.
-    (let [idle (volatile! @probe)]
-      (vreset! probe nil)
-      (reset! slot idle))))
+    (reset! slot (volatile! box))
+    true))
+
+(defn- seed-probe! [probe slots]
+  (when (and probe (stash-probe! @probe slots))
+    (vreset! probe nil)))
 
 (defn- guarded-probe-id [{:keys [probe probe-slots] :as handle} on-id]
   (with-lifecycle-lock
@@ -212,30 +221,82 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
 (defn- release-exclusive! [{:keys [exclusive]} box]
   (when (identical? box @exclusive) (reset! exclusive nil)))
 
+(defn- begin-read! [handle prepare]
+  (locked
+    (fn []
+      (check-open handle)
+      (check-idle-exclusive handle)
+      (let [context (prepare)]
+        ;; A reentrant prepare is allowed to inspect logical state.
+        (check-open handle)
+        (check-idle-exclusive handle)
+        (let [box (begin handle false)]
+          (swap! (:readers handle) inc)
+          [box context])))))
+
 (defn read-transaction
   "Capture context with prepare under the lifecycle lock, then call (f txn context)
    outside that lock. Borrowed pointers and cursors belong to that callback."
   [handle prepare f]
-  (let [[box context]
-        (locked
-          (fn []
-            (check-open handle)
-            (check-idle-exclusive handle)
-            (let [context (prepare)]
-              ;; A reentrant prepare is allowed to inspect logical state.
-              (check-open handle)
-              (check-idle-exclusive handle)
-              (let [box (begin handle false)]
-                (swap! (:readers handle) inc)
-                [box context]))))]
+  (let [[box context] (begin-read! handle prepare)]
     (try
       (with-native-transaction handle box false #(f % context))
       (finally
         (locked
           (fn []
             (release-exclusive! handle box)
-            (swap! (:readers handle) dec)
-            (finish-close! handle)))))))
+            (release-reader! handle)))))))
+
+(def ^:private no-read-slot (atom nil))
+
+(defn- with-stable-read [handle box context f]
+  (let [txn (cpp/unbox (:* MDB_txn) box)]
+    (try
+      (f (with-meta [box (:dbi handle) (:key-limit handle)]
+           {::handle handle ::write? false ::leased? true})
+         context)
+      (finally (cpp/mdb_txn_reset txn)))))
+
+(defn- try-stable-read [handle slot prepare f]
+  (if-let [idle (claim-probe! slot)]
+    (try
+      (check-open handle)
+      (let [context (prepare)]
+        (check-open handle)
+        (let [box @idle
+              txn (cpp/unbox (:* MDB_txn) box)]
+          (if (zero? (cpp/mdb_txn_renew txn))
+            (with-stable-read handle box context f)
+            (do
+              ;; The ordinary begin path can retry without the stale slot.
+              (drop-probe! idle)
+              no-read-slot))))
+      (finally (release-probe! handle slot idle)))
+    no-read-slot))
+
+(defn- seed-stable-read! [handle slots prepare f]
+  (let [[box context] (begin-read! handle prepare)]
+    (try
+      (with-stable-read handle box context f)
+      (finally
+        (locked
+          (fn []
+            (when-not (and (not @(:closed handle)) (stash-probe! box slots))
+              (cpp/mdb_txn_abort (cpp/unbox (:* MDB_txn) box)))
+            (release-reader! handle)))))))
+
+(defn read-stable-transaction
+  "Read through a reusable slot if available, otherwise pin a fresh reader.
+   Prepare only reads DBI state. The callback uses existing DBIs and closes
+   its cursors before returning."
+  [{:keys [probe-slots] :as handle} prepare f]
+  (if-not probe-slots
+    (read-transaction handle prepare f)
+    (loop [i 0]
+      (if (< i (count probe-slots))
+        (let [result (try-stable-read handle (nth probe-slots i) prepare f)]
+          (if (identical? result no-read-slot) (recur (inc i)) result))
+        (seed-stable-read! handle probe-slots prepare f)))))
 
 (defn- write-transaction [handle f]
   (locked
@@ -258,9 +319,9 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (read-transaction handle (constantly nil) (fn [txn _] (f txn)))))
 
 (defn- exclusive-dbi! [box txn]
-  (let [{handle ::handle write? ::write?} (meta txn)
+  (let [{handle ::handle write? ::write? leased? ::leased?} (meta txn)
         {:keys [readers exclusive writing]} handle]
-    (when (or (and @exclusive (not (identical? box @exclusive)))
+    (when (or leased? (and @exclusive (not (identical? box @exclusive)))
               (> @readers (if write? 0 1))
               (and (not write?) @writing)
               (not (probes-idle? (:probe-slots handle))))

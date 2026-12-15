@@ -1,5 +1,5 @@
 (ns projection-checks
-  (:include "gc/gc.h")
+  (:include "gc/gc.h" "pthread.h")
   (:require [javelin.core :as d]
             [javelin.query :as query]
             [javelin.query.projection :as projection]
@@ -315,5 +315,44 @@
                          (future (d/execute-prepared prepared ["present"])))
                        (range 4))]
         (doseq [job jobs] (assert (= :consumed @job)))))))
+
+;; Prepared point queries retain the scope/owner checks of their source,
+;; including on the connection-following path. Explicit views are checked
+;; independently, and simulated snapshots do not follow the connection.
+(d/with-conn [c (d/create-conn nil {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                                    :field {:db/valueType :db.type/string}
+                                    :required {:db/valueType :db.type/long}})]
+  (d/transact! c [{:key "a" :field "old" :required 1}])
+  (let [old (d/db c)
+        owner (cpp/pthread_self)
+        owned (vary-meta old assoc :javelin.store/column-owner?
+                         (fn [] (not (zero? (cpp/pthread_equal owner (cpp/pthread_self))))))
+        consume (fn [v k] [v k])
+        prepare (fn [view] [(d/prepare-q view point)
+                            (d/prepare-q view point {:consume consume})])
+        fails? (fn [f] (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+        owned-queries (prepare owned)
+        [scoped-queries expired] (d/with-db c (fn [view] [(prepare view) view]))
+        simulated (d/db-with old [[:db/add [:key "a"] :field "simulated"]])
+        simulated-queries (prepare simulated)]
+    (doseq [p owned-queries]
+      (assert (= ["old" "a"] (d/execute-prepared p ["a"]))))
+    (doseq [p scoped-queries]
+      (assert (fails? #(d/execute-prepared p ["a"])))
+      (assert (= ["old" "a"] (d/execute-prepared p old ["a"]))))
+    (doseq [p (prepare old)]
+      (assert (fails? #(d/execute-prepared p expired ["a"]))))
+    (let [other (future (mapv (fn [p] [(fails? #(d/execute-prepared p ["a"]))
+                                       (d/execute-prepared p old ["a"])])
+                              owned-queries))]
+      (assert (= [[true ["old" "a"]] [true ["old" "a"]]] @other)))
+    (d/transact! c [[:db/add [:key "a"] :field "new"]])
+    (doseq [p simulated-queries]
+      (assert (= ["simulated" "a"] (d/execute-prepared p ["a"]))))
+    (let [following (prepare old)]
+      (d/close c)
+      (doseq [p following]
+        (assert (fails? #(d/execute-prepared p ["a"])))
+        (assert (= ["old" "a"] (d/execute-prepared p old ["a"])))))))
 
 (println :jank-projection-passed)

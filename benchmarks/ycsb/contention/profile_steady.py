@@ -102,12 +102,19 @@ def classify(path, workers):
             found.add("check_record")
         if name.startswith("javelin_store$db_"):
             found.add("store_db")
-        if name.startswith("jank::runtime::meta(") and any(
-                x.startswith(("javelin_store$writer_", "javelin_store$closed_QMARK_", "javelin_store$group_"))
-                for x in frames):
-            found.add("connection_meta")
-        if "connection_meta" in inherited and name.startswith("folly::SharedMutexImpl<"):
-            found.add("connection_meta_mutex")
+        if name.startswith("jank::runtime::meta("):
+            # Use the nearest engine caller. A lookup in check-view can have
+            # store/db further up its stack, and db can read meta directly.
+            caller = next((x for x in reversed(frames) if x.startswith("javelin_")), "")
+            if caller.startswith("javelin_store$check_view_"):
+                found.add("snapshot_meta")
+            elif caller.startswith(("javelin_store$writer_", "javelin_store$closed_QMARK_",
+                                    "javelin_store$group_", "javelin_store$db_", "javelin_store$live_")):
+                found.add("connection_meta")
+        if name.startswith("folly::SharedMutexImpl<"):
+            for category in ("connection_meta", "snapshot_meta"):
+                if category in inherited:
+                    found.add(category + "_mutex")
         in_lmdb_begin = any(x.startswith("javelin_lmdb$begin_") for x in frames)
         if name.startswith("_jank_eval_str") and in_lmdb_begin:
             found.add("begin_edn_eval")
@@ -121,6 +128,10 @@ def classify(path, workers):
             found.add("probe_guarded_path")
         if name.startswith("javelin_lmdb$read_transaction"):
             found.add("read_transaction")
+        if name.startswith("javelin_lmdb$try_stable_read"):
+            found.add("try_stable_read")
+        if name.startswith("javelin_lmdb$seed_stable_read"):
+            found.add("seed_stable_read")
         if name.startswith(("javelin_kv$get_value", "javelin_kv$get_first_n",
                            "javelin_kv$read_dbi", "javelin_kv$scan")):
             found.add("kv_read")
@@ -218,8 +229,10 @@ def write_counts(output, apis=APIS, cases=CASES, widths=WIDTHS):
               "allocator_wait_begin_edn", "begin_edn_eval", "begin_edn_read", "begin_edn_parse_map",
               "lifecycle_wait", "transaction_mutex_wait", "other_mutex_wait", "reader_semaphore",
               "scheduler_wait", "store_db", "connection_meta", "connection_meta_mutex",
+              "snapshot_meta", "snapshot_meta_mutex",
               "projection", "probe_fast_path", "probe_guarded_path",
-              "read_transaction", "kv_read", "kv_decode", "prepared_dispatch", "future_runtime"]
+              "read_transaction", "try_stable_read", "seed_stable_read",
+              "kv_read", "kv_decode", "prepared_dispatch", "future_runtime"]
     with (output / "counts.csv").open("w") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields, restval=0, lineterminator="\n")
         writer.writeheader()

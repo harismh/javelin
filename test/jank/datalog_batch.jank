@@ -50,7 +50,8 @@
             (assert (not (realized? first-job)))
             (into [first-job] jobs)))))))
 
-(let [path (str root "/ordered")]
+(let [path (str root "/ordered")
+      retained (volatile! nil)]
   (d/with-conn [c (d/create-conn path schema opts)]
     (d/with-conn [other (d/create-conn path schema opts)]
       (assert (not (identical? c other)))
@@ -85,10 +86,22 @@
                           (:db-after report3) @c @other])))
         (assert (= 2 (:rank (d/entity (:db-after report2) created))))
         (assert (= 3 (:rank (d/entity (d/db c) created))))
+        (vreset! retained [created (:db-after report2) (:db-before report3) (:db-after report3)])
         (assert (= (+ revision 4) (:revision (d/db c)))))))
   (d/with-conn [reopened (d/create-conn path)]
     (assert (= 4 (:rank (d/entity (d/db reopened) 10))))
     (assert (= 3 (:rank (d/entity (d/db reopened) [:key "created"]))))
+    ;; Three successful changes shared a physical commit. A retained report
+    ;; must resolve both sides of the AVE change after close and reopen.
+    (let [[created after2 before3 after3] @retained
+          ids (fn [view rank] (set (map :e (d/index-range view :rank rank rank))))]
+      (doseq [view [after2 before3]]
+        (assert (= #{10 created} (ids view 2)))
+        (assert (empty? (ids view 3))))
+      (assert (empty? (ids after3 2)))
+      (assert (= #{10 created} (ids after3 3)))
+      (assert (= #{created} (ids (d/db reopened) 3)))
+      (assert (= #{10} (ids (d/db reopened) 4))))
     (assert (= 3 (wal-lsn reopened)))))
 
 (let [path (str root "/rollback")]
