@@ -1,0 +1,151 @@
+(ns search-hybrid-checks
+  (:require [javelin.columns :as columns]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.search :as search]
+            [javelin.store :as store]))
+
+(def root (first *command-line-args*))
+(def path (str root "/db"))
+(def typed {:body {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+            :rank {:db/valueType :db.type/long}
+            :team {:db/valueType :db.type/ref}
+            :name {:db/valueType :db.type/string}})
+(def schema (assoc typed :embedding {:db/valueType :db.type/vec}))
+(def rows [{:db/id 1 :body "red red" :rank 10 :team 10}
+           {:db/id 2 :body "red apple" :rank 30 :team 20}
+           {:db/id 3 :body "red pear" :rank 20 :team 10}
+           {:db/id 4 :body "green" :rank 40 :team 20}
+           {:db/id 5 :body "red"}
+           {:db/id 10 :name "North"} {:db/id 20 :name "South"}])
+(def embeddings [[:db/add 1 :embedding [0 0]] [:db/add 2 :embedding [1 0]]
+                 [:db/add 3 :embedding [-1 0]] [:db/add 4 :embedding [2 0]]])
+
+(def words '[:find ?e ?name ?r ?score :in $ ?word ?min
+             :where [?t :name ?name] [?e :team ?t]
+                    [(fulltext $ :body ?word {:display :refs+scores}) [[?e _ _ ?score]]]
+                    [?e :rank ?r] [(>= ?r ?min)]
+             :order-by [?r :desc ?e]])
+(def near '[:find ?e ?name ?dist :in $ ?v ?options
+            :where [(vec-neighbors $ :embedding ?v ?options) [[?e _ _ ?dist]]]
+                   [?e :team ?t] [?t :name ?name] [?e :rank ?r] [(> ?r 10)]
+            :order-by [?dist ?e]])
+(def both '[:find ?e ?score ?dist :in $ ?word ?v
+            :where [(fulltext $ :body ?word {:display :refs+scores}) [[?e _ _ ?score]]]
+                   [(vec-neighbors $ :embedding ?v {:display :refs+dists :top 3})
+                    [[?e _ _ ?dist]]]
+            :order-by [?dist ?e]])
+(def joined (update (query/sections both) :where conj '[?e :rank ?r] '[(>= ?r 15)]))
+(def exact {:display :refs+dists :top 3})
+(def ann (assoc exact :approximate? true :ef-search 16))
+(defn report [form db args]
+  (:selected-plan-alternative (apply d/explain {} form db args)))
+
+(defn verify [db form args]
+  (let [scan (dissoc db :search-indexes)
+        expected (apply d/q form scan args)
+        plan (report form db args)]
+    (assert (= :hybrid (:method plan)) plan)
+    (assert (= (:revision db) (:index-revision plan)))
+    (assert (= expected (apply d/q form db args)))
+    (assert (= expected ((d/prepare-q db form) db args)))
+    (assert (= (apply d/count-query form scan args) (apply d/count-query form db args)))
+    (assert (= :hybrid (get-in (apply d/explain {:result :count} form db args)
+                               [:selected-plan-alternative :method])))
+    expected))
+
+(defn verify-words [db]
+  (doseq [form [words (into words '[:offset 1 :limit 1])
+                '[:find (min ?r) :in $ ?word ?min
+                  :where [(fulltext $ :body ?word) [[?e _ _]]] [?e :rank ?r] [(>= ?r ?min)]]]]
+    (verify db form ["red" 10]))
+  (verify db words ["missing" 0])
+  (let [form '[:where [(fulltext $ :body "red") [[?e _ _]]] [?e :team 10]]]
+    (assert (= (d/count-query form (dissoc db :search-indexes)) (d/count-query form db)))))
+
+(defn verify-mixed [db]
+  (verify-words db)
+  (verify db near [[0 0] exact])
+  (verify db near [[0 0] ann])
+  (verify db both ["red" [0 0]])
+  (verify db joined ["red" [0 0]])
+  (assert (= :index-intersection (:strategy (report both db ["red" [0 0]]))))
+  (assert (= :candidate-probes (:strategy (report joined db ["red" [0 0]]))))
+  (assert (= [:inverted-index :exact] (mapv :strategy (:searches (report joined db ["red" [0 0]]))))))
+
+(doseq [storage [:memory :disk]]
+  (d/with-conn [c (d/create-conn (str root "/" (name storage)) schema
+                   {:snapshot-storage storage :vector-opts {:dimensions 2}})]
+    (d/transact! c (into rows embeddings))
+    (let [db @c
+          args ["red" [0 0]]
+          conflict '[:find ?e :where
+                     [(fulltext $ :body "red") [[?e _ ?same]]]
+                     [(vec-neighbors $ :embedding [0 0]) [[?e _ ?same]]]]]
+      (assert (= :index-intersection (:strategy (report joined db args))))
+      (assert (= [2 3] (mapv first (verify db joined args))))
+      (assert (empty? (verify db conflict [])))
+      (d/transact! c [[:db/retractEntity 2]])
+      (assert (= [3] (mapv first (verify @c joined args))))
+      (assert (= [2 3] (mapv first (verify db joined args)))))))
+
+(d/with-conn [c (d/create-conn path schema {:wal? true :vector-opts {:dimensions 2}})]
+  (d/with-conn [src (d/create-conn nil typed)]
+    (d/transact! src rows)
+    (let [dir (str root "/columns")]
+      (d/fill-transactional-columns! c dir (d/export-columns! @src dir))))
+  (verify-words @c)
+  (let [invalid? (fn [probe] (try (probe 1 :rank) false (catch :default _ true)))
+        escaped (store/with-query-probes @c identity
+                  (fn [probe]
+                    (assert (= 10 (probe 1 :rank)))
+                    (assert @(future (invalid? probe)))
+                    probe))]
+    (assert (invalid? escaped)))
+  (let [old @c
+        run (d/prepare-q old words)
+        args ["red" 0]
+        before (run args)
+        cell columns/cell-at
+        probes (atom #{})]
+    (assert (= [2 3 1] (mapv first before)))
+    (with-redefs [query/facts (fn [& _] (throw (ex-info "Unexpected EAV lookup" {})))
+                  columns/cell-at (fn [pool col e] (swap! probes conj e) (cell pool col e))]
+      (assert (= before (run args))))
+    (assert (= #{1 2 3 5 10 20} @probes))
+    (d/transact! c [[:db/add 20 :name "West"] [:db/add 4 :body "red green"]])
+    (assert (= :snapshot-not-current (:typed-fallback-reason (apply d/explain {} words old args))))
+    (assert (= before (run old args)))
+    (assert (= [4 2 3 1] (mapv first (run args))))
+    (verify-words @c)
+    (d/compact-transactional-columns! c)
+    (verify-words @c)
+    (d/transact! c embeddings)
+    (verify-mixed @c)
+    ;; Search top precedes the rank predicate. A discarded hit is not refilled.
+    (assert (= [[2 "West" 1.0] [3 "North" 1.0]] (d/q near @c [0 0] exact)))
+    (assert (empty? (d/q near @c [0 0] (assoc exact :top 1))))
+    (let [opts (assoc exact :vec-filter #(= 3 (first %)))]
+      (assert (not= :hybrid (:method (report near @c [[0 0] opts]))))
+      (assert (= [[3 "North" 1.0]] (d/q near @c [0 0] opts))))
+    (let [db @c calls (atom []) relation search/relation]
+      (with-redefs [search/relation (fn [db op a q opts]
+                                      (swap! calls conj op) (relation db op a q opts))
+                    query/facts (fn [& _] (throw (ex-info "Unexpected EAV lookup" {})))]
+        (assert (= [2 3] (mapv first (d/q joined db "red" [0 0])))))
+      (assert (= '[fulltext vec-neighbors] @calls)))
+    (let [changes [[:db/retract 2 :rank 30] [:db/retractEntity 10]
+                   [:db/add 1 :embedding [9 9]] [:db/add 4 :team 20]]
+          simulated (d/db-with @c changes)]
+      (assert (not= :hybrid (:method (report near simulated [[0 0] exact]))))
+      (d/transact! c changes)
+      (verify-mixed @c)
+      (assert (= [[4 "West" 4.0]] (d/q near @c [0 0] exact)
+                 (d/q near simulated [0 0] exact)))
+      (assert (= before (run old args))))))
+
+(d/with-conn [c (d/get-conn path)]
+  (verify-mixed @c)
+  (assert (= :hnsw+delta (get-in (report near @c [[0 0] ann]) [:searches 0 :strategy]))))
+
+(println "JANK-SEARCH-HYBRID-PASSED")

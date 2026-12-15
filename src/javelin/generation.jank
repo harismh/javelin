@@ -335,8 +335,10 @@ inline int64_t total(int m) {
         fresh (build-base
                 (fn [f init]
                   (reduce (fn [out b]
-                            (reduce-range root (* b block-size)
-                              (when (< b (quot int64/maximum block-size)) (* (inc b) block-size)) f out))
+                            ;; Small operands can overflow a 32-bit product
+                            ;; even when the resulting entity ID fits in a long.
+                            (reduce-range root (*' b block-size)
+                              (when (< b (quot int64/maximum block-size)) (*' (inc b) block-size)) f out))
                           init changed)))
         blocks (merge (reduce dissoc (:blocks base) changed) (:blocks fresh))
         all-files (merge (:files base) (:files fresh))

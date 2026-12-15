@@ -54,8 +54,11 @@
 
 (doseq [storage [:memory :disk]]
  (let [path (str root "/ordered-" (name storage))
-       schema (assoc schema :owner {:db/valueType :db.type/ref})
-       opts (assoc opts :snapshot-storage storage)
+       schema (assoc schema :owner {:db/valueType :db.type/ref}
+                            :body {:db/valueType :db.type/string :db/fulltext true
+                                   :db.fulltext/autoDomain true}
+                            :embedding {:db/valueType :db.type/vec})
+       opts (assoc opts :snapshot-storage storage :vector-opts {:dimensions 2})
        retained (volatile! nil)]
   (d/with-conn [c (d/create-conn path schema opts)]
     (d/with-conn [other (d/create-conn path schema opts)]
@@ -67,14 +70,19 @@
             (mapv result
               (grouped! c
                 #(d/transact-ack! c [[:db/add 10 :rank 1]])
-                [#(d/transact! other [{:db/id -1 :key "created" :rank 2 :owner 10}
+                [#(d/transact! other [{:db/id -1 :key "created" :rank 2 :owner 10
+                                       :body "fox" :embedding [1 1]}
                                       [:db/add 10 :rank 2]])
                  #(d/transact! c [[:db/add 10 :owner 99] [:db/add 10 :rank "bad value"]])
                  #(d/transact! c [[:db/add [:key "created"] :rank 3]
                                   [:db/add [:key "created"] :owner 20]
+                                  [:db/add [:key "created"] :body "red"]
+                                  [:db/add [:key "created"] :embedding [0 0]]
                                   [:db/add 10 :rank 3]])
                  #(d/transact-ack! other [[:db/add 10 :rank 4]
-                                         [:db/retract [:key "created"] :owner 20]])]
+                                         [:db/retract [:key "created"] :owner 20]
+                                         [:db/retract [:key "created"] :body "red"]
+                                         [:db/retract [:key "created"] :embedding [0 0]]])]
                 #(assert (= 0 (:rank (d/entity @c 10))))))
             report2 (second two)
             report3 (second three)
@@ -118,6 +126,12 @@
       ;; must retain their own targets, even after compaction and close.
       (assert (= [[10] [10] [20] []]
                  (mapv #(mapv :v (d/datoms % :vae)) [after2 before3 after3 @reopened])))
+      (let [views [after2 before3 after3 @reopened]
+            words '[:find ?s :where [(fulltext $ :body "fox red") [[_ _ ?s]]]]
+            near '[:find ?d :where [(vec-neighbors $ :embedding [0 0] {:display :refs+dists})
+                                     [[_ _ _ ?d]]]]]
+        (assert (= [#{["fox"]} #{["fox"]} #{["red"]} #{}] (mapv #(d/q words %) views)))
+        (assert (= [#{[2.0]} #{[2.0]} #{[0.0]} #{}] (mapv #(d/q near %) views))))
       (doseq [view [after2 before3]]
         (assert (= #{10 created} (ids view 2)))
         (assert (empty? (ids view 3))))

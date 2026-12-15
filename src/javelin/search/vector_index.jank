@@ -1,0 +1,279 @@
+(ns javelin.search.vector-index
+  "Immutable HNSW generations with an exact, revision-local vector overlay."
+  (:include "cstdint")
+  (:require [javelin.query :as query]))
+
+(defn- as-float [value]
+  (cpp/cast cpp/double (cpp/cast cpp/float (double value))))
+
+(defn- valid-components? [input dimensions]
+  (and (sequential? input) (= dimensions (count input))
+       (every? #(and (number? %)
+                     (<= -3.4028234663852886E38 (double %) 3.4028234663852886E38))
+               input)))
+
+(defn components [input dimensions]
+  (when-not (valid-components? input dimensions)
+    (throw (ex-info "Invalid vector dimensions or components"
+                    {:dimensions dimensions :vector input})))
+  (mapv as-float input))
+
+(defn distance
+  "Squared Euclidean distance, rounded to float32 like vector search."
+  [x y]
+  (as-float
+    (reduce + 0.0 (map (fn [a b] (let [delta (- a b)] (* delta delta))) x y))))
+
+;; SplitMix64 gives each ID a stable geometric level, independent of insertion
+;; order, process hash seeds and the runtime's random number generator.
+(cpp/raw "
+namespace javelin_vector_index {
+int level(uint64_t id) {
+  uint64_t x = id + 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  int n = 0;
+  while (n < 16 && (x & 7) == 0) { ++n; x >>= 3; }
+  return n;
+}
+}
+")
+
+(def ^:private degree 8)
+(def ^:private construction-width 64)
+
+(defn- level-for [eid]
+  (long (cpp/javelin_vector_index.level (cpp/uint64_t eid))))
+
+(defn- layer-degree [layer] (if (zero? layer) (* 2 degree) degree))
+
+(defn- ranked [vectors query eid]
+  [(distance query (get vectors eid)) eid])
+
+(defn- heap-push [heap item]
+  (loop [heap (conj heap item) i (dec (count heap))]
+    (if (zero? i) heap
+      (let [parent (quot (dec i) 2)]
+        (if (pos? (compare (nth heap i) (nth heap parent)))
+          (recur (assoc heap i (nth heap parent) parent (nth heap i)) parent)
+          heap)))))
+
+(defn- heap-pop [heap]
+  (let [tail (peek heap)
+        heap (pop heap)]
+    (if (empty? heap) heap
+      (loop [heap (assoc heap 0 tail) i 0]
+        (let [left (inc (* 2 i)) right (inc left) n (count heap)]
+          (if (>= left n) heap
+            (let [child (if (and (< right n) (pos? (compare (nth heap right) (nth heap left))))
+                          right left)]
+              (if (pos? (compare (nth heap child) (nth heap i)))
+                (recur (assoc heap i (nth heap child) child (nth heap i)) child)
+                heap))))))))
+
+(defn- heap-add [heap item capacity]
+  (cond
+    (< (count heap) capacity) (heap-push heap item)
+    (neg? (compare item (first heap))) (heap-push (heap-pop heap) item)
+    :else heap))
+
+(defn- search-layer
+  "Return at most ef nearest reachable nodes at one layer, in stable order."
+  [vectors links query entry layer ef]
+  (let [initial (ranked vectors query entry)]
+    (loop [candidates (sorted-set initial) best [initial] seen #{entry}]
+      (if-let [[distance eid :as candidate] (first candidates)]
+        (if (and (>= (count best) ef) (pos? (compare candidate (first best))))
+          (sort best)
+          (let [[pending nearest visited]
+                (reduce
+                  (fn [[pending nearest visited] neighbor]
+                    (if (contains? visited neighbor)
+                      [pending nearest visited]
+                      (let [visited (conj visited neighbor)
+                            item (ranked vectors query neighbor)]
+                        (if (or (< (count nearest) ef) (neg? (compare item (first nearest))))
+                          [(conj pending item) (heap-add nearest item ef) visited]
+                          [pending nearest visited]))))
+                  [(disj candidates candidate) best seen]
+                  (get-in links [eid layer] #{}))]
+            (recur pending nearest visited)))
+        (sort best)))))
+
+(defn- select-links [vectors eid candidates limit]
+  ;; HNSW's diversity heuristic keeps neighbors that offer distinct
+  ;; directions toward the new node. Fill unused slots with nearest rejects.
+  (let [q (get vectors eid)
+        ordered (sort (map #(ranked vectors q %) candidates))]
+    (loop [remaining (seq ordered) selected [] rejected []]
+      (if (or (= limit (count selected)) (nil? remaining))
+        (into #{} (take limit (concat selected rejected)))
+        (let [[d candidate] (first remaining)
+              v (get vectors candidate)
+              diverse? (every? #(>= (distance v (get vectors %)) d) selected)]
+          (if diverse?
+            (recur (next remaining) (conj selected candidate) rejected)
+            (recur (next remaining) selected (conj rejected candidate))))))))
+
+(defn- insert-node [{:keys [vectors links entry level] :as graph} eid]
+  (let [new-level (level-for eid)
+        links (assoc links eid (vec (repeat (inc new-level) #{})))]
+    (if (nil? entry)
+      (assoc graph :links links :entry eid :level new-level)
+      (let [q (get vectors eid)
+            start (loop [layer level ep entry]
+                    (if (> layer new-level)
+                      (recur (dec layer) (second (first (search-layer vectors links q ep layer 1))))
+                      ep))
+            links
+            (loop [layer (min new-level level) ep start links links]
+              (if (neg? layer) links
+                (let [near (search-layer vectors links q ep layer construction-width)
+                      selected (select-links vectors eid (map second near) degree)
+                      links (assoc-in links [eid layer] selected)
+                      links (reduce
+                              (fn [out neighbor]
+                                (let [adjacent (conj (get-in out [neighbor layer] #{}) eid)]
+                                  (assoc-in out [neighbor layer]
+                                            (if (> (count adjacent) (layer-degree layer))
+                                              (select-links vectors neighbor adjacent (layer-degree layer))
+                                              adjacent))))
+                              links selected)]
+                  (recur (dec layer) (second (first near)) links))))]
+        (assoc graph :links links
+                     :entry (if (> new-level level) eid entry)
+                     :level (max new-level level))))))
+
+(defn- graph [vectors]
+  (reduce insert-node {:vectors vectors :links {} :entry nil :level -1}
+          (sort (keys vectors))))
+
+(defn- make-index [attr dimensions vectors]
+  {:attr attr :dimensions dimensions :values vectors
+   :graph (graph (reduce-kv (fn [out eid value] (assoc out eid (mapv as-float value)))
+                            {} vectors))
+   :delta {}})
+
+(defn build
+  "Build a deterministic graph from the snapshot. Unsupported stored vectors
+   leave the index unavailable so the caller can retain its ordinary scan."
+  [db attr]
+  (let [dimensions (get-in db [:opts :vector-opts :dimensions] 128)]
+    (when (and (pos-int? dimensions)
+               (= :db.type/vec (get-in db [:schema attr :db/valueType]))
+               (not= :db.cardinality/many (get-in db [:schema attr :db/cardinality])))
+      (let [vectors (reduce
+                      (fn [out [eid _ value]]
+                        (if (valid-components? value dimensions)
+                          (assoc out eid value)
+                          (reduced nil)))
+                      {} (query/facts db nil attr nil))]
+        (when (some? vectors) (make-index attr dimensions vectors))))))
+
+(defn- live-vectors [{:keys [values delta]}]
+  (reduce-kv (fn [out eid value]
+               (if (nil? value) (dissoc out eid) (assoc out eid value)))
+             values delta))
+
+(defn compact
+  "Rebuild from the live vectors, dropping superseded graph nodes."
+  [index]
+  (when index
+    (if (empty? (:delta index)) index
+      (make-index (:attr index) (:dimensions index) (live-vectors index)))))
+
+(defn apply-updates
+  "Apply normalized datoms in order. The graph is shared until compaction."
+  [index _db-after attr updates]
+  (when index
+    (let [{:keys [dimensions]} index
+          base (:values index)
+          delta
+          (reduce
+            (fn [out {:keys [e a v added report-only]}]
+              (if (or report-only (not= a attr))
+                out
+                (if (and added (not (valid-components? v dimensions)))
+                  (reduced nil)
+                  (let [value (when added v)]
+                    (if (= value (get base e))
+                      (dissoc out e)
+                      (assoc out e value))))))
+            (:delta index) updates)]
+      (when (some? delta)
+        (let [next (if (identical? delta (:delta index)) index (assoc index :delta delta))]
+          ;; Bound overlay growth relative to the immutable generation.
+          (if (> (count delta) (max 64 (quot (count base) 4)))
+            (compact next)
+            next))))))
+
+(defn- exact-ranked [vectors query]
+  (map (fn [[eid value]] [(distance query (mapv as-float value)) eid value]) vectors))
+
+(defn- all-ranked [{:keys [graph values delta]} query]
+  (concat
+    (keep (fn [[eid vector]]
+            (when-not (contains? delta eid)
+              [(distance query vector) eid (get values eid)]))
+          (:vectors graph))
+    (exact-ranked (filter (fn [[_ value]] (some? value)) delta) query)))
+
+(defn- approximate-ranked [{:keys [graph delta values] :as index} query top ef]
+  (let [{:keys [vectors links entry level]} graph
+        base-hits
+        (when (some? entry)
+          (let [ep (loop [layer level ep entry]
+                     (if (pos? layer)
+                       (recur (dec layer) (second (first (search-layer vectors links query ep layer 1))))
+                       ep))
+                candidates (search-layer vectors links query ep 0 (max top ef))]
+            (keep (fn [[d eid]]
+                    ;; Deleted/replaced nodes remain traversable for connectivity.
+                    (when-not (contains? delta eid) [d eid (get values eid)]))
+                  candidates)))
+        overlay (exact-ranked (filter (fn [[_ value]] (some? value)) delta) query)
+        combined (concat base-hits overlay)]
+    ;; A sparse or heavily suppressed graph must not return fewer live hits
+    ;; than requested when the index contains enough live documents.
+    (if (< (count combined) top)
+      (all-ranked index query)
+      combined)))
+
+(defn- top-ranked [ranked top]
+  ;; Retain only the best k entries while scanning. The ID breaks distance
+  ;; ties, so equally distant documents have a stable order.
+  (sort (reduce (fn [best item] (heap-add best item top)) [] ranked)))
+
+(defn hits
+  "Return [distance [eid attribute vector]] pairs, ordered by distance and ID.
+   Approximation is opt-in. Delta vectors are always searched exactly."
+  [index query-vector {:keys [top approximate? ef-search] :or {top 10 ef-search 64}}]
+  (let [query-vector (components query-vector (:dimensions index))
+        ranked (when (pos? top)
+                 (if (and approximate? (some? (get-in index [:graph :entry])))
+                   (approximate-ranked index query-vector top ef-search)
+                   (all-ranked index query-vector)))]
+    (into []
+          (map (fn [[d eid value]] [d [eid (:attr index) value]]))
+          (top-ranked ranked top))))
+
+(defn describe
+  "Describe the immutable generation and the requested search strategy."
+  [index {:keys [approximate? ef-search top] :or {ef-search 64 top 10}}]
+  (when index
+    (let [{:keys [vectors level]} (:graph index)
+          delta (:delta index)
+          documents (reduce-kv (fn [n eid value]
+                                 (+ n (cond
+                                        (and (nil? value) (contains? vectors eid)) -1
+                                        (and (some? value) (not (contains? vectors eid))) 1
+                                        :else 0)))
+                               (count vectors) delta)]
+      (cond-> {:strategy (cond
+                           (not approximate?) :exact
+                           (empty? vectors) :exact-delta
+                           :else :hnsw+delta)
+               :documents documents :graph-nodes (count vectors)
+               :graph-levels (inc level) :delta-count (count delta)}
+        approximate? (assoc :ef-search (max top ef-search))))))

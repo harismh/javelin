@@ -94,6 +94,7 @@
        :schema (:schema db)
        :pull (:pull db)
        :relation (:relation db)
+       :relation-plan (:relation-plan db)
        :indexed? (boolean (or (:scan db) (:ave db)))
        :cardinality-one? (:cardinality-one? db)
        :value-access (partial value-access db)
@@ -134,7 +135,7 @@
     (map-indexed (fn [i input] (if (expr/source? (get bindings i)) (f input) input))
                  supplied)))
 
-(defn- bind-value [row term value]
+(defn bind-value [row term value]
   (cond
     (= term '_) row
     (expr/variable? term)
@@ -298,7 +299,7 @@
         (throw (ex-info "Insufficient query bindings" {:clauses (mapv :form pending) :bound bound})))
       bound)))
 
-(defn- probe-terms [row terms]
+(defn probe-terms [row terms]
   (mapv #(term-value row %) terms))
 
 (defn- rule-candidates [ctx row {:keys [name terms]}]
@@ -364,7 +365,7 @@
        (map #(merge row (select-keys % exposed))
             (expand-rows #(solve ctx shared %) branches))))))
 
-(defn- clause-rows [ctx row {:keys [kind source terms invoke binding] :as clause}]
+(defn clause-rows [ctx row {:keys [kind source terms invoke binding] :as clause}]
   (case kind
     :pattern (let [[e a v] (probe-terms row terms)
                    {:keys [scan schema]} (get-in ctx [:sources source])]
@@ -457,7 +458,7 @@
            (if (= grown known) grown (recur grown (inc rounds))))))
      (zipmap (keys levels) (repeat #{})) (sort (keys strata)))))
 
-(defn- prepare [form inputs]
+(defn prepare [form inputs]
   (let [query (sections form)
         clauses (compile-body (:where query))
         ctx (context query inputs)
@@ -472,8 +473,10 @@
      :program program :levels levels}))
 
 (defn- query-rows [{:keys [clauses context program levels]}]
-  (let [ctx (assoc context :relations (derive-rules context program levels) :rule-indexes (atom {}))]
-    (expand-rows #(solve ctx % clauses) (:rows context))))
+  (if (empty? clauses)
+    (:rows context)
+    (let [ctx (assoc context :relations (derive-rules context program levels) :rule-indexes (atom {}))]
+      (expand-rows #(solve ctx % clauses) (:rows context)))))
 
 (defn- find-shape [query]
   (let [raw (vec (:find query))]
@@ -782,11 +785,8 @@
                         (get-in context [:sources source :cardinality-one?])))
                  patterns))))
 
-(defn count-query
-  "Count the query's projected relation, or joined assignments for a :where-only form."
-  [form & inputs]
-  (let [{:keys [query clauses context] :as prepared} (prepare form inputs)
-        find? (contains? query :find)]
+(defn- execute-count [{:keys [query clauses context] :as prepared}]
+  (let [find? (contains? query :find)]
     (cond
       (and (every? countable-clause? clauses)
            (or (not find?) (full-subject-projection? prepared)))
@@ -802,6 +802,18 @@
           (if (seq rows) 1 0)
           (count rows))))))
 
+(defn count-query
+  "Count the query's projected relation, or joined assignments for a :where-only form."
+  [form & inputs]
+  (execute-count (prepare form inputs)))
+
+(defn execute-candidates
+  "Run the remaining clauses and ordinary Datalog projection, grouping
+   and window on the bindings supplied by a physical join."
+  [prepared remaining rows count?]
+  ((if count? execute-count execute)
+   (-> prepared (assoc :clauses remaining) (assoc-in [:context :rows] rows))))
+
 (defn explain
   "Report the initial access estimate for the input row without scanning facts."
   [options form & inputs]
@@ -814,12 +826,17 @@
                (when-let [position (choose context row accesses)]
                  (nth accesses position)))
         source (get-in context [:sources (:source seed)])
-        access (when (and (= :pattern (:kind seed)) (:value-access source))
-                 (apply (:value-access source) (probe-terms row (:terms seed))))
+        access (case (:kind seed)
+                 :pattern (when-let [plan (:value-access source)]
+                            (apply plan (probe-terms row (:terms seed))))
+                 :search (when-let [plan (:relation-plan source)]
+                           (apply plan (:operator seed) (probe-terms row (:arguments seed))))
+                 nil)
         method (case (:kind seed)
                  :pattern (or (:method access) (if (:indexed? source) :indexed-probe :scan))
                  :search (when (:relation source)
-                           (case (:operator seed) idoc-match :idoc fulltext :fulltext vec-neighbors :vector))
+                           (or (:method access)
+                               (case (:operator seed) idoc-match :idoc fulltext :fulltext vec-neighbors :vector)))
                  nil)
         report (when method
                  (cond-> (assoc access :method method :first-clause (:form seed) :clauses (mapv :form clauses))

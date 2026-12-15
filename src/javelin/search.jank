@@ -3,7 +3,10 @@
   (:require [javelin.query :as query]
             [javelin.search.lexical :as lexical]
             [javelin.idoc :as idoc]
-            [javelin.search.ranked-text :as text]))
+            [javelin.search.fulltext :as fulltext]
+            [javelin.search.ranked-text :as text]
+            [javelin.search.snapshot :as snapshot]
+            [javelin.search.vector-index :as vectors]))
 
 (def search-index-writer lexical/search-index-writer)
 (def write lexical/write)
@@ -41,16 +44,22 @@
         top (get opts :limit (get opts :top 10))
         offset (get opts :offset 0)
         display (get opts :display :refs)
-        filter-hit (get opts filter-key)]
+        filter-hit (get opts filter-key)
+        approximate? (get opts :approximate? false)
+        ef (get opts :ef-search 64)]
     (when-not (and (or (nil? opts) (map? opts))
-                   (every? (if vector? #{:display :top :vec-filter}
+                   (every? (if vector? #{:display :top :vec-filter :approximate? :ef-search}
                                        #{:display :top :offset :limit :doc-filter}) (keys opts))
+                   (boolean? approximate?)
+                   (or (not (contains? opts :ef-search))
+                       (and approximate? (pos-int? ef) (<= ef 2147483647)))
                    (contains? #{:refs score-display} display)
                    (every? #(and (integer? %) (<= 0 % 2147483647)) [top offset])
                    (<= (+ top offset) 2147483647)
                    (or (nil? filter-hit) (ifn? filter-hit)))
       (throw (ex-info "Unsupported ranked search options" {:operator op :options opts})))
-    {:score? (= display score-display) :top top :offset offset :filter-hit filter-hit}))
+    (cond-> {:score? (= display score-display) :top top :offset offset :filter-hit filter-hit}
+      approximate? (assoc :approximate? true :ef-search (max top ef)))))
 
 (defn- display-rows [hits {:keys [score? filter-hit]}]
   (into [] (keep (fn [[score row]]
@@ -58,11 +67,8 @@
                      (if score? (conj row score) row))))
         hits))
 
-(defn- fulltext-rows [database attr spec opts]
-  (when-not (and (get-in database [:schema attr :db.fulltext/autoDomain]) (string? spec))
-    (throw (ex-info "fulltext requires an indexed attribute and a text query" {:attribute attr :query spec})))
-  (let [options (ranked-options 'fulltext opts)
-        terms (text/term-frequencies spec)]
+(defn- scan-text [database attr spec options]
+  (let [terms (text/term-frequencies spec)]
     (if (and (seq terms) (pos? (:top options)))
       (let [rows (vec (sort-by first (facts database attr)))
             postings
@@ -84,35 +90,46 @@
         (display-rows hits options))
       [])))
 
-(defn- as-float [value]
-  (cpp/cast cpp/double (cpp/cast cpp/float (double value))))
-
-(defn- vector-components [input dimensions]
-  (when-not (and (sequential? input) (= dimensions (count input))
-                 (every? #(and (number? %)
-                               (<= -3.4028234663852886E38 (double %) 3.4028234663852886E38))
-                         input))
-    (throw (ex-info "Invalid vector dimensions or components"
-                    {:dimensions dimensions :vector input})))
-  (mapv as-float input))
-
-(defn- distance [x y]
-  (as-float
-   (reduce + 0.0 (map (fn [a b] (let [delta (- a b)] (* delta delta))) x y))))
+(defn- fulltext-rows [database attr spec opts]
+  (when-not (and (get-in database [:schema attr :db.fulltext/autoDomain]) (string? spec))
+    (throw (ex-info "fulltext requires an indexed attribute and a text query" {:attribute attr :query spec})))
+  (let [options (ranked-options 'fulltext opts)]
+    (if-let [index (snapshot/current database 'fulltext attr)]
+      (display-rows (fulltext/hits index spec options) options)
+      (scan-text database attr spec options))))
 
 (defn- vector-rows [database attr spec opts]
   (when-not (= :db.type/vec (get-in database [:schema attr :db/valueType]))
     (throw (ex-info "vec-neighbors requires a vector attribute" {:attribute attr})))
   (let [options (ranked-options 'vec-neighbors opts)
-        dimensions (get-in database [:opts :vector-opts :dimensions] 128)
-        vector (vector-components spec dimensions)
-        hits (when (pos? (:top options))
-               (->> (facts database attr)
-                    (map (fn [[_ _ value :as row]]
-                           [(distance vector (vector-components value dimensions)) row]))
-                    (sort-by (fn [[score [eid]]] [score eid]))
-                    (take (:top options))))]
+        hits (if-let [index (snapshot/current database 'vec-neighbors attr)]
+               (vectors/hits index spec options)
+               (let [dimensions (get-in database [:opts :vector-opts :dimensions] 128)
+                     vector (vectors/components spec dimensions)]
+                 (when (pos? (:top options))
+                   (->> (facts database attr)
+                        (map (fn [[_ _ value :as row]]
+                               [(vectors/distance vector (vectors/components value dimensions)) row]))
+                        (sort-by (fn [[score [eid]]] [score eid]))
+                        (take (:top options))))))]
     (display-rows hits options)))
+
+(defn describe
+  "Report the access path for a bound search without traversing any postings."
+  [db op attr _spec opts]
+  (if (= op 'idoc-match)
+    {:method :idoc :attribute attr}
+    (let [options (ranked-options op opts)
+          reason (snapshot/fallback-reason db op attr)
+          index (get-in db [:search-indexes attr :index])
+          plan {:operator op :attribute attr :top (:top options)}]
+      (if reason
+        (assoc plan :method :scan :search-fallback-reason reason :strategy :exact)
+        (merge plan {:index-revision (:revision db)}
+               (case op
+                 fulltext {:method :fulltext :strategy :inverted-index
+                           :documents (:doc-count index)}
+                 vec-neighbors (assoc (vectors/describe index options) :method :vector)))))))
 
 (defn relation [database operator attr spec options]
   (case operator

@@ -1,0 +1,119 @@
+(ns search-snapshot-checks
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.query :as query]
+            [javelin.search :as search]
+            [javelin.store :as store]))
+
+(def path (first *command-line-args*))
+(def schema
+  {:body {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+   :embedding {:db/valueType :db.type/vec}
+   :other {:db/valueType :db.type/long}})
+(def opts {:wal? true :vector-opts {:dimensions 2}})
+(def seed [{:db/id 0 :body "fox fox" :embedding [0 0]}
+           {:db/id 1 :body "fox red" :embedding [0 0]}
+           {:db/id 2 :body "red dog" :embedding [1 2]}
+           {:db/id 3 :body "fox" :embedding [1.1 2.5]}
+           {:db/id 4 :body "the"}
+           {:db/id 4294967301 :body "fox" :embedding [-1 2]}])
+(def edits [[:db/retractEntity 0] [:db/add 1 :body "changed"]
+            [:db/add 1 :embedding [5 5]] [:db/add 1 :embedding [3 4]]
+            [:db/retract 3 :body "fox"] [:db/add 2 :body "fox red"]
+            [:db/add 7 :body "fox fox"] [:db/add 7 :embedding [0 0]]])
+(def text-form '[:find ?e ?value ?score :in $ ?term
+                 :where [(fulltext $ :body ?term {:display :refs+scores}) [[?e _ ?value ?score]]]
+                 :order-by [?score :desc ?e]])
+(def vector-form '[:find ?e ?value ?dist :in $ ?q ?opts
+                   :where [(vec-neighbors $ :embedding ?q ?opts) [[?e _ ?value ?dist]]]
+                   :order-by [?dist ?e]])
+(def exact {:top 3 :display :refs+dists})
+(def ann (assoc exact :approximate? true :ef-search 16))
+(defn- plan [form db & args]
+  (:selected-plan-alternative (apply d/explain {} form db args)))
+
+(defn- verify [db]
+  (let [scan (dissoc db :search-indexes)]
+    (doseq [[form args] [[text-form ["fox red"]] [vector-form [[0 0] exact]]]]
+      (assert (= (:revision db) (:index-revision (apply plan form db args))))
+      (assert (= :missing-index (:search-fallback-reason (apply plan form scan args))))
+      (assert (= (apply d/q form scan args) (apply d/q form db args)))
+      (assert (= (count (apply d/q form scan args)) (apply d/count-query form db args))))
+    (doseq [[op attr spec options]
+            [['fulltext :body "the" {}]
+             ['fulltext :body "fox fox" {:top 2 :offset 1 :display :refs+scores}]
+             ['fulltext :body "red" {:doc-filter #(odd? (first %))}]
+             ['vec-neighbors :embedding [0 0] exact]
+             ['vec-neighbors :embedding [0.2 2] {:top 4 :vec-filter #(pos? (first %))}]]]
+      (let [expected (search/relation scan op attr spec options)
+            actual (search/relation db op attr spec options)]
+        (when-not (= expected actual)
+          (throw (ex-info "Search differs from the snapshot scan"
+                          {:operator op :spec spec :expected expected :actual actual})))))
+    ;; This tiny fixture fits entirely in the search beam.
+    (assert (= (d/q vector-form scan [0 0] exact) (d/q vector-form db [0 0] ann)))
+    (assert (= :exact (:strategy (plan vector-form db [0 0] exact))))
+    (assert (= :inverted-index (:strategy (plan text-form db "fox"))))
+    (assert (= 16 (:ef-search (plan vector-form db [0 0] ann))))))
+
+(doseq [storage [:memory :disk]]
+  (let [dir (str path "-" (name storage))]
+    (d/with-conn [c (d/create-conn dir schema (assoc opts :snapshot-storage storage))]
+      (d/transact! c seed)
+      (let [old @c
+            find-text (d/prepare-q old text-form)
+            nearest (d/prepare-q old vector-form)
+            simulated (d/db-with old edits)]
+        (verify old)
+        (verify simulated)
+        (d/with-transaction [tx c]
+          (d/transact! tx edits)
+          (verify @tx)
+          (assert (= (find-text simulated ["fox"]) (find-text @tx ["fox"])))
+          (assert (not= (nearest @tx [[0 0] exact]) (nearest @c [[0 0] exact])))
+          (d/abort-transact tx))
+        (assert (= (:revision old) (:revision @c)))
+        (let [report (d/transact! c edits)
+              after (:db-after report)]
+          (d/transact-ack! c [[:db/add 7 :other 4]])
+          (doseq [a [:body :embedding]]
+            (assert (identical? (get-in after [:search-indexes a :index])
+                                (get-in @c [:search-indexes a :index]))))
+          (when (= storage :disk)
+            (d/compact-rows! c)
+            (assert (= :hnsw+delta (:strategy (plan vector-form @c [0 0] ann))))
+            (assert (zero? (:delta-count (plan vector-form @c [0 0] ann)))))
+          (doseq [db [old (:db-before report) after @c]] (verify db))
+          (assert (= (find-text simulated ["fox"]) (find-text ["fox"])))
+          (assert (= [7 2 4294967301] (mapv first (nearest [[0 0] exact]))))
+          (assert (= [0 1 2] (mapv first (nearest old [[0 0] exact]))))
+          (doseq [[db wrong] [[old after] [after old]]]
+            (let [stale (assoc db :search-indexes (:search-indexes wrong))]
+              (assert (= :revision-mismatch (:search-fallback-reason (plan text-form stale "fox"))))
+              (assert (= :revision-mismatch (:search-fallback-reason (plan vector-form stale [0 0] ann))))
+              (assert (= (find-text db ["fox"]) (find-text stale ["fox"])))
+              (assert (= (nearest db [[0 0] exact]) (nearest stale [[0 0] ann])))))
+          (let [db @c]
+            (with-redefs [query/facts (fn [& _] (throw (ex-info "Unexpected fact scan" {})))]
+              (assert (seq (d/q text-form db "fox")))
+              (assert (seq (d/q vector-form db [0 0] exact)))
+              (assert (seq (d/q vector-form db [0 0] ann)))))
+          (lmdb/transact (store/checkpoint-handle c) false
+            (fn [txn]
+              (assert (not (contains? (edn/read-string (lmdb/lookup txn store/header-key))
+                                      :search-indexes))))))))
+    (d/with-conn [c (d/create-conn dir nil {:snapshot-storage storage})]
+      (verify @c)
+      (assert (= :hnsw+delta (:strategy (plan vector-form @c [0 0] ann))))
+      (doseq [options [{:approximate? 1} {:ef-search 4} {:approximate? true :ef-search 0}
+                       {:approximate? true :ef-search -1} {:approximate? true :ef-search 0.5}]]
+        (assert (try (d/q vector-form @c [0 0] options) false (catch :default _ true))))
+      (assert (try (d/q vector-form @c [0] ann) false (catch :default _ true)))
+      (d/transact! c [[:db/add 1 :embedding [1]]])
+      (assert (= :unsupported-values (:search-fallback-reason (plan vector-form @c [0 0] ann))))
+      (assert (try (d/q vector-form @c [0 0] ann) false (catch :default _ true)))
+      (d/transact! c [[:db/add 1 :embedding [3 4]]])
+      (verify @c))))
+
+(println "JANK-SEARCH-SNAPSHOT-PASSED")

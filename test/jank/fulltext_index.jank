@@ -1,0 +1,75 @@
+(ns javelin-fulltext-index-checks
+  (:require [javelin.query :as query]
+            [javelin.search.fulltext :as text]
+            [javelin.search.ranked-text :as ranked]))
+
+(def attr :doc/body)
+(def schema {attr {:db/valueType :db.type/string
+                   :db/fulltext true :db.fulltext/autoDomain true
+                   :db/noindex true}})
+(def far 4294967329)
+(defn snapshot [docs]
+  {:schema schema :entities (into {} (map (fn [[eid value]] [eid {attr #{value}}])) docs)})
+
+(defn scan-hits [db spec options]
+  (let [terms (ranked/term-frequencies spec)
+        rows (vec (sort-by first (query/facts db nil attr nil)))
+        streams (reduce-kv (fn [index ordinal [_ _ value :as row]]
+                             (let [freqs (ranked/term-frequencies value)]
+                               (reduce-kv (fn [out term frequency]
+                                            (if (contains? terms term)
+                                              (update out term (fnil conj [])
+                                                      [(inc ordinal) frequency (count freqs) row])
+                                              out))
+                                          index freqs)))
+                           {} rows)]
+    (ranked/rank terms (count rows)
+      (fn [term]
+        (when-let [postings (get streams term)]
+          {:df (count postings) :postings postings}))
+      options)))
+
+(defn check-rank! [db index]
+  (doseq [spec ["" "the" "Cat" "cat cat" "mouse cat" "cat happy the" "house missing" "café"]
+          options [{:top 10 :offset 0} {:top 1 :offset 2} {:top 2 :offset 0}
+                   {:top 1 :offset 99} {:top 0 :offset 0}]]
+    (assert (= (scan-hits db spec options) (text/hits index spec options)))))
+
+(let [db (snapshot {0 "Cat cat" 1 "cat cat" 2 "Cat cat" 3 "mouse"
+                    4 "" 5 "the and a" 6 "café"
+                    1023 "cat dog" 1024 "cat mouse happy" far "cat and house"})
+      before (text/build db attr)
+      edited (snapshot {0 "mouse mouse" 1 "cat cat" 2 "Cat cat"
+                        4 "" 5 "the and a" 6 "café"
+                        1023 "cat dog" 1024 "cat mouse happy" far "cat and house"
+                        4096 "happy cat"})
+      updates [{:e 0 :a attr :v "Cat cat" :added false}
+               {:e 0 :a attr :v "cat and mouse" :added true}
+               {:e 0 :a attr :v "cat and mouse" :added false}
+               {:e 0 :a attr :v "mouse mouse" :added true}
+               {:e 3 :a attr :v "mouse" :added false}
+               {:e 4096 :a attr :v "happy cat" :added true}]
+      after (text/apply-updates before edited attr updates)]
+  (assert (= 10 (:doc-count before) (:doc-count after)))
+  (assert (= after (text/build edited attr)))
+  (assert (identical? (get-in before [:terms "cat" :blocks 1])
+                      (get-in after [:terms "cat" :blocks 1])))
+  (assert (identical? before (text/apply-updates before edited attr
+                              [{:e 0 :a :other :added true}
+                               {:e 0 :a attr :added true :report-only true}])))
+  (check-rank! db before)
+  (check-rank! edited after))
+
+(let [db (snapshot {2 "Rare" 3 "the"})
+      before (text/build db attr)
+      filtered (text/apply-updates before (snapshot {2 "Rare"}) attr
+                                   [{:e 3 :a attr :v "the" :added false}])
+      emptied (text/apply-updates filtered (snapshot {}) attr
+                                  [{:e 2 :a attr :v "Rare" :added false}])]
+  (assert (= [[(ranked/idf 2 1) [2 attr "Rare"]]] (text/hits before "rare" {})))
+  (assert (= [[0.0 [2 attr "Rare"]]] (text/hits filtered "rare" {})))
+  (assert (= {} (:terms emptied)))
+  (assert (= 0 (:doc-count emptied)))
+  (assert (empty? (text/hits emptied "rare" {}))))
+
+(println :jank-fulltext-index-passed)

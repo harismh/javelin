@@ -377,7 +377,8 @@
 (defn- source [database]
   (if (db? database)
     (let [db (readable database)]
-      (assoc db :pull (partial pull db) :relation (partial search-engine/relation db)))
+      (assoc db :pull (partial pull db) :relation (partial search-engine/relation db)
+                :relation-plan (partial search-engine/describe db)))
     (if (sequential? database) database
       (throw (ex-info "Expected a database or a sequence of triples" {})))))
 

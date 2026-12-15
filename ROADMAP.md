@@ -47,8 +47,9 @@ still see revision 100 after the second write changes the same row.
 M0 measures the existing engine. M1 tests snapshot lifetime and paged
 columns. M2 adds recovery for both writers on imported stores.
 
-M3 now covers [incoming references](README.md#incoming-references)
-and [ordered string ranges](doc/adr/0016-transactional-indexes.md#ordering).
+M3 now covers [incoming references](README.md#incoming-references),
+[ordered string ranges](doc/adr/0016-transactional-indexes.md#ordering),
+[text and vector search](README.md#search) and [hybrid queries](README.md#hybrid-queries).
 Keep M2 recovery tests running as indexes change. Measure each new
 lookup and its write cost once its results match a scan. Save full
 comparisons for milestone reviews or reproducible regressions.
@@ -138,10 +139,17 @@ Datalog's UTF-16 ordering and check the format upgrade. [Prepared ranges](test/j
 and [retained disk snapshots](test/jank/disk_rows.jank) exercise limits,
 updates and compaction.
 
-Next, partition text and document postings so a write can update part
-of a common term.
-Compare an immutable vector graph plus recent changes with exact search.
-Let a selective index supply candidate entity IDs to a typed scan.
+[Text postings](test/jank/fulltext_index.jank) update by term and entity
+block. [Vector search](test/jank/vector_index.jank) ranks exactly by
+default and offers an immutable HNSW graph with an exact scan of recent
+changes. [Snapshot tests](test/jank/search_snapshot.jank) compare both
+indexes with scans. [Hybrid queries](test/jank/search_hybrid.jank)
+intersect ranked hits and probe typed columns at the same revision.
+
+Next, index document paths and typed values. Extend candidate joins to
+incoming references. Measure the cost of rebuilding search indexes on
+open and the write latency of graph compaction before choosing a
+persistent representation.
 
 Compare exact results with a scan at the requested revision during
 writes, index rebuilds and recovery. Check ordering and limits as well

@@ -6,6 +6,7 @@
             [javelin.query.branch :as branch]
             [javelin.query.count-tree :as count-tree]
             [javelin.query.expression :as expr]
+            [javelin.query.hybrid :as hybrid]
             [javelin.query.projection :as projection]
             [javelin.query.reduce-tree :as tree]
             [javelin.query.semijoin :as semijoin]
@@ -129,4 +130,7 @@
         (let [report (projection/describe indexed)]
           {:access-path-selected? true
            :preferred-access-plan report :selected-plan-alternative report}))
-      (dispatch-other mode count? form inputs binder source))))
+      (if-let [plan (hybrid/plan database form inputs source)]
+        (hybrid/run mode count? database plan
+          #(generic-query mode count? form inputs source %))
+        (dispatch-other mode count? form inputs binder source)))))

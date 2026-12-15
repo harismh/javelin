@@ -566,15 +566,59 @@ how selectivity and reuse could guide the next operator choices.
 
 ### Search
 
-[Datalog search](src/javelin/search.jank) reads the same snapshot as the
-rest of the query. `idoc-match` checks structured documents, `fulltext`
-builds postings for the requested terms, and `vec-neighbors` ranks vectors
-by exact squared Euclidean distance using float32 components.
+[Datalog search](src/javelin/search.jank) reads the same revision as the
+rest of the query. Each transaction publishes [immutable search indexes](src/javelin/search/snapshot.jank)
+with its rows. Older snapshots keep their own postings and vectors.
+Opening a store rebuilds the indexes from recovered facts. If an index is
+missing or belongs to another revision, the query scans the requested
+snapshot. `d/explain` reports the strategy and any fallback reason.
 
-For repeated text searches, the [standalone index](src/javelin/search/lexical.jank)
-persists term-to-document postings in a named key-value database. Both text
-paths [rank documents](src/javelin/search/ranked_text.jank) by the number
-of matching terms, then by TF-IDF within each group.
+For a string attribute with `:db/fulltext true` and
+`:db.fulltext/autoDomain true`, [full-text search](src/javelin/search/fulltext.jank)
+groups each term's postings into blocks of 1,024 entity IDs. Editing a
+document changes only the affected blocks and corpus statistics. The
+[standalone index](src/javelin/search/lexical.jank) persists its own
+postings in a named key-value database. Both paths rank documents by
+the number of matching terms, then by TF-IDF within each group.
+
+For a single-valued `:db.type/vec` attribute, [vector search](src/javelin/search/vector_index.jank)
+defaults to exact squared Euclidean distance with float32 components.
+Set `:approximate? true` on `vec-neighbors` to search a hierarchical
+navigable small world (HNSW) graph. The optional `:ef-search` controls
+the search width and defaults to at least 64 or the requested result
+count, whichever is larger. Javelin checks recent vectors exactly and
+excludes deleted and replaced graph entries. Approximate search can
+miss a neighbor in the graph. `idoc-match` still checks documents by scan.
+
+### Hybrid queries
+
+Bind the same entity in two search clauses to intersect their results.
+This query takes the 50 best text matches and the 50 nearest vectors,
+keeps the books present in both sets, then returns up to five recent
+books in order of distance.
+
+```clojure
+(d/q '[:find ?book ?title ?dist
+       :in $ ?words ?vector
+       :where
+       [(fulltext $ :body ?words {:top 50}) [[?book _ _]]]
+       [(vec-neighbors $ :embedding ?vector {:top 50 :display :refs+dists})
+        [[?book _ _ ?dist]]]
+       [?book :year ?year]
+       [(>= ?year 2020)]
+       [?book :title ?title]
+       :order-by [?dist ?book]
+       :limit 5]
+     db "graph databases" embedding)
+```
+
+The [hybrid planner](src/javelin/query/hybrid.jank) runs each independent
+search once. On a current transactional column store, it can use the
+matching IDs from either search or their intersection to read individual
+cells and follow references. A replacement row shadows the entire original
+row, including retracted fields. If the column revision has moved on,
+the evaluator reads the requested snapshot. `d/explain` lists the chosen
+searches and column probes under `:selected-plan-alternative`.
 
 ### Write-ahead journal
 
@@ -667,9 +711,9 @@ as transactions add and retract facts.
 
 | Index | Javelin today | Still missing |
 | --- | --- | --- |
-| Full-text | Datalog builds postings at query time. The standalone search engine persists them. | Automatic updates on Datalog writes and term positions for phrase search. |
+| Full-text | Transactions maintain immutable postings and ranking statistics. The standalone search engine persists its own postings. | Persisted Datalog postings and term positions for phrase search. |
 | Documents (iDOC) | `idoc-match` checks each document for the attribute. | A persistent index of nested paths and values to narrow the candidate set. |
-| Vectors | `vec-neighbors` scans vectors and computes exact squared Euclidean distances. | A persistent HNSW graph for approximate nearest-neighbor search. |
+| Vectors | Exact nearest neighbors by default, optional HNSW with an exact scan of recent changes. | Persisted graphs and indexed multi-valued attributes. |
 | Embeddings | Applications compute and supply their own vectors. | `:db/embedding` to generate and index vectors from strings and return the source datoms. |
 
 Javelin also lacks Datalevin's durable queue for asynchronous index
@@ -702,7 +746,7 @@ logical revision of its rows and index entries.
 | [M0 · Contention](ROADMAP.md#m0-measure-contention) | Separate connection and snapshot metadata costs, test KV reader reuse and time durable writes. |
 | [M1 · Storage](ROADMAP.md#m1-make-snapshots-disk-backed) | Preserve each transaction report within a batch and compact sparse edits without copying entire columns. |
 | [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Compare DLMDB copies and external blocks by restoring a fresh store after an interrupted commit or compaction. |
-| [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Feed matching entity IDs from reverse-reference and search indexes into the same query plan. |
+| [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Extend hybrid queries to document paths and reverse references. Measure search recall, write cost and retained memory. |
 | [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Generate jank for grouped aggregates across blocks, multivalued attributes and cyclic joins. |
 | [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Serve complete revisions on replicas and bound how much old data readers can retain. |
 

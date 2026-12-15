@@ -1,0 +1,134 @@
+(ns vector-index-checks
+  (:require [javelin.search.vector-index :as vi]))
+
+(defn- value [i]
+  [(double (mod (* i 73) 997))
+   (double (mod (* i 137) 991))
+   (double (mod (* i 211) 983))])
+
+(def attr :embedding)
+(def schema {attr {:db/valueType :db.type/vec}})
+(def rows
+  (into {0 {attr #{[0.0 0.0 0.0]}}
+         4294967311 {attr #{[0.0 0.0 0.0]}}}
+        (map (fn [i] [i {attr #{(value i)}}]) (range 1 193))))
+(def db {:schema schema :opts {:vector-opts {:dimensions 3}} :entities rows})
+(def index (vi/build db attr))
+(defn- ids [hits] (mapv #(get-in % [1 0]) hits))
+(defn- exact [idx q n] (vi/hits idx q {:top n}))
+(defn- approx [idx q n ef] (vi/hits idx q {:top n :approximate? true :ef-search ef}))
+
+(assert (= {:strategy :exact :documents 194 :graph-nodes 194 :graph-levels
+            (get (vi/describe index {}) :graph-levels) :delta-count 0}
+           (vi/describe index {})))
+(assert (> (:graph-levels (vi/describe index {})) 1))
+(assert (= [0 4294967311] (ids (exact index [0 0 0] 2))))
+(assert (= [0 4294967311] (ids (approx index [0 0 0] 2 1))))
+(assert (= [[0.0 [0 attr [0.0 0.0 0.0]]]] (exact index [0 0 0] 1)))
+(assert (= 25.0 (vi/distance [0.0 0.0 0.0] [3.0 4.0 0.0])))
+(assert (empty? (exact index [0 0 0] 0)))
+(assert (nil? (vi/build (assoc-in db [:entities 1 attr] #{[1 2]}) attr)))
+(assert (nil? (vi/apply-updates index db attr [{:e 1 :a attr :v [1 2] :added true}])))
+
+;; The exact heap agrees with a full sort, independently of graph traversal.
+(doseq [q [[0 0 0] [333 222 111] (value 73)] n [1 2 10 100 300]]
+  (let [q (vi/components q 3)
+        reference (->> rows
+                       (map (fn [[eid fields]]
+                              (let [v (first (get fields attr))]
+                                [(vi/distance q (vi/components v 3)) eid v])))
+                       (sort-by (fn [[d eid]] [d eid]))
+                       (take n)
+                       (mapv (fn [[d eid v]] [d [eid attr v]])))]
+    (assert (= reference (exact index q n)))))
+
+;; An empty generation uses only the exact delta, retaining the original
+;; stored value and the full signed 64-bit entity ID.
+(let [empty-index (vi/build (assoc db :entities {}) attr)
+      value [1 2 3]
+      edited (vi/apply-updates empty-index db attr
+                               [{:e 9223372036854775807 :a attr :v value :added true}])]
+  (assert (= :exact-delta (:strategy (vi/describe edited {:approximate? true}))))
+  (assert (= [[14.0 [9223372036854775807 attr value]]]
+             (approx edited [0 0 0] 1 1)))
+  (assert (empty? (exact empty-index [0 0 0] 1))))
+
+;; Count distance evaluations to establish that the approximate path actually
+;; traverses the graph. Recall uses the exact result as the reference.
+(let [calls (atom 0)
+      distance vi/distance
+      exact-calls (volatile! 0)
+      approximate-calls (volatile! 0)]
+  (with-redefs [vi/distance (fn [a b] (swap! calls inc) (distance a b))]
+    (exact index [333 222 111] 10)
+    (vreset! exact-calls @calls)
+    (reset! calls 0)
+    (approx index [333 222 111] 10 16)
+    (vreset! approximate-calls @calls))
+  (assert (= 194 @exact-calls))
+  (assert (< 0 @approximate-calls @exact-calls)))
+
+(let [recalls (mapv (fn [i]
+                      (let [q (value i)
+                            truth (set (ids (exact index q 10)))
+                            found (set (ids (approx index q 10 32)))]
+                        (/ (double (count (filter truth found))) (count truth))))
+                    (range 3 190 13))
+      mean (/ (reduce + recalls) (count recalls))]
+  (println :vector-index-recall mean)
+  (assert (>= mean 0.9)))
+
+;; Old graph nodes remain traversable but never appear as live results after
+;; replacement or deletion. New vectors compete in the same stable ranking.
+(let [updates [{:e 0 :a attr :v [0.0 0.0 0.0] :added false}
+               {:e 1 :a attr :v (value 1) :added false}
+               {:e 1 :a attr :v [0.0 0.0 0.0] :added true}
+               {:e 999 :a attr :v [0.0 0.0 0.0] :added true}
+               {:e 8 :a :other :v 123 :added true}
+               {:e 77 :a attr :v [9 9 9] :added true :report-only true}]
+      edited (vi/apply-updates index db attr updates)
+      compacted (vi/compact edited)
+      expected [1 999 4294967311]]
+  (assert (= [0 4294967311] (ids (exact index [0 0 0] 2))))
+  (assert (= expected (ids (exact edited [0 0 0] 3))))
+  (assert (= expected (ids (approx edited [0 0 0] 3 32))))
+  (assert (= (exact edited [22 33 44] 30) (exact compacted [22 33 44] 30)))
+  (assert (= 0 (:delta-count (vi/describe compacted {}))))
+  (assert (= (:graph compacted) (:graph (vi/compact edited))))
+  (assert (= 194 (:documents (vi/describe edited {}))))
+  (assert (= 194 (:documents (vi/describe index {})))))
+
+;; Overlay growth deterministically rebuilds the graph without changing
+;; previously retained indexes.
+(let [updates (mapv (fn [i] {:e (+ 1000 i) :a attr :v (value i) :added true})
+                    (range 70))
+      grown (vi/apply-updates index db attr updates)]
+  (assert (= 264 (:documents (vi/describe grown {}))))
+  (assert (zero? (:delta-count (vi/describe grown {}))))
+  (assert (= 194 (:documents (vi/describe index {})))))
+
+;; Held-out queries exercise a wider space without a zero-distance self
+;; match. Keep this deterministic and report the beam width with recall.
+(let [samples (->> (iterate #(mod (*' 48271 %) 2147483647) 1717)
+                   (map #(- (mod % 201) 100)) (partition 32) (take 592) (mapv vec))
+      queries (subvec samples 560)
+      initial (vi/build {:schema schema :opts {:vector-opts {:dimensions 32}}
+                         :entities (into {} (map-indexed (fn [id v] [id {attr #{v}}])
+                                                          (subvec samples 0 512)))} attr)
+      updates (concat (map (fn [id] {:e id :a attr :added false}) (range 80))
+                      (map-indexed (fn [i v] {:e (+ 32 i) :a attr :v v :added true})
+                                   (subvec samples 512 560)))
+      edited (vi/apply-updates initial nil attr updates)]
+  (assert (identical? (:graph initial) (:graph edited)))
+  (doseq [[stage idx] [[:base initial] [:edited edited]]]
+    (let [truth (mapv #(set (ids (exact idx % 10))) queries)]
+      (doseq [ef [16 64]]
+        (let [results (mapv #(ids (approx idx % 10 ef)) queries)
+              correct (reduce + (map #(count (filter %1 %2)) truth results))
+              recall (/ (double correct) (* 10 (count queries)))]
+          (assert (every? #(= 10 (count (set %))) results))
+          (when (= stage :edited) (assert (every? #(>= % 32) (mapcat identity results))))
+          (println :vector-held-out-recall stage :ef-search ef recall)
+          (when (= ef 64) (assert (>= recall 0.9))))))))
+
+(println :jank-vector-index-passed)

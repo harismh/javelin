@@ -1,0 +1,76 @@
+(ns javelin.search.snapshot
+  "Derived immutable search indexes. The store publishes these with its rows
+   and rebuilds them from recovered facts, including on disk-backed opens."
+  (:require [javelin.search.fulltext :as fulltext]
+            [javelin.search.vector-index :as vectors]))
+
+(defn- operator [spec]
+  (cond
+    (:db.fulltext/autoDomain spec) 'fulltext
+    (and (= :db.type/vec (:db/valueType spec))
+         (not= :db.cardinality/many (:db/cardinality spec))) 'vec-neighbors))
+
+(defn- build-entry [db attr op]
+  {:operator op :revision (:revision db)
+   :index (case op
+            fulltext (fulltext/build db attr)
+            vec-neighbors (vectors/build db attr))})
+
+(defn build [db]
+  (let [indexes (reduce-kv
+                  (fn [out a spec]
+                    (if-let [op (operator spec)]
+                      (assoc out a (build-entry db a op))
+                      out))
+                  {} (:schema db))]
+    (if (seq indexes) (assoc db :search-indexes indexes) db)))
+
+(defn fallback-reason [db op attr]
+  (let [entry (get (:search-indexes db) attr)]
+    (cond
+      (:scan db) :source-scan
+      (not= op (operator (get (:schema db) attr))) :unsupported-attribute
+      (not= op (:operator entry)) :missing-index
+      (not= (:revision db) (:revision entry)) :revision-mismatch
+      (nil? (:index entry)) :unsupported-values)))
+
+(defn current [db op attr]
+  (when-not (fallback-reason db op attr)
+    (get-in db [:search-indexes attr :index])))
+
+(defn advance
+  "Only declared attributes can use search. Open-schema writes add EDN
+   fields, so an ordinary write need not inspect every schema entry."
+  [before after updates]
+  (let [indexes (:search-indexes before)
+        edits (group-by :a (filter #(contains? indexes (:a %)) updates))]
+    (assoc after :search-indexes
+      (reduce-kv
+        (fn [out a {:keys [operator index revision] :as entry}]
+          (let [changes (get edits a)]
+            (assoc out a
+              (cond
+                (or (not= revision (:revision before)) (and changes (nil? index)))
+                (build-entry after a operator)
+                (nil? changes) (assoc entry :revision (:revision after))
+                :else (assoc entry :revision (:revision after)
+                                   :index (case operator
+                                            fulltext (fulltext/apply-updates index after a changes)
+                                            vec-neighbors (vectors/apply-updates index after a changes)))))))
+        {} indexes))))
+
+(defn compact
+  "The logical facts stay unchanged. Fold vector deltas into the new
+   graph without mutating a graph held by an earlier reader."
+  [before after]
+  (if-let [indexes (:search-indexes before)]
+    (assoc after :search-indexes
+      (reduce-kv
+        (fn [out a {:keys [operator revision index] :as entry}]
+          (if (= revision (:revision before))
+            (assoc out a (cond-> (assoc entry :revision (:revision after))
+                           (and (= operator 'vec-neighbors) index)
+                           (assoc :index (vectors/compact index))))
+            out))
+        {} indexes))
+    after))

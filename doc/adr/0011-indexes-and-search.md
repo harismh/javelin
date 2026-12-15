@@ -19,7 +19,9 @@ tagged JKV2 bytes for supported values and an EDN path for other data.
 When the reference attribute and target are bound, [ordinary lookups](../../src/javelin/query.jank)
 can use AVE. [Column directories](../../src/javelin/columns/source.jank)
 can use optional `.refs` files. [Datalog search](../../src/javelin/search.jank)
-scans the snapshot for text, document and exact vector queries.
+uses revision-matched full-text and vector indexes on ordinary snapshots.
+It falls back to a scan when an index is unavailable. Document queries
+still scan the requested attribute.
 [Standalone text search](../../src/javelin/search/lexical.jank) maintains
 its own persistent postings.
 

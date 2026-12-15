@@ -1,0 +1,67 @@
+(ns javelin.search.fulltext
+  "Immutable full-text postings for cardinality-one Datalog attributes."
+  (:require [javelin.query :as query]
+            [javelin.search.ranked-text :as ranked]))
+
+(def ^:private block-size 1024)
+
+(defn- change-posting [terms term block eid old new]
+  (if (= old new) terms
+    (let [{:keys [df blocks]} (get terms term {:df 0 :blocks (sorted-map)})
+          entries (get blocks block (sorted-map))
+          entries (if new (assoc entries eid new) (dissoc entries eid))
+          blocks (if (seq entries) (assoc blocks block entries) (dissoc blocks block))
+          df (+ df (- (if new 1 0) (if old 1 0)))]
+      (if (pos? df)
+        (assoc terms term {:df df :blocks blocks})
+        (dissoc terms term)))))
+
+(defn- put-document [{:keys [docs terms doc-count] :as index} eid value]
+  (let [{previous :value old :freqs} (get docs eid)]
+    (if (= previous value) index
+      (let [new (when (some? value) (ranked/term-frequencies value))
+            block (quot eid block-size)
+            terms (reduce-kv (fn [terms term freq]
+                               (change-posting terms term block eid freq (get new term)))
+                             terms old)
+            terms (reduce-kv (fn [terms term freq]
+                               (if (contains? old term) terms
+                                 (change-posting terms term block eid nil freq)))
+                             terms new)]
+        (assoc index
+               :doc-count (+ doc-count (- (if new 1 0) (if old 1 0)))
+               :docs (if new
+                       (assoc docs eid {:value value :freqs new :norm (count new)})
+                       (dissoc docs eid))
+               :terms terms)))))
+
+(defn build
+  "Build one snapshot's attribute index. Empty and stop-word documents
+   count in the corpus even when they generate no postings."
+  [db attr]
+  (reduce (fn [index [eid _ value]] (put-document index eid value))
+          {:attr attr :docs {} :doc-count 0 :terms {}}
+          (query/facts db nil attr nil)))
+
+(defn apply-updates
+  "Refresh only the affected documents from the final snapshot."
+  [index db-after attr updates]
+  (let [changed (into #{} (keep (fn [{:keys [e a report-only]}]
+                                 (when (and (= a attr) (not report-only)) e)))
+                      updates)]
+    (reduce (fn [index eid]
+              (put-document index eid (first (get (query/row db-after eid) attr))))
+            index changed)))
+
+(defn hits
+  "Rank snapshot documents using the same tiered TF-IDF as the scan path."
+  [{:keys [attr docs doc-count terms]} query-string options]
+  (ranked/rank (ranked/term-frequencies query-string) doc-count
+    (fn [term]
+      (when-let [{:keys [df blocks]} (get terms term)]
+        {:df df
+         :postings (for [[_ entries] blocks
+                         [eid freq] entries
+                         :let [{:keys [norm value]} (get docs eid)]]
+                     [eid freq norm [eid attr value]])}))
+    options))

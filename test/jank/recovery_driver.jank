@@ -16,7 +16,10 @@
 (defn- check [ok]
   (when-not ok (throw (ex-info "Wrong restored database" {}))))
 
-(def row-schema (assoc schema :note {:db/valueType :db.type/string :db/noindex true}))
+(def row-schema (assoc schema
+                  :note {:db/valueType :db.type/string :db/noindex true
+                         :db/fulltext true :db.fulltext/autoDomain true}
+                  :embedding {:db/valueType :db.type/vec}))
 (def old-code (str "~" (char 0)))
 (def new-code (str "😀" (char 0) "z"))
 
@@ -50,8 +53,15 @@
         (check (= revision (:revision db) (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c)))))
         (check (= note (:note (d/entity db [:code "a"]))))
         (check (= #{[1 note] [2 "same"]} (d/q '[:find ?e ?v :where [?e :code _] [?e :note ?v]] db)))
-        (check (= 4 (count (d/datoms db :eav))))
-        (check (= 2 (count (d/datoms db :ave))))
+        (check (= 6 (count (d/datoms db :eav))))
+        (check (= 4 (count (d/datoms db :ave))))
+        (doseq [attr [:note :embedding]]
+          (check (= revision (get-in db [:search-indexes attr :revision])))
+          (check (some? (get-in db [:search-indexes attr :index]))))
+        (check (= #{[1]} (d/q '[:find ?e :in $ ?text :where [(fulltext $ :note ?text) [[?e _ _]]]]
+                               db note)))
+        (check (= (if (= revision 1) #{[1]} #{[2]})
+                  (d/q '[:find ?e :where [(vec-neighbors $ :embedding [0 0] {:top 1}) [[?e _ _]]]] db)))
         (check (not (contains? (:ave db) :note)))))))
 
 (defn- check-bounded! [dir revision]
@@ -136,8 +146,9 @@
                         [:db/add 4 :link 1]])
         (ack!))
       "rows-init"
-      (d/with-conn [c (d/create-conn dir row-schema {:wal? true})]
-        (d/transact! c [{:db/id 1 :code "a" :note "old"} {:db/id 2 :code "b" :note "same"}]))
+      (d/with-conn [c (d/create-conn dir row-schema {:wal? true :vector-opts {:dimensions 2}})]
+        (d/transact! c [{:db/id 1 :code "a" :note "old" :embedding [0 0]}
+                        {:db/id 2 :code "b" :note "same" :embedding [1 1]}]))
       ("init" "bounded-init")
       (let [spec (if (= action "init") schema bounded-schema)]
         (d/with-conn [c (d/create-conn nil spec)]
@@ -165,7 +176,8 @@
           "abort-import" (check (try (d/fill-transactional-columns! c columns 6) false
                                      (catch :default _ true)))
           "batch" (update-batch! c)
-          "rows-edit" (d/transact-ack! c [[:db/add [:code "a"] :note "new"]])
+          "rows-edit" (d/transact-ack! c [[:db/add [:code "a"] :note "new"]
+                                          [:db/add 1 :embedding [2 2]]])
           "compact" (d/compact-transactional-columns! c)
           "tail" (d/transact! c [[:db/add 1 :score 40]])
           "copy" (d/checkpoint! c base)

@@ -4,8 +4,8 @@
 
 ## Problem
 
-[Datalog search](0011-indexes-and-search.md) currently examines facts
-from the supplied snapshot. An index built asynchronously may omit a
+[Datalog search](0011-indexes-and-search.md) must see the facts in
+the supplied snapshot. An index built asynchronously may omit a
 newly added fact or include a retracted one. Rechecking candidates can
 remove stale matches. It cannot recover a missing candidate.
 
@@ -62,6 +62,53 @@ scan. Borrowed column views use their own revision's merged scan.
 directions of a revision mismatch, numeric collisions and ordered
 limits. The [crash harness](../../test/jank/recovery.py) verifies
 recovered edges from a checkpoint that predates the changes.
+
+## Ranked search in the prototype
+
+The [store](../../src/javelin/store.jank) publishes one immutable
+[search index](../../src/javelin/search/snapshot.jank) per eligible
+attribute with the rows for each logical revision. A grouped write
+retains the intermediate indexes for its reports. The header omits
+derived structures. Opening a store rebuilds them from the recovered
+facts. A missing or mismatched index triggers an exact scan of the
+requested snapshot. `d/explain` reports the reason.
+
+- [Full-text postings](../../src/javelin/search/fulltext.jank) map each
+  term to ordered blocks of 1,024 entity IDs. A transaction reads the
+  final value of each changed document once. It shares unchanged blocks
+  and updates document frequencies and the corpus size. Stop-word-only
+  documents still count toward the corpus size.
+- [Vector search](../../src/javelin/search/vector_index.jank) stores
+  single-valued vectors in an immutable HNSW graph with a map of edits
+  keyed by entity. The default ranks every live vector by squared distance
+  and breaks ties by ID. With `:approximate? true`, traversal can use
+  replaced or deleted nodes for navigation but excludes them from results.
+  Recent vectors compete by exact distance. If too few candidates survive,
+  the search retries exactly. Graph rebuilds run synchronously when the
+  edit map exceeds the larger of 64 entries and a quarter of the graph,
+  and when compacting a disk row snapshot with pending vector changes.
+
+The [hybrid planner](../../src/javelin/query/hybrid.jank) intersects
+independent ranked relations on a shared entity ID. Each search applies
+its own result window before the join. It can also take hits from a
+single search directly into a forward join on typed, single-valued
+columns. The [column reader](../../src/javelin/columns/transactional.jank)
+checks for a complete replacement per candidate, then probes the original
+page only for unchanged rows. It releases its read transaction before
+ordinary Datalog projection, ordering and limits. A retained snapshot
+cannot borrow newer columns.
+
+[Search lifecycle tests](../../test/jank/search_snapshot.jank) compare
+the indexes with scans across simulated writes, rollback and reopen.
+[Hybrid tests](../../test/jank/search_hybrid.jank) cover top-k joins,
+reference traversal, retractions and prepared queries. The
+[vector tests](../../test/jank/vector_index.jank) compare recall@10 with
+exact results. One fixture uses 15 queries over 194 three-dimensional
+vectors. A second uses 32 held-out queries against 512 vectors with
+32 dimensions, then repeats after 32 deletions and 48 replacements.
+At the default search width of 64, that fixture recovered 318 of 320
+neighbors both times. These synthetic results describe the fixtures.
+Real embedding corpora still need recall and latency tests.
 
 ## Ordering
 

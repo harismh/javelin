@@ -157,24 +157,51 @@
                 "Missing physical column page during compaction" {:attribute (:attr col)})
       (assoc col :values values :bitmap bitmap :pool pool))))
 
+(defn- with-checked-base [txn {:keys [revision transactional-base] :as header} f]
+  (io/check (and transactional-base (integer? (:revision transactional-base))
+                 (<= (:revision transactional-base) revision)
+                 (not (:sparse-base header)) (not (:remote-history header)))
+            "Borrowed columns require a transactional base" {:revision revision})
+  (with-base txn transactional-base
+    (fn [db]
+      (io/check (= (:count db) (:facts transactional-base)) "Unexpected column snapshot fact count"
+                {:actual (:count db) :expected (:facts transactional-base)})
+      (f db (= revision (:revision transactional-base))))))
+
+(defn with-probes
+  "Probe only the requested entities. A replacement shadows the entire base
+   row, even for an absent attribute or a deleted entity. The caller supplies
+   the immutable rows from the same published revision."
+  [txn header entities f]
+  (with-checked-base txn header
+    (fn [{:keys [pool columns] :as db} clean?]
+      (columns/with-read db
+        (fn []
+          (let [changed (volatile! {})
+                replaced? (fn [eid]
+                            (if (contains? @changed eid)
+                              (get @changed eid)
+                              (let [present? (some? (lmdb/borrowed txn (str "e/" eid)))]
+                                (vswap! changed assoc eid present?)
+                                present?)))]
+            (f (fn [eid attr]
+                 (if (and (not clean?) (replaced? eid))
+                   (first (get (get entities eid) attr))
+                   (when-let [col (get columns attr)]
+                     (columns/cell-at pool col eid)))))))))))
+
 (defn with-snapshot
   "Call f with the current borrowed column view while txn is live.
    The callback must realize its results before returning. A typed-only
    request returns nil when the merged view needs a general scan."
   ([txn header f] (with-snapshot txn header f false))
-  ([txn {:keys [revision transactional-base] :as header} f typed-only?]
-   (io/check (and transactional-base (integer? (:revision transactional-base))
-                  (<= (:revision transactional-base) revision)
-                  (not (:sparse-base header)) (not (:remote-history header)))
-             "Borrowed columns require a transactional base" {:revision revision})
-   (with-base txn transactional-base
-     (fn [db]
-         (io/check (= (:count db) (:facts transactional-base)) "Unexpected column snapshot fact count"
-                   {:actual (:count db) :expected (:facts transactional-base)})
-         (if (= revision (:revision transactional-base))
-           (f db)
-           (overlay/with-patches db header (current-patches txn db header)
-             (fn [view] (when (or (not typed-only?) (:columns view)) (f view)))))))))
+  ([txn header f typed-only?]
+   (with-checked-base txn header
+     (fn [db clean?]
+       (if clean?
+         (f db)
+         (overlay/with-patches db header (current-patches txn db header)
+           (fn [view] (when (or (not typed-only?) (:columns view)) (f view)))))))))
 
 (defn entities
   "Return {entity {attribute #{value}}} for the specified groups."

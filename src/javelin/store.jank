@@ -11,6 +11,7 @@
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]
             [javelin.row-index :as row-index]
+            [javelin.search.snapshot :as search]
             [javelin.sparse :as sparse]
             [javelin.wal :as wal]
             [javelin.writer :as async-writer]
@@ -53,7 +54,8 @@
 (defn- write-header! [txn data]
   ;; All writers persist the same header. Rebuild immutable indexes from
   ;; the recovered rows, never from a separately journaled in-memory map.
-  (let [h (dissoc data :entities :ave :vae :vae-revision :identity-index :row-root :ordered-ave)]
+  (let [h (dissoc data :entities :ave :vae :vae-revision :identity-index
+                  :row-root :ordered-ave :search-indexes)]
     (lmdb/store! txn header-key (edn/encode h))
     h))
 
@@ -87,7 +89,7 @@
        (swap! scopes dec)))
     (lmdb/close-env handle)))
 
-(defn- with-column-lease [{:keys [handle scopes] :as lease} accept f typed-only?]
+(defn- with-column-lease [{:keys [handle scopes] :as lease} accept f mode]
   (let [active (atom true)
         owner? (owner-check)]
     (try
@@ -102,11 +104,18 @@
           (let [h (header txn)]
             (if-let [reject (accept txn h)]
               [:fallback reject]
-              (or (transactional/with-snapshot txn h
-                    (fn [raw]
-                      [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))])
-                    typed-only?)
-                  [:fallback :sparse-column-overlay])))))
+              (if (= :probes mode)
+                [:result (transactional/with-probes txn h (:entities lease)
+                           (fn [probe]
+                             (f (fn [eid attr]
+                                  (when-not (and @active (owner?))
+                                    (throw (ex-info "Column probe outside its reader scope" {})))
+                                  (probe eid attr)))))]
+                (or (transactional/with-snapshot txn h
+                      (fn [raw]
+                        [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))])
+                      (= :typed mode))
+                    [:fallback :sparse-column-overlay]))))))
       (finally
         (reset! active false)
         (release-columns! lease)))))
@@ -115,7 +124,7 @@
   (second
     (with-column-lease (acquire-columns dir)
       (fn [_ _] nil)
-      f false)))
+      f :view)))
 
 (defn- reduce-stored [txn h step init]
   (lmdb/reduce-entries txn "e/" "e/~"
@@ -135,9 +144,10 @@
                    (fn [rows id attrs] (if (seq attrs) (assoc rows id attrs) (dissoc rows id)))
                     initial)
         ave (index/build (:schema h) entities)]
-    (assoc h :entities entities :ave ave
-           :vae (index/build-vae (:schema h) ave) :vae-revision (:revision h)
-           :identity-index (tx/identity-index (:schema h) entities))))
+    (search/build
+      (assoc h :entities entities :ave ave
+             :vae (index/build-vae (:schema h) ave) :vae-revision (:revision h)
+             :identity-index (tx/identity-index (:schema h) entities)))))
 
 (defn- open-snapshot [txn h storage store-id]
   (if (= storage :disk)
@@ -165,9 +175,10 @@
                                         out (get index a {}))
                              out))
                          {} (:schema h))]
-        (assoc h :row-root (assoc root :store-id store-id) :ordered-ave (row-index/open txn)
-                 :ave index :vae (index/build-vae (:schema h) index)
-                 :vae-revision (:revision h) :identity-index identities)))
+        (search/build
+          (assoc h :row-root (assoc root :store-id store-id) :ordered-ave (row-index/open txn)
+                   :ave index :vae (index/build-vae (:schema h) index)
+                   :vae-revision (:revision h) :identity-index identities))))
     (materialize txn h)))
 
 (defn- validate-schema! [schema h]
@@ -461,6 +472,7 @@
             cost (when limit (generation/retirement-cost source))
             _ (check-retirement! limit cost)
             ordered (row-index/compact (:ordered-ave database))
+            indexes (:search-indexes (search/compact database database))
             candidate (generation/compact source)
             installed (volatile! false)]
         (try
@@ -471,7 +483,8 @@
               (when (identical? source (:row-root (db conn)))
                 (check-retirement! limit cost)
                 (let [{:keys [snapshot id]} @published]
-                  (publish! store (assoc snapshot :row-root candidate :ordered-ave ordered) id)
+                  (publish! store (cond-> (assoc snapshot :row-root candidate :ordered-ave ordered)
+                                    indexes (assoc :search-indexes indexes)) id)
                   (vreset! installed true)))))
           (finally (when-not @installed (generation/retire! candidate source))))
         (if @installed
@@ -502,10 +515,10 @@
            (f snapshot))
          (finally (reset! active false) (swap! (:scopes (group conn)) dec)))))
 
-(defn with-query-columns
+(defn- with-current-columns
   "Borrow columns only for the published snapshot supplied by the caller.
    Call fallback outside the read transaction if that revision is unavailable."
-  [database fallback f]
+  [database mode fallback f]
   (let [conn (connection database)
         lease (when conn
                 (lmdb/locked
@@ -520,7 +533,7 @@
                                    (identical? (:ave database) (:ave published)))
                           (swap! scopes inc)
                           (swap! (:borrowed-readers handle) inc)
-                          {:handle handle :scopes scopes}))))))]
+                          {:handle handle :scopes scopes :entities (:entities published)}))))))]
     (if lease
       (let [[status x] (with-column-lease lease
                          (fn [txn header]
@@ -529,9 +542,18 @@
                                  (not= (:transactional-base database) (:transactional-base header))
                                  (not= (:schema database) (:schema header))) :snapshot-not-current
                              :else nil))
-                         f true)]
+                         f mode)]
         (if (= status :result) x (fallback x)))
       (fallback :snapshot-not-current))))
+
+(defn with-query-columns [database fallback f]
+  (with-current-columns database :typed fallback f))
+
+(defn with-query-probes
+  "Run a candidate join with a scoped (probe eid attr) for this revision.
+   The callback must consume its probes before returning."
+  [database fallback f]
+  (with-current-columns database :probes fallback f))
 
 (defn- changes [before forms revision]
   (let [schema (tx/schema-for-tx (:schema before) (get-in before [:opts :closed-schema?]) forms)
@@ -548,13 +570,14 @@
                     (index/build-vae schema ave)))
         after (assoc before :revision revision :schema schema :high-id high-id
                             :identity-index identity-index
-                            :ave ave :vae vae :vae-revision revision)]
+                            :ave ave :vae vae :vae-revision revision)
+        after (if root
+                (let [rows (reduce (fn [out e] (assoc out e (get entities e))) {} changed)]
+                  (assoc after :row-root (generation/overlay root revision rows)
+                               :ordered-ave (row-index/overlay (:ordered-ave before) schema updates)))
+                (assoc after :entities entities))]
     (assoc result :updates updates
-           :after (if root
-                    (let [rows (reduce (fn [out e] (assoc out e (get entities e))) {} changed)]
-                      (assoc after :row-root (generation/overlay root revision rows)
-                                   :ordered-ave (row-index/overlay (:ordered-ave before) schema updates)))
-                    (assoc after :entities entities)))))
+           :after (if (:search-indexes before) (search/advance before after updates) after))))
 
 (defn db-with [database forms]
   (check-view database)
@@ -771,7 +794,7 @@
                 :groups (conj (:groups transactional-base []) revision)
                 :attributes (merge (:attributes transactional-base) attributes)})]
       [(assoc receipt :revision revision)
-       (-> before (dissoc :entities :ave :vae :vae-revision :identity-index)
+       (-> before (dissoc :entities :ave :vae :vae-revision :identity-index :search-indexes)
            (assoc :revision revision :high-id (max high-id (:high-id before)) :transactional-base base))])))
 
 (defn fill-columns! [conn dir expected]
@@ -936,9 +959,10 @@
   (let [[receipt after] (compact/compact! txn before)]
     (when-not (identical? before after)
       (write-header! txn after))
-    [receipt (if (index/vae-current? before)
-               (assoc after :vae-revision (:revision after))
-               after)]))
+    [receipt (search/compact before
+               (if (index/vae-current? before)
+                 (assoc after :vae-revision (:revision after))
+                 after))]))
 
 (defn compact-columns-lazy!
   "Fold committed changes into the base without materializing the whole store."

@@ -1,0 +1,106 @@
+(ns javelin.query.hybrid
+  "Join bounded, independently ranked relations by entity, then follow
+   forward references with point probes into the same column revision."
+  (:require [javelin.columns :as columns]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.store :as store]))
+
+(def ^:private operators '#{fulltext vec-neighbors})
+
+(defn- search-plan [context entity {:keys [operator terms arguments source requires]}]
+  (let [row (first (:rows context))]
+    (when (and (= '$ source) (operators operator) (= entity (first terms))
+               (every? #(contains? row %) requires))
+      (let [[attr spec opts] (query/probe-terms row arguments)
+            describe (get-in context [:sources source :relation-plan])]
+        ;; A user filter can have effects. Leave its invocation count and
+        ;; ordering to the ordinary solver.
+        (when (and describe (not (:doc-filter opts)) (not (:vec-filter opts)))
+          (let [report (describe operator attr spec opts)]
+            (when (:index-revision report) report)))))))
+
+(defn- probe-order [database entity patterns]
+  (loop [entities #{entity} pending patterns steps []]
+    (if (empty? pending)
+      steps
+      (when-let [pattern (first (filter #(contains? entities (first (:terms %))) pending))]
+        (let [[_ a v :as terms] (:terms pattern)
+              spec (get (:schema database) a)
+              type (:db/valueType spec)]
+          (when (and (= '$ (:source pattern)) (keyword? a) (columns/type-codes type)
+                     (not= :db.cardinality/many (:db/cardinality spec)))
+            (recur (if (and (= type :db.type/ref) (expr/variable? v)) (conj entities v) entities)
+                   (remove #{pattern} pending) (conj steps terms))))))))
+
+(defn plan [database form inputs source]
+  (when (:search-indexes database)
+    (let [{:keys [where in]} (query/sections form)]
+      (when (and (next where)
+                 (or (nil? in) (and (= '$ (first in)) (every? expr/variable? (rest in))))
+                 (some #(and (vector? %) (seq? (first %)) (operators (ffirst %))) where))
+        (let [{:keys [clauses context] :as prepared}
+              (query/prepare form (cons (source database) (rest inputs)))
+              {:keys [search pattern expression]} (group-by :kind clauses)
+              entity (first (:terms (first search)))
+              columns? (and (seq pattern) (:transactional-base database) (:entities database)
+                            (not (neg? (:revision database))))]
+          (when (and (expr/variable? entity)
+                     (= (count clauses) (+ (count search) (count pattern) (count expression)))
+                     (or columns? (> (count search) 1)))
+            (let [reports (mapv #(search-plan context entity %) search)
+                  steps (when columns? (probe-order database entity pattern))]
+              (when (and (or (seq steps) (> (count search) 1)) (every? some? reports))
+                {:prepared prepared :searches search :entity entity :steps steps
+                 :remaining (if (seq steps) (vec expression)
+                              (filterv #(not= :search (:kind %)) clauses))
+                 :reports reports}))))))))
+
+(defn- intersect [entity rows hits]
+  ;; Indexed search attributes are cardinality-one. The same entity can
+  ;; appear at most once in each relation. Unify any other shared bindings.
+  (let [by-id (into {} (map (fn [hit] [(get hit entity) hit])) hits)]
+    (into [] (keep (fn [row]
+                     (when-let [hit (get by-id (get row entity))]
+                       (when (every? (fn [[k v]] (or (not (contains? row k)) (= v (get row k)))) hit)
+                         (merge row hit))))) rows)))
+
+(defn- candidates [{:keys [entity searches prepared]}]
+  (let [ctx (:context prepared)
+        hits #(query/clause-rows ctx (first (:rows ctx)) %)]
+    (reduce (fn [rows search]
+              (if (seq rows) (intersect entity rows (hits search)) (reduced [])))
+            (vec (hits (first searches))) (rest searches))))
+
+(defn- match-columns [steps probe rows]
+  (let [reads (mapv (fn [[e a v]]
+                      (fn [row]
+                        (when-some [value (probe (get row e) a)]
+                          (query/bind-value row v value)))) steps)]
+    (into [] (keep (fn [row]
+                     (reduce (fn [row read] (or (read row) (reduced nil))) row reads)))
+          rows)))
+
+(defn- describe [{:keys [reports searches steps prepared]}]
+  (let [report {:method :hybrid
+                :strategy (if (seq steps) :candidate-probes :index-intersection)
+                :index-revision (:index-revision (first reports)) :searches reports
+                :column-probes steps :first-clause (:form (first searches))
+                :clauses (mapv :form (:clauses prepared))}]
+    {:access-path-selected? true
+     :preferred-access-plan report :selected-plan-alternative report}))
+
+(defn run [mode count? database {:keys [prepared remaining steps] :as plan} fallback]
+  ;; Rank before borrowing pages. Only the matched column reads need a
+  ;; native lease. User functions and result projection run after release.
+  (let [explain? (= mode :explain)
+        rows (when-not explain? (candidates plan))
+        finish #(query/execute-candidates prepared remaining % count?)]
+    (if (seq steps)
+      (let [[status result]
+            (store/with-query-probes database (fn [reason] [:fallback reason])
+              (fn [probe]
+                (if explain? [:plan (describe plan)]
+                  [:rows (match-columns steps probe rows)])))]
+        (case status :fallback (fallback result) :plan result :rows (finish result)))
+      (if explain? (describe plan) (finish rows)))))
