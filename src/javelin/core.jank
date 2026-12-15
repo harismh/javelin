@@ -523,25 +523,37 @@
                         (when e (index/value-key :db.type/ref e)))]
         (store/ave-range database a prefix (str prefix "~"))))))
 
+(defn- index-coordinates [idx [x y z]]
+  (case idx
+    :eav [x y z]
+    :ave [z x y]
+    :vae [z y x]
+    (throw (ex-info "Expected :eav, :ave or :vae" {:index idx}))))
+
 (defn- local-datoms [database idx components]
-  (checked database)
-  (when-not (and (#{:ave :eav} idx) (<= (count components) 3))
-    (throw (ex-info "Expected :ave or :eav and up to three components" {:index idx})))
-  (let [[x y z] components
-        [e a v] (if (= idx :eav) [x y z] [z x y])
+  (let [database (readable database)
+        [e a v] (index-coordinates idx components)
         schema (:schema database)
         ave? (= idx :ave)]
+    (when (> (count components) 3)
+      (throw (ex-info "Expected up to three index components" {:index idx})))
     (when ave? (index/check-indexed! schema a))
     (as-datoms
       (or (when ave? (seek-ave database a v e))
           (sort-by (partial index/key-of schema idx)
-                   (cond->> (triples database e a v)
-                     ave? (remove (fn [[_ attr]] (get-in schema [attr :db/noindex])))))))))
+                   (case idx
+                     :vae (query/reference-facts database v a e)
+                     :ave (remove (fn [[_ attr]] (get-in schema [attr :db/noindex]))
+                                  (triples database e a v))
+                     :eav (triples database e a v)))))))
 
 (defn- remote-datoms [database op args]
   (mapv #(apply datom %) (apply remote/call! database op args)))
 
-(defn datoms [database idx & components]
+(defn datoms
+  "Read datoms in :eav, :ave or :vae order. VAE contains reference facts
+   only. Its optional components are target ID, attribute and source ID."
+  [database idx & components]
   (if (remote/view? database)
     (remote-datoms database :datoms (cons idx components))
     (local-datoms database idx components)))
@@ -573,9 +585,9 @@
     (local-index-range database a low high)))
 
 (defn- seek [database idx forward? components]
-  (let [[x y z limit] components
+  (let [[x _ _ limit] components
         schema (:schema database)
-        coords (if (= idx :ave) [z x y] [x y z])
+        coords (index-coordinates idx components)
         bound (str (index/key-of schema idx coords) (when-not forward? "~"))
         key (fn [d] (index/key-of schema idx [(:e d) (:a d) (:v d)]))]
     (when (or (> (count components) 4) (and limit (not (pos-int? limit))))

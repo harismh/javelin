@@ -55,7 +55,7 @@ def exercise(binary, tmp):
     def exercise_commit(source, operation, before, after, *, action="check"):
         prefix = (source / "live/javelin.wal").read_bytes()
         events = ["before-flush", "after-flush", "after-commit", "ack"]
-        if operation not in ("batch", "bounded-edit", "rows-edit"):
+        if operation not in ("batch", "bounded-edit", "rows-edit", "refs-edit"):
             events.insert(0, "staged")
         for event in events:
             path = clone(source, f"{operation}-{event}")
@@ -97,6 +97,15 @@ def exercise(binary, tmp):
     run(rows, "export")
     run(rows, "restore")
     restart(rows / "restored", 2, action="check-rows")
+
+    refs = tmp / "refs"
+    refs.mkdir()
+    run(refs, "refs-init")
+    run(refs, "copy")
+    exercise_commit(refs, "refs-edit", 1, 2, action="check-refs")
+    run(refs, "export")
+    run(refs, "restore")
+    restart(refs / "restored", 2, action="check-refs")
 
     for operation, before, after in [("import", 0, 1), ("batch", 1, 3), ("compact", 3, 4)]:
         exercise_commit(original, operation, before, after)

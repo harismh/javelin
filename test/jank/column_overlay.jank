@@ -35,7 +35,7 @@
   (assert (nil? (:entities db)))
   (assert (= (select-keys expected [:revision :schema :high-id])
              (select-keys db [:revision :schema :high-id])))
-  (doseq [idx [:eav :ave]]
+  (doseq [idx [:eav :ave :vae]]
     (assert (= (d/datoms expected idx) (d/datoms db idx))))
   (doseq [attr (conj (keys (:schema expected)) nil :missing)]
     (assert (= (d/count-datoms expected nil attr nil) (d/count-datoms db nil attr nil))))
@@ -45,6 +45,11 @@
     (assert (= (d/q form expected) (d/q form db)))
     (assert (= (d/count-query form expected) (d/count-query form db))))
   (doseq [g [2 5 8 far-id]]
+    (assert (= (d/datoms expected :vae g) (d/datoms db :vae g)))
+    (let [incoming '[:find ?e ?a :in $ ?g :where [?e ?a ?g]]]
+      (assert (= (d/q incoming expected g) (d/q incoming db g)))
+      (assert (= :source-scan (get-in (d/explain {} incoming db g)
+                                      [:selected-plan-alternative :vae-fallback-reason]))))
     (assert (= (d/datoms expected :ave :item/group g) (d/datoms db :ave :item/group g))))
   (assert (= (d/index-range expected :group/rank -20 1)
              (d/index-range db :group/rank -20 1)))

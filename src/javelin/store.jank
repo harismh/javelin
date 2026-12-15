@@ -39,9 +39,12 @@
   (lmdb/with-read-only path
     (fn [txn] (and (some? (header txn)) (not (wal/journaled? txn))))))
 
-(defn- write-header! [txn h]
-  (lmdb/store! txn header-key (edn/encode h))
-  h)
+(defn- write-header! [txn data]
+  ;; All writers persist the same header. Rebuild immutable indexes from
+  ;; the recovered rows, never from a separately journaled in-memory map.
+  (let [h (dissoc data :entities :ave :vae :vae-revision :identity-index :row-root :ordered-ave)]
+    (lmdb/store! txn header-key (edn/encode h))
+    h))
 
 (defn- owner-check []
   (let [owner (cpp/pthread_self)]
@@ -119,8 +122,10 @@
   (let [initial (if-let [base (:transactional-base h)] (transactional/entities txn base) {})
         entities (reduce-stored txn h
                    (fn [rows id attrs] (if (seq attrs) (assoc rows id attrs) (dissoc rows id)))
-                   initial)]
-    (assoc h :entities entities :ave (index/build (:schema h) entities)
+                    initial)
+        ave (index/build (:schema h) entities)]
+    (assoc h :entities entities :ave ave
+           :vae (index/build-vae (:schema h) ave) :vae-revision (:revision h)
            :identity-index (tx/identity-index (:schema h) entities))))
 
 (defn- open-snapshot [txn h storage store-id]
@@ -150,7 +155,8 @@
                              out))
                          {} (:schema h))]
         (assoc h :row-root (assoc root :store-id store-id) :ordered-ave (row-index/open txn)
-                 :ave index :identity-index identities)))
+                 :ave index :vae (index/build-vae (:schema h) index)
+                 :vae-revision (:revision h) :identity-index identities)))
     (materialize txn h)))
 
 (defn- validate-schema! [schema h]
@@ -498,14 +504,19 @@
 (defn- changes [before forms revision]
   (let [schema (tx/schema-for-tx (:schema before) (get-in before [:opts :closed-schema?]) forms)
         root (:row-root before)
+        incoming (when (index/vae-current? before) (:vae before))
         {:keys [entities changed high-id identity-index tx-data] :as result}
         (tx/apply-tx schema (:entities before {}) (:high-id before) forms
                      (:identity-index before) (:ave before)
-                     (when root #(generation/row root %)))
+                     (when root #(generation/row root %)) incoming)
         updates (remove :report-only tx-data)
+        ave (index/apply-changes (:ave before) schema updates)
+        vae (or (:vae result)
+                (if incoming (index/apply-vae incoming schema updates)
+                    (index/build-vae schema ave)))
         after (assoc before :revision revision :schema schema :high-id high-id
                             :identity-index identity-index
-                            :ave (index/apply-changes (:ave before) schema updates))]
+                            :ave ave :vae vae :vae-revision revision)]
     (assoc result :updates updates
            :after (if root
                     (let [rows (reduce (fn [out e] (assoc out e (get entities e))) {} changed)]
@@ -540,12 +551,9 @@
                        (when (or (:transactional-base before) attrs) (edn/encode (or attrs {})))))))
     (assoc result :after after)))
 
-(defn- persist-header! [txn data]
-  (write-header! txn (dissoc data :entities :ave :identity-index :row-root :ordered-ave)))
-
 (defn- persist-changes! [txn before forms]
   (let [result (persist-result! txn before (changes before forms (inc (:revision before))))]
-    (persist-header! txn (:after result))
+    (write-header! txn (:after result))
     result))
 
 (defn- report [conn before {:keys [after tempids tx-data]}]
@@ -580,7 +588,7 @@
         (if (history-eligible? before)
           (let [after (assoc before :remote-history
                              {:id (str (random-uuid)) :started (:revision before)})]
-            (persist-header! txn after)
+            (write-header! txn after)
             [nil after])
           [nil before])))))
 
@@ -643,7 +651,7 @@
     (if (identical? before after)
       [nil nil outcomes]
       (do
-        (persist-header! txn after)
+        (write-header! txn after)
         [after (lmdb/snapshot-id txn) outcomes]))))
 
 (defn- commit-requests! [{:keys [handle members writing] :as store} requests]
@@ -731,7 +739,7 @@
                 :groups (conj (:groups transactional-base []) revision)
                 :attributes (merge (:attributes transactional-base) attributes)})]
       [(assoc receipt :revision revision)
-       (-> before (dissoc :entities :ave :identity-index)
+       (-> before (dissoc :entities :ave :vae :vae-revision :identity-index)
            (assoc :revision revision :high-id (max high-id (:high-id before)) :transactional-base base))])))
 
 (defn fill-columns! [conn dir expected]
@@ -889,14 +897,16 @@
             after (delta/record! txn partial-before partial-after (remove :report-only tx-data))]
         (doseq [eid changed]
           (lmdb/store! txn (str "e/" eid) (edn/encode (get entities eid {}))))
-        (write-header! txn (dissoc after :entities))
+        (write-header! txn after)
         {:revision (:revision after) :changed (count changed)}))))
 
 (defn- compact-store! [txn before]
   (let [[receipt after] (compact/compact! txn before)]
     (when-not (identical? before after)
-      (persist-header! txn after))
-    [receipt after]))
+      (write-header! txn after))
+    [receipt (if (index/vae-current? before)
+               (assoc after :vae-revision (:revision after))
+               after)]))
 
 (defn compact-columns-lazy!
   "Fold committed changes into the base without materializing the whole store."

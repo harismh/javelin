@@ -6,6 +6,7 @@
 (defn failure [f] (try (f) nil (catch cpp/jank.runtime.object_ref e (:error (ex-data e)))))
 (def address (uri "writer:p%40ss" "people"))
 (def schema {:name {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :owner {:db/valueType :db.type/ref}
              :score {:db/valueType :db.type/long}})
 (def form '[:find ?name ?n :where [?e :name ?name] [?e :score ?n]])
 (defn rows [conn] (d/q form (d/db conn)))
@@ -62,6 +63,10 @@
     (assert (= #{["真" 5]} (d/q form @writer)))
     (assert (= #{["真" 5]} (rows writer)))
     (assert (= #{["真" 1]} (d/q form old)))
+    (d/transact-ack! writer [[:db/add 7 :owner 5]])
+    (assert (empty? (d/datoms old :vae 5)))
+    (assert (= [[7 :owner 5]] (mapv (juxt :e :a :v) (d/datoms @writer :vae 5))))
+    (assert (= #{[7 :owner] [7 :score]} (d/q '[:find ?e ?a :where [?e ?a 5]] @writer)))
     (d/close-db old)))
 
 (d/with-conn [reader (d/get-conn (uri "reader:view" "people"))]

@@ -9,6 +9,7 @@
   forward lookup refs to future transaction forms are unsupported. Conflicting
   identities or explicit EIDs fail the whole transaction."
   (:require [javelin.int64 :as int64]
+            [javelin.index :as index]
             [javelin.edn :as edn]
             [javelin.idoc :as idoc]))
 
@@ -329,33 +330,6 @@
             {:entities entities :changed #{} :tx-data [] ::scalar? true} forms)
     [:entities :changed :tx-data]))
 
-(defn- ref-sources [schema entities ave]
-  (let [attrs (into #{} (keep (fn [[a spec]]
-                                (when (= :db.type/ref (:db/valueType spec)) a))) schema)]
-    (if (some? ave)
-      (select-keys ave attrs)
-      (reduce-kv (fn [index e fields]
-                   (reduce (fn [index a]
-                             (reduce (fn [index v] (update-in index [a v] (fnil conj #{}) e))
-                                     index (get fields a)))
-                           index attrs))
-                 {} entities))))
-
-(defn- update-ref-sources [sources entity attr old new]
-  (let [without-old (reduce (fn [sources v]
-                              (if (contains? new v)
-                                sources
-                                (let [remaining (disj (get-in sources [attr v]) entity)]
-                                  (if (seq remaining)
-                                    (assoc-in sources [attr v] remaining)
-                                    (update sources attr dissoc v)))))
-                            sources old)]
-    (reduce (fn [sources v]
-              (if (contains? old v)
-                sources
-                (update-in sources [attr v] (fnil conj #{}) entity)))
-            without-old new)))
-
 ;; With a disk root, :entities is just the working set of this request.
 ;; An absent changed row was deleted by an earlier operation. Never hydrate
 ;; it again, even when the entity ID or an identity value is reused.
@@ -375,11 +349,11 @@
         old-values (get-in state [:entities e attr] #{})
         next-state (change-at spec identity-lookup tempids state e form)
         new-values (get-in next-state [:entities e attr] #{})
-        next-state (if (and (some? (::ref-sources state))
+        next-state (if (and (some? (::vae state))
                             (= :db.type/ref (:db/valueType spec))
                             (not= old-values new-values))
-                     (update next-state ::ref-sources update-ref-sources
-                             e attr old-values new-values)
+                     (update next-state ::vae index/apply-vae schema
+                             (subvec (:tx-data next-state) (count (:tx-data state))))
                      next-state)]
     (if (contains? unique attr)
       (let [lookup (reduce (fn [idx value]
@@ -395,14 +369,13 @@
         state (load-row state e)
         entities (:entities state)
         outgoing (for [[a values] (get entities e), v values] [:db/retract e a v])
-        inbound (for [[a targets] (::ref-sources state), source (get targets e)]
-                  [:db/retract source a e])
+        inbound (index/vae-facts (::vae state) e nil nil)
         without-outgoing (reduce (partial apply-op schema unique tempids) state outgoing)]
-    (reduce (fn [current [_ source a value :as form]]
+    (reduce (fn [current [source a value]]
               (if (= source e)
                 ;; Like the JVM report, a self-edge appears in both phases.
                 (update current :tx-data conj {:e e :a a :v value :added false :report-only true})
-                (apply-op schema unique tempids current form)))
+                (apply-op schema unique tempids current [:db/retract source a value])))
             without-outgoing inbound)))
 
 (defn- patch-idoc [schema unique tempids state [_ raw-e attr operations :as form]]
@@ -504,7 +477,7 @@
                          :high-id (if (and (= :db/add op) (eid? raw-e))
                                     (max high-id raw-e) high-id))))))))))
 
-(defn- apply-general [schema entities high-id tx-data existing-index ave fetch]
+(defn- apply-general [schema entities high-id tx-data existing-index ave fetch vae]
   (let [dependents (reduce-kv (fn [out attr spec]
                                  (reduce #(update %1 %2 (fnil conj []) attr)
                                          out (:db/tupleAttrs spec))) {} schema)
@@ -568,8 +541,10 @@
                 out))
         {:keys [high tempids]} (allocate-tempids schema high-id aliases ops tempid-keys)]
     (let [unique (unique-attrs schema)
-          refs (when (some #(= :db/retractEntity (first %)) ops)
-                 (ref-sources schema entities ave))
+          ;; Deleting an entity must see edges changed by earlier operations.
+          ;; Other transactions can update VAE once from the final report.
+          incoming (when (some #(= :db/retractEntity (first %)) ops)
+                     (or vae (index/build-vae schema (or ave (index/build schema entities)))))
           result (reduce (fn [state [op id :as form]]
                            (case op
                              ::flush-tuples (flush-tuples schema unique tempids dependents state)
@@ -579,13 +554,14 @@
                                (check-tuple-form schema tempids state form)
                                (apply-op schema unique tempids state form))))
                          {:entities entities :changed #{} :tx-data []
-                          ::identity-lookup existing-index ::ref-sources refs ::fetch fetch} ops)]
+                          ::identity-lookup existing-index ::vae incoming ::fetch fetch} ops)]
       (doseq [id (vals tempids)]
         (when-not (contains? (:entities (load-row result id)) id)
           (invalid "Unresolved temporary entity" id)))
       (-> result
           (assoc :identity-index (::identity-lookup result))
-          (dissoc ::identity-lookup ::ref-sources ::tuple-cursor ::fetch)
+          (cond-> (some? (::vae result)) (assoc :vae (::vae result)))
+          (dissoc ::identity-lookup ::vae ::tuple-cursor ::fetch)
           (assoc :tempids (apply dissoc tempids (filter (set implicit-ids) (keys tempids)))
                  :high-id high)))))
 
@@ -597,5 +573,7 @@
   ([schema entities high-id tx-data existing-index ave]
    (apply-tx schema entities high-id tx-data existing-index ave nil))
   ([schema entities high-id tx-data existing-index ave fetch]
+   (apply-tx schema entities high-id tx-data existing-index ave fetch nil))
+  ([schema entities high-id tx-data existing-index ave fetch vae]
    (or (try-one-scalar schema entities high-id tx-data existing-index fetch)
-       (apply-general schema entities high-id tx-data existing-index ave fetch))))
+       (apply-general schema entities high-id tx-data existing-index ave fetch vae))))

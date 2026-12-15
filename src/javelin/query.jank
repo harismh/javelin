@@ -2,6 +2,7 @@
   "Execute Datalog against immutable EAV snapshots or indexed scan callbacks."
   (:require [clojure.set :as set]
             [javelin.generation :as generation]
+            [javelin.index :as index]
             [javelin.query.expression :as expr]))
 
 (def register-function! expr/register-function!)
@@ -11,46 +12,92 @@
     (get entities eid)
     (when-let [root (:row-root database)] (generation/row root eid))))
 
-(defn facts [{:keys [entities ave row-root schema] :as database} e a v]
+(defn- row-facts [database e a v]
+  (let [attrs (row database e)]
+    (for [[attr values] (if (some? a) [[a (get attrs a)]] attrs)
+          value (if (some? v) (when (contains? values v) [v]) values)]
+      [e attr value])))
+
+(defn- scan-rows [{:keys [entities row-root] :as database} a v]
+  (mapcat #(row-facts database % a v)
+          (if entities (keys entities) (generation/row-ids row-root))))
+
+(defn reference-facts
+  "Exact reference datoms. A borrowed source owns its scan, including overlays."
+  [{:keys [schema scan vae] :as database} target attr e]
   (cond
-    (some? e)
-    (let [attrs (row database e)]
-      (for [[attr values] (if (some? a) [[a (get attrs a)]] attrs)
-            value (if (some? v) (when (contains? values v) [v]) values)]
-        [e attr value]))
+    scan (mapcat (fn [a] (when (= :db.type/ref (get-in schema [a :db/valueType]))
+                           (scan e a target)))
+                 (if (some? attr) [attr] (keys schema)))
+    (index/vae-current? database) (index/vae-facts vae target attr e)
+    :else (filter (fn [[_ a]] (= :db.type/ref (get-in schema [a :db/valueType])))
+                  (if (some? e) (row-facts database e attr target)
+                      (scan-rows database attr target)))))
 
-    ;; An unrestricted EAV scan must also see unindexed attributes. Read
-    ;; the rows from this snapshot, including changes to a disk generation.
-    (and (or entities row-root)
-         (if (some? a) (:db/noindex (get schema a)) (some :db/noindex (vals schema))))
-    (mapcat (fn [eid] (facts database eid a v))
-            (if entities (keys entities) (generation/row-ids row-root)))
+(defn- value-plan [{:keys [schema scan ave vae vae-revision] :as database}]
+  ;; A bound integer in [?e ?a 42] may be an ordinary value as well as
+  ;; a reference. Never drop scalar matches, including open-schema EDN.
+  (when (and (or scan (:entities database) (:row-root database))
+             (some #(= :db.type/ref (:db/valueType %)) (vals schema)))
+    (let [scalars (into [] (keep (fn [[a spec]]
+                                   (when (#{:db.type/long :db.type/double :db.type/edn}
+                                           (:db/valueType spec :db.type/edn)) a))) schema)]
+      (cond
+        scan {:method :scan :vae-fallback-reason :source-scan}
+        (not (map? vae)) {:method :scan :vae-fallback-reason :missing-index}
+        (not (index/vae-current? database)) {:method :scan :vae-fallback-reason :revision-mismatch}
+        (and (seq scalars) (or (nil? ave) (some #(get-in schema [% :db/noindex]) scalars)))
+        {:method :scan :vae-fallback-reason :unindexed-scalar}
+        :else {:method :vae :index-revision vae-revision :scalar-attributes scalars}))))
 
-    (some? ave)
-    (for [[attr values] (if (some? a) [[a (get ave a)]] ave)
-          [value ids] (if (some? v) [[v (get values v)]] values)
-          eid ids]
-      [eid attr value])
+(defn- value-access [database e a v]
+  (when (and (nil? e) (nil? a) (nat-int? v))
+    (if-let [plan (::value-plan database)] @plan (value-plan database))))
 
-    :else
-    (mapcat (fn [[eid _]] (facts {:entities entities} eid a v)) entities)))
+(defn facts [{:keys [entities ave row-root schema vae] :as database} e a v]
+  (if-let [access (value-access database e a v)]
+    (if (= :vae (:method access))
+      (concat (index/vae-facts vae v nil nil)
+              (for [attr (:scalar-attributes access) eid (get-in ave [attr v])]
+                [eid attr v]))
+      (scan-rows database a v))
+    (cond
+      (some? e) (row-facts database e a v)
+      (and (or entities row-root)
+           (if (some? a) (:db/noindex (get schema a)) (some :db/noindex (vals schema))))
+      (scan-rows database a v)
+
+      (some? ave)
+      (for [[attr values] (if (some? a) [[a (get ave a)]] ave)
+            [value ids] (if (some? v) [[v (get values v)]] values)
+            eid ids]
+        [eid attr value])
+
+      :else (scan-rows database a v))))
+
+(defn- estimate-facts [{:keys [ave vae] :as db} e a v]
+  (let [access (value-access db e a v)]
+    (cond
+      (some? e) (if (some? a) 1 8)
+      (and (some? a) (some? v) ave) (count (get-in ave [a v]))
+      (some? a) (+ 10 (count (get ave a)))
+      (= :vae (:method access))
+      (+ (reduce + 0 (map count (vals (get vae v))))
+         (reduce + 0 (map #(count (get-in ave [% v])) (:scalar-attributes access))))
+      :else (+ 100 (if (:row-root db) (:high-id db) (count (:entities db)))))))
 
 (defn- database-source [database]
   (if (map? database)
-    {:scan (or (:scan database) (partial facts database))
-     :schema (:schema database)
-     :pull (:pull database)
-     :relation (:relation database)
-     :indexed? (boolean (or (:scan database) (:ave database)))
-     :cardinality-one? (:cardinality-one? database)
-     :estimate (or (:estimate database)
-                   (fn [e a v]
-                     (cond
-                       (some? e) (if (some? a) 1 8)
-                       (and (some? a) (some? v) (:ave database)) (count (get-in database [:ave a v]))
-                       (some? a) (+ 10 (count (get-in database [:ave a])))
-                       :else (+ 100 (if (:row-root database) (:high-id database)
-                                        (count (:entities database)))))))}
+    ;; Classify a schema once per query, only if an incoming probe is needed.
+    (let [db (assoc database ::value-plan (delay (value-plan database)))]
+      {:scan (or (:scan db) (partial facts db))
+       :schema (:schema db)
+       :pull (:pull db)
+       :relation (:relation db)
+       :indexed? (boolean (or (:scan db) (:ave db)))
+       :cardinality-one? (:cardinality-one? db)
+       :value-access (partial value-access db)
+       :estimate (or (:estimate db) (partial estimate-facts db))})
     (if (sequential? database)
       {:scan (fn [e a v]
                (filter (fn [[id attr value]]
@@ -767,13 +814,15 @@
                (when-let [position (choose context row accesses)]
                  (nth accesses position)))
         source (get-in context [:sources (:source seed)])
+        access (when (and (= :pattern (:kind seed)) (:value-access source))
+                 (apply (:value-access source) (probe-terms row (:terms seed))))
         method (case (:kind seed)
-                 :pattern (if (:indexed? source) :indexed-probe :scan)
+                 :pattern (or (:method access) (if (:indexed? source) :indexed-probe :scan))
                  :search (when (:relation source)
                            (case (:operator seed) idoc-match :idoc fulltext :fulltext vec-neighbors :vector))
                  nil)
         report (when method
-                 (cond-> {:method method :first-clause (:form seed) :clauses (mapv :form clauses)}
+                 (cond-> (assoc access :method method :first-clause (:form seed) :clauses (mapv :form clauses))
                    (= :pattern (:kind seed)) (assoc :estimated-candidates (cost context row seed))))]
     {:access-path-selected? (boolean (and method (not= method :scan)))
      :preferred-access-plan report

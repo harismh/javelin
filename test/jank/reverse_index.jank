@@ -1,0 +1,103 @@
+(ns reverse-index-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]))
+
+(def path (first *command-line-args*))
+(def schema {:name {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :owner {:db/valueType :db.type/ref}
+             :follows {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+             :score {:db/valueType :db.type/long}})
+(def seed [{:db/id 1 :name "a" :owner 5 :follows [5 7] :score 5}
+           {:db/id 2 :name "b" :owner 5 :score 7}
+           {:db/id 3 :name "c" :follows [5 4294967301]}
+           {:db/id 5 :name "d" :score 9}
+           {:db/id 7 :name "e" :misc 5}])
+(def edits [[:db/add 2 :owner 7] [:db/retract 1 :follows 5]
+            [:db/add 4 :owner 5] [:db/add 4 :name "new"]])
+(def incoming '[:find ?e ?a :in $ ?v :where [?e ?a ?v]])
+(def ordered '[:find ?e ?a :in $ ?v :where [?e ?a ?v] :order-by [?e ?a] :limit 3])
+(def via-name '[:find ?e ?a :in $ ?name :where [?e ?a ?target] [?target :name ?name]])
+(defn- plan [db target] (:selected-plan-alternative (d/explain {} incoming db target)))
+(defn- triples [datoms] (mapv (juxt :e :a :v) datoms))
+
+(defn- check-snapshot [db]
+  ;; Drive the oracle exclusively by row ID, including overlay tombstones.
+  (let [rows (vec (for [e (range 1 8) [a values] (query/row db e) v values] [e a v]))
+        refs (filter (fn [[_ a]] (= :db.type/ref (get-in db [:schema a :db/valueType]))) rows)]
+    (assert (= (sort-by (juxt last second first) refs) (triples (d/datoms db :vae))))
+    (doseq [v [0 1 5 7 9 42 4294967301]]
+      (let [expected (d/q incoming rows v)
+            matches (filter #(= v (last %)) refs)]
+        (assert (= expected (d/q incoming db v)))
+        (assert (= (count expected) (d/count-query incoming db v)
+                   (d/count-datoms db nil nil v)))
+        (assert (= (d/q ordered rows v) (d/q ordered db v)))
+        (assert (= (set matches) (set (triples (d/datoms db :vae v)))))
+        (assert (= (d/datoms db :ave :owner v) (d/datoms db :vae v :owner)))
+        (assert (empty? (d/datoms db :vae v :score)))))
+    (assert (= (d/q via-name rows "d") (d/q via-name db "d")))))
+
+(doseq [storage [:memory :disk]]
+  (let [dir (str path "-" (name storage))
+        options {:snapshot-storage storage}]
+    (d/with-conn [c (d/create-conn dir schema options)]
+      (d/transact! c seed)
+      (let [old @c
+            prepared (d/prepare-q old incoming)
+            report (plan old 5)
+            simulated (d/db-with old edits)]
+        (assert (= :vae (:method report)))
+        (assert (= (:revision old) (:index-revision report)))
+        (assert (= #{:score :misc} (set (:scalar-attributes report))))
+        (assert (= 6 (:estimated-candidates report)))
+        (assert (= :indexed-probe
+                   (get-in (d/explain {} '[:find ?e :where [?e :owner 5]] old)
+                           [:selected-plan-alternative :method])))
+        (assert (= [[1 :follows 5] [3 :follows 5] [1 :owner 5] [2 :owner 5]]
+                   (triples (d/datoms old :vae 5))))
+        (assert (= [[2 :owner 5]] (triples (d/datoms old :vae 5 :owner 2))))
+        (assert (= [[1 :follows 5] [1 :owner 5]] (triples (d/datoms old :vae 5 nil 1))))
+        (assert (try (d/seek-datoms old :vae "5") false (catch :default _ true)))
+        (assert (= [[2 :owner 5] [1 :follows 7]]
+                   (triples (d/seek-datoms old :vae 5 :owner 2 2))))
+        (assert (= [[3 :follows 5] [1 :follows 5]]
+                   (triples (d/rseek-datoms old :vae 5 :follows nil 2))))
+        (assert (= [[1 :follows 7] [3 :follows 4294967301]]
+                   (triples (d/seek-datoms old :vae 6))))
+        (assert (= [[2 :owner 5] [1 :owner 5] [3 :follows 5] [1 :follows 5]]
+                   (triples (d/rseek-datoms old :vae 5))))
+        (when (= storage :disk)
+          (d/evict-rows! old)
+          (assert (= 6 (count (d/q incoming old 5))))
+          (assert (= 4 (count (d/datoms old :vae 5))))
+          (assert (zero? (:cached-rows (d/row-stats old)))))
+        (d/with-transaction [tx c]
+          (d/transact! tx edits)
+          (assert (= (d/datoms simulated :vae) (d/datoms @tx :vae)))
+          (assert (= (d/datoms old :vae) (d/datoms @c :vae)))
+          (d/abort-transact tx))
+        (assert (= (d/datoms old :vae) (d/datoms @c :vae)))
+        (d/transact! c edits)
+        (let [after @c]
+          (when (= storage :disk) (d/compact-rows! c))
+          (assert (= (d/q incoming after 5) (prepared [5]) (prepared simulated [5])))
+          (assert (= (d/q incoming old 5) (prepared old [5])))
+          (assert (not= (prepared [5]) (prepared old [5])))
+          (doseq [view [old after simulated @c]] (check-snapshot view))
+          (doseq [[db reason] [[(dissoc old :vae) :missing-index]
+                               [(assoc old :vae (:vae after) :vae-revision (:revision after)) :revision-mismatch]
+                               [(assoc after :vae (:vae old) :vae-revision (:revision old)) :revision-mismatch]]]
+            (assert (= :scan (:method (plan db 5))))
+            (assert (= reason (:vae-fallback-reason (plan db 5))))
+            (check-snapshot db)))))
+    (d/with-conn [c (d/create-conn dir nil options)]
+      (check-snapshot @c))))
+
+;; A value-only pattern must include even an unindexed integer. Explicit
+;; VAE still returns references only, and can use the exact index.
+(d/with-conn [c (d/create-conn nil (assoc-in schema [:score :db/noindex] true))]
+  (d/transact! c seed)
+  (assert (= :unindexed-scalar (:vae-fallback-reason (plan @c 5))))
+  (check-snapshot @c))
+
+(println "JANK-REVERSE-INDEX-PASSED")

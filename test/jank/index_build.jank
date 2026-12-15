@@ -35,4 +35,43 @@
                  (index/add 3 :long-many 0)
                  (index/add 3 :long-many 9)))))
 
+(let [schema {:link {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+              :parent {:db/valueType :db.type/ref}
+              :score {:db/valueType :db.type/long}}
+      far 4294967312
+      entities {0 {:link #{0 far} :score #{far}}
+                2 {:link #{far} :parent #{far}}}
+      ave (index/build schema entities)
+      before (index/build-vae schema ave)
+      triples #{[0 :link 0] [0 :link far] [2 :link far] [2 :parent far]}]
+  (assert (= {0 {:link #{0}} far {:link #{0 2} :parent #{2}}} before))
+  (assert (identical? (get-in ave [:link far]) (get-in before [far :link])))
+  (doseq [target [nil 0 far 3] a [nil :link :parent :score] e [nil 0 2 9]]
+    (assert (= (set (index/vae-facts before target a e))
+               (into #{} (filter (fn [[source attr value]]
+                                   (and (or (nil? target) (= target value))
+                                        (or (nil? a) (= a attr))
+                                        (or (nil? e) (= e source)))))
+                     triples))))
+  (let [updates [{:e 0 :a :score :v far :added false}
+                 {:e 2 :a :link :v far :added true}
+                 {:e 9 :a :link :v far :added false}
+                 {:e 4 :a :parent :v far :added true :report-only true}]]
+    (assert (identical? before (index/apply-vae before schema updates))))
+  (let [updates [{:e 0 :a :link :v 0 :added false}
+                 {:e 2 :a :parent :v far :added false}
+                 {:e 2 :a :link :v far :added false}
+                 {:e 5 :a :parent :v 2 :added true}]
+        after (index/apply-vae before schema updates)]
+    (assert (= {far {:link #{0}} 2 {:parent #{5}}} after))
+    (assert (= after (index/build-vae schema (index/apply-changes ave schema updates))))
+    (assert (= #{0 2} (get-in before [far :link]))))
+  (assert (index/vae-current? {:vae {} :vae-revision 0 :revision 0}))
+  (assert (not (index/vae-current? {:vae before})))
+  (assert (not (index/vae-current? {:vae before :vae-revision 0 :revision 1})))
+  (assert (not (index/vae-current? {:vae [] :vae-revision 1 :revision 1})))
+  (assert (= (int64/ordered-key far) (index/key-of schema :vae [nil nil far])))
+  (assert (= [0 2 far] (mapv last (sort-by #(index/key-of schema :vae %) [[0 :link far] [5 :parent 2] [2 :link 0]]))))
+  (assert (= 2 (int64/key-suffix (index/key-of schema :vae [2 :link far])))))
+
 (println :jank-index-build-passed)

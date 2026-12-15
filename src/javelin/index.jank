@@ -58,11 +58,16 @@
 
 (defn key-of [schema index [e a v]]
   (let [attr (when a (attr-key a))
-        value (when (some? v) (ordered-value schema a v))
+        value (when (some? v)
+                (if (= index :vae)
+                  (or (value-key :db.type/ref v)
+                      (throw (ex-info "Expected an integer VAE target" {:target v})))
+                  (ordered-value schema a v)))
         eid (when (some? e) (int64/ordered-key e))]
     (case index
       :ave (str attr value eid)
-      :eav (str eid attr value))))
+      :eav (str eid attr value)
+      :vae (str value attr eid))))
 
 (defn check-indexed! [schema attr]
   (when (get-in schema [attr :db/noindex])
@@ -131,3 +136,52 @@
 (defn build [schema entities]
   (finish! (reduce-kv (fn [out e attrs] (index-row! out schema e attrs))
                       (transient {}) entities)))
+
+(defn- reference? [schema attr]
+  (= :db.type/ref (get-in schema [attr :db/valueType])))
+
+(defn build-vae
+  "Transpose reference AVE postings, sharing the immutable source sets."
+  [schema ave]
+  (reduce-kv (fn [vae attr spec]
+               (if (= :db.type/ref (:db/valueType spec))
+                 (reduce-kv (fn [vae target sources]
+                              (assoc-in vae [target attr] sources))
+                            vae (get ave attr {}))
+                 vae))
+             {} schema))
+
+(defn apply-vae
+  "Apply normalized reference datoms to an exact reverse index."
+  [vae schema datoms]
+  (reduce
+    (fn [vae {:keys [e a v added report-only]}]
+      (if (and (not report-only) (reference? schema a))
+        (let [attrs (get vae v)
+              sources (get attrs a)
+              present? (contains? sources e)]
+          (cond
+            (= (boolean added) present?) vae
+            added (assoc vae v (assoc (or attrs {}) a (conj (or sources #{}) e)))
+            (< 1 (count sources)) (assoc vae v (assoc attrs a (disj sources e)))
+            (< 1 (count attrs)) (assoc vae v (dissoc attrs a))
+            :else (dissoc vae v)))
+        vae))
+    vae datoms))
+
+(defn vae-current? [{:keys [vae vae-revision revision]}]
+  (and (map? vae) (some? vae-revision) (= vae-revision revision)))
+
+(defn- vae-target-facts [target attrs attr e]
+  (mapcat (fn [[a sources]]
+            (if (some? e)
+              (when (contains? sources e) [[e a target]])
+              (map #(vector % a target) sources)))
+          (if (some? attr) (when-let [sources (get attrs attr)] [[attr sources]]) attrs)))
+
+(defn vae-facts
+  "Return canonical triples matching exact positions or nil wildcards."
+  [vae target attr e]
+  (if (some? target)
+    (vae-target-facts target (get vae target) attr e)
+    (mapcat (fn [[v attrs]] (vae-target-facts v attrs attr e)) vae)))

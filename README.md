@@ -463,6 +463,29 @@ a `:where` clause. Projecting only `?film` requires distinct results.
 That query and other unsupported shapes use the general evaluator, where
 large joins can require substantially more memory.
 
+### Incoming references
+
+Which entities point to entity 42, and through which attributes?
+The [VAE index](src/javelin/index.jank) groups reference facts by value
+(the target ID), attribute and entity (the source ID).
+
+```clojure
+(d/datoms db :vae 42)            ; every reference to 42
+(d/datoms db :vae 42 :post/author) ; posts whose author is 42
+```
+
+Only attributes declared `:db.type/ref` contribute edges. A Datalog
+pattern like `[?e ?a 42]` can also match a score of 42. The
+[planner](src/javelin/query.jank) combines VAE with AVE lookups for
+possible scalar matches. If one of those fields lacks an index, or the
+VAE revision differs from the snapshot, the planner scans the rows.
+`d/explain` reports the choice for the first clause.
+
+Each transaction report keeps its own immutable index. Reopening a
+store rebuilds VAE from the recovered AVE entries and shares their
+source-ID sets. [Snapshot tests](test/jank/reverse_index.jank) compare
+the indexed answers with a direct read of the rows.
+
 ### Compiling more Datalog directly to jank
 
 The first [compiler](src/javelin/query/count_kernel.jank) handles one
@@ -627,7 +650,8 @@ still need jank runners and result checks.
 
 ### Indexes
 
-Both databases expose `:eav` and `:ave` datom orders. Datalevin also
+Javelin exposes `:eav`, `:ave` and [`:vae`](#incoming-references) datom
+orders. Datalevin also
 maintains four kinds of [secondary index](https://github.com/datalevin/datalevin/blob/fc56446e29e0384e4ce5e373c29b6c524c263255/src/datalevin/secondary_index.clj)
 as transactions add and retract facts.
 

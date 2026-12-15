@@ -47,11 +47,10 @@ still see revision 100 after the second write changes the same row.
 M0 measures the existing engine. M1 tests snapshot lifetime and paged
 columns. M2 adds recovery for both writers on imported stores.
 
-**Start M3 with the reverse-reference index.** Find incoming references
-to an entity across attributes and check the answers against a scan at
-the same revision. Keep M2 recovery tests running as the index changes.
-Measure the new lookup and its write cost once those checks pass. Save
-full comparisons for milestone reviews or reproducible regressions.
+M3 now covers [incoming references](README.md#incoming-references).
+Keep M2 recovery tests running as indexes change. Measure each new
+lookup and its write cost once its results match a scan. Save full
+comparisons for milestone reviews or reproducible regressions.
 
 ## M0 Measure contention
 
@@ -126,7 +125,14 @@ deletion. Extend the Write and TPC-C recovery fixtures into timed workloads.
 
 ## M3 Maintain transactional indexes
 
-Start with incoming references across attributes. Test binary keys
+The first index groups incoming references across attributes.
+[Differential tests](test/jank/reverse_index.jank) compare it with row
+scans on retained and current snapshots. [Group commit](test/jank/datalog_batch.jank)
+and [recovery tests](test/jank/recovery.py) cover intermediate reports,
+replay and restore. Measure lookup cost, write amplification and retained
+memory on graphs with different numbers of incoming edges per target.
+
+Next, test binary keys
 against Datalog's UTF-16 ordering, including prefix scans. Partition
 text and document postings so a write can update part of a common term.
 Compare an immutable vector graph plus recent changes with exact search.

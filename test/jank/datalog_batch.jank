@@ -54,6 +54,7 @@
 
 (doseq [storage [:memory :disk]]
  (let [path (str root "/ordered-" (name storage))
+       schema (assoc schema :owner {:db/valueType :db.type/ref})
        opts (assoc opts :snapshot-storage storage)
        retained (volatile! nil)]
   (d/with-conn [c (d/create-conn path schema opts)]
@@ -66,12 +67,14 @@
             (mapv result
               (grouped! c
                 #(d/transact-ack! c [[:db/add 10 :rank 1]])
-                [#(d/transact! other [{:db/id -1 :key "created" :rank 2}
+                [#(d/transact! other [{:db/id -1 :key "created" :rank 2 :owner 10}
                                       [:db/add 10 :rank 2]])
-                 #(d/transact! c [[:db/add 10 :rank "bad value"]])
+                 #(d/transact! c [[:db/add 10 :owner 99] [:db/add 10 :rank "bad value"]])
                  #(d/transact! c [[:db/add [:key "created"] :rank 3]
+                                  [:db/add [:key "created"] :owner 20]
                                   [:db/add 10 :rank 3]])
-                 #(d/transact-ack! other [[:db/add 10 :rank 4]])]
+                 #(d/transact-ack! other [[:db/add 10 :rank 4]
+                                         [:db/retract [:key "created"] :owner 20]])]
                 #(assert (= 0 (:rank (d/entity @c 10))))))
             report2 (second two)
             report3 (second three)
@@ -111,6 +114,10 @@
     ;; must resolve both sides of the AVE change after close and reopen.
     (let [[created after2 before3 after3] @retained
           ids (fn [view rank] (set (map :e (d/index-range view :rank rank rank))))]
+      ;; The last request retracted the edge. The intermediate reports
+      ;; must retain their own targets, even after compaction and close.
+      (assert (= [[10] [10] [20] []]
+                 (mapv #(mapv :v (d/datoms % :vae)) [after2 before3 after3 @reopened])))
       (doseq [view [after2 before3]]
         (assert (= #{10 created} (ids view 2)))
         (assert (empty? (ids view 3))))
@@ -228,5 +235,49 @@
     (assert (= (str "a" (char 0) "b") (:note (d/entity @c 10))))
     (assert (= #{10} (set (map :e (d/index-range @c :rank 2 2)))))
     (assert (= #{11} (set (map :e (d/index-range @c :rank 3 3)))))))
+
+;; Reverse references follow each operation, including changes earlier in
+;; the same transaction, self-edges, and references to a deleted entity.
+(doseq [storage [:memory :disk]]
+  (let [path (str root "/refs-" (name storage))
+        schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                :link {:db/valueType :db.type/ref}
+                :friends {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
+        forms [[:db/add 3 :link 1] [:db/retract 2 :friends 1]
+               [:db/retractEntity 1] [:db/add 4 :link 1]
+               {:db/id 5 :key "e" :link 1}]
+        verify (fn [db expected]
+                 (assert (index/vae-current? db))
+                 (assert (= (:vae db) (index/build-vae (:schema db) (:ave db))))
+                 (assert (= expected (set (index/vae-facts (:vae db) nil nil nil)))))]
+    (d/with-conn [c (d/create-conn path schema (assoc opts :snapshot-storage storage))]
+      (verify @c #{})
+      (d/transact! c [{:db/id 1 :key "a" :link 1 :friends #{2 3}}
+                      {:db/id 2 :key "b" :link 1 :friends #{1 9}}
+                      {:db/id 3 :key "c" :link 2}
+                      {:db/id 4 :key "d" :link 1}])
+      (let [old @c
+            simulated (d/db-with old forms)
+            stale (d/db-with (assoc old :vae-revision -999) forms)
+            missing (d/db-with (dissoc old :vae :vae-revision) forms)
+            report (d/transact! c forms)
+            expected #{[2 :friends 9] [4 :link 1] [5 :link 1]}]
+        (doseq [db [simulated stale missing (:db-after report) @c]]
+          (verify db expected)
+          (assert (nil? (d/entity db 1))))
+        (verify old #{[1 :link 1] [1 :friends 2] [1 :friends 3]
+                      [2 :link 1] [2 :friends 1] [2 :friends 9]
+                      [3 :link 2] [4 :link 1]})
+        (assert (identical? (:vae @c) (:vae (:db-after report))))
+        (when (= :disk storage)
+          (d/compact-rows! c)
+          (verify @c expected)))
+      (wal/transact (store/checkpoint-handle c)
+        (fn [txn]
+          (let [header (edn/read-string (lmdb/lookup txn store/header-key))]
+            (assert (not (contains? header :vae)))
+            (assert (not (contains? header :vae-revision)))))))
+    (d/with-conn [c (d/create-conn path nil {:snapshot-storage storage})]
+      (verify @c #{[2 :friends 9] [4 :link 1] [5 :link 1]}))))
 
 (println :jank-datalog-batch-passed)

@@ -33,6 +33,36 @@ generation is available, use a snapshot scan. Explain that choice in
   with a stable tie-breaker. Measure recall against a full exact scan.
   An exact scan of the delta cannot recover neighbors the graph missed.
 
+## Reverse references in the prototype
+
+The [ordinary store](../../src/javelin/store.jank) publishes VAE and its
+revision with each immutable snapshot, including intermediate reports
+in a group commit. VAE maps each target ID to attributes and sets of
+source IDs. Only direct `:db.type/ref` values participate. On open,
+[index construction](../../src/javelin/index.jank) transposes the
+reference subset of AVE and shares its sets. The journal and checkpoint
+continue to store the authoritative data. No VAE contents or revision
+stamp need separate persistence.
+
+For a transaction containing `:db/retractEntity`, the
+[transaction evaluator](../../src/javelin/transaction.jank) updates
+VAE after each reference edit. A deletion therefore sees newly added
+edges and skips edges already removed. Other transactions apply the
+report once at publication. Each logical revision retains its own root.
+
+`d/datoms` with `:vae` and a target reads one bucket and sorts matching
+edges. Forward and reverse seeks currently order the whole index before
+applying their bounds and limit. For Datalog with a bound value and
+unknown attribute, [the evaluator](../../src/javelin/query.jank) also
+probes indexed scalar attributes that can hold that value. A missing or
+mismatched VAE, or an unindexed potential scalar match, requires a row
+scan. Borrowed column views use their own revision's merged scan.
+
+[Differential checks](../../test/jank/reverse_index.jank) cover both
+directions of a revision mismatch, numeric collisions and ordered
+limits. The [crash harness](../../test/jank/recovery.py) verifies
+recovered edges from a checkpoint that predates the changes.
+
 ## Ordering
 
 U+10000 sorts before U+E000 in [Datalog's UTF-16 order](../../src/javelin/query/expression.jank)
