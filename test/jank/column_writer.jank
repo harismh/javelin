@@ -41,16 +41,20 @@
                        {:db/id 4 :row/score 40 :row/label "four"}])
   (d/export-columns! @source columns-dir))
 
-;; Invalid inputs leave the path reusable. The standalone lazy writer
-;; remains unavailable for journaled stores.
+;; Invalid inputs leave the path reusable. Existing journaled stores
+;; are recovered and attached before admission.
 (assert (fails? #(d/open-column-writer nil)))
 (assert (fails? #(d/fill-columns-lazy! target-dir schema columns-dir 6)))
 (assert (fails? #(d/fill-columns-lazy! target-dir
                    (assoc-in schema [:row/label :db/unique] :db.unique/value) columns-dir 5)))
 (let [journal (str root "/journal")]
   (d/with-conn [_ (d/create-conn journal schema {:wal? true})])
-  (assert (fails? #(d/fill-columns-lazy! journal schema columns-dir 5)))
-  (assert (fails? #(d/open-column-writer journal))))
+  (assert (= 5 (:facts (d/fill-columns-lazy! journal schema columns-dir 5))))
+  (let [writer (d/open-column-writer journal)]
+    (try
+      (d/with-transactional-columns journal
+        #(assert (= 10 (:row/score (d/entity % 1)))))
+      (finally (d/close-column-writer! writer)))))
 
 ;; A fresh target directory is initialized without a public snapshot.
 (let [receipt (d/fill-columns-lazy! target-dir schema columns-dir 5)]

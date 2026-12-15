@@ -45,8 +45,7 @@ still see revision 100 after the second write changes the same row.
 ## Work order
 
 M0 measures the existing engine. M1 tests snapshot lifetime and paged
-columns. M2 adds recovery for the ordinary writer on imported stores.
-The bounded column writer still requires a non-journaled store.
+columns. M2 adds recovery for both writers on imported stores.
 
 ## M0 Measure contention
 
@@ -96,18 +95,22 @@ compaction before choosing a default layout or scaling to IMDb.
 
 The [ordinary writer](test/jank/journal_columns.jank) can import, edit
 and compact journaled columns. It supports new entities, tempids,
-identity upserts and full transaction reports. The [crash tests](test/jank/recovery.py)
+identity upserts and full transaction reports. The [bounded writer](test/jank/journal_writer.jank)
+uses the same journal for imports, edits to existing entities and
+compaction without building a full in-memory snapshot. The [crash tests](test/jank/recovery.py)
 compare rows, AVE, column reads and revisions after reopening and after
 restoring a fresh store from a checkpoint and a sealed journal export.
-Rotation keeps the previous log.
+Rotation keeps the previous log. [Explicit retirement](test/jank/journal_archives.jank)
+checks a disposable restore and continuity through the live commit.
 
 The [first measurements](benchmarks/recovery/README.md) compare two ways
 to package a compact DLMDB copy, force a write to outgrow a pinned map
-and run Datalog YCSB A and B. Next, measure sustained reader pressure
-and compare the copy with independently stored immutable columns.
-Extend the Write and TPC-C recovery fixtures into timed workloads.
-Test storage failures and archive retention before permitting automatic
-deletion.
+and run Datalog YCSB A and B. The [follow-up](benchmarks/recovery/follow-up.md)
+measures shared column files across two backups and traces writer waits.
+Next, test sustained reader pressure, power loss and reordered writes.
+Measure live external storage separately from backup reuse. Establish
+how readers, old backups and replicas pin history before automatic
+deletion. Extend the Write and TPC-C recovery fixtures into timed workloads.
 
 [ADR-0015 · Recovery and durability](doc/adr/0015-checkpoints-and-recovery.md)
 

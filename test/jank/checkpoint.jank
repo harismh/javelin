@@ -48,7 +48,7 @@
       large (cpp/std.string (cpp/size_t (* 9 1024 1024)) (cpp/char 65))]
   ;; Seed a second block before journaling, then record named DBI mutations.
   (lmdb/transact raw true #(lmdb/store! % "large" large))
-  (let [handle (wal/attach raw source {:wal? true} identity)]
+  (let [handle (wal/attach raw {:wal? true} identity)]
     (try
       (wal/transact handle
         (fn [txn]
@@ -130,7 +130,7 @@
             other-raw (lmdb/open other 1048576 cpp/MDB_NOTLS 8)
             wrong-journal (str other "/" wal/filename)]
         (try
-          (let [other-handle (wal/attach other-raw other {:wal? true} identity)]
+          (let [other-handle (wal/attach other-raw {:wal? true} identity)]
             (try
               (wal/transact other-handle #(lmdb/store! % "version" "wrong"))
               (check true (raises? #(checkpoint/restore! copy wrong-journal (path "wrong"))))

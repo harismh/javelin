@@ -4,6 +4,7 @@
 extern "C" {
 #endif
 void m0_start(void);
+void m0_origin(long start);
 long m0_enter(void);
 void m0_member(long request);
 void m0_mark(int event);

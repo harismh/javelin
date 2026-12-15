@@ -1,7 +1,8 @@
 (ns javelin.wal-segment
   "Export a sealed, independently recoverable suffix without retiring the live log."
-  (:include "filesystem" "unistd.h")
+  (:include "cerrno" "fcntl.h" "filesystem" "sys/file.h" "sys/stat.h" "unistd.h")
   (:require [clojure.string :as str]
+            [javelin.checkpoint :as checkpoint]
             [javelin.checkpoint-file :as disk]
             [javelin.columns.io :as io]
             [javelin.lmdb :as lmdb]
@@ -12,6 +13,64 @@
             [javelin.wal-log :as log]))
 
 (def ^:dynamic *export-hook* nil)
+(def ^:dynamic *retire-hook* nil)
+
+(cpp/raw "
+namespace javelin_archive {
+int directory_fd(const char *path) {
+  return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+}
+int archive_fd(int root, const char *name) {
+  return openat(root, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+}
+int lock(int fd) { return flock(fd, LOCK_EX | LOCK_NB); }
+int error_number() { return errno; }
+bool missing() { return errno == ENOENT; }
+struct stamp { struct stat info{}; bool valid{}; };
+stamp snapshot(int fd) {
+  stamp out;
+  out.valid = fstat(fd, &out.info) == 0 && S_ISREG(out.info.st_mode);
+  return out;
+}
+bool same_inode(struct stat const &a, struct stat const &b) {
+  return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+bool independent(stamp const &archive, int live, int backup) {
+  auto current = snapshot(live);
+  auto exported = snapshot(backup);
+  return archive.valid && archive.info.st_nlink == 1 && current.valid
+    && exported.valid && exported.info.st_nlink == 1
+    && !same_inode(archive.info, current.info) && !same_inode(archive.info, exported.info)
+    && !same_inode(current.info, exported.info);
+}
+bool unchanged(stamp const &original, struct stat const &current) {
+  auto const &old = original.info;
+#if defined(__APPLE__)
+  auto mtime_before = old.st_mtimespec, mtime_after = current.st_mtimespec;
+  auto ctime_before = old.st_ctimespec, ctime_after = current.st_ctimespec;
+#else
+  auto mtime_before = old.st_mtim, mtime_after = current.st_mtim;
+  auto ctime_before = old.st_ctim, ctime_after = current.st_ctim;
+#endif
+  return original.valid && S_ISREG(current.st_mode) && same_inode(old, current)
+    && old.st_nlink == current.st_nlink && old.st_size == current.st_size
+    && mtime_before.tv_sec == mtime_after.tv_sec && mtime_before.tv_nsec == mtime_after.tv_nsec
+    && ctime_before.tv_sec == ctime_after.tv_sec && ctime_before.tv_nsec == ctime_after.tv_nsec;
+}
+bool named(int dir, const char *name, stamp const &original) {
+  struct stat current{};
+  return fstatat(dir, name, &current, AT_SYMLINK_NOFOLLOW) == 0 && unchanged(original, current);
+}
+bool file_path(const char *path, stamp const &original) {
+  struct stat current{};
+  return lstat(path, &current) == 0 && unchanged(original, current);
+}
+bool directory_path(int dir, const char *path) {
+  struct stat original{}, current{};
+  return fstat(dir, &original) == 0 && lstat(path, &current) == 0
+    && S_ISDIR(current.st_mode) && same_inode(original, current);
+}
+}")
 
 (defn- capture [handle id]
   ;; Only the committed extent is pinned. Later appends cannot change these
@@ -101,3 +160,155 @@
                   (throw failure)))
               (finally (file/close! (if @installed? old fresh)))))))
       (finally (disk/remove-tree! staging)))))
+
+(defn- checked [op result]
+  (io/check (not (neg? result)) "Archive file operation failed"
+            {:op op :errno (cpp/javelin_archive.error_number)})
+  result)
+
+(defn- live-state! [handle id]
+  (let [{:keys [store-id state]} (:journal handle)]
+    (io/check (and state (= id store-id) (not @(:closed handle)) (not @(:writing handle)))
+              "Expected the checkpoint's live journaled store" {})
+    (wal/check-open! state)
+    (let [{:keys [committed appended durable fd] :as position} @state]
+      (io/check (and (nat-int? fd) (= committed appended durable))
+                "Live journal has no settled durable watermark" {})
+      position)))
+
+(defn- scan-mapping! [mapping path base]
+  (let [result (log/scan! mapping base nil)]
+    (io/check (not (:torn? result)) "Incomplete journal cannot retire an archive" {:path path})
+    result))
+
+(defn- scan-file! [fd path base]
+  (let [mapping (io/read-map-fd fd path)]
+    (try (scan-mapping! mapping path base)
+         (finally (io/unmap! mapping)))))
+
+(defn- verify-live! [position scan]
+  (io/check (and (= (:committed position) (:last-lsn scan)) (= (:chain position) (:chain scan)))
+            "Live journal does not cover the exported history" {}))
+
+(defn- capture-live-proof! [handle id path end]
+  (let [[position mark mapping]
+        (lmdb/locked
+          (fn []
+            (let [{:keys [fd] :as position} (live-state! handle id)]
+              [position (disk/file-mark path false) (io/read-map-fd fd path)])))]
+    (try
+      (verify-live! position (scan-mapping! mapping path end))
+      [position mark]
+      (finally (io/unmap! mapping)))))
+
+(defn- endpoint [base scan]
+  {:store-id (:store-id base) :applied-lsn (:last-lsn scan) :chain (:chain scan)})
+
+(defn- prove-restore! [root directory segment base end]
+  (let [stage (io/create-staging! (str root "/retirement-proof"))]
+    (try
+      (let [proof (checkpoint/restore-export! directory segment (str stage "/restore"))]
+        (io/check (and (= (:applied-lsn base) (:applied-lsn proof))
+                       (= (:store-id base) (:store-id proof))
+                       (= (:chain base) (:chain proof))
+                       (= (:applied-lsn end) (:restored-lsn proof)))
+                  "Restore proof disagrees with the verified backup" {}))
+      (finally (disk/remove-tree! stage)))))
+
+(defn- signal-retire! [phase]
+  (when *retire-hook* (*retire-hook* phase)))
+
+(defn- checkpoint-proof [directory live-root]
+  (let [manifest (checkpoint/metadata directory)
+        root-mark (disk/file-mark directory true)
+        paths (checkpoint/artifact-paths directory manifest)
+        marks (mapv #(disk/file-mark % false) paths)]
+    (io/check (and root-mark (not= (take 2 root-mark) (take 2 (disk/file-mark live-root true)))
+                   (every? some? marks)
+                   (= manifest (checkpoint/verify! directory {:sync? true})))
+              "Backup checkpoint changed during verification" {})
+    {:manifest manifest
+     :unchanged? #(and (= root-mark (disk/file-mark directory true))
+                      (every? (fn [[path mark]] (= mark (disk/file-mark path false)))
+                              (map vector paths marks)))}))
+
+(defn- retire-present! [handle directory segment archive root root-fd name archive-fd store-id]
+  (checked :lock-archive (cpp/javelin_archive.lock archive-fd))
+  (let [archive-stamp (cpp/javelin_archive.snapshot archive-fd)
+        {base :manifest unchanged? :unchanged?} (checkpoint-proof directory root)]
+    (io/check (= store-id (:store-id base)) "Backup checkpoint belongs to another store" {})
+    (disk/with-input segment
+      (fn [backup-fd _]
+        (let [backup-stamp (cpp/javelin_archive.snapshot backup-fd)]
+          (lmdb/locked
+            (fn []
+              (let [{:keys [fd]} (live-state! handle store-id)]
+                (io/check (cpp/javelin_archive.independent archive-stamp fd backup-fd)
+                          "Archive, live journal and backup must be independent files" {}))))
+          (let [archived (scan-file! archive-fd archive base)
+                exported (scan-file! backup-fd segment (assoc base :sealed? true))
+                end (endpoint base exported)]
+            ;; The sealed export must contain the archived end, on the same
+            ;; branch, even when the archive has no commits after the base.
+            (scan-file! backup-fd segment (endpoint base archived))
+            (file/flush! backup-fd)
+            (disk/sync-parent! segment)
+            (prove-restore! root directory segment base end)
+            (let [path (get-in handle [:journal :path])
+                  [captured mark] (capture-live-proof! handle store-id path end)]
+              (lmdb/locked
+                (fn []
+                  (let [{:keys [fd] :as position} (live-state! handle store-id)
+                        live-stamp (cpp/javelin_archive.snapshot fd)]
+                    ;; Appends and rotations can happen during the expensive
+                    ;; proof. Check the new root again when it changed.
+                    (when-not (and mark (= captured position) (= mark (disk/file-mark path false)))
+                      (verify-live! position (scan-file! fd path end)))
+                    (file/flush! fd)
+                    (signal-retire! :before-retire)
+                    (io/check
+                      (and (= position (live-state! handle store-id))
+                           (cpp/javelin_archive.directory_path root-fd root)
+                           (cpp/javelin_archive.named root-fd wal/filename live-stamp)
+                           (cpp/javelin_archive.named root-fd name archive-stamp)
+                           (cpp/javelin_archive.file_path segment backup-stamp)
+                           (unchanged?))
+                      "A checkpoint path, journal path or watermark changed during retirement" {})
+                    (checked :unlink-archive (cpp/unlinkat root-fd name 0))
+                    (signal-retire! :after-unlink)
+                    (file/flush! root-fd)
+                    (signal-retire! :after-retire)
+                    {:archive archive :through (:last-lsn archived) :status :retired}))))))))))
+
+(defn retire!
+  "Remove a nominated archive only after proving independent backup and
+   live journal coverage. An absent archive is an idempotent no-op."
+  [handle directory segment archive]
+  (let [root (:path handle)
+        store-id (get-in handle [:journal :store-id])
+        prefix (str root "/" wal/filename ".archive-")
+        _ (io/check (and (string? root) (string? store-id) (string? archive)
+                         (str/starts-with? archive prefix)
+                         (re-matches #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                                     (subs archive (count prefix))))
+                    "Expected an archive path returned by this local store's rotation" {})
+        _ (io/check (and (string? segment) (seq segment) (not (str/includes? segment (str (char 0)))))
+                    "Expected an independent sealed export path" {})
+        name (subs archive (inc (count root)))
+        root-fd (checked :open-directory (cpp/javelin_archive.directory_fd root))]
+    (try
+      (let [archive-fd (cpp/javelin_archive.archive_fd root-fd name)]
+        (if (and (neg? archive-fd) (cpp/javelin_archive.missing))
+          (lmdb/locked
+            (fn []
+              (live-state! handle store-id)
+              ;; Finish directory durability if a prior call was interrupted
+              ;; just after unlink.
+              (file/flush! root-fd)
+              {:archive archive :status :already-retired}))
+          (do
+            (checked :open-archive archive-fd)
+            (try
+              (retire-present! handle directory segment archive root root-fd name archive-fd store-id)
+              (finally (file/close! archive-fd))))))
+      (finally (file/close! root-fd)))))

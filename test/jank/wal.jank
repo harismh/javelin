@@ -16,7 +16,7 @@
 
 (defn attach [dir options]
   (let [raw (lmdb/open dir 1048576 0xa00000 4)]
-    (try (wal/attach raw dir options identity)
+    (try (wal/attach raw options identity)
          (catch cpp/jank.runtime.object_ref e (lmdb/close-env raw) (throw e)))))
 
 (defn close! [handle]

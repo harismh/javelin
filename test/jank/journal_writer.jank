@@ -1,0 +1,75 @@
+(ns journal-writer-checks
+  (:require [javelin.core :as d]))
+
+(def root (first *command-line-args*))
+(def directory (str root "/store"))
+(def columns (str root "/columns"))
+(def schema {:row/score {:db/valueType :db.type/long}
+             :row/label {:db/valueType :db.type/string}
+             :row/link {:db/valueType :db.type/ref}})
+
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+
+(defn- facts [path]
+  (d/with-transactional-columns path #(d/datoms % :eav)))
+
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source [{:db/id 1 :row/score 10 :row/label "one" :row/link 4}
+                       {:db/id 4 :row/score 40 :row/label "four"}])
+  (d/export-columns! @source columns))
+
+(assert (fails? #(d/fill-columns-lazy! directory schema columns 5 {:wal? true :unknown true})))
+(assert (= 1 (:revision (d/fill-columns-lazy! directory schema columns 5 {:wal? true}))))
+(assert (fails? #(d/with-transactional-columns directory identity)))
+
+(let [writer (d/open-column-writer directory)]
+  (try
+    (assert (fails? #(d/open-column-writer directory)))
+    (assert (fails? #(d/get-conn directory schema)))
+    (d/checkpoint! writer (str root "/copy") {:format :copy})
+    (d/checkpoint! writer (str root "/blocks") {:format :blocks})
+    (let [before (facts directory)]
+      (assert (fails? #(d/transact-columns! writer [[:db/add 1 :row/score 99]
+                                                  [:db/add 2 :row/score 7]])))
+      (assert (= before (facts directory))))
+    (assert (= {:revision 2 :changed 2}
+               (d/transact-columns! writer [[:db/add 1 :row/score 11]
+                                           [:db/retract 4 :row/label "four"]])))
+    (d/with-transactional-columns directory
+      (fn [old]
+        (let [snapshot (d/datoms old :eav)]
+          (assert (fails? #(d/close-column-writer! writer)))
+          (assert (= {:revision 3 :changed 1}
+                     (d/transact-columns! writer [[:db/add 1 :row/label "ONE"]])))
+          (assert (pos? (:columns (d/compact-columns-lazy! writer))))
+          (assert (= snapshot (d/datoms old :eav))))))
+    (assert (= {:revision 5 :changed 1}
+               (d/transact-columns! writer [[:db/retract 1 :row/link 4]])))
+    (doseq [format ["copy" "blocks"]]
+      (let [journal (str root "/" format "-journal")
+            target (str root "/" format "-restored")]
+        (d/export-journal! writer (str root "/" format) journal)
+        (d/restore-checkpoint! (str root "/" format) journal target)
+        (let [restored (d/open-column-writer target)]
+          (try
+            (assert (= (facts directory) (facts target)))
+            (assert (= 6 (:revision (d/transact-columns! restored [[:db/add 1 :row/score 12]]))))
+            (finally (d/close-column-writer! restored))))))
+    (let [checkpoint (str root "/blocks")
+          export (str root "/blocks-journal")
+          archive (:archive (d/rotate-journal! writer checkpoint))]
+      (assert (= :retired (:status (d/retire-journal! writer checkpoint export archive))))
+      (assert (= 6 (:revision (d/transact-columns! writer [[:db/add 1 :row/score 12]]))))
+      (let [later (str root "/later-journal") target (str root "/later-restored")]
+        (d/export-journal! writer checkpoint later)
+        (d/restore-checkpoint! checkpoint later target)
+        (let [restored (d/open-column-writer target)]
+          (try (assert (= (facts directory) (facts target)))
+               (finally (d/close-column-writer! restored))))))
+    (finally (d/close-column-writer! writer))))
+
+(assert (fails? #(d/open-column-writer directory {:wal? false})))
+(d/with-conn [conn (d/create-conn directory schema)]
+  (assert (= {:db/id 1 :row/score 12 :row/label "ONE"} (d/entity @conn 1)))
+  (assert (= 6 (:revision @conn))))
+(println :jank-journal-writer-passed)

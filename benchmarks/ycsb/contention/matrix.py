@@ -16,7 +16,10 @@ from benchmark import check, digest
 
 
 def cases(phase, builds):
-    if phase == "points":
+    if phase == "recovery":
+        for build in builds:
+            yield build, "datalog-b", None, [8]
+    elif phase == "points":
         for mode in steady.POINT_MODES:
             for build in builds:
                 if mode == "consume" and build == "datalevin":
@@ -144,7 +147,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output")
-    parser.add_argument("phase", choices=["points", "mixed", "writes", "stalls", "profiles"])
+    parser.add_argument("phase", choices=["points", "mixed", "writes", "stalls", "profiles", "recovery"])
     parser.add_argument("builds", nargs="+")
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--window-ms", type=int, default=3000)

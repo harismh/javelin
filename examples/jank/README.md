@@ -197,7 +197,7 @@ so the reader can use the recovered database.
 
 ### Checkpoints and recovery
 
-Use a local on-disk Datalog connection or KV handle with `{:wal? true}`.
+Use a local journaled Datalog connection, column writer or KV handle.
 Each output path must be new. The source, checkpoint directory, exported
 file and recovered database are independent.
 
@@ -228,9 +228,25 @@ file here, since a live journal can still be growing.
 
 `(d/rotate-journal! conn "./base")` verifies the checkpoint, pauses
 commits while it writes the suffix and replaces the live journal.
-The receipt's `:archive` path retains the old file. Rotation does not
-reclaim disk space automatically. Keep prior recovery artifacts until
-all readers and backup users have moved on.
+The receipt's `:archive` path retains the old file. Rotation never
+deletes archives. To reclaim one, first confirm that no reader, older
+backup or replica needs it. Javelin cannot track external users.
+
+```clojure
+(d/with-conn [conn (d/get-conn "./live")]
+  (let [{:keys [archive]} (d/rotate-journal! conn "./base")]
+    (d/export-journal! conn "./base" "./after-rotation.wal")
+    (d/retire-journal! conn "./base" "./after-rotation.wal" archive)))
+```
+
+Export after rotation so the sealed file covers every commit through the
+archive's last entry. Keep the checkpoint, export and live directory
+stable during retirement and allow space for a temporary restore. Javelin
+syncs the backup, restores it into scratch space and checks continuity
+through the live commit before unlinking the named archive. A successful
+call returns `:status :retired` and the archive's final LSN in `:through`.
+Retrying after removal returns `:status :already-retired`. Keep the
+checkpoint and sealed export for recovery.
 
 The journal format now requires a persistent store identity and a
 chain of commit checksums. Earlier development journals lack these
@@ -245,7 +261,7 @@ above and a three-fact export containing customer 1 and order 2, use a
 fresh directory for the first call.
 
 ```clojure
-(d/fill-columns-lazy! "./orders" schema "./columns" 3)
+(d/fill-columns-lazy! "./orders" schema "./columns" 3 {:wal? true})
 (let [writer (d/open-column-writer "./orders")]
   (try
     (d/transact-columns! writer [[:db/add 2 :order/total 48]])
@@ -263,7 +279,13 @@ entities). Compaction is optional. Only one writer can hold the path.
 Finish all borrowed reads before closing the writer or reopening the same
 directory as an ordinary connection.
 
-The writer requires a non-journaled import and a cardinality-one schema
+The optional fifth argument enables journaling on a fresh import.
+`d/open-column-writer` follows the stored setting and replays committed
+changes before returning. On a journaled store, keep the writer open
+during borrowed reads. You can pass it directly to the checkpoint,
+export, rotation and retirement operations above.
+
+The writer requires a cardinality-one schema
 without unique keys, derived tuples, full-text search, documents or
 vectors. Use the ordinary transaction API for schema changes, entity
 creation, tempids, lookup refs and full transaction reports.

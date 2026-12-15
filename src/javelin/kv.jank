@@ -180,7 +180,7 @@
            dbis (atom {})
            active-handle (volatile! nil)]
        (try
-         (let [active (wal/attach handle canonical opts
+         (let [active (wal/attach handle opts
                                   #(reset! dbis (catalog-init %)))
                _ (vreset! active-handle active)
                db {:env active :path canonical :closed (atom false) :dbis dbis :tail (atom nil)

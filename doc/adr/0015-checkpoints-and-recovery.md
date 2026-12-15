@@ -58,12 +58,16 @@ values in chunks of up to 1 MiB. The commit frame records their ordered
 checksums, store identity and previous commit checksum. Redo reserves each
 value in DLMDB and copies the verified chunks directly into place.
 Recovery drops a trailing group of chunks that lacks a commit frame.
-The separate bounded writer still requires a non-journaled store.
+The [bounded writer](../../test/jank/journal_writer.jank) uses the same
+protocol for imports, edits and compaction. It recovers before admitting
+readers and keeps the existing restrictions on schema and entity creation.
 
 The [checkpoint API](../../examples/jank/README.md#checkpoints-and-recovery)
 publishes a compact DLMDB image as one file or as 8 MiB transfer blocks.
-Both contain the live columns and pools inside the image. Independently
-stored immutable columns remain an open experiment.
+Both contain the live columns and pools inside the image. A separate
+[backup experiment](../../benchmarks/recovery/follow-up.md) reuses immutable
+column files across two generations. Live storage and journal replay
+still use DLMDB in that experiment.
 
 An [export](../../src/javelin/wal_segment.jank) pins the journal extent
 under the writer lock. It declares the base and final LSN, their checksums
@@ -71,8 +75,20 @@ and the exact number of bytes between them. Restore verifies the image
 and export, replays into a staging directory and syncs it before publication.
 The separate rotation operation holds the writer lock while installing
 the suffix and keeps the old log under a unique archive name.
-The [first recovery experiments](../../benchmarks/recovery/README.md)
-cover process exits. Archive reclamation and power loss remain open.
+
+The caller can [retire one archive](../../test/jank/journal_archives.jank)
+once all other consumers have released it. First verify a checkpoint
+within the archive's range and a sealed export that covers the archive's
+end on the same chain. Sync both and restore them into a fresh directory.
+Check that the live journal continues from the export through the durable
+watermark. Recheck file identities and the watermark under the writer
+lock before unlinking and syncing the directory. An interrupted caller
+can retry the same path. This assumes a trusted directory and stable
+backup files. External retention policy remains the caller's responsibility.
+
+The [recovery experiments](../../benchmarks/recovery/README.md) cover
+process exits, short writes and missing or damaged data. Device power
+loss and filesystem reordering remain open.
 
 ## Acceptance
 

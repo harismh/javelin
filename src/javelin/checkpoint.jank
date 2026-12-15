@@ -112,16 +112,30 @@
                    0 blocks)]
     (io/check (= (:crc32 image) combined) "Checkpoint blocks do not reconstruct the image" {})))
 
-(defn verify!
-  "Verify the manifest and every image file without modifying the checkpoint."
-  [directory]
-  (let [{:keys [format image blocks] :as manifest} (metadata directory)]
-    (file/with-buffer
-      (fn [buffer]
+(defn artifact-paths
+  "Return the exact regular files identified by a checked manifest."
+  [directory {:keys [format blocks]}]
+  (into [(under directory manifest-name) (under directory checksum-name)]
         (case format
-          :copy (file/content! (data-path directory) nil buffer image)
-          :blocks (verify-blocks! directory buffer image blocks))))
-    manifest))
+          :copy [(data-path directory)]
+          :blocks (map #(block-path directory %) (range (count blocks))))))
+
+(defn verify!
+  "Verify the manifest and every image file without modifying the checkpoint.
+   Use :sync? when a separately copied checkpoint must be made durable."
+  ([directory] (verify! directory {}))
+  ([directory {:keys [sync?]}]
+   (let [{:keys [format image blocks] :as manifest} (metadata directory)]
+     (file/with-buffer
+       (fn [buffer]
+         (case format
+           :copy (file/content! (data-path directory) nil buffer image)
+           :blocks (verify-blocks! directory buffer image blocks))))
+     (when sync?
+       (doseq [path (artifact-paths directory manifest)] (file/sync! path false))
+       (file/sync! directory true)
+       (file/sync-parent! directory))
+     manifest)))
 
 (defn- transfer-image! [source staging {:keys [format image blocks]} buffer]
   (let [output (data-path staging)]

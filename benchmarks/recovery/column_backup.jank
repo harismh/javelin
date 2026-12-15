@@ -1,0 +1,101 @@
+(ns column-backup
+  "Experiment for journaled Datalog imports. Each generation has an immutable
+   manifest, a shared directory of column files and its own sealed suffix.
+   Only run on the controlled fixture. Keep this outside the public store API."
+  (:include "cstring" "dlmdb.h" "zlib.h")
+  (:require [clojure.string :as str]
+            [javelin.checkpoint-file :as disk]
+            [javelin.columns.io :as io]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
+            [javelin.wal :as wal]
+            [javelin.wal-file :as file]))
+
+(defn- checksum [{:keys [ptr size]}]
+  (io/check (<= 0 size 4294967295) "Unsupported fixture block length" {})
+  (if (zero? size) 0
+    (long (cpp/crc32 0 (cpp/unsafe-cast (:* (:const Bytef)) (cpp/unbox (:* char) ptr))
+                     (cpp/uInt size)))))
+
+(defn- with-block [root {:keys [id bytes crc]} f]
+  (io/check (and (string? id) (re-matches #"[a-f0-9-]{36}" id)) "Invalid block ID" {})
+  (let [blob (io/read-map (str root "/" id))]
+    (try
+      (io/check (and (= bytes (:size blob)) (= crc (checksum blob))) "Damaged block" {:id id})
+      (f blob)
+      (finally (io/unmap! blob)))))
+
+(defn- same? [a b]
+  (and (= (:size a) (:size b))
+       (or (zero? (:size a))
+           (zero? (cpp/memcmp (cpp/unbox (:* char) (:ptr a))
+                              (cpp/unbox (:* char) (:ptr b)) (cpp/size_t (:size a)))))))
+
+(defn- persist! [root {:keys [size ptr] :as current} prior]
+  ;; Only reuse a file if its bytes still match the pinned DLMDB value.
+  (if (and prior (= size (:bytes prior)) (with-block root prior #(same? current %)))
+    prior
+    (let [id (str (random-uuid))
+          block {:id id :bytes size :crc (checksum current)}]
+      (disk/with-output (str root "/" id)
+        (fn [fd] (when (pos? size) (file/append-bytes! fd ptr size))))
+      (with-block root block #(io/check (same? current %) "Block copy failed" {}))
+      block)))
+
+(defn- manifest [dir]
+  (let [path (str dir "/manifest.edn")
+        {:keys [text crc32]} (disk/text-record path 16777216)]
+    (io/check (= crc32 (parse-long (io/read-text (str dir "/checksum"))))
+              "Damaged generation manifest" {})
+    (edn/read-string text)))
+
+(defn capture! [writer objects dir prior]
+  (let [staging (io/create-staging! dir)]
+    (try
+      (let [data (lmdb/transact (store/checkpoint-handle writer) false
+                   (fn [txn]
+                     (lmdb/reduce-prefix txn "" :keys
+                       (fn [m key _]
+                         (if (or (str/starts-with? key "column/") (str/starts-with? key "column-page/"))
+                           (assoc-in m [:blocks key]
+                             (persist! objects (lmdb/borrowed txn key) (get-in prior [:blocks key])))
+                           ;; The fixture's other records are text headers and WAL markers.
+                           (assoc-in m [:metadata key] (lmdb/lookup txn key))))
+                       {:blocks {} :metadata {}})))
+            path (str staging "/manifest.edn")
+            check (str staging "/checksum")]
+        (disk/sync! objects true)
+        (io/write-text! path (edn/encode data))
+        (disk/sync! path false)
+        (io/write-text! check (str (:crc32 (disk/text-record path 16777216))))
+        (disk/sync! check false)
+        (io/check (= data (manifest staging)) "Manifest verification failed" {})
+        (disk/publish! staging dir (fn [] nil))
+        data)
+      (finally (disk/remove-tree! staging)))))
+
+(defn restore! [objects dir suffix target]
+  (let [{:keys [blocks metadata]} (manifest dir)
+        base {:store-id (get metadata "javelin/wal-id")
+              :applied-lsn (parse-long (get metadata "javelin/wal-applied"))
+              :chain (get metadata "javelin/wal-chain") :sealed? true}
+        staging (io/create-staging! target)]
+    (try
+      (disk/with-buffer
+        (fn [buffer]
+          (disk/with-output (str staging "/" wal/filename)
+            #(disk/content! suffix % buffer nil))))
+      (let [handle (lmdb/open staging (* 64 1024 1024) cpp/MDB_NOTLS 0)]
+        (try
+          (lmdb/transact-growing handle
+            (fn [txn]
+              (doseq [[key value] metadata] (lmdb/store! txn key value))
+              (doseq [[key block] blocks]
+                (with-block objects block #(lmdb/store-mapping! txn key %)))))
+          (wal/recover-copy! handle staging base)
+          (lmdb/sync-env! handle 1)
+          (finally (lmdb/close-env handle))))
+      (io/remove-file! (str staging "/lock.mdb"))
+      (disk/publish! staging target (fn [] nil))
+      (finally (disk/remove-tree! staging)))))

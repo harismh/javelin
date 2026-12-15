@@ -4,10 +4,14 @@
 three pairs.** Both formats restored all 16,384 facts, including 256
 updates made after capture. The process exit tests also reconstructed
 imported and compacted columns from a checkpoint of an empty database.
+In a [second experiment](follow-up.md), sharing unchanged column files
+cut storage across two backups by 49.3% on a sparse import with two edits.
+Compact copies still restored faster.
 
 [Recovery proposal](../../doc/adr/0015-checkpoints-and-recovery.md) ·
 [How to take a checkpoint](../../examples/jank/README.md#checkpoints-and-recovery) ·
-[Trial measurements](results/2026-12-15/checkpoints/checkpoints.csv)
+[Trial measurements](results/2026-12-15/checkpoints/checkpoints.csv) ·
+[Column backup reuse and writer stalls](follow-up.md)
 
 ## Checkpoints while a writer commits
 
@@ -27,8 +31,8 @@ the complete EAV contents and revision with the live database.
 
 Publication includes the compact copy, checksums, sync and rename.
 The block format also splits the image into eight transfer files and
-verifies their checksums. Both keep columns inside DLMDB. The experiment
-leaves the cost of separately stored immutable columns open. Export
+verifies their checksums. Both keep columns inside DLMDB. The
+[follow-up](follow-up.md) measures independent files across backups. Export
 includes checking the live journal and sealing the suffix. Restore
 includes reading and verifying the files, replay, sync and publication.
 Reopening and comparing results happen outside the timed restore.
@@ -70,11 +74,12 @@ to return an error immediately when a write requires remapping.
 
 ## What survived a restart
 
-The [crash harness](../../test/jank/recovery.py) terminates a compiled
-[child process](../../test/jank/recovery_driver.jank) with `_exit` at 32
-points across import, a two-revision transaction, compaction, checkpoint
-publication, rotation, journal export and restore. It checks the result
-twice in fresh processes. The fixture includes a unique upsert, a new
+The [crash harness](../../test/jank/recovery.py) runs 52 process exit
+cases. It stops a compiled [child](../../test/jank/recovery_driver.jank)
+with `_exit` during import, edits, compaction, checkpoint publication,
+rotation, archive retirement, journal export and restore. Both the
+ordinary connection and [bounded writer](../../test/jank/journal_writer.jank)
+recover in fresh processes. The ordinary fixture includes a unique upsert, a new
 entity, a reference retraction and edits across sparse column pages.
 It compares the expected entities, EAV and AVE reads, count queries,
 schema, revision and applied log sequence number (LSN).
@@ -85,6 +90,11 @@ truncate copies of the log before and after acknowledgement. Recovery
 discards incomplete, unpublished chunks, refuses a journal behind the
 database marker and rejects a repeated commit. A sealed export must
 match its declared length and checksum chain exactly.
+
+The harness also caps the child's file size to force a short journal
+write. The failed transaction leaves the committed prefix readable and
+the next write succeeds. Pairing an acknowledged log with a pre-commit
+database image tests replay after loss of the native commit.
 
 For both checkpoint formats the test restores to a new directory with
 only the checkpoint and sealed export available. It also restores from
@@ -99,8 +109,10 @@ Additional tests cover [missing and damaged files](../../test/jank/checkpoint.ja
 The latter exercise identity upserts, a new order, stock updates, rollback
 on an invalid item and payment. They measure correctness only.
 
-These tests leave device power loss, filesystem write reordering and
-safe archive deletion open. Rotation retains the previous journal. The
+For both formats the harness interrupts [archive retirement](../../test/jank/journal_archives.jank)
+before unlink, after unlink and after directory sync. Retrying the
+operation and restoring the backup must both succeed. Rotation alone
+retains the old file. Device power loss and filesystem reordering remain open. The
 [usage example](../../examples/jank/README.md#checkpoints-and-recovery)
 describes the artifact lifetime and journal format change.
 
@@ -141,8 +153,8 @@ From four workers to eight, Javelin fell 37.4% on the first pass and
 rose 48.6% on the repeat. Datalevin scaled up on both passes, but its
 eight-worker rate also varied substantially between them. The gap between
 the engines persisted. The two passes do not establish a four-worker
-limit or identify the cause of the stalls. A follow-up should time
-journal sync, native commit and writer queue waits during the slow windows.
+limit or identify the cause of the stalls. The [follow-up](follow-up.md)
+times journal sync, native commit and writer waits at eight workers.
 
 ### YCSB method
 

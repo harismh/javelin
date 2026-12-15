@@ -26,7 +26,7 @@
         suffix (str path "-export")
         raw (lmdb/open path (* 24 mib) cpp/MDB_NOTLS 8)]
     (try
-      (let [handle (wal/attach raw path {:wal? true} identity)
+      (let [handle (wal/attach raw {:wal? true} identity)
             update! (fn [txn]
                       (lmdb/store-mapping! txn "second" data)
                       (lmdb/store-mapping! txn "third" data))]

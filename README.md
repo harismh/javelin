@@ -155,9 +155,9 @@ All counts agreed with the same Datalevin recording.
 | Javelin ordinary connection | 2,970 MiB | 50.43 ms | 236.57 ms |
 | Datalevin | 3,793 MiB | 56.24 ms | 61.49 ms |
 
-Commit latencies cover batches of 1,024 edits. The column writer returns
-an acknowledgement and requires an existing, non-journaled column store.
-The ordinary APIs return full transaction reports.
+Commit latencies cover batches of 1,024 edits. This run used the column
+writer with journaling disabled. It returns an acknowledgement. The
+ordinary APIs return full transaction reports.
 The [paged writer comparison](benchmarks/stats-ceb/column-writes.md)
 replays the same edits and measures memory while views open and close.
 
@@ -314,7 +314,7 @@ when one exists, validates the edits and commits the new rows and deltas
 together. It returns a revision and a count of changed entities.
 
 ```clojure
-(d/fill-columns-lazy! directory schema columns-directory fact-count)
+(d/fill-columns-lazy! directory schema columns-directory fact-count {:wal? true})
 (let [writer (d/open-column-writer directory)]
   (try
     (d/transact-columns! writer [[:db/add 42 :posts/Score 10]])
@@ -322,8 +322,9 @@ together. It returns a revision and a count of changed entities.
     (finally (d/close-column-writer! writer))))
 ```
 
-Use this API on a non-journaled column store with a cardinality-one
-schema. It accepts explicit adds and retractions for existing entity IDs.
+The column writer accepts explicit adds and retractions for existing
+entity IDs under a cardinality-one schema. The example enables journaling
+at import. Reopening the writer recovers the store before serving reads.
 Use an ordinary connection for new entities, unique keys, derived tuples
 or search indexes. Close one writer before opening the other.
 
@@ -562,15 +563,19 @@ carry the encoded bytes unchanged.
 
 On reopen, recovery checks the store identity, sequence and checksum chain.
 It replays complete commits beyond the applied marker and trims an
-incomplete tail. The ordinary writer can import and compact journaled
-columns. Keep the connection open when borrowing those columns.
+incomplete tail. Both writers can import and compact journaled columns.
+Keep the connection or column writer open when borrowing those columns.
 
 ### Checkpoints and recovery
 
-`d/checkpoint!` captures a local journaled Datalog or KV store at a physical
-commit boundary. Writers can continue during the copy. `d/export-journal!` seals
+`d/checkpoint!` accepts a local journaled Datalog connection, column writer
+or KV store. It captures a physical commit boundary while writes continue.
+`d/export-journal!` seals
 the later commits through a specific sequence number. Keep both artifacts
 to [restore a fresh directory](examples/jank/README.md#checkpoints-and-recovery).
+Rotation retains the old journal. Once other consumers have released it,
+`d/retire-journal!` verifies a restore and checks the live history before
+removing that one archive.
 The [recovery tests and measurements](benchmarks/recovery/README.md)
 cover concurrent writes, process exits and damaged inputs. Earlier
 development journals lack the new store identity and checksum chain.

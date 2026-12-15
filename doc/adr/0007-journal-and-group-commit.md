@@ -32,4 +32,5 @@ Several logical revisions can share one journal position. The
 2.47× throughput gain on eight-worker Datalog A and a small regression
 on KV B. [Recovery tests](../../test/jank/wal.jank) cover the current
 format. [Rotation](0015-checkpoints-and-recovery.md) retains the previous
-log. Automatic archive deletion remains open.
+log. [Manual retirement](../../test/jank/journal_archives.jank) requires
+a verified restore and matching live history. Automatic deletion remains open.

@@ -121,7 +121,7 @@
     handle))
 
 (defn checkpoint!
-  "Publish a consistent copy of a local journaled connection or KV store
+  "Publish a consistent copy of a local journaled connection, column writer or KV store
    in a new directory. Choose :copy (default) or :blocks as :format."
   ([db directory] (checkpoint! db directory {}))
   ([db directory options]
@@ -138,6 +138,13 @@
    Retain the prior file at the returned :archive path."
   [db directory]
   (segment/rotate! (checkpoint-handle db) (checkpoint/verify! directory)))
+
+(defn retire-journal!
+  "Remove one archive returned by rotate-journal! after verifying a checkpoint,
+   sealed export and the live journal. The caller must release any other users
+   of that archive first. Repeating a completed retirement is safe."
+  [db directory export-path archive-path]
+  (segment/retire! (checkpoint-handle db) directory export-path archive-path))
 
 (defn restore-checkpoint!
   "Verify a checkpoint and its sealed export-journal! file, then publish

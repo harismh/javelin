@@ -16,6 +16,7 @@ struct request {
 static struct request *rows;
 static _Atomic long count;
 static _Thread_local long current;
+static long origin;
 
 static uint64_t now(void) {
     struct timespec t;
@@ -27,7 +28,10 @@ void m0_start(void) {
     rows = calloc(limit + 1, sizeof *rows);
     if (!rows) abort();
     count = 0;
+    origin = 0;
 }
+
+void m0_origin(long start) { origin = start; }
 
 long m0_enter(void) {
     if (!rows) return 0;
@@ -58,12 +62,12 @@ void m0_exit(void) {
 void m0_save(void) {
     const char *path = getenv("JAVELIN_WRITE_TRACE");
     FILE *out = path ? fopen(path, "wx") : NULL;
-    if (!out) abort();
-    fputs("request,batch,enter,exit,lead,apply0,apply1,encode0,encode1,append0,append1,"
+    if (!out || !origin) abort();
+    fputs("request,batch,origin,enter,exit,lead,apply0,apply1,encode0,encode1,append0,append1,"
           "wal0,wal1,commit0,pages0,sync0,meta0,meta1,commit1,publish0,publish1\n", out);
     for (long i = 1; i <= count; ++i) {
         const struct request *r = rows + i;
-        fprintf(out, "%ld,%ld,%llu,%llu", i, r->batch,
+        fprintf(out, "%ld,%ld,%ld,%llu,%llu", i, r->batch, origin,
                 (unsigned long long)r->enter, (unsigned long long)r->exit);
         for (int j = 0; j < events; ++j)
             fprintf(out, ",%llu", (unsigned long long)rows[r->batch].stamps[j]);

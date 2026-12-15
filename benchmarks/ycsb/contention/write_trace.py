@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the M0 write traces and correlate slow requests with batch timings."""
+"""Validate write traces and correlate slow requests with batch timings."""
 import csv
 from collections import Counter
 from math import ceil
@@ -33,13 +33,46 @@ def request_times(r):
     return times
 
 
-def inspect(work, api, mix, trial, outliers):
+def overlap(start, end, left, right):
+    return max(0, min(end, right) - max(start, left))
+
+
+def window_bounds(lanes, origin):
+    return [origin + max(int(r[6]) for r in lanes if int(r[3]) == step)
+            for step in range(4)]
+
+
+def window_phases(lanes, batches, waits, bounds):
+    """Clip each interval to the same latest-worker boundaries used by steady.py."""
+    leaders = list(batches.values())
+    origin = leaders[0]["origin"]
+    width = len({r[2] for r in lanes})
+    check(all(origin == r["origin"] and origin <= r["enter"] <= r["exit"] <= bounds[-1]
+              for r in leaders), "Trace outside the measured process")
+    for i, (left, right) in enumerate(zip(bounds, bounds[1:]), 1):
+        span = right - left
+        check(span > 0, "Invalid window")
+        # Followers share their leader's stamps. Include each physical
+        # transaction once, even if its sync straddles a deadline.
+        costs = {name: sum(overlap(r[a], r[b], left, right) for r in leaders)
+                 for name, (a, b) in INTERVALS.items()}
+        check(sum(costs[name] for name in MAIN) <= span, "Overlapping batches")
+        check(sum(costs[name] for name in NATIVE) <= costs["commit"], "Invalid commit phases")
+        # Queue waits can overlap one another and the leader's work.
+        queued = sum(overlap(a, b, left, right) for a, b in waits)
+        check(0 <= queued <= width * span, "Excess queue time")
+        yield dict(workers=width, window=i, wall_ns=span, queue_worker_ns=queued,
+                   **{name + "_ns": t for name, t in costs.items()})
+
+
+def inspect(work, api, mix, trial, outliers, windows):
     with (work / f"javelin-{api}-{mix}.csv").open() as stream:
         lanes = [r for r in csv.reader(stream) if r[0] == "lane"]
     requests = sum(int(r[5]) for r in lanes if r[3] == "3")
     sizes = Counter()
     batches = {}
     writes = []
+    waits = []
     with (work / "write-trace.csv").open() as stream:
         for i, row in enumerate(csv.DictReader(stream), 1):
             r = {k: int(v) for k, v in row.items()}
@@ -50,6 +83,7 @@ def inspect(work, api, mix, trial, outliers):
                 batches[batch] = r
             sizes[batch] += 1
             writes.append((batch, times))
+            waits.append((r["enter"], r["lead"]))
     check(len(writes) == requests > 0, f"Trace count differs from worker writes in {work}")
     check(set(sizes) == set(batches) and max(sizes.values()) <= 8, "Missing leader or oversized batch")
 
@@ -62,17 +96,25 @@ def inspect(work, api, mix, trial, outliers):
             check(prior["commit1"] <= r["lead"], "Overlapping commits")
             previous[batch] = prior
         prior = r
+    bounds = window_bounds(lanes, prior["origin"]) if "origin" in prior else None
+    if bounds:
+        windows.extend(dict(trial=trial, api=api, workload=mix.upper(), **r)
+                       for r in window_phases(lanes, batches, waits, bounds))
     for batch, times in writes:
         times["size"] = sizes[batch]
         p = previous.get(batch)
         start = batches[batch]["lead"] - times["queue"]
-        for phase in ("commit", "wal", "apply"):
-            times["previous_" + phase] = (max(0, p[phase + "1"] - max(start, p[phase + "0"])) if p else 0)
+        for phase in ("commit", "wal", "apply", "append", "data_sync"):
+            a, b = INTERVALS[phase]
+            times["previous_" + phase] = overlap(p[a], p[b], start, batches[batch]["lead"]) if p else 0
     # Preserve the actual request and predecessor IDs. Independent maxima
     # across phases need not have occurred on the same request.
-    for phase in ("total", "queue", "wal", "data_sync"):
+    for phase in ("total", "queue", "append", "wal", "data_sync"):
         i, (batch, times) = max(enumerate(writes, 1), key=lambda item: item[1][1][phase])
+        # Zero denotes warmup. Older traces have no common time origin.
+        window = sum(t < batches[batch]["lead"] for t in bounds) if bounds else None
         outliers.append(dict(trial=trial, api=api, workload=mix.upper(), slowest_by=phase,
+                             leader_window=window,
                              request=i, batch=batch, previous_batch=previous.get(batch, {}).get("batch"),
                              size=sizes[batch],
                              **{k + "_us": v / 1000 for k, v in times.items() if k != "size"}))
@@ -91,14 +133,14 @@ def inspect(work, api, mix, trial, outliers):
 
 
 def main(out):
-    rows, outliers = [], []
+    rows, outliers, windows = [], [], []
     with (out / "summary.csv").open() as stream:
         for row in csv.DictReader(stream):
             if row["build"] != "trace":
                 continue
             trial, api, mix = row["trial"], row["api"], row["workload"]
             path = out / f"{trial}-trace-{api}-{mix.lower()}"
-            for result in inspect(path, api, mix.lower(), trial, outliers):
+            for result in inspect(path, api, mix.lower(), trial, outliers, windows):
                 rows.append([trial, api, mix, *result])
     check(rows, "Missing write traces")
     with (out / "phases.csv").open("w") as stream:
@@ -110,6 +152,11 @@ def main(out):
         writer = csv.DictWriter(stream, fieldnames=list(outliers[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(outliers)
+    if windows:
+        with (out / "phase-windows.csv").open("w") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(windows[0]), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(windows)
 
 
 if __name__ == "__main__":

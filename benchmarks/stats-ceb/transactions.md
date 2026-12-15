@@ -28,8 +28,8 @@ The load timer includes `d/fill-columns-lazy!` and `d/open-column-writer`
 on a pre-sized empty store. It excludes converting the original data to
 columns. Datalevin starts from prepared binary facts and builds its indexes.
 
-The new writer accepts explicit scalar edits to existing IDs in a
-non-journaled store. The commit timer covers `d/transact-columns!`, which
+This run applied explicit scalar edits to existing IDs with journaling
+disabled. The commit timer covers `d/transact-columns!`, which
 returns an acknowledgement. Ordinary connections return full transaction
 reports. We checked each new value or retraction from a fresh column view
 after each checkpoint, outside the timers. All 2,628 timed counts and

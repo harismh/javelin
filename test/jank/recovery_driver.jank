@@ -9,10 +9,35 @@
 (def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
              :score {:db/valueType :db.type/long}
              :link {:db/valueType :db.type/ref}})
+(def bounded-schema (update schema :code dissoc :db/unique))
 (def initial [{:db/id 1 :code "a" :score 10}
               {:db/id 150001 :code "b" :score 20 :link 1}])
 (defn- check [ok]
   (when-not ok (throw (ex-info "Wrong restored database" {}))))
+
+(defn- check-bounded! [dir revision]
+  ;; Reopen the bounded writer first. A regular connection would replay
+  ;; the log before the bounded path has a chance to recover it.
+  (let [expected (case revision
+                   0 []
+                   1 initial
+                   [{:db/id 1 :score 42 :code "a"} {:db/id 150001 :score 20 :code "B"}])
+        observed (when (pos? revision)
+                   (let [writer (d/open-column-writer dir)]
+                     (try
+                       (d/with-transactional-columns dir
+                         (fn [view]
+                           (check (= revision (:revision view)))
+                           (check (= 2 (d/count-query '[:find ?e :where [?e :score ?v]] view)))
+                           (doseq [row expected] (check (= row (d/entity view (:db/id row)))))
+                           [(vec (d/datoms view :eav)) (vec (d/datoms view :ave))]))
+                       (finally (d/close-column-writer! writer)))))]
+    (d/with-conn [c (d/get-conn dir)]
+      (let [db @c]
+        (check (= revision (:revision db) (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c)))))
+        (check (= bounded-schema (d/schema c)))
+        (check (= (case revision 0 0 1 5 4) (count (d/datoms db :eav))))
+        (when observed (check (= observed [(d/datoms db :eav) (d/datoms db :ave)])))))))
 
 (defn- check-store! [dir revision]
   (d/with-conn [c (d/get-conn dir)]
@@ -50,17 +75,36 @@
       (check (= 150002 (get-in r [:tempids -2]))))
     (d/transact! tx [[:db/retract 150001 :link 1]])))
 
-(defn- exercise! [root action]
+(defn- ack! []
+  ;; Crash as soon as the operation returns, before normal handle cleanup.
+  (when wal/*commit-hook* (wal/*commit-hook* :ack)))
+
+(defn- exercise! [root action archive]
   (let [dir (str root "/live")
         base (str root "/base")
         journal (str root "/segment")
         columns (str root "/columns")]
     (case action
-      "init" (do (d/with-conn [c (d/create-conn nil schema)]
-                   (d/transact! c initial)
-                   (d/export-columns! @c columns))
-                 (d/with-conn [c (d/create-conn dir schema {:wal? true :kv-opts {:mapsize 1}})]
-                   (check (zero? (:revision @c)))))
+      ("init" "bounded-init")
+      (let [spec (if (= action "init") schema bounded-schema)]
+        (d/with-conn [c (d/create-conn nil spec)]
+          (d/transact! c initial)
+          (d/export-columns! @c columns))
+        (d/with-conn [c (d/create-conn dir spec {:wal? true :kv-opts {:mapsize 1}})]
+          (check (zero? (:revision @c)))))
+      "bounded-import" (do (d/fill-columns-lazy! dir bounded-schema columns 5 {:wal? true}) (ack!))
+      ("bounded-edit" "bounded-compact" "bounded-export" "bounded-copy")
+      (let [writer (d/open-column-writer dir)]
+        (try
+          (case action
+            "bounded-edit" (d/transact-columns! writer [[:db/add 1 :score 42]
+                                                       [:db/add 150001 :code "B"]
+                                                       [:db/retract 150001 :link 1]])
+            "bounded-compact" (d/compact-columns-lazy! writer)
+            "bounded-copy" (d/checkpoint! writer base)
+            "bounded-export" (d/export-journal! writer base journal))
+          (ack!)
+          (finally (d/close-column-writer! writer))))
       "restore" (d/restore-checkpoint! base journal (str root "/restored"))
       (d/with-conn [c (d/get-conn dir)]
         (case action
@@ -73,16 +117,19 @@
           "copy" (d/checkpoint! c base)
           "blocks" (d/checkpoint! c base {:format :blocks})
           "rotate" (d/rotate-journal! c base)
-          "export" (d/export-journal! c base journal))))))
+          "retire" (d/retire-journal! c base journal archive)
+          "export" (d/export-journal! c base journal))
+        (ack!)))))
 
-(defn -main [root action arg]
+(defn -main [root action arg archive]
   (let [stop (fn [phase] (when (= (name phase) arg) (cpp/_exit 77) nil))]
     (case action
       "check" (check-store! root (parse-long arg))
-      "reject" (check (try (exercise! root arg) false (catch :default _ true)))
+      "check-bounded" (check-bounded! root (parse-long arg))
+      "reject" (check (try (exercise! root arg archive) false (catch :default _ true)))
       (binding [wal/*commit-hook* stop
                 checkpoint/*checkpoint-hook* stop
-                segment/*export-hook* stop]
-        (exercise! root action)
-        (stop :ack)))
+                segment/*export-hook* stop
+                segment/*retire-hook* stop]
+        (exercise! root action archive)))
     (println "RECOVERY-OK")))

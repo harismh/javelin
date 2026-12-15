@@ -1,0 +1,43 @@
+--- a/trace/src/javelin/wal.jank
++++ b/trace/src/javelin/wal.jank
+@@ -121,15 +121,23 @@
+                                      result)
+                                  (let [mutations (volatile! [])
++                                       _ (lmdb/trace-mark 1)
+                                        result (binding [lmdb/*record-mutation*
+                                                         (fn [op name k v] (vswap! mutations conj [op name k v]))]
+                                                 (f txn))]
++                                   (lmdb/trace-mark 2)
+                                    (when (seq @mutations)
++                                     (lmdb/trace-mark 3)
+                                      (frame/with-encoded lsn @mutations
+                                        (fn [ptr size]
++                                         (lmdb/trace-mark 4)
+                                          (lmdb/store! txn applied-key (str lsn))
+                                          (vreset! publishing? true)
++                                         (lmdb/trace-mark 5)
+                                          (file/append-bytes! fd ptr size)
++                                         (lmdb/trace-mark 6)
+                                          (swap! state assoc :appended lsn)
++                                         (lmdb/trace-mark 7)
+                                          (file/flush! fd)
++                                         (lmdb/trace-mark 8)
+                                          (swap! state assoc :durable lsn)
+                                          (vreset! ready [@mutations result]))))
+--- a/trace/src/javelin/store.jank
++++ b/trace/src/javelin/store.jank
+@@ -201,4 +201,5 @@
+
+ (defn- publish! [store data id]
++  (lmdb/trace-mark 15)
+   ;; Writers and refreshes serialize here, but a committed-ID probe can
+   ;; run concurrently. Publish the immutable root last so a reader that
+@@ -209,5 +210,7 @@
+     ;; An empty write can leave its candidate ID unused. A nil ID forces
+     ;; the next read to validate the header.
+-    (reset! (:published store) {:id id :snapshot data})))
++    (let [published (reset! (:published store) {:id id :snapshot data})]
++      (lmdb/trace-mark 16)
++      published)))
+
+ (defn- read-current [store txn]

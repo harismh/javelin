@@ -13,6 +13,9 @@ cp "$work/drivers/"*.clj* "$work/trace-drivers/"
 cp "$dlmdb/libraries/liblmdb/"*.h "$dlmdb/libraries/liblmdb/mdb.c" \
    "$dlmdb/libraries/liblmdb/midl.c" "$here/write_trace.h" "$lib/"
 patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace.patch"
+layout=m0
+if [ -f "$work/trace/src/javelin/wal_log.jank" ]; then layout=m2; fi
+patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace-$layout.patch"
 "${CC:-cc}" -O2 -fPIC -pthread -dynamiclib "$lib/mdb.c" "$lib/midl.c" "$here/write_trace.c" \
   -o "$lib/libdlmdb.dylib"
 DLMDB_INCLUDE_DIR="$lib" DLMDB_LIBRARY="$lib/libdlmdb.dylib" JAVELIN_YCSB_BENCH="$work/trace-drivers" \

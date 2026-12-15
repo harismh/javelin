@@ -18,6 +18,22 @@ int64_t regular_size(int fd) {
   if (!S_ISREG(info.st_mode)) { errno = EINVAL; return -1; }
   return info.st_size;
 }
+struct mark {
+  bool valid{};
+  int64_t device{}, inode{}, size{}, mtime{}, mtime_ns{}, ctime{}, ctime_ns{};
+};
+mark file_mark(const char *path, bool directory) {
+  struct stat s{};
+  if (lstat(path, &s) != 0
+      || (directory ? !S_ISDIR(s.st_mode) : (!S_ISREG(s.st_mode) || s.st_nlink != 1))) return {};
+#if defined(__APPLE__)
+  auto mtime = s.st_mtimespec, ctime = s.st_ctimespec;
+#else
+  auto mtime = s.st_mtim, ctime = s.st_ctim;
+#endif
+  return {true, static_cast<int64_t>(s.st_dev), static_cast<int64_t>(s.st_ino), s.st_size,
+          mtime.tv_sec, mtime.tv_nsec, ctime.tv_sec, ctime.tv_nsec};
+}
 }")
 
 (defn- checked [op path rc]
@@ -39,13 +55,24 @@ int64_t regular_size(int fd) {
 
 (defn remove! [path] (checked :unlink path (cpp/unlink path)) nil)
 
-(defn publish! [stage target ready!]
-  (let [parent (.parent_path (cpp/std.filesystem.path (cpp/cast cpp/std.string target)))
+(defn file-mark
+  "Capture identity and timestamps for a directory or singly linked regular file."
+  [path directory?]
+  (let [mark (cpp/javelin_checkpoint_file.file_mark path directory?)]
+    (when (.-valid mark)
+      [(.-device mark) (.-inode mark) (.-size mark)
+       (.-mtime mark) (.-mtime_ns mark) (.-ctime mark) (.-ctime_ns mark)])))
+
+(defn sync-parent! [path]
+  (let [parent (.parent_path (cpp/std.filesystem.path (cpp/cast cpp/std.string path)))
         parent (if (.empty parent) "." (.string parent))]
-    (sync! stage true)
-    (ready!)
-    (io/publish! stage target)
     (sync! parent true)))
+
+(defn publish! [stage target ready!]
+  (sync! stage true)
+  (ready!)
+  (io/publish! stage target)
+  (sync-parent! target))
 
 (defn with-input [path f]
   (let [fd (checked :open path (cpp/open (cpp/cast (:* (:const char)) path) cpp/javelin_checkpoint_file.read_flags))]

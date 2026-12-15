@@ -201,7 +201,7 @@
     (try
       (let [published (atom {:id nil :snapshot nil})
             store-id (when (= storage :disk) (str (random-uuid)))
-            active (wal/attach handle path opts
+            active (wal/attach handle opts
                      (fn [h]
                        (reset! published
                          (wal/transact-growing h
@@ -243,9 +243,12 @@
 (defn checkpoint-handle
   "Return the live store's native handle for a guarded physical copy."
   [conn]
-  (when (writer conn)
-    (throw (ex-info "Checkpoint requires an ordinary connection" {})))
-  (:handle (live conn)))
+  (if (and (map? conn) (identical? conn (get @column-writers (:path conn))) @(:ready? conn))
+    (:handle conn)
+    (do
+      (when (writer conn)
+        (throw (ex-info "Checkpoint requires an ordinary connection or column writer" {})))
+      (:handle (live conn)))))
 
 (defn- publish! [store data id]
   ;; Writers and refreshes serialize here, but a committed-ID probe can
@@ -737,7 +740,14 @@
         (write-header! txn h)
         [receipt data]))))
 
-(defn- writer-env [dir]
+(defn- writer-options! [opts]
+  (when-not (and (map? opts) (every? #{:wal?} (keys opts))
+                 (boolean? (:wal? opts false)))
+    (throw (ex-info "Unsupported column writer options" {:opts opts})))
+  opts)
+
+(defn- writer-env [dir opts initialize!]
+  (writer-options! opts)
   (when-not (some? dir)
     (throw (ex-info "Column writers require an on-disk database directory" {})))
   (let [path (lmdb/directory! dir)]
@@ -745,10 +755,15 @@
       (fn []
         (when (or (contains? @stores path) (contains? @column-writers path))
           (throw (ex-info "Close the existing connection or column writer first" {:path path})))
-        (let [writer {:path path :handle (lmdb/open path 0 cpp/MDB_NOTLS 0)
-                      :scopes (atom 0) :ready? (atom false)}]
-          (swap! column-writers assoc path writer)
-          writer)))))
+        (let [raw (lmdb/open path 0 cpp/MDB_NOTLS 0)
+              ready? (volatile! false)]
+          (try
+            (let [handle (wal/attach raw opts initialize!)
+                  writer {:path path :handle handle :scopes (atom 0) :ready? (atom false)}]
+              (swap! column-writers assoc path writer)
+              (vreset! ready? true)
+              writer)
+            (finally (when-not @ready? (lmdb/close-env raw)))))))))
 
 (defn close-column-writer!
   "Close the writer after all borrowed views have returned."
@@ -758,8 +773,11 @@
       (when (identical? writer (get @column-writers path))
         (when (pos? @scopes)
           (throw (ex-info "Column writer has active borrowed readers" {:path path})))
-        (swap! column-writers dissoc path)
-        (lmdb/close-env handle)))))
+        (try
+          (wal/close! handle)
+          (finally
+            (swap! column-writers dissoc path)
+            (lmdb/close-env handle)))))))
 
 (defn- lazy-schema? [schema]
   (and (map? schema)
@@ -772,46 +790,50 @@
                schema)))
 
 (defn fill-columns-lazy!
-  "Install an imported column group without building the public entity/AVE snapshot."
-  [dir schema columns-dir expected]
-  (tx/check-schema schema)
-  (when-not (lazy-schema? schema)
-    (throw (ex-info "Lazy column writer requires a schema without unique, tuple or many attributes" {})))
-  (let [writer (writer-env dir)]
-    (try
-      (lmdb/transact-growing (:handle writer)
-        (fn [txn]
-          (when (wal/journaled? txn)
-            (throw (ex-info "Lazy column writer requires a non-journaled store" {})))
-          (let [before (initialize! txn schema {})
-                [receipt h] (stage-columns! txn before columns-dir expected)]
-            (write-header! txn h)
-            receipt)))
-      (finally (close-column-writer! writer)))))
+  "Install an imported column group without building the public entity/AVE snapshot.
+   Pass {:wal? true} to enable durable journaling."
+  ([dir schema columns-dir expected] (fill-columns-lazy! dir schema columns-dir expected {}))
+  ([dir schema columns-dir expected opts]
+   (tx/check-schema schema)
+   (writer-options! opts)
+   (when-not (lazy-schema? schema)
+     (throw (ex-info "Lazy column writer requires a schema without unique, tuple or many attributes" {})))
+   (let [initialize (fn [handle]
+                      (when (:wal? opts)
+                        (wal/transact-growing handle #(initialize! % schema opts))))
+         writer (writer-env dir opts initialize)]
+     (try
+       (wal/transact-growing (:handle writer)
+         (fn [txn]
+           (let [before (initialize! txn schema opts)
+                 [receipt h] (stage-columns! txn before columns-dir expected)]
+             (write-header! txn h)
+             receipt)))
+       (finally (close-column-writer! writer))))))
 
 (defn- writer-header [txn]
   (let [h (header txn)]
     (when-not (and (:transactional-base h) (lazy-schema? (:schema h))
-                   (not (:remote-history h)) (not (:sparse-base h))
-                   (not (wal/journaled? txn)))
+                   (not (:remote-history h)) (not (:sparse-base h)))
       (throw (ex-info "Store is not eligible for the column writer" {})))
     h))
 
 (defn open-column-writer
   "Open a writer for an imported column store without creating a full snapshot."
-  [dir]
-  (let [writer (writer-env dir)]
-    (try
-      (lmdb/transact (:handle writer) false writer-header)
-      (reset! (:ready? writer) true)
-      writer
-      (finally (when-not @(:ready? writer) (close-column-writer! writer))))))
+  ([dir] (open-column-writer dir {}))
+  ([dir opts]
+   (let [writer (writer-env dir opts #(lmdb/transact % false writer-header))]
+     (try
+       (lmdb/transact (:handle writer) false writer-header)
+       (reset! (:ready? writer) true)
+       writer
+       (finally (when-not @(:ready? writer) (close-column-writer! writer)))))))
 
 (defn- write-columns! [{:keys [handle]} f]
   (lmdb/locked
     (fn []
       (when @(:closed handle) (throw (ex-info "Column writer is closed" {})))
-      (lmdb/transact-growing handle
+      (wal/transact-growing handle
         (fn [txn] (f txn (writer-header txn)))))))
 
 (defn- writer-forms! [schema high-id forms]

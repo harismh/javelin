@@ -1,0 +1,42 @@
+--- a/trace/src/javelin/wal.jank
++++ b/trace/src/javelin/wal.jank
+@@ -184,17 +184,25 @@
+                                  (discard-staged! fd staged state)
+                                  (let [mutations (volatile! [(log/seal store-id chain)])
++                                       _ (lmdb/trace-mark 1)
+                                        result (binding [lmdb/*record-mutation*
+                                                         (partial record! fd staged mutations)]
+                                                 (f txn))]
++                                   (lmdb/trace-mark 2)
+                                    (when (< 1 (count @mutations))
++                                     (lmdb/trace-mark 3)
+                                      (frame/with-encoded lsn @mutations
+                                        (fn [ptr size]
++                                         (lmdb/trace-mark 4)
+                                          (let [token (str (io/be32 ptr 12))]
+                                            (mark! txn lsn token)
+                                            (vreset! publishing? true)
++                                           (lmdb/trace-mark 5)
+                                            (file/append-bytes! fd ptr size)
++                                           (lmdb/trace-mark 6)
+                                            (swap! state assoc :appended lsn)
+                                            (signal! :before-flush)
++                                           (lmdb/trace-mark 7)
+                                            (file/flush! fd)
++                                           (lmdb/trace-mark 8)
+                                            (swap! state assoc :durable lsn)
+                                            (signal! :after-flush)
+--- a/trace/src/javelin/store.jank
++++ b/trace/src/javelin/store.jank
+@@ -249,4 +249,5 @@
+
+ (defn- publish! [store data id]
++  (lmdb/trace-mark 15)
+   ;; Writers and refreshes serialize here, but a committed-ID probe can
+   ;; run concurrently. Publish the immutable root last so a reader that
+@@ -258,4 +259,5 @@
+     ;; the next read to validate the header.
+     (reset! (:published store) {:id id :snapshot data})
++    (lmdb/trace-mark 16)
+     (when-let [old (:row-root prior)]
+       (when-not (identical? (:base old) (:base (:row-root data)))

@@ -1,0 +1,119 @@
+(ns journal-archive-checks
+  (:include "dlmdb.h" "unistd.h")
+  (:require [javelin.checkpoint :as checkpoint]
+            [javelin.columns.io :as io]
+            [javelin.lmdb :as lmdb]
+            [javelin.wal :as wal]
+            [javelin.wal-segment :as segment]))
+
+(def root (first *command-line-args*))
+(defn path [leaf] (str root "/" leaf))
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Journal archive check failed" {:expected expected :actual actual}))))
+(defn rejects? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+(defn open! [path]
+  (let [env (lmdb/open path (* 2 1024 1024) cpp/MDB_NOTLS 8)]
+    (try (wal/attach env {:wal? true} identity)
+         (catch cpp/jank.runtime.object_ref failure
+           (lmdb/close-env env)
+           (throw failure)))))
+(defn close! [h]
+  (try (wal/close! h) (finally (lmdb/close-env h))))
+(defn put! [h value]
+  (wal/transact h #(lmdb/store! % "value" value))
+  value)
+(defn await! [job]
+  (loop [attempts 1000]
+    (cond
+      (realized? job) @job
+      (zero? attempts) (throw (ex-info "Archive proof blocked the live writer" {}))
+      :else (do (cpp/usleep 5000) (recur (dec attempts))))))
+
+(let [live (path "./live")
+      h (open! live)
+      directory (path "checkpoint")
+      backup (path "sealed")
+      backup2 (path "sealed-2")]
+  (try
+    (put! h "one")
+    (let [base (checkpoint/create! h directory)
+          _ (segment/export! h base backup)
+          first-archive (:archive (segment/rotate! h base))
+          journal (get-in h [:journal :path])]
+      (check (str (:path h) "/" wal/filename) journal)
+      (put! h "two")
+      (check true (rejects? #(segment/retire! h directory backup journal)))
+      (check true (rejects? #(segment/retire! h directory backup (path "unrelated"))))
+      ;; A simulated interrupted rotation has left an alias to the live inode.
+      (let [hardlink (str journal ".archive-" (random-uuid))]
+        (check 0 (cpp/link journal hardlink))
+        (check true (rejects? #(segment/retire! h directory backup hardlink)))
+        (check true (io/exists? hardlink))
+        (io/remove-file! hardlink))
+      ;; A lexical archive path alone does not grant authority over symlinks.
+      (let [symlink (str journal ".archive-" (random-uuid))]
+        (check 0 (cpp/symlink first-archive symlink))
+        (check true (rejects? #(segment/retire! h directory backup symlink)))
+        (check true (io/exists? symlink))
+        (io/remove-file! symlink))
+      (let [export-alias (path "sealed-symlink")]
+        (check 0 (cpp/symlink backup export-alias))
+        (check true (rejects? #(segment/retire! h directory export-alias first-archive))))
+      (let [bad (path "corrupt-sealed")]
+        (io/write-text! bad "damaged segment")
+        (check true (rejects? #(segment/retire! h directory bad first-archive))))
+      (check true (rejects? #(segment/retire! h directory first-archive first-archive)))
+      (check true (io/exists? first-archive))
+      (let [receipt (segment/retire! h directory backup first-archive)]
+        (check :retired (:status receipt))
+        (check (:applied-lsn base) (:through receipt))
+        (check false (io/exists? first-archive))
+        (check :already-retired (:status (segment/retire! h directory backup first-archive))))
+
+      ;; The next archive ends at LSN 2. A sibling restored from LSN 1
+      ;; shares the store identity, but its different LSN 2 cannot replace it.
+      (segment/export! h base backup2)
+      (let [second-archive (:archive (segment/rotate! h base))
+            fork-dir (path "fork")
+            fork-journal (path "fork-export")]
+        (checkpoint/restore-export! directory backup fork-dir)
+        (let [fork (open! fork-dir)]
+          (try
+            (put! fork "divergent")
+            (segment/export! fork base fork-journal)
+            (finally (close! fork))))
+        (check true (rejects? #(segment/retire! h directory fork-journal second-archive)))
+        (check true (rejects? #(segment/retire! h directory backup second-archive)))
+        (check true (io/exists? second-archive))
+        (binding [segment/*retire-hook* (fn [phase]
+                                         (when (= :before-retire phase)
+                                           (throw (ex-info "Interrupted before unlink" {}))))]
+          (check true (rejects? #(segment/retire! h directory backup2 second-archive))))
+        (check true (io/exists? second-archive))
+        (let [payload (str directory "/data.mdb")
+              hidden (str directory "/temporarily-hidden")]
+          (try
+            (binding [segment/*retire-hook*
+                      (fn [phase]
+                        (when (= :before-retire phase) (io/replace-file! payload hidden)))]
+              (check true (rejects? #(segment/retire! h directory backup2 second-archive))))
+            (check true (io/exists? second-archive))
+            (finally (io/replace-file! hidden payload))))
+        (let [receipt (binding [checkpoint/*checkpoint-hook*
+                                (fn [phase]
+                                  (when (= :before-restore phase)
+                                    (check "three" (await! (future (put! h "three"))))))]
+                        (segment/retire! h directory backup2 second-archive))]
+          (check :retired (:status receipt))
+          (check 2 (:through receipt))
+          (check false (io/exists? second-archive))
+          (check "three" (lmdb/transact h false #(lmdb/lookup % "value"))))))
+    (finally (close! h))))
+(let [h (open! (path "live"))]
+  (try
+    (check "three" (lmdb/transact h false #(lmdb/lookup % "value")))
+    (check 3 (:last-committed-lsn (wal/watermarks h)))
+    (finally (close! h))))
+(println :jank-journal-archives-passed)

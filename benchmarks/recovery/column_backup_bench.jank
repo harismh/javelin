@@ -1,0 +1,114 @@
+(ns column-backup-bench
+  "Compare two generations of compact copies and immutable column files."
+  (:include "time.h")
+  (:require [clojure.string :as str]
+            [column-backup :as backup]
+            [javelin.checkpoint-file :as disk]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]))
+
+(def schema {:row/score {:db/valueType :db.type/long}
+             :row/rank {:db/valueType :db.type/long}
+             :row/label {:db/valueType :db.type/string}})
+
+(defn- seed! [live input]
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (d/transact! conn
+      (mapv (fn [i] {:db/id (inc (* i 1024)) :row/score i
+                     :row/rank (- 1024 i) :row/label (str "x" i)})
+            (range 1024)))
+    (d/export-columns! @conn input))
+  (d/fill-columns-lazy! live schema input 3072 {:wal? true}))
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read the monotonic clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn- timed [f]
+  (let [start (nanos) result (f)]
+    [result (- (nanos) start)]))
+
+(defn- pair [order copy files]
+  (case order
+    "copy" [(timed copy) (timed files)]
+    "files" (let [result (timed files)] [(timed copy) result])))
+
+(defn- lengths [dir names]
+  (reduce + 0 (map #(nth (disk/file-mark (str dir "/" %) false) 2) names)))
+
+(defn- state [dir]
+  (d/with-transactional-columns dir
+    (fn [view] [(:revision view) (vec (d/datoms view :eav)) (vec (d/datoms view :ave))])))
+
+(defn- capture! [order writer live objects path n prior]
+  (let [copy (str path "-copy") files (str path "-files") suffix (str path ".wal")
+        [[base copy-ns] [external files-ns]]
+        (pair order #(d/checkpoint! writer copy {:format :copy})
+                    #(backup/capture! writer objects files prior))
+        blocks (:blocks external)
+        shared (filter (fn [[k v]] (= (:id v) (get-in prior [:blocks k :id]))) blocks)
+        reused (reduce + 0 (map (fn [[_ v]] (:bytes v)) shared))
+        total (reduce + 0 (map :bytes (vals blocks)))
+        added (- (count blocks) (count shared))]
+    (assert (and (pos? added) (= (pos? n) (pos? reused))))
+    (assert (= [(:store-id base) (:applied-lsn base) (:chain base)]
+               [(get-in external [:metadata "javelin/wal-id"])
+                (parse-long (get-in external [:metadata "javelin/wal-applied"]))
+                (get-in external [:metadata "javelin/wal-chain"])]))
+    (d/transact-columns! writer [[:db/add 1 :row/score (+ 4000 n)]
+                                 [:db/add 1025 :row/label (str "updated-" n)]])
+    (assert (= (inc (:applied-lsn base)) (:through (d/export-journal! writer copy suffix))))
+    {:copy copy :files files :suffix suffix :expected (state live) :external external
+     :shared-id (:id (second (first shared)))
+     :row [n (:revision base) copy-ns files-ns
+           (lengths copy ["data.mdb" "manifest.edn" "manifest.crc32"])
+           (+ (- total reused) (lengths files ["manifest.edn" "checksum"]))
+           reused added (count shared)]}))
+
+(defn- verify! [expected target]
+  (let [writer (d/open-column-writer target)]
+    (try
+      (assert (= expected (state target)))
+      (finally (d/close-column-writer! writer)))))
+
+(defn- restore! [order objects {:keys [copy files suffix expected row]}]
+  (let [a (str copy "-restored") b (str files "-restored")
+        [[_ copy-ns] [_ files-ns]]
+        (pair order #(d/restore-checkpoint! copy suffix a)
+                    #(backup/restore! objects files suffix b))]
+    (verify! expected a)
+    (verify! expected b)
+    (println (str/join "," (conj row copy-ns files-ns)))))
+
+(defn- check-damage! [objects {:keys [files suffix shared-id]}]
+  (let [path (str objects "/" shared-id)
+        missing (str path ".missing") target (str files "-incomplete")
+        rejected? (fn []
+                    (and (try (backup/restore! objects files suffix target)
+                              false (catch :default _ true))
+                         (not (io/exists? target))))]
+    (io/replace-file! path missing)
+    (try
+      (assert (rejected?))
+      (io/write-text! path "damaged")
+      (assert (rejected?))
+      (finally (io/replace-file! missing path)))))
+
+(defn -main [root order]
+  (let [live (str root "/live") objects (str root "/objects")]
+    (seed! live (str root "/input"))
+    (io/ensure-directory! objects)
+    (disk/sync-parent! objects)
+    (let [writer (d/open-column-writer live)
+          [first-gen next-gen]
+          (try
+            (let [a (capture! order writer live objects (str root "/first") 0 nil)]
+              (d/compact-columns-lazy! writer)
+              [a (capture! order writer live objects (str root "/next") 1 (:external a))])
+            (finally (d/close-column-writer! writer)))]
+      (restore! order objects first-gen)
+      (restore! order objects next-gen)
+      (check-damage! objects next-gen)
+      (println "COLUMN-BACKUP-OK"))))

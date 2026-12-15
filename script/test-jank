@@ -60,7 +60,8 @@ def main():
         jank("test/jank/column_writer.jank", tmp / "writer")
         jank("test/jank/column_compact.jank", tmp / "compact")
         jank("test/jank/column_pages.jank", tmp / "pages")
-        for name in ["checkpoint", "journal_columns", "recovery_workloads", "journal_segments"]:
+        for name in ["checkpoint", "journal_columns", "journal_writer", "recovery_workloads",
+                     "journal_segments", "journal_archives"]:
             (tmp / name).mkdir()
             jank(f"test/jank/{name}.jank", tmp / name)
         if args.recovery_binary:

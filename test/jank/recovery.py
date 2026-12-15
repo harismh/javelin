@@ -2,7 +2,9 @@
 """Crash a disposable AOT child at the journal, checkpoint and restore boundaries."""
 import argparse
 from pathlib import Path
+import resource
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -18,9 +20,17 @@ def check(condition, message):
 def exercise(binary, tmp):
     crashes = 0
 
-    def run(path, action, arg="-", *, stop=False):
+    def run(path, action, arg="-", *, stop=False, archive="-", write_limit=None):
         nonlocal crashes
-        result = subprocess.run([binary, path, action, str(arg)], capture_output=True,
+
+        def restrict_writes():
+            # Only the disposable child is limited. Obtain an actual short
+            # write and EFBIG from the kernel instead of mocking the WAL.
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (write_limit, write_limit))
+
+        result = subprocess.run([binary, path, action, str(arg), archive], capture_output=True,
+                                preexec_fn=restrict_writes if write_limit is not None else None,
                                 timeout=60, text=True, errors="replace")
         ok = result.returncode == 77 if stop else (
             result.returncode == 0 and result.stdout.strip().endswith("RECOVERY-OK"))
@@ -28,27 +38,27 @@ def exercise(binary, tmp):
                   f"{result.stdout[-1500:]}\n{result.stderr[-1500:]}")
         crashes += int(stop)
 
-    def restart(path, revision):
+    def restart(path, revision, *, bounded=False):
         # A second attach exercises the applied marker, even for an exported suffix.
         for _ in range(2):
-            run(path, "check", revision)
+            run(path, "check-bounded" if bounded else "check", revision)
 
     def clone(source, name):
         return shutil.copytree(source, tmp / name)
 
-    # Source directories are copied only after the child has closed every handle.
+    # Source directories are copied only after the child has stopped.
     original = tmp / "original"
     original.mkdir()
     run(original, "init")
     run(original, "abort-import")
     check((original / "live/javelin.wal").stat().st_size == 0, "Aborted import left chunks")
-    for operation, before, after in [("import", 0, 1), ("batch", 1, 3), ("compact", 3, 4)]:
-        prefix = (original / "live/javelin.wal").read_bytes()
+    def exercise_commit(source, operation, before, after, *, bounded=False):
+        prefix = (source / "live/javelin.wal").read_bytes()
         events = ["before-flush", "after-flush", "after-commit", "ack"]
-        if operation != "batch":
+        if operation not in ("batch", "bounded-edit"):
             events.insert(0, "staged")
         for event in events:
-            path = clone(original, f"{operation}-{event}")
+            path = clone(source, f"{operation}-{event}")
             run(path, operation, event, stop=True)
             if event in ("before-flush", "ack"):
                 # Model a lost tail separately from a process exit. Preserve
@@ -59,26 +69,74 @@ def exercise(binary, tmp):
                 check(data.startswith(prefix) and len(data) > len(prefix), "Missing transaction")
                 journal.write_bytes(data[:-1])
                 if event == "before-flush":
-                    restart(damaged / "live", before)
+                    restart(damaged / "live", before, bounded=bounded)
                     check(journal.read_bytes() == prefix, "Incomplete commit left staged data")
                 else:
+                    # Model a lost native commit after the acknowledgement.
+                    # Only the WAL survives at its acknowledged position.
+                    redo = clone(source, f"{operation}-lost-pages")
+                    (redo / "live/javelin.wal").write_bytes(data)
+                    restart(redo / "live", after, bounded=bounded)
                     run(damaged, "reject", "tail")
                     check(journal.read_bytes() == data[:-1], "Rewrote a damaged committed log")
                     journal.write_bytes(data + data[len(prefix):])
                     run(damaged, "reject", "tail")
                     journal.write_bytes(data)
-                    restart(damaged / "live", after)
+                    restart(damaged / "live", after, bounded=bounded)
             # Process exit alone leaves completed writes in the OS page cache.
             # A staged block has no publication record and must be discarded.
-            restart(path / "live", before if event == "staged" else after)
-        run(original, operation)
-        restart(original / "live", after)
+            restart(path / "live", before if event == "staged" else after, bounded=bounded)
+        run(source, operation)
+        restart(source / "live", after, bounded=bounded)
+
+    for operation, before, after in [("import", 0, 1), ("batch", 1, 3), ("compact", 3, 4)]:
+        exercise_commit(original, operation, before, after)
+
+    # Limit the next append to eight bytes of a frame. The live handle
+    # must fail the operation and reopening must discard that exact tail.
+    short = clone(original, "short-write")
+    journal = short / "live/javelin.wal"
+    prefix = journal.read_bytes()
+    run(short, "reject", "tail", write_limit=len(prefix) + 8)
+    partial = journal.read_bytes()
+    check(len(partial) == len(prefix) + 8 and partial.startswith(prefix + b"JVW1"),
+          "Did not exercise a partial WAL header")
+    restart(short / "live", 4)
+    check(journal.read_bytes() == prefix, "Failed append changed a prior commit")
+    run(short, "tail")
+    restart(short / "live", 5)
+
+    bounded = tmp / "bounded"
+    bounded.mkdir()
+    run(bounded, "bounded-init")
+    exercise_commit(bounded, "bounded-import", 0, 1, bounded=True)
+    run(bounded, "bounded-copy")
+    exercise_commit(bounded, "bounded-edit", 1, 2, bounded=True)
+    exercise_commit(bounded, "bounded-compact", 2, 3, bounded=True)
+    run(bounded, "bounded-export")
+    run(bounded, "restore")
+    restart(bounded / "restored", 3, bounded=True)
 
     for fmt in ("copy", "blocks"):
         path = clone(original, fmt)
         run(path, fmt, "before-publish", stop=True)
         check(not (path / "base").exists(), "Exposed a partial checkpoint")
         run(path, fmt, "after-publish", stop=True)
+        # Retire a real rotation, including one commit after the checkpoint.
+        # Every cut must allow both a live reopen and a standalone restore.
+        retiring = clone(path, fmt + "-retirement")
+        for action in ("tail", "rotate", "export"):
+            run(retiring, action)
+        for phase in ("before-retire", "after-unlink", "after-retire"):
+            case = clone(retiring, f"{fmt}-{phase}")
+            archive, = (case / "live").glob("javelin.wal.archive-*")
+            run(case, "retire", phase, archive=archive.resolve(), stop=True)
+            check(archive.exists() == (phase == "before-retire"), "Wrong retirement boundary")
+            restart(case / "live", 5)
+            run(case, "retire", archive=archive.resolve())
+            check(not archive.exists(), "Retirement retry failed")
+            run(case, "restore")
+            restart(case / "restored", 5)
         # Rotate on either side of the atomic rename. Keep the original
         # journal and continue using whichever complete log won the rename.
         old_bytes = (path / "live/javelin.wal").read_bytes()

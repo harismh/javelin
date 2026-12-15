@@ -85,10 +85,13 @@
 
 (defn attach
   "Replay durable entries, initialize the handle and retain the local journal lock."
-  [handle directory requested initialize!]
+  [handle requested initialize!]
   (lmdb/locked
     (fn []
-      (let [stored (lmdb/transact handle false #(some-> (lmdb/lookup % options-key) edn/read-string))
+      ;; Rotation and retirement must name the same file even when the
+      ;; caller opened the store through a directory alias.
+      (let [directory (:path handle)
+            stored (lmdb/transact handle false #(some-> (lmdb/lookup % options-key) edn/read-string))
             opts (select-keys (merge {:wal? false} stored requested) [:wal?])
             path (when directory (str directory "/" filename))
             present? (and path (io/exists? path))]
