@@ -140,6 +140,71 @@ two generated paths had overlapping warm times. This single query gives
 little reason to pay the extra compilation cost by default. The full
 STATS-CEB timings elsewhere on this page use ungrouped counts.
 
+### Probes and scans for grouped counts
+
+How many badges did each selected user earn? The [driver](grouped_access.jank)
+varies a cutoff on `:users/Id` to select 8 to 40,325 users. The first
+query can read a count from the reverse index on `:badges/UserId`. The
+second keeps badges with `:badges/Date <= 1410445986`, so a probe must
+look up individual dates. Both use the same 79,851 badge references.
+A user without a qualifying badge contributes no group.
+
+```sh
+script/jank -O 3 --eager run benchmarks/stats-ceb/grouped_access.jank -- target/jank/stats-ceb 9
+script/jank -O 3 --eager run benchmarks/stats-ceb/grouped_access.jank -- target/jank/stats-ceb 9 --transactional
+```
+
+The [bulk run](results/2026-12-16/grouped-access/bulk.ednl) uses the
+prepared reference file. The [transactional run](results/2026-12-16/grouped-access/transactional.ednl)
+imports just the three attributes into a fresh DLMDB store with a published
+VAE index. Each ran separately on the M4 Pro on December 16, 2026.
+Import, index construction and query preparation took place before timing.
+
+For each cutoff, the driver rotates forced probes, forced scans and the
+automatic planner in one process. It checks every group and count across
+all three paths outside the timer. A separate SQLite check on `facts.bin`
+matched the number of groups and the sum of counts for both queries at
+all ten cutoffs on each store. The table shows selected warm medians
+from nine calls per path after one warm-up. Each call includes access
+selection and result construction. The two stores have different working
+sets, so compare paths within each store.
+
+| Store | Badges | Users | Forced probe | Forced scan | Automatic | Choice |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Bulk | All | 8 | 0.82 ms | 27.36 ms | 0.72 ms | Probe |
+| Bulk | All | 8,192 | 32.83 ms | 37.98 ms | 33.00 ms | Probe |
+| Bulk | All | 16,384 | 61.78 ms | 42.78 ms | 43.11 ms | Scan |
+| Bulk | All | 40,325 | 140.99 ms | 62.57 ms | 63.37 ms | Scan |
+| Bulk | By date | 256 | 15.17 ms | 21.13 ms | 14.66 ms | Probe |
+| Bulk | By date | 512 | 22.37 ms | 21.77 ms | 23.35 ms | Scan |
+| Bulk | By date | 1,024 | 37.68 ms | 22.17 ms | 24.79 ms | Scan |
+| Bulk | By date | 4,096 | 97.02 ms | 26.78 ms | 27.54 ms | Scan |
+| Transactional | All | 8 | 1.26 ms | 24.80 ms | 1.15 ms | Probe |
+| Transactional | All | 8,192 | 218.29 ms | 233.55 ms | 17.23 ms | Probe |
+| Transactional | All | 16,384 | 225.25 ms | 231.39 ms | 30.98 ms | Probe |
+| Transactional | All | 40,325 | 283.22 ms | 268.82 ms | 273.28 ms | Scan |
+| Transactional | By date | 256 | 14.99 ms | 21.86 ms | 14.90 ms | Probe |
+| Transactional | By date | 512 | 21.55 ms | 22.66 ms | 22.14 ms | Probe |
+| Transactional | By date | 1,024 | 276.08 ms | 21.59 ms | 22.53 ms | Scan |
+| Transactional | By date | 4,096 | 307.33 ms | 31.79 ms | 252.71 ms | Scan |
+
+The first eight-user probe took **32.50 ms** on the bulk snapshot,
+including validation of the prepared file. The first transactional probe
+took **1.64 ms**. The planner estimates repeated access. It can spend
+more time than a scan on a single cold query or when it has to estimate
+the number of children before choosing a scan.
+
+The raw files retain every timed call. `:allocated-bytes` records allocations
+reported by the garbage collector, excluding native buffers. It does
+not measure peak footprint. `:collections` counts collection cycles
+during each call. At 16,384 users the automatic and forced transactional
+probes each allocated about 68 MB per call, compared with 98 MB for a scan.
+One of nine automatic calls and seven of nine forced probes included a
+collection. The skew went the other way for 4,096 users with the date
+filter. Both paths scanned, but eight automatic calls and four forced
+scans included a collection. These medians are sensitive to when the
+collector runs.
+
 ## Compiled count branches
 
 On December 13, 2026, the native build finished the

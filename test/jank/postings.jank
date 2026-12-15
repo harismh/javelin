@@ -1,0 +1,80 @@
+(ns postings-checks
+  (:include "filesystem")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.columns.source :as source]
+            [javelin.query.postings :as postings]))
+
+(let [db {:schema {:parent {:db/valueType :db.type/ref}
+                   :number {:db/valueType :db.type/long}}
+          :revision 4 :vae-revision 4 :vae {0 {:parent #{0 4294967299}}}
+          :ave {:parent {0 #{14}}}}
+      idx (postings/open-index db :parent)]
+  (assert (postings/available? db :parent))
+  (assert (= :vae (:kind idx)))
+  (assert (= 2 ((:estimate idx) 0)))
+  (assert (= #{0 4294967299} (set ((:ids idx) 0))))
+  (assert (= 0 ((:estimate idx) 1)))
+  (assert (nil? ((:ids idx) 1)))
+  (assert (nil? (postings/open-index db :number)))
+  (assert (nil? (postings/open-index (assoc db :revision 5) :parent)))
+  (assert (nil? (postings/open-index (dissoc db :vae) :parent))))
+
+(defn- write-fixture! [path]
+  (let [mapping (io/write-map path 51)
+        ptr (:ptr mapping)]
+    (try
+      (doseq [[i e v] [[0 1 51] [1 2 51] [2 3 4294967299]]
+              [start n] [[(* 17 i) e] [(+ (* 17 i) 9) v]]
+              j (range 8)]
+        (io/write-byte! ptr (+ start j)
+                        (bit-and 255 (unsigned-bit-shift-right n (* 8 (- 7 j))))))
+      (finally (io/unmap! mapping)))))
+
+(let [root (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path))
+                                    "/javelin-postings"))
+      target (str root "/store")
+      schema (str root "/schema")
+      facts (str root "/facts")]
+  (try
+    (write-fixture! facts)
+    (io/write-text! schema "parent r\n")
+    (columns/import! facts schema target)
+    (let [db (source/source (columns/open-db target))]
+      (try
+        (assert (not (postings/available? db :parent)))
+        (assert (nil? (postings/open-index db :parent)))
+        ;; A generic scan may build its own heap index. The grouped access
+        ;; decision must still depend on the prepared immutable index.
+        (assert (= 2 (count ((:scan db) nil :parent 51))))
+        (assert (nil? (postings/open-index db :parent)))
+        (source/prepare-ref-index! db)
+        (assert (postings/available? db :parent))
+        (let [idx (postings/open-index db :parent)
+              updated (assoc-in db [:columns :parent :count] 9000)]
+          (assert (= :ref-index (:kind idx)))
+          (assert (= 2 ((:estimate idx) 51)))
+          (assert (= [1 2] (vec ((:ids idx) 51))))
+          (assert (= [3] (vec ((:ids idx) 4294967299))))
+          (assert (= 0 ((:estimate idx) 0)))
+          (assert (nil? ((:ids idx) 0)))
+          (assert (not (postings/available? updated :parent)))
+          (assert (nil? (postings/open-index updated :parent)))
+          (columns/close-db db)
+          (assert (= :closed
+                     (try ((:ids idx) 51)
+                          (catch cpp/jank.runtime.object_ref _ :closed)))))
+        (finally (columns/close-db db))))
+    (let [ref (str target "/jank-ref-index/0.refs")]
+      (io/remove-file! ref)
+      (io/write-text! ref "corrupt")
+      (let [db (source/source (columns/open-db target))]
+        (try
+          (assert (postings/available? db :parent))
+          (assert (nil? (postings/open-index db :parent)))
+          (assert (not (postings/available? db :parent)))
+          (assert (= 2 (count ((:scan db) nil :parent 51))))
+          (finally (columns/close-db db)))))
+    (finally
+      (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string root))))))
+(println :jank-postings-passed)

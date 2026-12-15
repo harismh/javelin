@@ -1,0 +1,146 @@
+(ns javelin.query.group-access
+  "Select incoming reference probes independently for each direct root leaf."
+  (:require [clojure.set :as set]
+            [javelin.columns :as columns]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.postings :as postings]
+            [javelin.query.probe-leaf :as probe]))
+
+;; Internal controls for differential tests and the crossover benchmark.
+;; Neither the trace nor the compiled branch cache retains postings or IDs.
+(def ^:dynamic *strategy* :auto)
+(def ^:dynamic *trace* nil)
+
+;; Approximate costs in sequential reference rows. With a mapped index
+;; a filtered probe looks up the range twice, first to estimate fan-out
+;; and again to enumerate IDs. See benchmarks/stats-ceb/grouped_access.jank.
+(def ^:private max-probes 8192)
+;; A count from VAE needs one in-memory lookup and no child reads.
+;; Keep that advantage for larger selections without growing the budget
+;; for binary searches or for leaves that need individual IDs.
+(def ^:private max-vae-counts 16384)
+(def ^:private max-root-span 1048576)
+(def ^:private child-cost 12)
+
+(defn- option [db alias node ref]
+  (let [cols (:columns db)
+        rows (get-in cols [ref :count])
+        count-only? (probe/count-only? node ref cols)
+        kind (if (:vae db) :vae :ref-index)
+        seek (if (= kind :vae) 4 (if count-only? 9 24))
+        cap (if (and count-only? (= kind :vae)) max-vae-counts max-probes)
+        limit (if (= *strategy* :probe) (:candidate-ids blocks/limits)
+                (min cap (quot rows seek)))
+        reason (cond
+                 (zero? rows) :empty-column
+                 (= *strategy* :scan) :forced-scan
+                 (zero? limit) :small-column
+                 (not (probe/eligible? node ref cols)) :unsupported-filter
+                 (not (postings/available? db ref)) :no-index)]
+    (cond-> {:leaf alias :reference ref :scan-rows rows :count-only? count-only?
+             :parent-limit (if reason 0 limit)}
+      reason (assoc :reason reason)
+      (not reason) (assoc :index kind :seek-cost seek :child-cost (if count-only? 0 child-cost)))))
+
+(defn- options [db {:keys [nodes edges]} root]
+  (let [degree (frequencies (mapcat (fn [[a _ b]] [a b]) edges))]
+    (into [] (keep (fn [[child ref parent]]
+                     (when (and (= root parent) (= 1 (get degree child)))
+                       (option db child (get nodes child) ref)))) edges)))
+
+(defn- equality [db node]
+  ;; Only top-level equalities are required by every matching root.
+  ;; The publication gate supplies an exact AVE for this revision.
+  (when (:ave db)
+    (first
+      (sort-by :size
+        (keep (fn [[op a b :as pred]]
+                (when (and (= '= op) (= 3 (count pred)))
+                  (let [[attr value] (if (keyword? a) [a b] [b a])
+                        ids (get-in db [:ave attr value] #{})]
+                    (when (and (contains? (:attrs node) attr)
+                               (not (get-in db [:schema attr :db/noindex])))
+                      {:source :ave :attribute attr :size (count ids) :ids ids}))))
+              (:filters node))))))
+
+(defn- bounded-root? [db {:keys [attrs lo hi filters]} limit]
+  ;; Use the same physical anchor as the block scan. Gaps between pages
+  ;; cost zero even when the highest ID is billions past the first one.
+  (let [anchor (first (sort-by :count (map (:columns db) attrs)))]
+    (and anchor (or (seq filters) (<= (:count anchor) limit))
+         (<= (reduce (fn [n [start end _]]
+                       (let [next (+' n (inc (-' (min hi end) (max lo start))))]
+                         (if (> next max-root-span) (reduced next) next)))
+                     0 (columns/pieces-between anchor lo hi))
+             max-root-span))))
+
+(defn- select-roots [db node ranked hits explain? limit]
+  (let [eq (when (and (pos? limit) (not (:synthetic? node))) (equality db node))]
+    (cond
+      ranked
+      (if explain?
+        {:source :ranked :deferred? true :upper-bound (reduce min (map :top (:reports ranked)))}
+        (let [ids (if eq (set/intersection hits (:ids eq)) hits)]
+          {:source :ranked :size (count ids) :ids ids}))
+
+      eq (if (<= (:size eq) limit) eq (dissoc eq :ids))
+
+      (and (pos? limit) (not (:synthetic? node)) (bounded-root? db node limit))
+      (if explain?
+        {:source :root-mask :deferred? true}
+        (let [{:keys [ids rows]} (blocks/root-candidates db node limit)]
+          (cond-> {:source :root-mask :rows rows}
+            ids (assoc :ids ids :size (count ids) :qualified? true))))
+
+      :else {:source :all})))
+
+(defn- weighted-work [index ids seek-cost count-only? scan-rows]
+  (let [seeks (*' (count ids) seek-cost)]
+    (if count-only? seeks
+      ;; Count postings without materializing child IDs. A single highly
+      ;; connected parent can flip a selective query back to a block scan.
+      (reduce (fn [work parent]
+                (let [cost (+' work (*' child-cost ((:estimate index) parent)))]
+                  (if (>= cost scan-rows) (reduced cost) cost)))
+              seeks ids))))
+
+(defn- choose [db {:keys [ids deferred? source]} {:keys [reason parent-limit reference
+                                                          count-only? seek-cost scan-rows] :as opt}]
+  (let [scan (assoc opt :method :block-scan)]
+    (cond
+      reason [scan nil]
+      deferred? [(assoc opt :method :adaptive) nil]
+      (= source :all) [(assoc scan :reason :unrestricted-root) nil]
+      (or (nil? ids) (> (count ids) parent-limit)) [(assoc scan :reason :many-parents) nil]
+      (empty? ids) [(assoc opt :method :empty) nil]
+      :else
+      (if-let [index (postings/open-index db reference)]
+        (let [work (weighted-work index ids seek-cost count-only? scan-rows)]
+          (if (or (= *strategy* :probe) (< work scan-rows))
+            [(assoc opt :method :index-probe :probe-cost work) index]
+            [(assoc scan :reason :probe-cost :probe-cost-lower-bound work) nil]))
+        [(assoc scan :reason :index-unavailable) nil]))))
+
+(defn plan
+  "Plan against one pinned database value. Explain never executes a search
+   or a root scan. The execution trace records the resolved choices."
+  [db {:keys [tree root ranked]} hits explain?]
+  (let [opts (options db tree root)
+        limit (reduce max 0 (map :parent-limit opts))
+        selection (select-roots db (get-in tree [:nodes root]) ranked hits explain? limit)
+        choices (mapv #(choose db selection %) opts)
+        report {:root-access (assoc (dissoc selection :ids) :parent-limit limit)
+                :leaf-access (mapv first choices)}
+        indexes (into {} (keep (fn [[desc idx]] (when idx [(:leaf desc) idx]))) choices)]
+    (when (and *trace* (not explain?)) (vreset! *trace* report))
+    {:report report :indexes indexes :ids (:ids selection)
+     :tree (cond-> tree
+             (:rows selection) (assoc :root-scan-rows (:rows selection))
+             (:qualified? selection) (assoc-in [:nodes root :qualified?] true))}))
+
+(defn executor [db {:keys [indexes ids]} scan!]
+  (if (empty? indexes) scan!
+    (fn [alias node ref add! charge!]
+      (or (when-let [index (get indexes alias)]
+            (probe/execute! db node ref index ids add! charge!))
+          (when scan! (scan! alias node ref add! charge!))))))

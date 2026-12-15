@@ -1,0 +1,101 @@
+(ns grouped-access-bench
+  "Compare the same filtered parent/child join using exact probes or block scans."
+  (:include "time.h" "cstdio" "gc/gc.h")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.ingest :as ingest]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.group-access :as access]))
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read monotonic clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(def by-user
+  '[:find ?user (count ?badge) :in $ ?hi
+    :where [?user :users/Id ?id] [(<= ?id ?hi)] [?badge :badges/UserId ?user]])
+(def dated
+  (into by-user '[[?badge :badges/Date ?date] [(<= ?date 1410445986)]]))
+
+;; The same IDs select the same prefixes in the pinned CSV. Missing
+;; badges remove a user from the result after the parent selection.
+(def ranges [[8 8] [64 78] [256 316] [512 705] [1024 1465]
+             [2048 3235] [4096 5933] [8192 10738] [16384 22511] [40325 55747]])
+
+(defn- invoke [run args mode]
+  (let [trace (volatile! nil)]
+    (binding [access/*strategy* mode access/*trace* trace]
+      (let [before (long (cpp/GC_get_gc_no))
+            prior (long (cpp/GC_get_total_bytes))
+            start (nanos)
+            rows (run args)
+            elapsed (- (nanos) start)
+            allocated (- (long (cpp/GC_get_total_bytes)) prior)
+            collections (- (long (cpp/GC_get_gc_no)) before)
+            branch (first (:leaf-access @trace))]
+        (when-not (and branch (case mode
+                                :scan (= :block-scan (:method branch))
+                                :probe (= :index-probe (:method branch))
+                                :auto true))
+          (throw (ex-info "Missing grouped access path" {:mode mode :trace @trace})))
+        (let [groups (into {} rows)]
+          (assert (= (count groups) (count rows)))
+          {:elapsed elapsed :bytes allocated :gc collections :rows groups :trace @trace})))))
+
+(defn- check-range [run shape n hi passes]
+  (let [args [hi]
+        modes [:scan :probe :auto]
+        samples (atom {})
+        reference (atom nil)]
+    (doseq [round (range (inc passes))]
+      (dotimes [i 3]
+        (let [mode (nth modes (mod (+ i round) 3))
+              {:keys [elapsed rows trace bytes gc]} (invoke run args mode)]
+          (when-not @reference (reset! reference rows))
+          (assert (= @reference rows) [mode shape n])
+          (when (= :probe mode) (assert (= n (:size (:root-access trace)))))
+          (when (pos? round)
+            (swap! samples update mode (fnil conj []) [elapsed bytes gc]))
+          (when (and (= mode :auto) (= round passes))
+            (println {:shape shape :parents n :groups (count rows) :total (reduce +' 0 (vals rows))
+                      :auto (first (:leaf-access trace)) :root (:root-access trace)})
+            (cpp/fflush cpp/nullptr)))))
+    (let [series (fn [field] (into {} (for [[mode values] @samples] [mode (mapv field values)])))]
+      (println {:shape shape :parents n :samples-ns (series first)
+                :allocated-bytes (series second) :collections (series last)}))
+    (cpp/fflush cpp/nullptr)))
+
+(defn- measure! [db passes]
+  (let [counts (d/prepare-q db by-user)
+        filtered (d/prepare-q db dated)
+        ;; First use validates the optional bulk index against the columns.
+        cold (invoke counts [8] :probe)]
+    (println {:first-probe-ns (:elapsed cold) :index (get-in cold [:trace :leaf-access 0 :index])})
+    (doseq [[shape run] [[:count counts] [:dated filtered]]
+            [n hi] ranges]
+      (check-range run shape n hi passes))))
+
+(defn- transactional! [db passes]
+  ;; Load the same three attributes into a private transactional store.
+  ;; Setup and all index construction precede the first query timer.
+  (let [attrs [:users/Id :badges/UserId :badges/Date]
+        schema (select-keys (:schema db) attrs)
+        datoms (for [attr attrs [e a v] (columns/datoms db attr)] (d/datom e a v))]
+    (ingest/with-columns schema datoms
+      (fn [dir n]
+        (d/with-conn [c (d/create-conn (str dir "-db") schema)]
+          (d/fill-transactional-columns! c dir n)
+          (measure! @c passes))))))
+
+(let [[data rounds mode] *command-line-args*
+      passes (edn/read-string (or rounds "6"))
+      db (d/open-column-db (str (or data "target/jank/stats-ceb") "/columns"))]
+  (try
+    (assert (pos-int? passes))
+    (case mode
+      nil (measure! db passes)
+      "--transactional" (transactional! db passes)
+      (throw (ex-info "Expected --transactional or no mode" {:mode mode})))
+    (finally (d/close-db db))))

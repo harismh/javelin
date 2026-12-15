@@ -64,6 +64,39 @@ positions discards partial results and retries in the general evaluator.
 These limits cover the join reducer. The final groups, search hits and
 general evaluator can still grow with the data. Spilling is open work.
 
+## Choosing probes or scans
+
+The [access planner](../../src/javelin/query/group_access.jank) makes a
+fresh decision for each incoming leaf directly attached to the grouping
+root. It uses ranked hits, the smallest required equality in the published
+AVE index, or a bounded pass over root masks. Ranked hits can also be
+intersected with an equality. The mask pass considers at most 1,048,576
+physical positions. It buffers up to 16,384 matching IDs for count-only
+VAE lookups and up to 8,192 for other probes. Gaps between pages cost no
+positions. Only a completed mask pass proves that every selected root
+satisfies all root predicates.
+
+[Probes](../../src/javelin/query/probe_leaf.jank) require exact incoming
+references from the same revision. Transactional reads borrow the
+published VAE with the columns. Bulk reads can use a prepared reference
+file after validating its contents against the column on first use. An
+absent or invalid file leaves the scan available. Planning a grouped query
+never builds a new reverse index.
+
+For an unrestricted reference leaf, the posting count gives the weight.
+Additional predicates or presence checks require reading children. Estimate
+the work in sequential reference rows and scan once it reaches the size of
+the reference column. The initial weights are 4 per VAE lookup, 9 per
+mapped count, 24 per filtered mapped lookup and 12 per child inspected.
+These are heuristics from the [STATS-CEB sweep](../../benchmarks/stats-ceb/README.md#probes-and-scans-for-grouped-counts).
+They exclude first-use validation and garbage collection.
+
+`d/explain` shows the candidate source in `:root-access` and the choice
+for each leaf in `:leaf-access`. It reports `:adaptive` when the decision
+depends on running a search or a mask pass. The [differential tests](../../test/jank/group_access.jank)
+compare the resolved choices with forced probes, forced scans and the
+general evaluator.
+
 ## Execution across blocks
 
 Pass a block's first entity ID, row count, presence bits and typed values

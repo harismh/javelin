@@ -28,7 +28,7 @@
     (reduce (fn [out [e _ v]] (add-posting out v e))
             (transient {}) (columns/datoms db attr))))
 
-(defn- validate-postings! [db {:keys [attr count]} {:keys [ptr size]}]
+(defn- validate-postings! [db {:keys [attr count] :as col} {:keys [ptr size]}]
   (io/check (= (index-size count) size) "Invalid reference index size" {:attribute attr})
   (io/check (and (= index-magic (io/little-value ptr 0 8))
                  (= count (io/little-value ptr 8 8)))
@@ -38,7 +38,7 @@
       (let [value (io/little-value ptr at 8)
             e (io/little-value ptr (+ at 8) 8)]
         (io/check (and (or (< last-value value) (and (= last-value value) (< last-id e)))
-                       (pos? value) (pos? e) (= value (columns/probe db attr e)))
+                       (pos? value) (pos? e) (= value (columns/cell-at (:pool db) col e)))
                   "Stale or invalid reference index row" {:attribute attr :entity e :value value})
         (recur (+ at pair-bytes) value e)))))
 
@@ -61,10 +61,6 @@
           ;; The column remains authoritative if the optional index is stale or damaged.
           (columns/check-open! db)
           nil)))))
-
-(defn- postings [db col]
-  (or (when (and (:directory db) (= "r" (:type col))) (load-postings db col))
-      {:postings (build-postings db (:attr col))}))
 
 (defn- row-offset [row]
   (+ header-bytes (* row pair-bytes)))
@@ -102,19 +98,40 @@
           (- high low))))
     (count (get postings value))))
 
-(defn- cached-postings [db cache {:keys [attr] :as col}]
+(defn- cached [db cache attr fetch]
   (columns/check-open! db)
-  (let [entries (swap! cache #(if (contains? % attr) % (assoc % attr (delay (postings db col)))))
+  (let [entries (swap! cache #(if (contains? % attr) % (assoc % attr (delay (fetch)))))
         result @(get entries attr)]
     (columns/check-open! db)
     result))
+
+(defn- prepared-column [db attr]
+  (let [col (get-in db [:columns attr])]
+    (when (and (:directory db) (= "r" (:type col)) (pos? (:count col))
+               (not (:pages col)) (not (:patched? col))
+               (io/exists? (index-path db col)))
+      col)))
+
+(defn- prepared-postings [db cache attr]
+  (let [result (if (contains? @cache attr)
+                 (cached db cache attr (constantly ::unavailable))
+                 (when-let [col (prepared-column db attr)]
+                   (cached db cache attr #(or (load-postings db col) ::unavailable))))]
+    (when (map? result) result)))
+
+(defn- cached-postings [db heap-cache disk-cache attr]
+  (let [fetch #(hash-map :postings (build-postings db attr))]
+    (if (contains? @heap-cache attr)
+      (cached db heap-cache attr fetch)
+      (or (prepared-postings db disk-cache attr)
+          (cached db heap-cache attr fetch)))))
 
 (defn- matching-attrs [db a]
   (if (some? a)
     (when (contains? (:columns db) a) [a])
     (:attribute-order db)))
 
-(defn- scan [db cache e a v]
+(defn- scan [db cache disk-cache e a v]
   (columns/check-open! db)
   (cond
     (some? e)
@@ -128,7 +145,7 @@
     (mapcat (fn [attr]
               (let [col (get (:columns db) attr)
                     ids (when (pos? (:count col))
-                          (matching-ids db (cached-postings db cache col) v))]
+                          (matching-ids db (cached-postings db cache disk-cache attr) v))]
                 (map (fn [id]
                        (columns/check-open! db)
                        [id attr v])
@@ -139,7 +156,7 @@
 
     :else (columns/datoms db)))
 
-(defn- estimate [db cache e a v]
+(defn- estimate [db cache disk-cache e a v]
   (columns/check-open! db)
   (cond
     (some? e)
@@ -150,10 +167,10 @@
 
     (some? a)
     (let [n (get-in db [:columns a :count] 0)
-          cached (when (some? v) (get @cache a))]
+          cached (when (some? v) (or (get @cache a) (get @disk-cache a)))]
       (cond
         (nil? v) n
-        (and cached (realized? cached)) (estimate-value db @cached v)
+        (and cached (realized? cached) (map? @cached)) (estimate-value db @cached v)
         (zero? n) 0
         :else (max 1 (quot n 16))))
 
@@ -163,14 +180,35 @@
   "Add Datalog scan and cost functions to a bulk snapshot."
   [db]
   (columns/check-open! db)
-  (let [cache (atom {})]
+  (let [cache (atom {})
+        disk-cache (atom {})
+        same-view? (fn [view]
+                     (and (= (:directory view) (:directory db))
+                          (identical? (:state view) (:state db))
+                          (identical? (:columns view) (:columns db))))]
     (assoc db
       :schema (into {} (map (fn [[attr {:keys [type]}]]
                               [attr {:db/valueType (get columns/value-types type)
                                      :db/cardinality :db.cardinality/one}])
                             (:columns db)))
-      :scan (partial scan db cache)
-      :estimate (partial estimate db cache)
+      :scan (partial scan db cache disk-cache)
+      :estimate (partial estimate db cache disk-cache)
+      :prepared-ref-available?
+      (when (:directory db)
+        (fn [view attr]
+          (and (same-view? view)
+               (first @(:state db))
+               (if-let [entry (get @disk-cache attr)]
+                 (or (not (realized? entry)) (map? @entry))
+                 (some? (prepared-column db attr))))))
+      :prepared-ref-index
+      (when (:directory db)
+        (fn [view attr]
+          (when (same-view? view)
+            (when-let [postings (prepared-postings db disk-cache attr)]
+              {:kind :ref-index
+               :estimate #(estimate-value db postings %)
+               :ids #(seq (matching-ids db postings %))}))))
       :cardinality-one? true
       :ref-bounds-cache (atom {})
       :high-id (reduce max 0 (map :hi (vals (:columns db)))))))

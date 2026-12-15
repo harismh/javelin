@@ -4,25 +4,30 @@
   (:require [javelin.query :as query]
             [javelin.query.block-branch :as branch]
             [javelin.query.block-counts :as blocks]
+            [javelin.query.group-access :as access]
             [javelin.query.group-plan :as plan]
             [javelin.query.grouped :as grouped]
             [javelin.query.hybrid :as hybrid]
             [javelin.store :as store]))
 
-(defn- describe [db {:keys [tree root mode aggregate group-fields exists-only ranked]} leaves]
-  (let [report (cond-> {:method :grouped-count :root root :aggregate aggregate
-                        :group-fields group-fields :weight-mode mode :exists-only exists-only
-                        :batch-rows blocks/block-rows :limits blocks/limits :joins (:edges tree)
-                        :branches (branch/describe leaves (:columns db))}
-                 ranked (assoc :searches (:reports ranked) :index-revision (:revision db)))]
+(defn- describe [db {:keys [tree root mode aggregate group-fields exists-only ranked]} leaves access]
+  (let [scans (apply dissoc leaves (keys (:indexes access)))
+        report (cond-> (assoc (:report access)
+                         :method :grouped-count :root root :aggregate aggregate
+                         :group-fields group-fields :weight-mode mode :exists-only exists-only
+                         :batch-rows blocks/block-rows :limits blocks/limits :joins (:edges tree)
+                         :branches (branch/describe scans (:columns db)))
+                 ranked (assoc :searches (:reports ranked))
+                 (or ranked (:vae db)) (assoc :index-revision (:revision db)))]
     {:access-path-selected? true :preferred-access-plan report :selected-plan-alternative report}))
 
-(defn- reduce-groups [db {:keys [root tree mode group-fields]} leaves ids]
+(defn- reduce-groups [db {:keys [root mode group-fields]} leaves {:keys [tree ids] :as access}]
   (if (and ids (empty? ids))
     {}
     (grouped/aggregate db group-fields mode
       (fn [emit!]
-        (blocks/produce! db tree root ids (branch/executor leaves (:columns db)) emit!)))))
+        (let [scan! (branch/executor leaves (:columns db))]
+          (blocks/produce! db tree root ids (access/executor db access scan!) emit!))))))
 
 (defn- finish [{:keys [query values groups]} counts count?]
   (let [indices (zipmap groups (range))
@@ -40,10 +45,11 @@
               ids (when (and ranked (= :execute mode)) (hybrid/candidate-ids ranked))
               run (fn [db]
                     (let [{:keys [root tree] :as physical} (plan/plan db request)
-                          leaves (branch/leaves tree root (:columns db))]
+                          leaves (branch/leaves tree root (:columns db))
+                          selected (access/plan db physical ids (= :explain mode))]
                       (if (= :explain mode)
-                        [:result (describe db physical leaves)]
-                        [:groups (reduce-groups db physical leaves ids)])))
+                        [:result (describe db physical leaves selected)]
+                        [:groups (reduce-groups db physical leaves selected)])))
               [status result]
               (cond
                 (:columns database) (run database)

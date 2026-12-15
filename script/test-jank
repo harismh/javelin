@@ -43,7 +43,7 @@ def main():
         signed_bounds(tmp)
         for name in ["transaction", "index_build", "generation", "query", "query_planner", "projection",
                      "semijoin", "branch", "count_kernel", "count_tree",
-                     "grouped", "block_counts", "mask_simd", "minimum", "csv",
+                     "grouped", "block_counts", "postings", "probe_leaf", "mask_simd", "minimum", "csv",
                      "wal", "lmdb_readers", "writer_batch", "search", "fulltext_index",
                      "vector_index", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")
@@ -58,6 +58,7 @@ def main():
         jank("test/jank/search_snapshot.jank", tmp / "search-snapshot")
         jank("test/jank/search_hybrid.jank", tmp / "search-hybrid")
         jank("test/jank/group_count.jank", tmp / "group-count")
+        jank("test/jank/group_access.jank", tmp / "group-access")
         jank("test/jank/kv_batch.jank", tmp / "kv-batch")
         jank("test/jank/snapshot_concurrency.jank", tmp / "snapshots")
         jank("test/jank/column_overlay.jank", tmp / "overlay")

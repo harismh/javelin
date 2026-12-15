@@ -1,0 +1,145 @@
+(ns javelin.query.probe-leaf
+  "Sparse incoming-leaf reductions over an exact parent-to-child index."
+  (:require [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.query.expression :as expr]))
+
+(defn- literal? [type value]
+  (case type
+    "l" (int64/fits? value)
+    "r" (and (integer? value) (<= 1 value int64/maximum))
+    "s" (string? value)
+    false))
+
+(defn- compare-result [op a b]
+  (case op
+    = (= a b)
+    not= (not= a b)
+    < (neg? (expr/ordered-compare a b))
+    <= (not (pos? (expr/ordered-compare a b)))
+    > (pos? (expr/ordered-compare a b))
+    >= (not (neg? (expr/ordered-compare a b)))))
+
+(declare predicate)
+
+(defn- comparison [attrs cols op args]
+  (let [fields (filter keyword? args)
+        attr (first fields)
+        type (get-in cols [attr :type])]
+    (when (and (<= 2 (count args) 3) (= 1 (count fields))
+               (contains? attrs attr)
+               (every? #(literal? type %) (remove keyword? args))
+               (or (= 2 (count args))
+                   (and (= attr (second args)) (contains? '#{< <= > >=} op))))
+      (fn [read]
+        (every? (fn [[a b]]
+                  (compare-result op (if (keyword? a) (read a) a)
+                                     (if (keyword? b) (read b) b)))
+                (partition 2 1 args))))))
+
+(defn- predicate [attrs cols form]
+  (when (seq? form)
+    (let [[op & args] form]
+      (case op
+        (and or)
+        (let [children (mapv #(predicate attrs cols %) args)]
+          (when (every? some? children)
+            (if (= op 'and)
+              (fn [read] (every? #(% read) children))
+              (fn [read] (boolean (some #(% read) children))))))
+
+        not (when (= 1 (count args))
+              (when-let [child (predicate attrs cols (first args))]
+                (fn [read] (not (child read)))))
+
+        missing? (when (and (= 1 (count args)) (keyword? (first args))
+                            (contains? cols (first args)))
+                   (fn [read] (nil? (read (first args)))))
+
+        (= not= < <= > >=) (comparison attrs cols op args)
+
+        (in not-in)
+        (let [[attr values] args type (get-in cols [attr :type])]
+          (when (and (= 2 (count args)) (contains? attrs attr) (vector? values)
+                     (every? #(literal? type %) values))
+            (let [values (set values)]
+              (fn [read] (= (= op 'in) (contains? values (read attr)))))))
+
+        (like not-like)
+        (let [[attr pattern] args]
+          (when (and (= 2 (count args)) (contains? attrs attr)
+                     (= "s" (get-in cols [attr :type])) (string? pattern))
+            (let [invoke (expr/compile-call (list 'like '?value pattern))]
+              (fn [read]
+                (= (= op 'like) (boolean (invoke {'?value (read attr)} {})))))))
+        nil))))
+
+(defn- predicates [node cols]
+  (let [attrs (:attrs node)]
+    (mapv #(predicate attrs cols %) (:filters node))))
+
+(defn eligible?
+  "Whether a lowered real incoming leaf can be probed without changing its predicates."
+  [node ref-attr cols]
+  (let [{:keys [attrs lo hi synthetic?]} node]
+    (boolean
+      (and (not synthetic?) (set? attrs) (contains? attrs ref-attr)
+           (= "r" (get-in cols [ref-attr :type]))
+           (integer? lo) (integer? hi)
+           (every? #(contains? #{"l" "r" "s"} (get-in cols [% :type])) attrs)
+           (every? some? (predicates node cols))))))
+
+(defn count-only?
+  "True when the exact reverse-reference count alone covers this leaf.
+   Supply columns to ensure the node bounds cover the entire reference column."
+  ([node ref-attr]
+   (and (= #{ref-attr} (:attrs node)) (empty? (:filters node))
+        (not (:synthetic? node))))
+  ([node ref-attr cols]
+   (let [ref (get cols ref-attr)]
+     (and (count-only? node ref-attr) (= "r" (:type ref))
+          (integer? (:lo node)) (integer? (:hi node))
+          (integer? (:lo ref)) (integer? (:hi ref))
+          (<= (:lo node) (:lo ref)) (>= (:hi node) (:hi ref))))))
+
+(defn- matches? [db node predicates eid]
+  (and (integer? eid) (<= (:lo node) eid (:hi node))
+       (let [cache (volatile! {})
+             read (fn [attr]
+                    (let [cached @cache]
+                      (if (contains? cached attr)
+                        (get cached attr)
+                        (let [v (columns/cell-at (:pool db) (get-in db [:columns attr]) eid)]
+                          (vswap! cache assoc attr v)
+                          v))))]
+         (and (every? #(some? (read %)) (:attrs node))
+              (every? #(% read) predicates)))))
+
+(defn execute!
+  "Handle an incoming leaf using an exact {:estimate f :ids f} index.
+   The caller holds columns/with-read. add! receives parent and weight.
+   Return false before emitting anything if the leaf or index is unsupported."
+  [db node ref-attr index parent-ids add! charge!]
+  (let [cols (:columns db)]
+    (if-not (and (eligible? node ref-attr cols)
+                 (set? parent-ids) (ifn? (:estimate index)) (ifn? (:ids index)))
+      false
+      (let [tests (predicates node cols)
+            count-only? (count-only? node ref-attr cols)
+            exists? (:exists-only? node)]
+        (doseq [parent parent-ids]
+          (charge! 1)
+          (let [n (if count-only?
+                    (let [n ((:estimate index) parent)]
+                      (if exists? (if (pos? n) 1 0) n))
+                    (let [total (volatile! 0)]
+                      (loop [ids (seq ((:ids index) parent))]
+                        (when-let [eid (first ids)]
+                          (charge! 1)
+                          (when (matches? db node tests eid)
+                            (vswap! total +' 1))
+                          (when-not (and exists? (pos? @total))
+                            (recur (next ids)))))
+                      @total))]
+            (when (pos? n) (add! parent n))))
+        true))))

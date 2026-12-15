@@ -1,0 +1,32 @@
+(ns javelin.query.postings
+  "Already-available exact reference postings for grouped probes."
+  (:require [javelin.index :as index]))
+
+(defn- lookup-index [kind lookup]
+  {:kind kind
+   :estimate (fn [parent] (count (lookup parent)))
+   :ids (fn [parent] (seq (lookup parent)))})
+
+(defn- ref-attribute? [database attr]
+  (= :db.type/ref (get-in database [:schema attr :db/valueType])))
+
+(defn available?
+  "Check for a current index or a prepared file without loading the file."
+  [database attr]
+  (boolean
+    (when (ref-attribute? database attr)
+      (or (index/vae-current? database)
+          (when-let [available (:prepared-ref-available? database)]
+            (available database attr))))))
+
+(defn open-index
+  "Open exact reference postings without building an index. A caller
+   combining these with borrowed transactional fields must verify that
+   those fields come from this same published snapshot."
+  [database attr]
+  (when (ref-attribute? database attr)
+    (if (index/vae-current? database)
+      (let [vae (:vae database)]
+        (lookup-index :vae #(get-in vae [% attr])))
+      (when-let [prepared (:prepared-ref-index database)]
+        (prepared database attr)))))

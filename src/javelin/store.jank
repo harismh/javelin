@@ -108,7 +108,8 @@
                 (set? mode)
                 (or (transactional/with-fields txn h (:entities lease) mode
                       (fn [raw]
-                        [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))]))
+                        [:result (f (with-meta (merge h raw (:indexes lease))
+                                      {::scope active ::column-owner? owner?}))]))
                     [:fallback :sparse-column-overlay])
                 (= :probes mode)
                 [:result (transactional/with-probes txn h (:entities lease)
@@ -540,7 +541,12 @@
                                    (identical? (:ave database) (:ave published)))
                           (swap! scopes inc)
                           (swap! (:borrowed-readers handle) inc)
-                          {:handle handle :scopes scopes :entities (:entities published)}))))))]
+                          ;; A grouped query may probe while holding this read.
+                          ;; Take the indexes from the checked publication, never
+                          ;; from another connection dereference or the caller.
+                          {:handle handle :scopes scopes :entities (:entities published)
+                           :indexes (when (set? mode)
+                                      (select-keys published [:ave :vae :vae-revision]))}))))))]
     (if lease
       (let [[status x] (with-column-lease lease
                          (fn [txn header]

@@ -589,12 +589,23 @@ and the film contributes **one**. Calling `d/count-query` on this query
 counts the returned genres.
 
 The [planner](src/javelin/query/group_plan.jank) checks which branches
-affect the count. Generated jank loops read eligible reference columns
-in batches of up to 4,096 rows. The [reducer](src/javelin/query/block_counts.jank)
-sums each branch's contributions per film across blocks before multiplying
-them. It merges genres by string value even when blocks use different
-string pools. Text and vector search can restrict the films to matching
-IDs at the same revision.
+affect the count. For a few matching films, Javelin can read the number
+of incoming credits directly from a reverse index. If a query also filters
+credits, it must visit those credits. A film with many credits can make a
+scan cheaper on the actor branch while the director branch still uses
+the index.
+
+The [choice](src/javelin/query/group_access.jank) is per branch and per
+execution. A prepared query can take different paths as inputs or the
+snapshot change. `d/explain` shows `:root-access` and `:leaf-access` under
+`:selected-plan-alternative`. An `:adaptive` branch waits for a column
+filter or ranked search to supply film IDs. See the
+[probe and scan measurements](benchmarks/stats-ceb/README.md#probes-and-scans-for-grouped-counts).
+
+Generated jank loops scan eligible reference columns in batches of up to
+4,096 rows. The [reducer](src/javelin/query/block_counts.jank) sums each
+branch's contributions per film across blocks before multiplying them.
+It merges genres by string value even when blocks use different string pools.
 
 This path handles a single entity count with group keys on one root of a
 typed join tree. Prepared queries reuse input slots and compiled loops.
@@ -784,7 +795,7 @@ logical revision of its rows and index entries.
 | [M1 · Storage](ROADMAP.md#m1-make-snapshots-disk-backed) | Preserve each transaction report within a batch and compact sparse edits without copying entire columns. |
 | [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Compare DLMDB copies and external blocks by restoring a fresh store after an interrupted commit or compaction. |
 | [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Extend hybrid queries to document paths and reverse references. Measure search recall, write cost and retained memory. |
-| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Choose between probes and scans for [grouped counts](#grouped-counts-across-blocks), then extend compilation to multivalued attributes and cyclic joins. |
+| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Extend [grouped counts](#grouped-counts-across-blocks) to multivalued attributes, bound group memory and compile cyclic joins. |
 | [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Serve complete revisions on replicas and bound how much old data readers can retain. |
 
 See the [roadmap](ROADMAP.md) for validation plans and the

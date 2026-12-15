@@ -1,0 +1,170 @@
+(ns group-access-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.group-access :as access]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.postings :as postings]))
+
+(def root (first *command-line-args*))
+(def path (str root "/db"))
+(def dir (str root "-columns"))
+
+(def schema {:user/key {:db/valueType :db.type/long}
+             :user/title {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+             :link/user {:db/valueType :db.type/ref}
+             :link/score {:db/valueType :db.type/long}
+             :vote/user {:db/valueType :db.type/ref}})
+
+;; Parent 1 is a hub. Each of the other parents has two links.
+(def rows
+  (vec (concat
+        (for [i (range 1 33)]
+          {:db/id i :user/key i :user/title (if (= i 2) "Rare blue" "Other blue")})
+        (for [i (range 512)]
+          {:db/id (+ 100 i) :link/user 1 :link/score (mod i 2)})
+        (for [i (range 2 33) j (range 2)]
+          {:db/id (+ 5000 (* 2 i) j) :link/user i :link/score j})
+        (for [i (range 256)]
+          {:db/id (+ 9000 i) :vote/user (inc (mod i 32))}))))
+
+(def exact
+  '[:find ?u (count ?c) :with ?v :in $ ?k
+    :where [?u :user/key ?id] [(= ?id ?k)]
+           [?c :link/user ?u] [?c :link/score ?s] [(<= ?s 0)]
+           [?v :vote/user ?u] :order-by [?u]])
+(def prefix
+  (assoc-in (query/sections exact) [:where 1] '[(<= ?id ?k)]))
+(def text
+  '[:find ?u (count ?v)
+    :where [?u :user/title "Rare blue"] [?v :vote/user ?u]])
+(def by-title
+  '[:find ?u (count ?v) :in $ ?title
+    :where [?u :user/title ?title] [?v :vote/user ?u] :order-by [?u]])
+(def by-key
+  '[:find ?u (count ?c) :in $ ?k ?max
+    :where [?u :user/key ?k] [?c :link/user ?u] [?c :link/score ?s] [(<= ?s ?max)]])
+(def ranked
+  '[:find ?u (count ?v) :in $ ?word
+    :where [?u :user/key ?k] [(fulltext $ :user/title ?word {:top 2}) [[?u _ _]]]
+           [?v :vote/user ?u] :order-by [?u]])
+
+(defn- explain [db form args]
+  (:selected-plan-alternative (apply d/explain {} form db args)))
+
+(defn- leaf-methods [report]
+  (into {} (map (juxt :reference :method)) (:leaf-access report)))
+
+(defn- verify [db ref form args]
+  (let [trace (volatile! nil)
+        run (d/prepare-q db form)
+        expected (apply d/q form ref args)
+        actual (binding [access/*trace* trace] (run db args))]
+    (assert (= :grouped-count (:method (explain db form args))))
+    (assert (= expected actual) [args expected actual])
+    (assert (= expected (binding [access/*strategy* :scan] (run db args))))
+    (assert (= expected (binding [access/*strategy* :probe] (run db args))))
+    (assert (= (count actual) (apply d/count-query form db args)))
+    @trace))
+
+(def both {:link/user :index-probe :vote/user :index-probe})
+(def mixed {:link/user :block-scan :vote/user :index-probe})
+(def neither {:link/user :block-scan :vote/user :block-scan})
+
+(defn- check-immutable [db ref]
+  (let [node {:attrs #{:user/key} :lo 1 :hi 32 :filters []}]
+    (assert (= (set (range 1 33)) (:ids (blocks/root-candidates db node 32))))
+    (assert (nil? (:ids (blocks/root-candidates db node 31)))))
+  ;; Explain can report a conditional plan without executing the root
+  ;; filter or loading and validating the reference files.
+  (with-redefs [blocks/root-candidates (fn [& _] (throw (ex-info "Unexpected root scan" {})))
+                postings/open-index (fn [& _] (throw (ex-info "Unexpected index read" {})))]
+    (assert (= {:link/user :adaptive :vote/user :adaptive}
+               (leaf-methods (explain db prefix [2])))))
+  (let [cold (verify db ref exact [2])]
+    (assert (= :root-mask (get-in cold [:root-access :source])))
+    (assert (= both (leaf-methods cold)))
+    (assert (every? #(= :ref-index (:index %)) (:leaf-access cold))))
+  (assert (= mixed (leaf-methods (verify db ref exact [1]))))
+  (assert (= neither (leaf-methods (verify db ref prefix [32]))))
+  (assert (= {:vote/user :index-probe} (leaf-methods (verify db ref text []))))
+  (assert (= {:vote/user :index-probe} (leaf-methods (verify db ref by-title ["Rare blue"]))))
+  (let [none (verify db ref prefix [0])]
+    (assert (= 0 (get-in none [:root-access :size])))
+    (assert (every? #(= :empty (:method %)) (:leaf-access none))))
+  (with-redefs [postings/open-index (fn [& _] nil)]
+    (assert (= (d/q exact ref 2) (d/q exact db 2))))
+  ;; No eligible index should be opened after a broad selection.
+  (with-redefs [postings/open-index (fn [& _] (throw (ex-info "Unexpected index read" {})))]
+    (assert (= (d/q prefix ref 32) (d/q prefix db 32)))))
+
+(defn- check-transactional [c]
+  (let [before @c
+        ref (dissoc before :transactional-base :search-indexes)
+        run (d/prepare-q before exact)
+        inspect (fn [k] (explain before exact [k]))
+        report (inspect 2)]
+    (assert (= [:ave :user/key 1] (mapv (:root-access report) [:source :attribute :size])))
+    (assert (= both (leaf-methods report)))
+    (assert (= (:revision before) (:index-revision report)))
+    (assert (every? #(= :vae (:index %)) (:leaf-access report)))
+    (assert (empty? (:branches report)))
+    (assert (= mixed (leaf-methods (inspect 1))))
+    (assert (= mixed (leaf-methods (verify before ref exact [1]))))
+    (assert (= both (leaf-methods (verify before ref exact [2]))))
+    (assert (= [[2 8]] (run [2])))
+    (assert (= [] (run [500])))
+    (assert (= [[1 2048]] (run [1])))
+    (let [by-name (d/prepare-q before by-title)]
+      (assert (= [[2 8]] (by-name ["Rare blue"])))
+      (assert (= 31 (count (by-name ["Other blue"]))))
+      (assert (= [] (by-name ["Missing"]))))
+    (assert (= :ave (get-in (verify before ref by-key [2 1]) [:root-access :source])))
+    (assert (= {:link/user :index-probe} (leaf-methods (verify before ref by-key [2 0]))))
+    ;; The trusted publication supplies the postings. Altering the map
+    ;; passed by a caller cannot substitute an index of the same revision.
+    (assert (= [[2 8]] (run (assoc before :vae {}) [2])))
+    (with-redefs [hybrid/candidate-ids (fn [_] (throw (ex-info "Explain ran search" {})))]
+      (assert (= :adaptive (get-in (explain before ranked ["rare"]) [:leaf-access 0 :method]))))
+    (assert (= {:vote/user :index-probe} (leaf-methods (verify before ref ranked ["rare"]))))
+    (assert (= [] (d/q ranked before "absent")))
+    (let [filtered (-> (query/sections ranked)
+                       (update :in conj '?id)
+                       (update :where conj '[(= ?k ?id)]))]
+      (assert (= [[2 8]] (d/q filtered before "rare" 2)))
+      (assert (= 0 (get-in (verify before ref filtered ["rare" 3]) [:root-access :size]))))
+    (let [far 4294967311]
+      (d/transact! c [[:db/add 5005 :link/score 0] [:db/retract 9001 :vote/user 2]
+                      {:db/id far :link/user 2 :link/score 0}
+                      {:db/id (inc far) :user/key 42 :user/title "Far"}
+                      {:db/id (+ far 2) :vote/user (inc far)}]))
+    (assert (= [[2 21]] (run [2])))
+    (assert (= [[2 8]] (run before [2])))
+    (assert (= :snapshot-not-current (:typed-fallback-reason (d/explain {} exact before 2))))
+    (assert (= both (leaf-methods (verify @c (dissoc @c :transactional-base) exact [2]))))
+    (d/compact-transactional-columns! c)
+    (assert (= [[2 21]] (run [2])))
+    (assert (= [[4294967312 1]] (d/q by-title @c "Far")))
+    (assert (= [[4294967312 1]] (d/q '[:find ?u (count ?v)
+                                         :where [?u :user/key ?id] [(> ?id 32)]
+                                                [?v :vote/user ?u]] @c)))
+    (assert (= both (leaf-methods (verify @c (dissoc @c :transactional-base) exact [2]))))))
+
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source rows)
+  (let [ref @source
+        n (d/export-columns! ref dir)
+        db (d/open-column-db dir)]
+    (try
+      (assert (= neither (leaf-methods (verify db ref exact [2]))))
+      (d/prepare-ref-index! db)
+      (check-immutable db ref)
+      (finally (d/close-db db)))
+    (d/with-conn [c (d/create-conn path schema {:wal? true})]
+      (d/fill-transactional-columns! c dir n)
+      (check-transactional c))))
+
+(d/with-conn [c (d/get-conn path)]
+  (assert (= both (leaf-methods (verify @c (dissoc @c :transactional-base) exact [2])))))
+
+(println "JANK-GROUP-ACCESS-PASSED")

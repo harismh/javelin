@@ -54,9 +54,9 @@ Keep M2 recovery tests running as indexes change. Measure each new
 lookup and its write cost once its results match a scan. Save full
 comparisons for milestone reviews or reproducible regressions.
 
-M4 starts with [grouped counts across blocks](README.md#grouped-counts-across-blocks).
-Use the same queries to compare sparse probes with scans before extending
-the compiler to more join shapes.
+M4 compiles [grouped counts across blocks](README.md#grouped-counts-across-blocks)
+and chooses an access path for each incoming leaf. Next, preserve the
+multiplicity of multivalued attributes through grouping.
 
 ## M0 Measure contention
 
@@ -171,10 +171,16 @@ cover multiplicity, prepared queries, revision changes and ranked search.
 The [regrouped STATS-CEB workload](benchmarks/stats-ceb/README.md#grouped-counts)
 checks totals for all 146 joins.
 
-Next, vary the 4,096-row execution batch independently of storage layout.
-Measure when probing incoming references for a few matching parents beats
-scanning all children. Bound group memory and spill oversized partitions.
-Extend the compiler to multivalued attributes, top-k queries and cyclic joins.
+[Access path tests](test/jank/group_access.jank) cover mixed probes and
+scans, skewed references, sparse IDs and changes after preparation.
+The [STATS-CEB comparison](benchmarks/stats-ceb/README.md#probes-and-scans-for-grouped-counts)
+varies parent selectivity and child filters on bulk and transactional columns.
+
+Next, encode multivalued attributes with offsets and packed values. Check
+counts with and without `:with` against the general evaluator. Vary the
+4,096-row execution batch independently of storage layout. Bound group
+memory and spill oversized partitions. Extend compilation to top-k queries
+and cyclic joins.
 
 Check results against the general evaluator or independent reference
 answers. Track compilation time, reuse, execution time and peak footprint

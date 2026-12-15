@@ -1,6 +1,7 @@
 (ns javelin.query.group-plan
   "Prove which tree branches contribute multiplicity to a grouped Datalog count."
   (:require [clojure.set :as set]
+            [javelin.int64 :as int64]
             [javelin.query :as query]
             [javelin.query.branch :as branch]
             [javelin.query.expression :as expr]
@@ -27,20 +28,39 @@
   (and (vector? clause) (seq? (first clause))
        (contains? '#{fulltext vec-neighbors} (ffirst clause))))
 
+(defn- prepare-bind [body params]
+  ;; A scalar bound in a pattern's value position is an equality. Keep it
+  ;; separate from comparison slots so a prepared AVE seek can change keys.
+  (let [inputs (set params)
+        slots (vec (keep-indexed
+                     (fn [i clause]
+                       (when (and (vector? clause) (= 3 (count clause))
+                                  (keyword? (second clause)) (inputs (nth clause 2)))
+                         [i (nth clause 2)]))
+                     body))
+        template (reduce (fn [out [i _]] (assoc-in out [i 2] '_)) body slots)
+        used (filterv (expr/variables template) params)
+        bind (when (seq used) (branch/prepare-inputs {:in (into '[$] used) :where template}))]
+    (fn [values]
+      (when-let [where (if (empty? used) template (when bind (:where (bind (mapv values used)))))]
+        (reduce (fn [out [i param]]
+                  (let [value (get values param)]
+                    (if (or (int64/fits? value) (string? value))
+                      (assoc-in out [i 2] value)
+                      (reduced nil))))
+                where slots)))))
+
 (defn prepare
   "Capture only the logical projection and substitution slots. Search
    results and physical column descriptors belong to one execution."
   [form]
   (when-let [{:keys [find where] :as q} (grouped-query form)]
     (let [params (vec (rest (:in q)))
-          body (filterv (complement search?) where)
-          used (filterv (expr/variables body) params)
-          bind (when (seq used) (branch/prepare-inputs {:in (into '[$] used) :where body}))]
+          body (filterv (complement search?) where)]
       {:query q :groups (filterv expr/variable? find) :aggregate (first (filter count-form? find))
        :params params :search? (some search? where)
        :attrs (into #{} (filter keyword?) (tree-seq sequential? seq body))
-       :bind (if (empty? used) (constantly body)
-               (fn [values] (when bind (:where (bind (mapv values used))))))})))
+       :bind (prepare-bind body params)})))
 
 (defn request [{:keys [query groups aggregate params search? attrs bind]} inputs source]
   (let [{:keys [find where with]} query

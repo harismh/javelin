@@ -1,5 +1,6 @@
 (ns javelin.query.block-counts
   "Sparse, block-bounded sum/product reductions for typed column join trees."
+  (:include "cstdint" "cstdlib")
   (:require [javelin.columns :as columns]
             [javelin.query.masks :as masks]
             [javelin.query.reduce-tree :as tree]))
@@ -72,30 +73,82 @@
       (doseq [predicate filters]
         (when (masks/nonempty? mask)
           (tree/restrict! mask cols predicate true)))
-      (let [active (cpp/unbox (:* char) (:ptr mask))]
-        (masks/active-rows [i (masks/size mask)] active
-          (accept (+' start (long i)))))
+      (accept mask)
       (finally (masks/release! mask)))))
 
 (defn- scan-node!
-  "Visit qualifying real rows using bounded masks over physical intervals."
-  [db charge! {:keys [lo hi attrs] :as node} candidates accept]
-  (when (<= lo hi)
-    (if (some? candidates)
-      (do
-        (when (> (count candidates) max-live-entries) (decline! :candidate-budget))
-        (doseq [group (partition-by #(quot % block-rows)
-                                   (sort (filter #(and (integer? %) (<= lo % hi)) candidates)))]
-          (scan-interval! db charge! node (first group) (last group) group accept)))
-      (let [anchor (first (sort-by :count (map (:columns db) attrs)))]
-        (when-not anchor (decline! :missing-anchor))
-        (doseq [[from through _] (columns/pieces-between anchor lo hi)]
-          (loop [start (max lo from)]
-            (when (<= start (min hi through))
-              (let [end (min hi through (+' start (dec block-rows)))]
-                (scan-interval! db charge! node start end nil accept)
-                (when (< end (min hi through))
-                  (recur (+' end 1)))))))))))
+  "Visit each bounded mask while its storage is live."
+  [{:keys [pool] :as db} charge! {:keys [lo hi attrs filters] :as node} candidates accept]
+  ;; Bulk snapshots share a pool across columns. Transactional pages can
+  ;; already own separate pools, which must take precedence.
+  (let [db (if (and pool (seq filters))
+             (reduce (fn [view attr]
+                       (let [col (get-in view [:columns attr])]
+                         (if (and (= "s" (:type col)) (not (:pool col)))
+                           (assoc-in view [:columns attr :pool] pool)
+                           view)))
+                     db attrs)
+             db)]
+    (when (<= lo hi)
+      (if (some? candidates)
+        (do
+          (when (> (count candidates) max-live-entries) (decline! :candidate-budget))
+          (doseq [group (partition-by #(quot % block-rows)
+                                     (sort (filter #(and (integer? %) (<= lo % hi)) candidates)))]
+            (scan-interval! db charge! node (first group) (last group) group accept)))
+        (let [anchor (first (sort-by :count (map (:columns db) attrs)))]
+          (when-not anchor (decline! :missing-anchor))
+          (doseq [[from through _] (columns/pieces-between anchor lo hi)]
+            (loop [start (max lo from)]
+              (when (<= start (min hi through))
+                (let [end (min hi through (+' start (dec block-rows)))]
+                  (scan-interval! db charge! node start end nil accept)
+                  (when (< end (min hi through))
+                    (recur (+' end 1))))))))))))
+
+(defn- save-ids! [buffer used limit {:keys [lo ptr] :as mask}]
+  (let [out (cpp/unbox (:* int64_t) buffer)
+        active (cpp/unbox (:* char) ptr)
+        base (cpp/int64_t lo)
+        n (cpp/long @used)
+        cap (cpp/long limit)]
+    (masks/active-rows [i (masks/size mask)] active
+      (when (cpp/>= n cap)
+        (throw (ex-info "Root selection exceeds probe limit" {::dense true})))
+      (cpp/= (cpp/aget out n) (cpp/+ base i))
+      (cpp/= n (cpp/+ n 1))
+      nil)
+    (vreset! used (long n))))
+
+(defn- materialize-ids [buffer n]
+  (let [out (cpp/unbox (:* int64_t) buffer)]
+    (loop [i 0 result (transient #{})]
+      (if (< i n)
+        (recur (inc i) (conj! result (long (cpp/aget out (cpp/long i)))))
+        (persistent! result)))))
+
+(defn root-candidates
+  "Apply the root's presence and filter masks before reducing its children.
+   Stop collecting as soon as probing would cost more than scanning.
+   A completed empty set is distinct from an abandoned selection."
+  [db node limit]
+  ;; Wait until selection completes to box IDs and construct the set.
+  ;; The automatic planner uses at most 128 KiB of temporary ID storage.
+  (when-not (and (integer? limit) (<= 0 limit max-live-entries))
+    (decline! :candidate-budget))
+  (let [used (volatile! 0)
+        rows (volatile! 0)
+        p (cpp/calloc (cpp/size_t (max 1 limit)) 8)
+        _ (when (cpp/== p cpp/nullptr) (decline! :candidate-budget))
+        buffer (cpp/box (cpp/cast (:* int64_t) p))]
+    (try
+      (columns/with-read db
+        #(scan-node! db (fn [n] (vswap! rows + n)) node nil
+           (fn [mask] (save-ids! buffer used limit mask))))
+      {:ids (materialize-ids buffer @used) :rows @rows}
+      (catch cpp/jank.runtime.object_ref e
+        (if (::dense (ex-data e)) {:rows @rows} (throw e)))
+      (finally (cpp/free (cpp/unbox (:* int64_t) buffer))))))
 
 (defn- cell [db attr eid]
   (columns/cell-at (:pool db) (get-in db [:columns attr]) eid))
@@ -110,22 +163,29 @@
 
 (defn- scan-subtree!
   [db charge! nodes alias parent-edge children candidates accept]
-  (let [{:keys [synthetic?]} (get nodes alias)
+  (let [{:keys [synthetic? qualified?]} (get nodes alias)
         visit (fn [eid]
-                (when (or (nil? candidates) (contains? candidates eid))
+                (when (or (nil? candidates) qualified? (contains? candidates eid))
                   (let [weight (multiply eid db children)]
                     (when (pos? weight)
                       (let [key (if (and parent-edge (not (:out? parent-edge)))
                                   (cell db (:attr parent-edge) eid)
                                   eid)]
                         (when (some? key) (accept key weight)))))))]
-    (if synthetic?
+    (cond
+      qualified? (doseq [eid candidates] (visit eid))
+      synthetic?
       (if-let [[_ first-child] (first children)]
         ;; A synthetic alias is a reference target. Its incoming children
         ;; already enumerate exactly the possible IDs without scanning gaps.
         (doseq [[eid _] first-child] (visit eid))
         (decline! :synthetic-leaf))
-      (scan-node! db charge! (get nodes alias) candidates visit))))
+      :else
+      (scan-node! db charge! (get nodes alias) candidates
+        (fn [{:keys [lo ptr] :as mask}]
+          (let [active (cpp/unbox (:* char) ptr)]
+            (masks/active-rows [i (masks/size mask)] active
+              (visit (+' lo (long i))))))))))
 
 (defn- subtree!
   [{:keys [db nodes adjacency budget charge! leaf!]} alias parent-edge candidates accept]
@@ -158,10 +218,12 @@
    [parent-eid weight] through add! and charges scanned rows through charge!.
    Return truthy only after handling the whole leaf. Unsupported shapes or
    excess live entries throw a tagged fallback exception."
-  [db {:keys [nodes edges]} root candidates leaf! emit!]
+  [db {:keys [nodes edges root-scan-rows]} root candidates leaf! emit!]
   (when-not (and (contains? nodes root)
-                 (or (nil? candidates) (set? candidates)))
+               (or (nil? candidates) (set? candidates)))
     (decline! :root))
+  (when (and candidates (> (count candidates) max-live-entries))
+    (decline! :candidate-budget))
   (let [graph (adjacency edges)
         work (volatile! 0)
         charge! (fn [n]
@@ -171,6 +233,7 @@
                    (every? (fn [[a _ b]] (and (contains? nodes a) (contains? nodes b) (not= a b))) edges)
                    (connected? graph nodes root))
       (decline! :not-tree))
+    (when root-scan-rows (charge! root-scan-rows))
     (subtree! {:db db :nodes nodes :adjacency graph :budget (volatile! 0)
                :charge! charge! :leaf! leaf!}
               root nil candidates emit!)
