@@ -16,6 +16,10 @@ The [Datalog write comparison](application.md) repeats A and B with
 trace measures the cost of resolving an update, maintaining indexes
 and persisting a row within each write batch.
 
+The [data-file sync experiment](sync.md) counts the pages DLMDB writes
+per commit group and times the following `fsync`. It includes an
+independent file test and whole-disk measurements on macOS.
+
 The [M1 revision experiment](revisions.md) compares retaining an
 intermediate report with writing logical versions of rows and AVE
 entries. It uses its own trace and synchronous local commits.
@@ -194,7 +198,9 @@ is one API call. The engines can group concurrent writes differently.
   possible winner. This check cannot establish linearizability. E also
   checks the entire ordered keyspace page by page after all workers stop.
 - Both stores use a 4 GiB initial map. Datalevin requests strict WAL and
-  Javelin uses its synchronous journal. The driver checks that the
+  Javelin uses its synchronous journal. Their [data-file sync policies](sync.md#what-each-engine-syncs)
+  differ. Javelin syncs DLMDB on each commit group. Datalevin enables
+  `:nosync` on its native store with WAL enabled. The driver checks that the
   durable log position covers the last committed position in each store.
   This run does not test recovery from power failure.
 - The [runner](benchmark.py) samples the launched process's macOS

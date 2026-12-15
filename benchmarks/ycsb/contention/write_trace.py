@@ -89,7 +89,7 @@ def application_costs(batches, sizes, bounds):
     return totals
 
 
-def inspect(work, api, mix, trial, outliers, windows, applications):
+def inspect(work, api, mix, trial, outliers, windows, applications, on_sync=None):
     with (work / f"javelin-{api}-{mix}.csv").open() as stream:
         lanes = [r for r in csv.reader(stream) if r[0] == "lane"]
     requests = sum(int(r[5]) for r in lanes if r[3] == "3")
@@ -105,6 +105,9 @@ def inspect(work, api, mix, trial, outliers, windows, applications):
             times = request_times(r)
             if batch == i:
                 batches[batch] = r
+            elif on_sync:
+                check(not any(v for k, v in r.items() if k.startswith(("data_", "spill_", "skipped_"))),
+                      "Follower counted physical I/O")
             sizes[batch] += 1
             writes.append((batch, times))
             waits.append((r["enter"], r["lead"]))
@@ -127,6 +130,8 @@ def inspect(work, api, mix, trial, outliers, windows, applications):
         if "setup_ns" in prior:
             applications.append(dict(trial=trial, api=api, workload=mix.upper(),
                                      **application_costs(batches, sizes, bounds)))
+        if on_sync:
+            on_sync(trial, mix.upper(), batches.values(), bounds)
     for batch, times in writes:
         times["size"] = sizes[batch]
         p = previous.get(batch)
@@ -159,7 +164,7 @@ def inspect(work, api, mix, trial, outliers, windows, applications):
                    *(round(values[ceil(n * q / 100) - 1] / scale, 3) for q in (50, 99, 100))]
 
 
-def main(out):
+def main(out, on_sync=None):
     rows, outliers, windows, applications = [], [], [], []
     with (out / "summary.csv").open() as stream:
         for row in csv.DictReader(stream):
@@ -167,7 +172,7 @@ def main(out):
                 continue
             trial, api, mix = row["trial"], row["api"], row["workload"]
             path = out / f"{trial}-trace-{api}-{mix.lower()}"
-            for result in inspect(path, api, mix.lower(), trial, outliers, windows, applications):
+            for result in inspect(path, api, mix.lower(), trial, outliers, windows, applications, on_sync):
                 rows.append([trial, api, mix, *result])
     check(rows, "Missing write traces")
     with (out / "phases.csv").open("w") as stream:

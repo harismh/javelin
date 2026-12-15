@@ -20,8 +20,12 @@ case "${2:-}" in
   --application)
     patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace-apply.patch"
     set -- -DTRACE_APPLICATION ;;
+  --sync)
+    test "$(uname -s)" = Darwin
+    patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace-sync.patch"
+    set -- -DTRACE_SYNC ;;
   "") set -- ;;
-  *) echo "Expected --application or no second argument" >&2; exit 2 ;;
+  *) echo "Expected --application, --sync or no second argument" >&2; exit 2 ;;
 esac
 "${CC:-cc}" "$@" -O2 -fPIC -pthread -dynamiclib "$lib/mdb.c" "$lib/midl.c" "$here/write_trace.c" \
   -o "$lib/libdlmdb.dylib"

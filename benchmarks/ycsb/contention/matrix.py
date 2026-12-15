@@ -36,7 +36,7 @@ def cases(phase, builds):
             pairs = ["kv-a", "datalog-b"]
         # A trace holds one process-wide buffer for a single replay.
         widths = {"writes": [8], "stalls": [2]}.get(phase, [2, 4, 8])
-        if phase == "application" and builds == ["trace"]:
+        if phase == "application" and "trace" in builds:
             widths = [8]
         for i, pair in enumerate(pairs):
             for build in (builds if i % 2 == 0 else reversed(builds)):

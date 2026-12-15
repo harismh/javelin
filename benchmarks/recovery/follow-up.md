@@ -72,8 +72,9 @@ not recur in either follow-up pass. The six uninstrumented Javelin
 
 [Process totals](results/2026-12-15/write-stalls/summary.csv) use
 15 measured seconds after five seconds of warmup. Each process used a
-fresh 10,000-record store and eight workers with the [same inputs and
-durability settings](README.md#ycsb-method). The first pass ran Javelin,
+fresh 10,000-record store and eight workers with the [same inputs](README.md#ycsb-method).
+Both engines use synchronous journals and [different data-file sync policies](../ycsb/sync.md#what-each-engine-syncs).
+The first pass ran Javelin,
 traced Javelin and Datalevin in sequence. The second reversed that order.
 The Javelin engine was `87365e5e`. These runs exercise ordinary Datalog
 transactions. There was no backup, compaction or archive removal during

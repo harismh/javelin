@@ -1,0 +1,99 @@
+--- a/trace-lib/mdb.c
++++ b/trace-lib/mdb.c
+@@ -6078,7 +6078,7 @@
+     return rc;
+ }
+
+-static int mdb_page_flush(MDB_txn *txn, int keep);
++static int mdb_page_flush(MDB_txn *txn, int keep, int spill);
+
+ /** Spill pages from the dirty list back to disk.
+  * This is intended to prevent running into #MDB_TXN_FULL situations,
+@@ -6199,7 +6199,7 @@
+     mdb_midl_sort(txn->mt_spill_pgs);
+
+     /* Flush the spilled part of dirty list */
+-	if ((rc = mdb_page_flush(txn, i)) != MDB_SUCCESS)
++	if ((rc = mdb_page_flush(txn, i, 1)) != MDB_SUCCESS)
+         goto done;
+
+     /* Reset any dirty pages we kept that page_flush didn't see */
+@@ -6685,17 +6685,17 @@
+             if (MDB_MSYNC(env->me_map, env->me_psize * numpgs, flags))
+                 rc = ErrCode();
+ #if defined(_WIN32) || defined(__APPLE__)
+-			else if (flags == MS_SYNC && MDB_FDATASYNC(env->me_fd))
++			else if (flags == MS_SYNC && m0_data_fsync(env->me_fd))
+                 rc = ErrCode();
+ #endif
+         } else {
+ #ifdef BROKEN_FDATASYNC
+             if (env->me_flags & MDB_FSYNCONLY) {
+-				if (fsync(env->me_fd))
++				if (m0_data_fsync(env->me_fd))
+                     rc = ErrCode();
+             } else
+ #endif
+-			if (MDB_FDATASYNC(env->me_fd))
++			if (m0_data_fsync(env->me_fd))
+                 rc = ErrCode();
+         }
+     }
+@@ -7557,7 +7557,7 @@
+  * @return 0 on success, non-zero on failure.
+  */
+ static int
+-mdb_page_flush(MDB_txn *txn, int keep)
++mdb_page_flush(MDB_txn *txn, int keep, int spill)
+ {
+     MDB_env     *env = txn->mt_env;
+     MDB_ID2L    dl = txn->mt_u.dirty_list;
+@@ -7597,6 +7597,7 @@
+             dp = dl[i].mptr;
+             /* Don't flush this page yet */
+             if (dp->mp_flags & (P_LOOSE|P_KEEP)) {
++				m0_data_skip();
+                 dp->mp_flags &= ~P_KEEP;
+                 dl[++j] = dl[i];
+                 continue;
+@@ -7641,6 +7642,7 @@
+             dp = dl[i].mptr;
+             /* Don't flush this page yet */
+             if (dp->mp_flags & (P_LOOSE|P_KEEP)) {
++				m0_data_skip();
+                 dp->mp_flags &= ~P_KEEP;
+                 dl[i].mid = 0;
+                 continue;
+@@ -7669,6 +7671,7 @@
+ #endif
+             ) {
+             if (n) {
++				m0_data_run(spill);
+ retry_write:
+                 /* Write previous page(s) */
+                 DPRINTF(("committing page %"Z"u", pgno));
+@@ -7710,6 +7713,7 @@
+                         wlen = MAX_WRITE;
+                         wres = pwrite(fd, iov[0].iov_base,
+                             MAX_WRITE, wpos);
++						wres = m0_data_write(wres, psize, spill);
+                         if (wres != wlen)
+                             goto bad_write;
+                         wsize -= MAX_WRITE;
+@@ -7735,6 +7739,7 @@
+                     wres = writev(fd, iov, n);
+ #endif
+                 }
++				wres = m0_data_write(wres, psize, spill);
+ bad_write:
+                 if (wres != wlen) {
+                     if (wres < 0) {
+@@ -8043,7 +8048,7 @@
+ #endif
+
+     m0_mark(10);
+-	if ((rc = mdb_page_flush(txn, 0)))
++	if ((rc = mdb_page_flush(txn, 0, 0)))
+         goto fail;
+     m0_mark(11);
+     if (!F_ISSET(txn->mt_flags, MDB_TXN_NOSYNC) &&

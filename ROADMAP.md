@@ -107,6 +107,8 @@ The [first measurements](benchmarks/recovery/README.md) compare two ways
 to package a compact DLMDB copy, force a write to outgrow a pinned map
 and run Datalog YCSB A and B. The [follow-up](benchmarks/recovery/follow-up.md)
 measures shared column files across two backups and traces writer waits.
+The [data-file sync experiment](benchmarks/ycsb/sync.md) relates those
+waits to DLMDB page writes and disk activity.
 Next, test sustained reader pressure, power loss and reordered writes.
 Measure live external storage separately from backup reuse. Establish
 how readers, old backups and replicas pin history before automatic

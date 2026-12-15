@@ -2,16 +2,25 @@
  * owns its record. Only the batch leader sets the links and phase times.
  * The driver writes the file after joining every worker. */
 #include "write_trace.h"
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
 
 enum { limit = 500000, events = 17 };
+#ifdef TRACE_SYNC
+enum { bytes, pages, calls, runs, spill_bytes, spill_pages, spill_calls, spill_runs,
+       skipped, sync_calls, sync_ns, sync_start, io_fields };
+#endif
 struct request {
     long batch;
     uint64_t enter, exit, stamps[events];
+#ifdef TRACE_SYNC
+    uint64_t io[io_fields];
+#endif
 #ifdef TRACE_APPLICATION
     uint64_t last, setup, change, snapshot, index, row, header;
     unsigned writes, next;
@@ -27,6 +36,47 @@ static uint64_t now(void) {
     if (clock_gettime(CLOCK_MONOTONIC, &t)) abort();
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+
+#ifdef TRACE_SYNC
+void m0_data_skip(void) {
+    if (current) ++rows[current].io[skipped];
+}
+
+void m0_data_run(int spill) {
+    if (!current) return;
+    ++rows[current].io[runs];
+    if (spill) ++rows[current].io[spill_runs];
+}
+
+ssize_t m0_data_write(ssize_t result, size_t pagesize, int spill) {
+    if (current) {
+        uint64_t *io = rows[current].io;
+        ++io[calls];
+        if (spill) ++io[spill_calls];
+        if (result > 0) {
+            io[bytes] += result;
+            io[pages] += (uint64_t)result / pagesize;
+            if (spill) {
+                io[spill_bytes] += result;
+                io[spill_pages] += (uint64_t)result / pagesize;
+            }
+        }
+    }
+    return result;
+}
+
+int m0_data_fsync(int fd) {
+    if (!current) return fsync(fd);
+    uint64_t start = now();
+    int rc = fsync(fd);
+    int saved_errno = errno;
+    uint64_t elapsed = now() - start;
+    if (!rows[current].io[sync_calls]++) rows[current].io[sync_start] = start;
+    rows[current].io[sync_ns] += elapsed;
+    errno = saved_errno;
+    return rc;
+}
+#endif
 
 void m0_start(void) {
     rows = calloc(limit + 1, sizeof *rows);
@@ -103,6 +153,11 @@ void m0_save(void) {
 #ifdef TRACE_APPLICATION
     fputs(",writes,setup_ns,change_ns,snapshot_ns,index_ns,row_ns,header_ns", out);
 #endif
+#ifdef TRACE_SYNC
+    fputs(",data_write_bytes,data_write_pages,data_write_calls,data_write_runs,"
+          "spill_write_bytes,spill_write_pages,spill_write_calls,spill_write_runs,"
+          "skipped_flush_entries,data_fsync_calls,data_fsync_ns,data_fsync_start_ns", out);
+#endif
     fputc('\n', out);
     for (long i = 1; i <= count; ++i) {
         const struct request *r = rows + i;
@@ -115,6 +170,10 @@ void m0_save(void) {
                 (unsigned long long)r->setup, (unsigned long long)r->change,
                 (unsigned long long)r->snapshot, (unsigned long long)r->index,
                 (unsigned long long)r->row, (unsigned long long)r->header);
+#endif
+#ifdef TRACE_SYNC
+        for (int j = 0; j < io_fields; ++j)
+            fprintf(out, ",%llu", (unsigned long long)(r->batch == i ? r->io[j] : 0));
 #endif
         fputc('\n', out);
     }

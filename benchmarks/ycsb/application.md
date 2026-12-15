@@ -34,7 +34,8 @@ index reads and reopening a record containing a NUL.
 ## Throughput and latency
 
 Each cell shows **requests/s in pass 1 and pass 2**, in that order.
-Both passes used the same operation streams and synchronous durability.
+Both passes used the same operation streams and synchronous journals.
+The engines [sync their data files differently](sync.md#what-each-engine-syncs).
 The [36 measurements](results/2026-12-15/application/summary.csv)
 cover 24,731,327 requests, including 2,671,701 updates.
 
@@ -98,8 +99,9 @@ also recorded a 904 ms data sync inside a 952 ms write.
 
 These measurements locate the delay in the traced processes. They
 cannot identify the cause of every pause in the uninstrumented runs.
-The next experiment should correlate data sync latency with dirty page
-volume and device activity while keeping synchronous durability enabled.
+The [follow-up experiment](sync.md) measures actual data-file writes,
+time inside `fsync` and whole-disk activity with both engines' settings
+unchanged.
 
 ## Method
 
