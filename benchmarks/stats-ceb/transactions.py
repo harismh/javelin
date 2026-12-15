@@ -6,13 +6,14 @@ import ctypes
 import hashlib
 import json
 import os
-from pathlib import Path
 import random
 import selectors
 import struct
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -93,7 +94,7 @@ def change_digest(folder):
     return digest.hexdigest()
 
 
-def capture(process, observations, memory):
+def capture(process, observations, memory, events=None):
     """Sample the launched PID, including its startup and retained writer state."""
     # Darwin rusage_info_v2 has a UUID followed by 18 uint64_t counters.
     # Both the native executable and the Clojure launcher (exec java) use one PID.
@@ -101,6 +102,17 @@ def capture(process, observations, memory):
     usage = (ctypes.c_uint64 * 20)()
     mem = csv.writer(memory, lineterminator="\n")
     mem.writerow(["elapsed_ms", "step", "physical_footprint_bytes"])
+    marks = csv.writer(events, lineterminator="\n") if events else None
+    if marks:
+        marks.writerow(["elapsed_ms", "step", "event", "index", "physical_footprint_bytes"])
+
+    def footprint():
+        if not lib.proc_pid_rusage(process.pid, 2, ctypes.byref(usage)):
+            return usage[2 + 7]
+        if process.poll() is None:
+            raise OSError(ctypes.get_errno(), "Cannot sample process footprint")
+        return None
+
     step = -1
     start = tick = time.monotonic()
     pending = b""
@@ -109,14 +121,12 @@ def capture(process, observations, memory):
         while True:
             now = time.monotonic()
             if now >= tick:
-                if not lib.proc_pid_rusage(process.pid, 2, ctypes.byref(usage)):
-                    footprint = usage[2 + 7]
-                    mem.writerow([round((now - start) * 1000), step, footprint])
+                size = footprint()
+                if size is not None:
+                    mem.writerow([round((now - start) * 1000), step, size])
                     memory.flush()
-                    if footprint > 16 * 1024**3:
+                    if size > 16 * 1024**3:
                         raise MemoryError("Driver exceeded 16 GiB physical footprint")
-                elif process.poll() is None:
-                    raise OSError(ctypes.get_errno(), "Cannot sample process footprint")
                 tick = now + 0.1
             if not selector.select(max(0, tick - time.monotonic())):
                 continue
@@ -130,13 +140,21 @@ def capture(process, observations, memory):
             for line in lines:
                 if line.startswith(b"step,"):
                     step = int(line.split(b",")[1])
+                # Keep these observations out of the regular 100 ms peak
+                # series. The child can advance while a marker is in the pipe.
+                if marks and line.startswith((b"step,", b"write,", b"view,", b"end,", b"compact,")):
+                    event, _, *fields = line.decode().split(",")
+                    index = fields[0] if event in ("write", "view") else ""
+                    size = footprint()
+                    if size:
+                        marks.writerow([round((time.monotonic() - start) * 1000), step, event, index, size])
                 if not line.startswith((b"write,", b"query,")):
                     print(line.decode()[:300], flush=True)
     if process.wait() or pending or not lines or lines[-1] != b"done":
         raise RuntimeError("Incomplete benchmark output")
 
 
-def measure(engine, data, folder, out, tree, runs, lazy, binary=None):
+def measure(engine, data, folder, out, tree, runs, lazy, binary=None, events=False):
     check_data(data)
     digest = change_digest(folder)
     if digest != CHANGES:
@@ -157,6 +175,8 @@ def measure(engine, data, folder, out, tree, runs, lazy, binary=None):
     cmd += [data, folder, store, str(runs)]
     metadata = {"engine": engine, "passes": runs, "inputs": INPUTS,
                 "changes_sha256": digest, "sample_interval_ms": 100}
+    if events:
+        metadata["event_samples"] = True
     if engine == "javelin":
         metadata["post_compaction"] = True
         if lazy:
@@ -164,10 +184,12 @@ def measure(engine, data, folder, out, tree, runs, lazy, binary=None):
             metadata["writer"] = "transact-columns!"
     with (out / f"{engine}.json").open("x") as manifest:
         manifest.write(json.dumps(metadata, indent=2) + "\n")
-    with (out / f"{engine}.csv").open("xb") as obs, (out / f"{engine}-memory.csv").open("x") as mem:
+    samples = (out / f"{engine}-events.csv").open("x") if events else nullcontext()
+    with samples as marks, (out / f"{engine}.csv").open("xb") as obs, \
+            (out / f"{engine}-memory.csv").open("x") as mem:
         with subprocess.Popen(cmd, cwd=tree, stdout=subprocess.PIPE, bufsize=0) as process:
             try:
-                capture(process, obs, mem)
+                capture(process, obs, mem, marks)
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -182,17 +204,21 @@ def main():
     parser.add_argument("--binary", type=Path, help="Use a separately built Javelin transaction-bench")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--lazy", action="store_true", help="Use Javelin's bounded column writer")
+    parser.add_argument("--events", action="store_true", help="Also sample footprint on driver events")
     args = parser.parse_args()
     if args.lazy and args.action != "javelin":
         parser.error("--lazy requires javelin")
     if args.binary and args.action != "javelin":
         parser.error("--binary requires javelin")
+    if args.events and args.action == "prepare":
+        parser.error("--events requires a benchmark run")
     out = args.workdir.resolve()
     folder = out / "updates"
     if args.action == "prepare":
         prepare(args.data.resolve(), folder)
     else:
-        measure(args.action, args.data.resolve(), folder, out, args.tree, args.runs, args.lazy, args.binary)
+        measure(args.action, args.data.resolve(), folder, out, args.tree, args.runs, args.lazy,
+                args.binary, args.events)
 
 
 if __name__ == "__main__":

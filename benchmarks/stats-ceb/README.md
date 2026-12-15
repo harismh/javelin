@@ -13,7 +13,9 @@ edits with only the affected entities in memory. The
 [page experiment](pages.md) varies block size across a dense edit,
 three sparse attributes and a small set of typed fixture values. The
 [paged query comparison](paged-queries.md) measures how much time the
-same scans and joins take on contiguous and paged columns. A
+same scans and joins take on contiguous and paged columns. The
+[column writer comparison](column-writes.md) separates the cost of
+finding rows, applying edits and allocating private pages. A
 [planner check](results/2026-12-13/planner/README.md) compares ordinary
 snapshots and explicit column reads on the compacted database.
 The [filtered minimum experiment](#compiled-filtered-minima) uses the same

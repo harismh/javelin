@@ -9,7 +9,8 @@ opens one typed view and runs the 146 STATS-CEB counts.
 At 25% changed rows the optimized paged build took **530 ms**, down
 from **681 ms** for M1. The contiguous writer took **546 ms** on the
 same trace. The improvement held after compaction. Writes and peak
-footprint still cost more than the contiguous baseline.
+footprint still cost more than the contiguous baseline. A
+[follow-up replay](column-writes.md) isolates both costs.
 
 ## Measurements
 

@@ -47,8 +47,11 @@ Copying three entire sparse `postLinks` columns would require
 [81,819,126 bytes](../../benchmarks/stats-ceb/overlay-analysis.md#sparse-ranges-and-fallback).
 The [page experiment](../../benchmarks/stats-ceb/pages.md) measures the
 replacement ranges. A borrowed read retains all changed pages for the
-callback. Compaction bounds private native buffers to one page, while the
-change set, manifest and DLMDB dirty pages have separate memory costs.
+callback. The overlay packs its buffers into private anonymous mappings
+and unmaps them when the callback exits. Compaction does this one page
+at a time. Copy counters include values, bitmaps and pools. Process
+footprint also reflects the runtime, the change set, the manifest and
+DLMDB dirty pages.
 
 An incompatible value still needs the general scan and prevents typed
 compaction. A supported edit outside the old base range now survives

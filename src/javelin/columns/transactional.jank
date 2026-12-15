@@ -217,6 +217,15 @@
                        (assoc! result entity (persistent! attrs)))
                      (transient {}) (persistent! @entities)))))))
 
+(defn- bound [ids target after?]
+  (loop [lo 0 hi (count ids)]
+    (if (< lo hi)
+      (let [mid (+ lo (quot (- hi lo) 2))]
+        (if (if after? (<= (nth ids mid) target) (< (nth ids mid) target))
+          (recur (inc mid) hi)
+          (recur lo mid)))
+      lo)))
+
 (defn entities-at
   "Return existing entity rows for requested EIDs without scanning other rows."
   [txn generation ids]
@@ -224,15 +233,35 @@
     (fn [db]
       (columns/with-read db
         (fn []
-          (into {}
-            (keep (fn [eid]
-                    (let [attrs (into {}
-                                  (keep (fn [[attr col]]
-                                          (when-some [value (columns/cell-at (:pool db) col eid)]
-                                            [attr #{value}])))
-                                  (:columns db))]
-                      (when (seq attrs) [eid attrs]))))
-            ids))))))
+          ;; Entity IDs from different imported tables often occupy disjoint
+          ;; domains. Seek the requested IDs once per column rather than
+          ;; probing every attribute for every entity.
+          (let [ids (vec (sort ids))
+                out (volatile! (transient {}))]
+            (doseq [[attr {:keys [lo hi count bitmap pool pages] :as col}] (:columns db)]
+              (when (pos? count)
+                (let [start (bound ids lo false)
+                      end (bound ids hi true)
+                      pool (or pool (:pool db))]
+                  (loop [i start]
+                    (when (< i end)
+                      (let [eid (nth ids i)
+                            value (if pages
+                                    (columns/cell-at pool col eid)
+                                    (let [slot (- eid lo)
+                                          bit (bit-shift-left 1 (bit-and slot 7))
+                                          byte (io/u8 (:ptr bitmap) (quot slot 8))]
+                                      (when (pos? (bit-and byte bit))
+                                        (columns/read-cell pool col slot))))]
+                        (when (some? value)
+                          (let [rows @out
+                                attrs (get rows eid)]
+                            (vreset! out
+                              (assoc! rows eid (assoc! (or attrs (transient {})) attr #{value})))))
+                        (recur (inc i))))))))
+            (persistent!
+              (reduce-kv (fn [rows eid attrs] (assoc! rows eid (persistent! attrs)))
+                         (transient {}) (persistent! @out)))))))))
 
 (defn stage!
   "Publish a validated snapshot's files into the transaction under group."

@@ -282,16 +282,33 @@
         old (get-in state [:entities e a] #{})
         new (case op :db/retract (disj old v) :db/add (if (many? schema a) (conj old v) #{v}))]
     (if (= old new) state
-        (let [attrs (get-in state [:entities e] {})
-              attrs (if (seq new) (assoc attrs a new) (dissoc attrs a))]
-          (-> state
-              (update :entities #(if (seq attrs) (assoc % e attrs) (dissoc % e)))
-              (update :changed conj e)
-              (update :tx-data into
-                      (concat (for [x old :when (not (contains? new x))]
-                                {:e e :a a :v x :added false})
-                              (for [x new :when (not (contains? old x))]
-                                {:e e :a a :v x :added true}))))))))
+        (let [{:keys [entities changed tx-data]} state
+              attrs (get entities e {})
+              attrs (if (seq new) (assoc attrs a new) (dissoc attrs a))
+              data (if (::scalar? state)
+                     (conj tx-data {:e e :a a})
+                     (into tx-data
+                       (concat (for [x old :when (not (contains? new x))]
+                                 {:e e :a a :v x :added false})
+                               (for [x new :when (not (contains? old x))]
+                                 {:e e :a a :v x :added true}))))]
+          (assoc state
+                 :entities (if (seq attrs) (assoc entities e attrs) (dissoc entities e))
+                 :changed (conj changed e)
+                 :tx-data data)))))
+
+(defn apply-scalar-tx
+  "Apply prevalidated scalar forms to a bounded working set of existing rows.
+   The column writer excludes unique, tuple and cardinality-many schemas.
+   Only touched attribute pairs are needed for delta persistence."
+  [schema entities forms]
+  (when (some #(or (:db/unique %) (:db/tupleAttrs %) (:db/tupleTypes %)
+                   (= :db.cardinality/many (:db/cardinality %))) (vals schema))
+    (invalid "Scalar transaction requires a cardinality-one nonunique schema" schema))
+  (select-keys
+    (reduce (fn [state form] (change schema #{} {} {} state form))
+            {:entities entities :changed #{} :tx-data [] ::scalar? true} forms)
+    [:entities :changed :tx-data]))
 
 (defn- ref-sources [schema entities ave]
   (let [attrs (into #{} (keep (fn [[a spec]]

@@ -1,5 +1,6 @@
 (ns column-writer-checks
-  (:require [javelin.core :as d]))
+  (:require [javelin.core :as d]
+            [javelin.transaction :as tx]))
 
 (defn- fails? [f] (try (f) false (catch :default _ true)))
 
@@ -9,6 +10,31 @@
 (def schema {:row/score {:db/valueType :db.type/long}
              :row/label {:db/valueType :db.type/string}
              :row/link {:db/valueType :db.type/ref}})
+
+;; The bounded path shares the scalar rules with ordinary transactions.
+(let [schema (merge schema {:row/flag {:db/valueType :db.type/boolean}
+                            :row/kind {:db/valueType :db.type/keyword}
+                            :row/ratio {:db/valueType :db.type/double}
+                            :row/data {:db/valueType :db.type/edn}})
+      rows {1 {:row/score #{10} :row/label #{"one"} :row/link #{4}}
+            4 {:row/score #{40}}}
+      forms [[:db/add 1 :row/score 11] [:db/add 1 :row/score 12]
+             [:db/retract 1 :row/score 11] [:db/retract 1 :row/label "one"]
+             [:db/add 4 :row/flag false] [:db/add 4 :row/kind :x]
+             [:db/add 4 :row/ratio 2] [:db/add 4 :row/data {:a [1 false]}]
+             [:db/retract 1 :row/link 4] [:db/add 1 :row/link 1]]]
+  (doseq [ops [[] forms (into forms [[:db/retract 1 :row/score 12]])]]
+    (let [ordinary (tx/apply-tx schema rows 4 ops {} nil)
+          bounded (tx/apply-scalar-tx schema rows ops)]
+      (assert (= (select-keys ordinary [:entities :changed])
+                 (select-keys bounded [:entities :changed])))
+      (assert (= (set (map (juxt :e :a) (:tx-data ordinary)))
+                 (set (map (juxt :e :a) (:tx-data bounded)))))))
+  (doseq [bad [[[:db/add 1 :row/score "bad"]]
+               [[:db/add 1 :row/flag 0]]
+               [[:db/add 1 :row/link "bad"]]]]
+    (assert (fails? #(tx/apply-tx schema rows 4 bad {} nil)))
+    (assert (fails? #(tx/apply-scalar-tx schema rows bad)))))
 
 (d/with-conn [source (d/create-conn nil schema)]
   (d/transact! source [{:db/id 1 :row/score 10 :row/label "one" :row/link 4}
@@ -70,7 +96,33 @@
   (assert (= {:db/id 4 :row/score 40} (d/entity @db 4)))
   (assert (= 4 (:revision (d/db db)))))
 
+;; After compaction the writer reads paged columns. Unsorted, repeated IDs
+;; must preserve untouched attributes and use the latest replacement row.
+(let [writer (d/open-column-writer target-dir)]
+  (try
+    (assert (= {:revision 5 :changed 2}
+               (d/transact-columns! writer [[:db/add 4 :row/score 41]
+                                            [:db/add 1 :row/score 20]
+                                            [:db/add 4 :row/score 42]])))
+    (assert (fails? #(d/transact-columns! writer [[:db/add 4 :row/score 90]
+                                                 [:db/add 1 :row/score "bad"]])))
+    (assert (= {:revision 6 :changed 0}
+               (d/transact-columns! writer [[:db/retract 4 :row/score 40]])))
+    (assert (= 4 (:facts (d/compact-columns-lazy! writer))))
+    (finally (d/close-column-writer! writer))))
+
 (d/with-conn [db (d/get-conn target-dir schema)]
-  (assert (= 4 (:row/link (d/entity @db 1)))))
+  (assert (= {:db/id 1 :row/score 20 :row/label "ONE" :row/link 4} (d/entity @db 1)))
+  (assert (= {:db/id 4 :row/score 42} (d/entity @db 4))))
+
+;; A deleted row must stay absent even when a base page still contains it.
+(let [writer (d/open-column-writer target-dir)
+      resurrect #(d/transact-columns! writer [[:db/add 4 :row/score 1]])]
+  (try
+    (assert (= 1 (:changed (d/transact-columns! writer [[:db/retract 4 :row/score 42]]))))
+    (assert (fails? resurrect))
+    (assert (= 3 (:facts (d/compact-columns-lazy! writer))))
+    (assert (fails? resurrect))
+    (finally (d/close-column-writer! writer))))
 
 (println "JANK-COLUMN-WRITER-PASSED")

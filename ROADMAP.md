@@ -83,9 +83,12 @@ three sparse `postLinks` attributes, a dense score and pooled values.
 It checks all 146 counts and the changed facts through compaction and
 reopen. The [paged scan and join comparison](benchmarks/stats-ceb/paged-queries.md)
 shows that the 255-commit replay recovered its query performance before
-and after compaction. Investigate the extra write time and peak footprint
-relative to the contiguous layout. Test longer retention windows and
-repeated compaction before choosing a default layout or scaling to IMDb.
+and after compaction. The [writer replay](benchmarks/stats-ceb/column-writes.md)
+now spends less time committing edits than the contiguous writer. Private
+pages are released when a read ends, but peak footprint is still higher.
+Measure the cost of overlapping readers and how many private pages each
+query actually visits. Test longer retention windows and repeated
+compaction before choosing a default layout or scaling to IMDb.
 
 [ADR-0014 · Snapshot lifetime and paged columns](doc/adr/0014-revision-bound-storage.md) ·
 [Generation ownership and batch visibility](doc/snapshot-lifetime.md)

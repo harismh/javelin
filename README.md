@@ -158,6 +158,8 @@ All counts agreed with the same Datalevin recording.
 Commit latencies cover batches of 1,024 edits. The column writer returns
 an acknowledgement and requires an existing, non-journaled column store.
 The ordinary APIs return full transaction reports.
+The [paged writer comparison](benchmarks/stats-ceb/column-writes.md)
+replays the same edits and measures memory while views open and close.
 
 ## Performance on embedded YCSB
 

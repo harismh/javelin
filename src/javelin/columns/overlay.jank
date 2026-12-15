@@ -1,11 +1,18 @@
 (ns javelin.columns.overlay
   "Present current entity replacements over borrowed cardinality-one columns."
-  (:include "cstdint" "cstdlib" "cstring" "string")
+  (:include "cstdint" "cstring" "string" "sys/mman.h")
   (:require [javelin.columns :as columns]
             [javelin.columns.io :as io]
             [javelin.int64 :as int64]))
 
 (def ^:private u32-max 4294967295)
+
+(cpp/raw "
+namespace javelin_overlay {
+constexpr int protection = PROT_READ | PROT_WRITE;
+constexpr int mapping_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+void *const map_failed = MAP_FAILED;
+}")
 
 (defn attribute-patches [base replacements]
   (let [base-attrs (set (:attribute-order base))]
@@ -121,18 +128,29 @@
     "t" 16
     0))
 
-(defn- allocate! [allocations size]
+(defn- allocate! [arena size]
   (if (zero? size)
     {:size 0}
-    (let [ptr (cpp/cast (:* char) (cpp/calloc (cpp/size_t 1) (cpp/size_t size)))]
-      (io/check (cpp/!= ptr cpp/nullptr) "Cannot allocate column overlay" {:bytes size})
-      (let [mapping {:ptr (cpp/box ptr) :size size :patched? true}]
-        (vswap! allocations conj mapping)
-        mapping))))
+    (let [{:keys [blocks used]} @arena
+          block (peek blocks)
+          aligned (bit-and (+ used 7) -8)]
+      (if (and block (<= (+ aligned size) (:size block)))
+        (let [ptr (cpp/unbox (:* char) (:ptr block))]
+          (vreset! arena {:blocks blocks :used (+ aligned size)})
+          {:ptr (cpp/box (cpp/+ ptr (cpp/long aligned))) :size size :patched? true})
+        ;; Reserve without touching the remaining bytes. Group small bitmaps
+        ;; and values so each logical mapping need not occupy a VM page.
+        (let [capacity (max size 1048576)
+              ptr (cpp/mmap cpp/nullptr (cpp/size_t capacity)
+                            cpp/javelin_overlay.protection cpp/javelin_overlay.mapping_flags -1 0)]
+          (io/check (cpp/!= ptr cpp/javelin_overlay.map_failed)
+                    "Cannot map column overlay" {:bytes capacity})
+          (let [box (cpp/box (cpp/cast (:* char) ptr))]
+            (vreset! arena {:blocks (conj blocks {:ptr box :size capacity}) :used size})
+            {:ptr box :size size :patched? true}))))))
 
-(defn- free-all! [allocations]
-  (doseq [mapping @allocations]
-    (cpp/free (cpp/unbox (:* char) (:ptr mapping)))))
+(defn- free-all! [arena]
+  (doseq [mapping (:blocks @arena)] (io/unmap! mapping)))
 
 (defn- write-big! [ptr at bytes value]
   (dotimes [i bytes]
@@ -271,7 +289,7 @@ inline int64_t population(char const *bits, size_t n) {
 (defn with-page
   "Build one private page over a physical source borrowed by the caller."
   [physical attr type at size rows f]
-  (let [allocations (volatile! [])]
+  (let [allocations (volatile! {:blocks [] :used 0})]
     (try (f (build-page! allocations physical attr type at size rows))
          (finally (free-all! allocations)))))
 
@@ -323,7 +341,7 @@ inline int64_t population(char const *bits, size_t n) {
         (update :pool-bytes + pool))))
 
 (defn- patch-pages! [base header patches counts f]
-  (let [allocations (volatile! [])
+  (let [allocations (volatile! {:blocks [] :used 0})
         stats (volatile! empty-copy-stats)]
     (try
       (let [patch-page (fn [physical attr type at size rows]

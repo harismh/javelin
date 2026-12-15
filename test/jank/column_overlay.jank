@@ -129,7 +129,17 @@
                         (catch cpp/jank.runtime.object_ref e (:code (ex-data e))))))
         (assert (= "kept" (:label (d/entity db 1)) (:label (d/entity @conn 1))))))
     (d/transact! conn data)
-    (assert (= 1100000 (d/with-transactional-columns dir #(count (:label (d/entity % 1))))))
+    ;; The pool exceeds one arena block. Unwinding a second view must
+    ;; release only its own buffers while the outer view stays readable.
+    (d/with-transactional-columns dir
+      (fn [outer]
+        (assert (= 1100000
+                   (try
+                     (d/with-transactional-columns dir
+                       (fn [inner]
+                         (throw (ex-info "End inner read" {:length (count (:label (d/entity inner 1)))}))))
+                     (catch cpp/jank.runtime.object_ref e (:length (ex-data e))))))
+        (assert (= 1100000 (count (:label (d/entity outer 1)))))))
     (d/transact! conn [[:db/retractEntity 1]])
     (d/with-transactional-columns dir
       (fn [db]

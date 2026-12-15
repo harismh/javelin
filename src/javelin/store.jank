@@ -836,7 +836,11 @@
     (fn [txn {:keys [schema high-id] :as before}]
       (writer-forms! schema high-id forms)
       (let [rows (writer-rows txn before (distinct (map second forms)))
-            {:keys [entities changed tx-data]} (tx/apply-tx schema rows high-id forms {} nil)
+            {:keys [entities changed tx-data]}
+            (if (some :db/tupleTypes (vals schema))
+              ;; Typed tuple components may contain transaction-local refs.
+              (tx/apply-tx schema rows high-id forms {} nil)
+              (tx/apply-scalar-tx schema rows forms))
             partial-before (assoc before :entities rows)
             partial-after (assoc before :revision (inc (:revision before)) :entities entities)
             after (delta/record! txn partial-before partial-after (remove :report-only tx-data))]

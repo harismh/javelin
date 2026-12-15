@@ -79,6 +79,30 @@ def read_stage(rows, step, total, previous, passes, engine, answers, base, last_
     return result, last_revision, commits
 
 
+def verify_events(folder, engine, last_step):
+    """Match optional footprint samples to actual markers in driver order."""
+    with (folder / f"{engine}.csv").open(newline="") as stream:
+        expected = []
+        for event, *fields in csv.reader(stream):
+            if event == "step":
+                step = fields[0]
+            if event in ("step", "write", "view", "end", "compact"):
+                index = fields[1] if event in ("write", "view") else ""
+                expected.append((step, event, index))
+    with (folder / f"{engine}-events.csv").open(newline="") as stream:
+        last = -1
+        seen = []
+        for row in csv.DictReader(stream):
+            elapsed = int(row["elapsed_ms"])
+            check(elapsed >= last and int(row["physical_footprint_bytes"]) > 0,
+                  f"Bad event sample for {engine}")
+            last = elapsed
+            seen.append((row["step"], row["event"], row["index"]))
+    # The process can release its address space before the final end marker is read.
+    check(seen == expected or seen + [(str(last_step), "end", "")] == expected,
+          f"Footprint events do not match {engine} driver output")
+
+
 def verify(folder, engine, answers, base):
     info = json.loads((folder / f"{engine}.json").read_text())
     check(info["engine"] == engine and info["inputs"] == INPUTS and info["passes"] > 0
@@ -120,6 +144,8 @@ def verify(folder, engine, answers, base):
             results.append(result)
             previous = total
         check(next(rows) == ["done"] and next(rows, None) is None, f"Incomplete {engine} output")
+    if info.get("event_samples"):
+        verify_events(folder, engine, last_step)
     peak = max(peaks[k] for k in range(-1, len(LEVELS)))
     print(f"{engine}: {commits} commits, {info['passes'] * len(LEVELS) * 146} timed counts, "
           f"load {int(elapsed)/1e9:.3f} s, peak {peak/2**20:.1f} MiB")
