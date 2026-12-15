@@ -1,0 +1,85 @@
+(ns journal-column-checks
+  (:include "filesystem" "string")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
+            [javelin.wal :as wal]))
+
+(def root (first *command-line-args*))
+(def directory (str root "/store"))
+(def base (str root "/columns"))
+(def copy (str root "/copy"))
+(def schema {:person/email {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :person/score {:db/valueType :db.type/long}
+             :person/link {:db/valueType :db.type/ref}})
+
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+
+(defn- compare-columns! [conn]
+  (d/with-transactional-columns directory
+    (fn [view]
+      (assert (= (d/datoms @conn :eav) (d/datoms view :eav)))
+      (assert (= (d/datoms @conn :ave) (d/datoms view :ave)))
+      (assert (= (:revision @conn) (:revision view)))
+      (assert (= (d/q '[:find ?e ?s :where [?e :person/score ?s]] @conn)
+                 (d/q '[:find ?e ?s :where [?e :person/score ?s]] view))))))
+
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source [{:db/id 1 :person/email "a" :person/score 10}
+                       {:db/id 2 :person/email "b" :person/score 20 :person/link 1}])
+  (d/export-columns! @source base))
+
+(d/with-conn [conn (d/create-conn directory schema {:wal? true})]
+  (let [receipt (d/fill-transactional-columns! conn base 5)]
+    (assert (= 5 (:facts receipt)))
+    (assert (= 1 (:revision receipt))))
+  (compare-columns! conn)
+  (let [report (d/transact! conn [{:db/id -1 :person/email "a" :person/score 11}
+                                  {:db/id -2 :person/email "c" :person/score 30 :person/link -1}])]
+    (assert (= 1 (get-in report [:tempids -1])))
+    (assert (= 1 (:person/link (d/entity (:db-after report) (get-in report [:tempids -2])))))
+    (assert (= 10 (:person/score (d/entity (:db-before report) 1))))
+    (assert (seq (:tx-data report))))
+  (compare-columns! conn)
+  ;; A pinned old view remains valid while compaction retires its pages.
+  (d/with-transactional-columns directory
+    (fn [old]
+      (let [facts (d/datoms old :eav)]
+        (assert (pos? (:columns (d/compact-transactional-columns! conn))))
+        (assert (= facts (d/datoms old :eav))))))
+  (compare-columns! conn)
+  (d/transact! conn [[:db/retract 2 :person/link 1] [:db/add 1 :person/score 12]])
+  (compare-columns! conn)
+  (let [handle (store/checkpoint-handle conn)]
+    (cpp/std.filesystem.create_directories (cpp/std.filesystem.path (cpp/cast cpp/std.string copy)))
+    (let [revision (:revision @conn)]
+      (lmdb/copy-to! handle copy cpp/MDB_CP_COMPACT
+        (fn [] (d/transact! conn [[:db/add 1 :person/score 13]])))
+      (lmdb/with-read-only copy
+        (fn [txn]
+          (assert (= revision (:revision (edn/read-string (lmdb/lookup txn store/header-key))))))))
+    (assert (pos? (:last-durable-lsn (wal/watermarks handle))))
+    ;; A poisoned journal cannot supply a fresh borrowed view.
+    (let [state (get-in handle [:journal :state]) saved @state]
+      (try
+        (swap! state assoc :failure (ex-info "Simulated journal failure" {}))
+        (assert (fails? #(d/with-transactional-columns directory identity)))
+        (finally (reset! state saved)))))
+  (compare-columns! conn))
+
+;; A detached path cannot replay a potentially incomplete journal.
+(assert (fails? #(d/with-transactional-columns directory identity)))
+
+(d/with-conn [conn (d/create-conn directory schema {:wal? true :closed-schema? true})]
+  (assert (= 13 (:person/score (d/entity @conn 1))))
+  (assert (:closed-schema? (:opts @conn)))
+  (compare-columns! conn)
+  (d/compact-transactional-columns! conn)
+  (compare-columns! conn))
+
+(d/with-conn [conn (d/create-conn directory schema {:wal? true})]
+  (assert (:closed-schema? (:opts @conn)))
+  (assert (= 13 (:person/score (d/entity @conn 1)))))
+
+(println :jank-journal-columns-passed)

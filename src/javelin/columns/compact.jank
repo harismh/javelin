@@ -29,8 +29,7 @@
   "Return [receipt new-snapshot]. The caller publishes the header in the same
    transaction. Build, persist and release each changed physical page in turn."
   [txn {:keys [transactional-base revision] :as before}]
-  (io/check (and transactional-base (not lmdb/*record-mutation*))
-            "Compaction requires a non-journaled transactional column store" {})
+  (io/check transactional-base "Compaction requires a transactional column store" {})
   (if (= revision (:revision transactional-base))
     [{:revision revision :facts (:facts transactional-base) :columns 0 :pages 0 :entities 0} before]
     (let [{:keys [columns patches counts]} (transactional/compaction-input txn before)

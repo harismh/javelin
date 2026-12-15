@@ -1,0 +1,73 @@
+(ns checkpoint-growth
+  "Force a journaled write to outgrow the map while a physical copy is pinned."
+  (:include "dlmdb.h" "time.h")
+  (:require [clojure.string :as str]
+            [javelin.checkpoint :as checkpoint]
+            [javelin.columns.io :as io]
+            [javelin.lmdb :as lmdb]
+            [javelin.wal :as wal]
+            [javelin.wal-file :as file]
+            [javelin.wal-segment :as segment]))
+
+(def root (first *command-line-args*))
+(def mib (* 1024 1024))
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (assert (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts))))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn- journal-size [handle]
+  (file/size (:fd @(get-in handle [:journal :state]))))
+
+(defn- trial! [n data]
+  (let [path (str root "/trial-" n)
+        base (str path "-base")
+        suffix (str path "-export")
+        raw (lmdb/open path (* 24 mib) cpp/MDB_NOTLS 8)]
+    (try
+      (let [handle (wal/attach raw path {:wal? true} identity)
+            update! (fn [txn]
+                      (lmdb/store-mapping! txn "second" data)
+                      (lmdb/store-mapping! txn "third" data))]
+        (try
+          (wal/transact-growing handle #(lmdb/store-mapping! % "first" data))
+          (let [before (lmdb/map-size raw)
+                bytes (journal-size handle)
+                times (volatile! nil)
+                pinned! (fn [step]
+                          (when (= :copy-prepared step)
+                            (let [start (nanos)
+                                  code (try (wal/transact-growing handle update!)
+                                            (catch cpp/jank.runtime.object_ref e (:code (ex-data e))))]
+                              (vreset! times [start (nanos)])
+                              (assert (= cpp/MDB_MAP_FULL code))
+                              (assert (= before (lmdb/map-size raw)))
+                              (assert (= bytes (journal-size handle)))
+                              (assert (nil? (lmdb/transact raw false #(lmdb/borrowed % "second")))))))
+                manifest (binding [checkpoint/*checkpoint-hook* pinned!]
+                           (checkpoint/create! handle base))
+                start (nanos)
+                _ (wal/transact-growing handle update!)
+                end (nanos)
+                [attempt rejected] @times
+                after (lmdb/map-size raw)
+                receipt (segment/export! handle manifest suffix)
+                restored (checkpoint/restore-export! base suffix (str path "-restored"))]
+            (assert (> after before))
+            (assert (= 1 (:applied-lsn manifest)))
+            (assert (= 2 (:through receipt) (:restored-lsn restored)))
+            (lmdb/with-read-only (str path "-restored")
+              (fn [txn]
+                (doseq [key ["first" "second" "third"]]
+                  (assert (= (:size data) (:size (lmdb/borrowed txn key)))))))
+            (println (str/join "," [n before after (- rejected attempt) (- start rejected)
+                                    (- end start) bytes (journal-size handle)])))
+          (finally (wal/close! handle))))
+      (finally (lmdb/close-env raw)))))
+
+(println "trial,before_bytes,after_bytes,refusal_ns,until_published_ns,retry_ns,wal_before,wal_after")
+(let [data (io/write-map (str root "/payload") (* 9 mib))]
+  (try
+    (doseq [n [1 2 3]] (trial! n data))
+    (finally (io/unmap! data))))

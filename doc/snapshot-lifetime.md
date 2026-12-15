@@ -37,9 +37,9 @@ other revisions.
 
 The [report comparison](../benchmarks/ycsb/revisions.md) measures
 reclamation with a prepared query alive. The [column experiment](../benchmarks/stats-ceb/pages.md)
-uses DLMDB-backed pages and scoped reads. Combining these storage modes,
-recovering old revisions after a process restart and checkpointing a
-journaled column writer remain open design questions.
+uses DLMDB-backed pages and scoped reads. [Checkpoints](adr/0015-checkpoints-and-recovery.md)
+include the current committed column generation. Combining these storage
+modes and recovering historical revisions after a restart remain open.
 
 ## What a value owns
 
@@ -133,5 +133,5 @@ check reclamation after releasing the last lease.
 
 Compare commit p99, bytes written, retained bytes and cold point and
 range costs across larger retention windows before choosing a default.
-Journaled column publication remains a separate
-[recovery decision](adr/0015-checkpoints-and-recovery.md).
+See the [recovery decision](adr/0015-checkpoints-and-recovery.md) for
+publication of journaled columns and retention of earlier logs.

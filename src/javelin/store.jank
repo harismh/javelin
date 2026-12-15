@@ -73,12 +73,18 @@
        (swap! scopes dec)))
     (lmdb/close-env handle)))
 
-(defn- with-column-lease [{:keys [handle] :as lease} accept f typed-only?]
+(defn- with-column-lease [{:keys [handle scopes] :as lease} accept f typed-only?]
   (let [active (atom true)
         owner? (owner-check)]
     (try
       (lmdb/transact handle false
         (fn [txn]
+          ;; A standalone read-only environment cannot replay a journal.
+          ;; Borrow through the recovered connection's handle instead.
+          (when (wal/journaled? txn)
+            (if-let [state (when scopes (get-in handle [:journal :state]))]
+              (wal/check-open! state)
+              (throw (ex-info "Open the journaled connection before borrowing columns" {}))))
           (let [h (header txn)]
             (if-let [reject (accept txn h)]
               [:fallback reject]
@@ -94,9 +100,7 @@
 (defn with-transactional-columns [dir f]
   (second
     (with-column-lease (acquire-columns dir)
-      (fn [txn _]
-        (when (wal/journaled? txn)
-          (throw (ex-info "Borrowed columns require a non-journaled store" {}))))
+      (fn [_ _] nil)
       f false)))
 
 (defn- reduce-stored [txn h step init]
@@ -200,7 +204,7 @@
             active (wal/attach handle path opts
                      (fn [h]
                        (reset! published
-                         (lmdb/transact-growing h
+                         (wal/transact-growing h
                            (fn [txn]
                              {:id nil :snapshot (open-snapshot txn (initialize! txn schema opts)
                                                               storage store-id)})))))
@@ -235,6 +239,13 @@
     (when-not ((:owner? w))
       (throw (ex-info "Write connection belongs to another thread" {}))))
   (group conn))
+
+(defn checkpoint-handle
+  "Return the live store's native handle for a guarded physical copy."
+  [conn]
+  (when (writer conn)
+    (throw (ex-info "Checkpoint requires an ordinary connection" {})))
+  (:handle (live conn)))
 
 (defn- publish! [store data id]
   ;; Writers and refreshes serialize here, but a committed-ID probe can
@@ -466,7 +477,7 @@
                              (or (not= (:revision database) (:revision header))
                                  (not= (:transactional-base database) (:transactional-base header))
                                  (not= (:schema database) (:schema header))) :snapshot-not-current
-                             (wal/journaled? txn) :journaled-store))
+                             :else nil))
                          f true)]
         (if (= status :result) x (fallback x)))
       (fallback :snapshot-not-current))))

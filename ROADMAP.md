@@ -44,10 +44,9 @@ still see revision 100 after the second write changes the same row.
 
 ## Work order
 
-The M0 measurements and M1 prototypes exercise the current engine.
-M1 uses non-journaled stores for paged columns. M2 is the point at
-which a unified journaled writer can be evaluated. The remaining
-milestones depend on those guarantees.
+M0 measures the existing engine. M1 tests snapshot lifetime and paged
+columns. M2 adds recovery for the ordinary writer on imported stores.
+The bounded column writer still requires a non-journaled store.
 
 ## M0 Measure contention
 
@@ -95,18 +94,20 @@ compaction before choosing a default layout or scaling to IMDb.
 
 ## M2 Make checkpoints recoverable
 
-Compare DLMDB snapshot copies with checksummed external blocks and
-transactional manifests. Prove that each checkpoint and its journal
-can restore an empty directory, including imported and compacted
-columns. Test interrupted publication and log rotation before allowing
-old records to be discarded.
+The [ordinary writer](test/jank/journal_columns.jank) can import, edit
+and compact journaled columns. It supports new entities, tempids,
+identity upserts and full transaction reports. The [crash tests](test/jank/recovery.py)
+compare rows, AVE, column reads and revisions after reopening and after
+restoring a fresh store from a checkpoint and a sealed journal export.
+Rotation keeps the previous log.
 
-Demonstrate that a restart preserves every acknowledged write across
-row and column reads, with no partially visible batch. Check that the
-same writer supports new entities, tempids, unique upserts and full
-transaction reports on an imported store. Measure log growth, recovery
-time and write latency during checkpoints. Exercise the common writer
-with YCSB A/B, then the Write and TPC-C-derived workloads.
+The [first measurements](benchmarks/recovery/README.md) compare two ways
+to package a compact DLMDB copy, force a write to outgrow a pinned map
+and run Datalog YCSB A and B. Next, measure sustained reader pressure
+and compare the copy with independently stored immutable columns.
+Extend the Write and TPC-C recovery fixtures into timed workloads.
+Test storage failures and archive retention before permitting automatic
+deletion.
 
 [ADR-0015 · Recovery and durability](doc/adr/0015-checkpoints-and-recovery.md)
 

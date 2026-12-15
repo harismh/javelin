@@ -1,0 +1,97 @@
+(ns javelin.wal-log
+  "Validate the store, commit chain and staged binary records before redo."
+  (:require [javelin.columns.io :as io]
+            [javelin.edn :as edn]
+            [javelin.wal-frame :as frame]))
+
+(defn seal [store-id previous]
+  [:seal nil store-id (or previous "")])
+
+(defn- operations [mapping {:keys [start end]}]
+  (let [ops (volatile! [])]
+    (frame/visit! (:ptr mapping) start end #(vswap! ops conj [%1 %2 %3 %4]))
+    @ops))
+
+(defn- attach-chunks [chunks ops]
+  (loop [at 0 pending (seq ops) out []]
+    (if-let [[op db key value :as mutation] (first pending)]
+      (if (= op :mapping)
+        (let [expected (edn/read-string value)
+              _ (io/check (vector? expected) "Invalid journal block descriptor" {})
+              end (+ at (count expected))
+              _ (io/check (<= end (count chunks)) "Missing journal blocks" {})
+              parts (subvec chunks at end)]
+          (io/check (= expected (mapv :crc parts)) "Journal block order or checksum mismatch" {})
+          (recur end (next pending)
+                 (conj out [op db key {:size (reduce +' 0 (map :size parts)) :chunks parts}])))
+        (do
+          (io/check (not (#{:seal :segment} op)) "Unexpected journal record" {})
+          (recur at (next pending) (conj out mutation))))
+      (do
+        (io/check (= at (count chunks)) "Unreferenced journal blocks" {})
+        out))))
+
+(defn read-commit
+  "Return a complete logical commit. A torn commit includes all of its
+   preceding chunks, even when a crash left only complete chunks on disk."
+  [mapping position store-id previous chain]
+  (loop [at position chunks []]
+    (let [record (frame/read-frame mapping at)]
+      (cond
+        (keyword? record) (if (seq chunks) :torn record)
+        (:chunk? record) (recur (:end record) (conj chunks record))
+        :else
+        (let [{:keys [lsn end crc]} record
+              ops (operations mapping record)]
+          (io/check (= lsn (inc previous)) "Journal sequence gap"
+                    {:offset position :previous previous :found lsn})
+          (io/check (and (< 1 (count ops)) (= (seal store-id chain) (first ops)))
+                    "Journal belongs to a different store or commit history" {:lsn lsn})
+          {:lsn lsn :end end :chain (str crc)
+           :mutations (attach-chunks chunks (next ops))})))))
+
+(defn- origin [mapping store-id]
+  ;; An exported suffix lists both its required base and its sealed end.
+  ;; The restored store may later append new commits after that end.
+  (let [entry (frame/read-frame mapping 0)]
+    (if (= 0 (:lsn entry))
+      (let [ops (operations mapping entry)
+            [[op db id body]] ops
+            {:keys [base chain through bytes] :as segment} (edn/read-string body)]
+        (io/check (and (= 1 (count ops)) (= :segment op) (nil? db) (= id store-id)
+                       (nat-int? base) (nat-int? through) (<= base through)
+                       (if (zero? base) (nil? chain) (string? chain))
+                       (nat-int? bytes) (<= bytes (- (:size mapping) (:end entry))))
+                  "Invalid or incomplete journal segment" {})
+        (assoc segment :start (:end entry)))
+      {:base 0 :chain nil :start 0})))
+
+(defn scan!
+  "Find the checkpoint boundary and check every later record. A visitor
+   receives only whole commits after the applied marker, in order."
+  [mapping {:keys [store-id applied-lsn chain sealed?]} visit]
+  (let [{:keys [base start through bytes end-chain] :as segment} (origin mapping store-id)]
+    (when sealed?
+      (io/check (and through (= base applied-lsn) (= chain (:chain segment))
+                     (= bytes (- (:size mapping) start)))
+                "Restore requires an intact export for this checkpoint" {}))
+    (io/check (<= base applied-lsn) "Journal starts after the database marker" {})
+    (loop [position start lsn base prior (:chain segment) offset nil]
+      (when (= lsn through)
+        (io/check (and (= position (+ start bytes)) (= prior end-chain))
+                  "Journal segment does not reach its declared end" {}))
+      (when (= lsn applied-lsn)
+        (io/check (= chain prior) "Journal disagrees with the applied commit" {:lsn lsn}))
+      (let [offset (if (= lsn applied-lsn) position offset)
+            commit (read-commit mapping position store-id lsn prior)]
+        (if (keyword? commit)
+          (do
+            (io/check (and offset (>= lsn (or through 0))
+                           (or (not sealed?) (and (= lsn through) (= commit :end))))
+                      "Journal is missing committed records"
+                      {:applied applied-lsn :journal lsn})
+            {:last-lsn lsn :chain prior :offset offset :end position
+             :torn? (= commit :torn)})
+          (do
+            (when (and visit (> (:lsn commit) applied-lsn)) (visit commit))
+            (recur (:end commit) (:lsn commit) (:chain commit) offset)))))))

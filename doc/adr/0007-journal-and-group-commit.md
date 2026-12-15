@@ -11,12 +11,13 @@ values in each full report.
 ## Current decision
 
 With `{:wal? true}`, the [journal](../../src/javelin/wal.jank) appends
-one checksummed frame of key-value operations per nonempty physical
-commit. It flushes the frame before DLMDB commits the data and applied
-log sequence number (LSN) together. Recovery checks a contiguous sequence
-from LSN 1, replays complete frames beyond the marker and trims a torn
-tail. Replaying operations such as put and delete requires a readable
-base database.
+one checksummed commit frame per nonempty physical transaction. Binary
+column writes first stage bounded chunks. The frame covers their ordered
+checksums, the store identity and the previous frame checksum. The writer
+flushes the journal before DLMDB commits the data, checksum and applied
+log sequence number (LSN) together. Recovery checks continuity from the
+start or a verified checkpoint boundary, replays complete frames beyond
+the marker and trims a torn tail including its unpublished chunks.
 
 The [writer queue](../../src/javelin/writer.jank) lets a caller proceed
 immediately when the writer is idle. Under contention, the next owner can
@@ -30,4 +31,5 @@ Several logical revisions can share one journal position. The
 [batching experiment](../../benchmarks/ycsb/batching.md) found a
 2.47× throughput gain on eight-worker Datalog A and a small regression
 on KV B. [Recovery tests](../../test/jank/wal.jank) cover the current
-format. Retiring a prefix needs a [checkpoint protocol](0015-checkpoints-and-recovery.md).
+format. [Rotation](0015-checkpoints-and-recovery.md) retains the previous
+log. Automatic archive deletion remains open.

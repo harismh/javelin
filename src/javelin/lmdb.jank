@@ -388,6 +388,39 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         (finish-close! handle))
       nil)))
 
+(declare env-flags)
+
+(defn copy-to!
+  "Copy a physical snapshot into an existing empty directory. Preparation and
+   execution stay on the calling thread. prepared! runs after capture, with
+   the writer lock released and the native reader still pinned."
+  ([handle dir flags] (copy-to! handle dir flags (fn [] nil)))
+  ([{:keys [env readers] :as handle} dir flags prepared!]
+   (when (or (lifecycle-owner?)
+             (not (and (string? dir) (seq dir) (not (str/includes? dir (str (char 0))))))
+             (not (#{0 cpp/MDB_CP_COMPACT} flags)))
+     (throw (ex-info "Invalid or reentrant DLMDB copy" {})))
+   (let [path (cpp/cast cpp/std.string dir)
+         copy (locked
+                (fn []
+                  (check-open handle)
+                  (check-idle-exclusive handle)
+                  (when (or @(:writing handle)
+                            (pos? (bit-and (env-flags handle) (bit-or cpp/MDB_NOLOCK cpp/MDB_NOSUBDIR))))
+                    (throw (ex-info "DLMDB copy requires a locked directory environment" {})))
+                  (let [copy (#cpp (:* MDB_copy))]
+                    (check :copy-prepare
+                      (cpp/mdb_env_copy_prepare (cpp/unbox (:* MDB_env) env) (.c_str path) flags (cpp/& copy)))
+                    (swap! readers inc)
+                    (cpp/box copy))))]
+     (try
+       (prepared!)
+       (check :copy-execute (cpp/mdb_env_copy_execute (cpp/unbox (:* MDB_copy) copy)))
+       (finally
+         (try
+           (check :copy-close (cpp/mdb_env_copy_close (cpp/unbox (:* MDB_copy) copy)))
+           (finally (locked (fn [] (release-reader! handle))))))))))
+
 (defn with-read-only [dir f]
   (let [path (cpp/std.filesystem.path (cpp/cast cpp/std.string (str dir "/data.mdb")))]
     (when-not (cpp/std.filesystem.is_regular_file path)
@@ -569,11 +602,10 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
      (reduce-cursor txn true prefix true nil false prefix projection f init))))
 
 (defn delete-prefix!
-  "Delete a nonempty key prefix in an unjournaled write transaction.
-   Return the number of removed records without copying keys or values."
-  [[box dbi] prefix]
-  (when (or *record-mutation* (not (string? prefix)) (empty? prefix))
-    (throw (ex-info "Expected an unjournaled transaction and a key prefix" {})))
+  "Delete a nonempty key prefix and record the operation once for redo."
+  [[box dbi _ name] prefix]
+  (when (or (not (string? prefix)) (empty? prefix))
+    (throw (ex-info "Expected a nonempty key prefix" {})))
   (let [cursor (#cpp (:* MDB_cursor))
         txn (cpp/unbox (:* MDB_txn) box)
         text (cpp/cast cpp/jtl.immutable_string prefix)
@@ -582,15 +614,18 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         v (cpp/MDB_val)]
     (check :cursor-open (cpp/mdb_cursor_open txn dbi (cpp/& cursor)))
     (try
-      (loop [n 0 code (long (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_SET_RANGE))]
-        (if (= code cpp/MDB_NOTFOUND) n
-          (do
-            (check :cursor-get code)
-            (if-not (.starts_with (val-view k) lower) n
-              (do
-                (check :cursor-del (cpp/mdb_cursor_del cursor 0))
-                ;; DLMDB positions NEXT on the first record after the deleted key.
-                (recur (inc n) (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_NEXT)))))))
+      (let [removed
+            (loop [n 0 code (long (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_SET_RANGE))]
+              (if (= code cpp/MDB_NOTFOUND) n
+                (do
+                  (check :cursor-get code)
+                  (if-not (.starts_with (val-view k) lower) n
+                    (do
+                      (check :cursor-del (cpp/mdb_cursor_del cursor 0))
+                      ;; DLMDB positions NEXT on the first record after the deleted key.
+                      (recur (inc n) (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_NEXT)))))))]
+        (when *record-mutation* (*record-mutation* :delete-prefix name prefix nil))
+        removed)
       (finally (cpp/mdb_cursor_close cursor)))))
 
 (defn borrowed
@@ -606,12 +641,36 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
       {:ptr (when (pos? (.-mv_size v)) (cpp/box (cpp/unsafe-cast (:* char) (.-mv_data v))))
        :size (long (.-mv_size v))})))
 
-(defn store-mapping! [[box dbi] key {:keys [ptr size]} & [flags]]
-  (when *record-mutation*
-    (throw (ex-info "Column admissions cannot use a write-ahead log" {})))
+(defn store-mapping! [[box dbi _ name] key {:keys [ptr size] :as mapping} & [flags]]
   (let [txn (cpp/unbox (:* MDB_txn) box)
         text (cpp/cast cpp/jtl.immutable_string key)
         k (input-val text)
         v (cpp/MDB_val (cpp/cast cpp/size_t size)
                        (if (zero? size) (cpp/unsafe-cast (:* char) (.data text)) (cpp/unbox (:* char) ptr)))]
-    (check :put (cpp/mdb_put txn dbi (cpp/& k) (cpp/& v) (or flags 0)))))
+    (check :put (cpp/mdb_put txn dbi (cpp/& k) (cpp/& v) (or flags 0)))
+    ;; The recorder must consume the borrowed bytes synchronously. The caller
+    ;; may release its mapping as soon as this function returns.
+    (when *record-mutation* (*record-mutation* :mapping name key mapping))
+    nil))
+
+(defn store-chunks!
+  "Replay one binary value from ordered borrowed chunks in the current txn."
+  [[box dbi] key size chunks]
+  (when-not (and (integer? size) (<= 0 size 9223372036854775807)
+                 (every? (fn [{:keys [ptr size]}]
+                           (and (integer? size) (<= 0 size) (or (zero? size) ptr))) chunks)
+                 (= size (reduce +' 0 (map :size chunks))))
+    (throw (ex-info "Invalid binary value chunks" {:size size})))
+  (let [txn (cpp/unbox (:* MDB_txn) box)
+        text (cpp/cast cpp/jtl.immutable_string key)
+        k (input-val text)
+        v (cpp/MDB_val (cpp/size_t size) cpp/nullptr)]
+    (check :reserve (cpp/mdb_put txn dbi (cpp/& k) (cpp/& v) cpp/MDB_RESERVE))
+    (let [dst (cpp/unsafe-cast (:* char) (.-mv_data v))]
+      (loop [offset 0 remaining (seq chunks)]
+        (when-let [{:keys [ptr size]} (first remaining)]
+          (when (pos? size)
+            (cpp/memcpy (cpp/+ dst (cpp/size_t offset)) (cpp/unbox (:* char) ptr) (cpp/size_t size))
+            nil)
+          (recur (+ offset size) (next remaining)))))
+    nil))

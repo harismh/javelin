@@ -57,4 +57,6 @@ An incompatible value still needs the general scan and prevents typed
 compaction. A supported edit outside the old base range now survives
 [compaction and reopen](../../test/jank/column_pages.jank). A query
 that exceeds its mask budget uses the general evaluator even if the
-underlying view has typed pages. Journaled stores remain out of scope.
+underlying view has typed pages. On a journaled store the ordinary
+writer publishes page contents and prefix deletions in one logical
+commit. Borrowed reads require an open, recovered connection.

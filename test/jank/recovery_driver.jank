@@ -1,0 +1,88 @@
+(ns recovery-driver
+  "A disposable child process. Stop without closing DLMDB or running finally."
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.checkpoint :as checkpoint]
+            [javelin.wal :as wal]
+            [javelin.wal-segment :as segment]))
+
+(def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :score {:db/valueType :db.type/long}
+             :link {:db/valueType :db.type/ref}})
+(def initial [{:db/id 1 :code "a" :score 10}
+              {:db/id 150001 :code "b" :score 20 :link 1}])
+(defn- check [ok]
+  (when-not ok (throw (ex-info "Wrong restored database" {}))))
+
+(defn- check-store! [dir revision]
+  (d/with-conn [c (d/get-conn dir)]
+    (let [db @c
+          lsn (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c)))
+          edited? (<= 3 revision)
+          expected (if (zero? revision) []
+                     (if edited?
+                       [{:db/id 1 :code "a" :score (if (= 5 revision) 40 11)}
+                        {:db/id 150001 :code "b" :score 20}
+                        {:db/id 150002 :code "c" :score 30 :link 1}]
+                       initial))]
+      (check (= revision (:revision db)))
+      (check (= lsn (if edited? (dec revision) revision)))
+      (check (= schema (d/schema c)))
+      (check (= (count (d/datoms db :eav)) (case revision 0 0 1 5 7)))
+      (doseq [row expected] (check (= row (d/entity db (:db/id row)))))
+      (when (pos? revision)
+        (d/with-transactional-columns dir
+          (fn [view]
+            (check (= revision (:revision view)))
+            (check (= (d/datoms db :eav) (d/datoms view :eav)))
+            (check (= (d/datoms db :ave) (d/datoms view :ave)))
+            (check (= (count expected)
+                      (d/count-query '[:find ?e :where [?e :score ?s]] view)))
+            (doseq [row expected] (check (= row (d/entity view (:db/id row)))))))))))
+
+(defn- update-batch! [c]
+  ;; Two reports, one physical commit. The first reuses an identity and
+  ;; creates an entity, the second retracts a reference from another row.
+  (d/with-transaction [tx c]
+    (let [r (d/transact! tx [{:db/id -1 :code "a" :score 11}
+                             {:db/id -2 :code "c" :score 30 :link -1}])]
+      (check (= 1 (get-in r [:tempids -1])))
+      (check (= 150002 (get-in r [:tempids -2]))))
+    (d/transact! tx [[:db/retract 150001 :link 1]])))
+
+(defn- exercise! [root action]
+  (let [dir (str root "/live")
+        base (str root "/base")
+        journal (str root "/segment")
+        columns (str root "/columns")]
+    (case action
+      "init" (do (d/with-conn [c (d/create-conn nil schema)]
+                   (d/transact! c initial)
+                   (d/export-columns! @c columns))
+                 (d/with-conn [c (d/create-conn dir schema {:wal? true :kv-opts {:mapsize 1}})]
+                   (check (zero? (:revision @c)))))
+      "restore" (d/restore-checkpoint! base journal (str root "/restored"))
+      (d/with-conn [c (d/get-conn dir)]
+        (case action
+          "import" (d/fill-transactional-columns! c columns 5)
+          "abort-import" (check (try (d/fill-transactional-columns! c columns 6) false
+                                     (catch :default _ true)))
+          "batch" (update-batch! c)
+          "compact" (d/compact-transactional-columns! c)
+          "tail" (d/transact! c [[:db/add 1 :score 40]])
+          "copy" (d/checkpoint! c base)
+          "blocks" (d/checkpoint! c base {:format :blocks})
+          "rotate" (d/rotate-journal! c base)
+          "export" (d/export-journal! c base journal))))))
+
+(defn -main [root action arg]
+  (let [stop (fn [phase] (when (= (name phase) arg) (cpp/_exit 77) nil))]
+    (case action
+      "check" (check-store! root (parse-long arg))
+      "reject" (check (try (exercise! root arg) false (catch :default _ true)))
+      (binding [wal/*commit-hook* stop
+                checkpoint/*checkpoint-hook* stop
+                segment/*export-hook* stop]
+        (exercise! root action)
+        (stop :ack)))
+    (println "RECOVERY-OK")))

@@ -1,0 +1,102 @@
+(ns checkpoint-bench
+  "Time checkpoint publication and independent restore with a concurrent writer."
+  (:include "cstdio" "string" "time.h")
+  (:require [clojure.string :as str]
+            [javelin.checkpoint :as checkpoint]
+            [javelin.core :as d]))
+
+(def schema {:record/payload {:db/valueType :db.type/string :db/noindex true}
+             :record/counter {:db/valueType :db.type/long :db/noindex true}})
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read the monotonic clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn- emit! [& fields]
+  (println (str/join "," fields))
+  (cpp/fflush cpp/nullptr))
+
+(defn- timed [f]
+  (let [start (nanos)
+        result (f)]
+    [result (- (nanos) start)]))
+
+(defn- seed! [conn rows bytes]
+  (let [payload (str (cpp/std.string (cpp/size_t bytes) (cpp/char 65)))]
+    (doseq [batch (partition-all 128 (range 1 (inc rows)))]
+      (d/transact-ack! conn
+        (mapv (fn [eid] {:db/id eid :record/counter 0 :record/payload payload}) batch)))))
+
+(defn- write-counters! [conn gate rows writes]
+  (when (= :write @gate)
+    (mapv (fn [i]
+            (let [eid (inc (mod i rows))
+                  form [[:db/add eid :record/counter (inc i)]]
+                  start (nanos)]
+              (d/transact-ack! conn form)
+              [start (nanos)]))
+          (range writes))))
+
+(defn- p99 [samples]
+  (when (seq samples)
+    (let [times (vec (sort samples))]
+      (nth times (dec (quot (+ (* 99 (count times)) 99) 100))))))
+
+(defn- data-state [conn]
+  (let [db (d/db conn)]
+    {:revision (:revision db) :datoms (vec (d/datoms db :eav))}))
+
+(defn -main [root format rows bytes writes]
+  (let [format (keyword format)
+        rows (parse-long rows)
+        bytes (parse-long bytes)
+        writes (parse-long writes)
+        source (str root "/live")
+        base (str root "/checkpoint")
+        journal (str root "/suffix.wal")
+        target (str root "/restored")]
+    (when-not (and (#{:copy :blocks} format) (pos-int? rows) (pos-int? bytes) (pos-int? writes))
+      (throw (ex-info "Expected directory, copy|blocks, positive rows, bytes and writes" {})))
+    (d/with-conn [conn (d/create-conn source schema {:wal? true})]
+      (emit! "phase" "seed")
+      (seed! conn rows bytes)
+      (let [initial (:revision (d/db conn))
+            go (promise)
+            writer (future (write-counters! conn go rows writes))
+            captured (volatile! nil)]
+        (emit! "phase" "checkpoint")
+        (let [[manifest checkpoint-ns]
+              (try
+                (timed #(binding [checkpoint/*checkpoint-hook*
+                                  (fn [step]
+                                    (when (= step :copy-prepared)
+                                      (vreset! captured (nanos))
+                                      (deliver go :write)))]
+                          (d/checkpoint! conn base {:format format})))
+                (finally (deliver go :stop)))
+              finished (nanos)]
+          (emit! "phase" "remaining-writes")
+          (let [samples @writer
+                start @captured
+                overlap (filter (fn [[a _]] (<= start a finished)) samples)
+                concurrent (map (fn [[a b]] (- b a)) overlap)
+                all (map (fn [[a b]] (- b a)) samples)]
+            (assert (= writes (count samples)))
+            (assert (= initial (:revision manifest)))
+            (emit! "checkpoint" checkpoint-ns (:applied-lsn manifest) (:bytes (:image manifest))
+                   (count concurrent) (or (p99 concurrent) 0) (p99 all))))
+        (emit! "phase" "export")
+        (let [[segment export-ns] (timed #(d/export-journal! conn base journal))]
+          (emit! "export" export-ns (:through segment)))
+        (emit! "phase" "restore")
+        (let [[receipt restore-ns] (timed #(d/restore-checkpoint! base journal target))]
+          (emit! "restore" restore-ns (:restored-lsn receipt) (:restored-revision receipt))
+          (emit! "phase" "verify")
+          (d/with-conn [restored (d/create-conn target)]
+            (let [{:keys [revision datoms] :as actual} (data-state restored)]
+              (assert (= actual (data-state conn)))
+              (assert (= (+ initial writes) revision))
+              (emit! "verified" revision (count datoms)))))))
+    (emit! "done")))

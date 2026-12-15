@@ -4,11 +4,18 @@
             [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]
             [javelin.wal-file :as file]
-            [javelin.wal-frame :as frame]))
+            [javelin.wal-frame :as frame]
+            [javelin.wal-log :as log]))
 
 (def ^:private applied-key "javelin/wal-applied")
 (def ^:private options-key "javelin/wal-options")
+(def ^:private identity-key "javelin/wal-id")
+(def ^:private chain-key "javelin/wal-chain")
 (def filename "javelin.wal")
+
+;; The crash harness can terminate the process at a precise durable boundary.
+(def ^:dynamic *commit-hook* nil)
+(defn- signal! [event] (when *commit-hook* (*commit-hook* event)))
 
 (defn journaled? [txn] (some? (lmdb/lookup txn options-key)))
 
@@ -27,46 +34,57 @@
           (case op
             :put (lmdb/store! subtxn k v)
             :del (lmdb/store! subtxn k nil)
+            :mapping (lmdb/store-chunks! subtxn k (:size v) (:chunks v))
+            :delete-prefix (lmdb/delete-prefix! subtxn k)
             :clear (lmdb/clear-dbi! subtxn false)
             :drop (do (lmdb/clear-dbi! subtxn true) (vswap! dbis dissoc db-name))))))))
 
-(defn- applied [handle]
-  (let [encoded (lmdb/transact handle false #(lmdb/lookup % applied-key))
-        id (parse-long (or encoded "0"))]
-    (io/check (and id (not (neg? id))) "Invalid journal application marker" {:value encoded})
-    id))
+(defn- marker [handle]
+  (lmdb/transact handle false
+    (fn [txn]
+      (let [id (lmdb/lookup txn identity-key)
+            lsn (parse-long (or (lmdb/lookup txn applied-key) "0"))
+            chain (lmdb/lookup txn chain-key)]
+        (io/check (and (string? id) (seq id) (nat-int? lsn)
+                       (if (zero? lsn) (nil? chain) (and (string? chain) (seq chain))))
+                  "Invalid journal identity or application marker" {})
+        {:store-id id :applied-lsn lsn :chain chain}))))
 
-(defn- journal-prefix [handle mapping applied]
-  (let [{:keys [ptr]} mapping]
-    (loop [position 0 previous 0]
-      (let [entry (frame/read-frame mapping position)]
-        (if (keyword? entry)
-          (do
-            (io/check (<= applied previous) "Journal is missing committed records"
-                      {:applied applied :journal previous})
-            [previous (when (= :torn entry) position)])
-          (let [{:keys [lsn start end]} entry]
-            (io/check (= lsn (inc previous)) "Journal sequence gap"
-                      {:offset position :previous previous :found lsn :applied applied})
-            (when (> lsn applied)
-              (let [mutations (volatile! [])]
-                (frame/visit! ptr start end #(vswap! mutations conj [%1 %2 %3 %4]))
-                (lmdb/transact-growing handle
-                  (fn [txn]
-                    (replay! txn @mutations)
-                    (lmdb/store! txn applied-key (str lsn))))))
-            (recur end lsn)))))))
+(defn- mark! [txn lsn chain]
+  (lmdb/store! txn applied-key (str lsn))
+  (lmdb/store! txn chain-key chain))
 
-(defn- recover! [handle path fd]
+(defn- recover! [handle path fd base]
   (let [mapping (io/read-map-fd fd path)
-        [latest torn] (try
-                        (journal-prefix handle mapping (applied handle))
-                        (finally (io/unmap! mapping)))]
-    (when (some? torn) (file/truncate! fd torn))
-    latest))
+        result (try
+                 ;; Do not mutate a live database before verifying its entire
+                 ;; history, including any sealed suffix from a prior restore.
+                 (let [checked (log/scan! mapping base nil)]
+                   (when (> (:last-lsn checked) (:applied-lsn base))
+                     (log/scan! mapping base
+                       (fn [{:keys [mutations lsn chain]}]
+                         (lmdb/transact-growing handle
+                           (fn [txn]
+                             (replay! txn mutations)
+                             (mark! txn lsn chain))))))
+                   checked)
+                 (finally (io/unmap! mapping)))]
+    (when (:torn? result) (file/truncate! fd (:end result)))
+    result))
+
+(defn recover-copy!
+  "Replay a verified checkpoint into its unpublished staging directory."
+  [handle directory metadata]
+  (let [path (str directory "/" filename)
+        base (marker handle)]
+    (io/check (and (= base (select-keys metadata (keys base))) (io/exists? path))
+              "Checkpoint and supplied log base disagree" {})
+    (let [fd (file/acquire! directory path)]
+      (try (:last-lsn (recover! handle path fd (assoc base :sealed? (:sealed? metadata))))
+           (finally (file/close! fd))))))
 
 (defn attach
-  "Replay durable entries, run initialize! on the handle, and retain the local journal lock."
+  "Replay durable entries, initialize the handle and retain the local journal lock."
   [handle directory requested initialize!]
   (lmdb/locked
     (fn []
@@ -74,8 +92,8 @@
             opts (select-keys (merge {:wal? false} stored requested) [:wal?])
             path (when directory (str directory "/" filename))
             present? (and path (io/exists? path))]
-        (io/check (and (or (nil? stored) (boolean? (:wal? stored))) (boolean? (:wal? opts)))
-                  "Invalid journal options" {})
+        (io/check (and (or (nil? stored) (and (:wal? stored) (:wal? opts))) (boolean? (:wal? opts)))
+                  "Cannot disable an established journal" {})
         (io/check (or directory (not (:wal? opts))) "Journaling requires an on-disk database" {})
         (io/check (or (nil? stored) present?) "Missing journal for this database" {:path path})
         (if (or present? (:wal? opts))
@@ -83,66 +101,116 @@
                 ready? (volatile! false)]
             (try
               (file/flush! fd)
-              (let [lsn (recover! handle path fd)]
+              ;; New stores need the schema or named DBI catalog installed
+              ;; before any bookkeeping keys can make the database nonempty.
+              (when-not stored
+                (io/check (and (:wal? opts) (zero? (file/size fd)))
+                          "Unexpected journal without an initialized database" {})
                 (initialize! handle)
-                (when (not= stored opts)
-                  (lmdb/transact-growing handle #(lmdb/store! % options-key (edn/encode opts))))
+                (let [identity (str (random-uuid))]
+                  (lmdb/transact-growing handle
+                    (fn [txn]
+                      (lmdb/store! txn identity-key identity)
+                      (lmdb/store! txn options-key (edn/encode opts))))))
+              (let [base (marker handle)
+                    {:keys [last-lsn chain]} (recover! handle path fd base)
+                    active (assoc handle :journal
+                                  {:path path :opts opts :store-id (:store-id base)
+                                   :state (atom {:fd fd :committed last-lsn :chain chain
+                                                 :appended last-lsn :durable last-lsn})})]
+                (when stored (initialize! active))
                 (lmdb/sync-env! handle 1)
                 (vreset! ready? true)
-                (assoc handle :journal {:fd fd :path path :opts opts
-                                        :state (atom {:committed lsn :appended lsn :durable lsn})}))
+                active)
               (finally
                 (when-not @ready? (file/close! fd)))))
           (do (initialize! handle) handle))))))
 
-(defn- check-open! [state]
+(defn check-open! [state]
   (let [{:keys [closed? failure]} @state]
     (when closed? (throw (ex-info "Journal is closed" {})))
     (when failure (throw (ex-info "Journal requires recovery" {} failure)))))
 
+(defn- discard-staged! [fd staged state]
+  (when-some [start @staged]
+    (try
+      (file/truncate! fd start)
+      (vreset! staged nil)
+      (catch cpp/jank.runtime.object_ref e
+        (swap! state assoc :failure e)
+        (throw e)))))
+
+(defn- record! [fd staged mutations op db k v]
+  (let [v (if (= :mapping op)
+            (do
+              (when-not @staged (vreset! staged (file/size fd)))
+              (let [checks (frame/stage! v #(file/append-bytes! fd %1 %2))]
+                (signal! :staged)
+                (edn/encode checks)))
+            v)]
+    (vswap! mutations conj [op db k v])))
+
+(defn- retry! [txn {:keys [state path store-id]} start id chain mutations]
+  ;; A map-full reported by native commit can require replay after the
+  ;; original mappings closed. The durable chunks are now the byte owners.
+  (if start
+    (let [mapping (io/read-map-fd (:fd @state) path)]
+      (try
+        (let [record (log/read-commit mapping start store-id id chain)]
+          (io/check (= (:end record) (:size mapping)) "Incomplete retry record" {})
+          (replay! txn (:mutations record)))
+        (finally (io/unmap! mapping))))
+    (replay! txn mutations)))
+
 (defn- transact* [handle write f]
-  (if-let [{:keys [state opts fd]} (:journal handle)]
+  (if-let [{:keys [state store-id] :as journal} (:journal handle)]
     (lmdb/locked
       (fn []
         (check-open! state)
-        (if-not (:wal? opts)
-          (write handle f)
-          (let [id (:committed @state)
-                _ (io/check (< id 9223372036854775807) "Journal sequence is exhausted" {:committed id})
-                lsn (inc id)
-                ready (volatile! nil)
-                publishing? (volatile! false)]
-            (try
-              (let [result (write handle
-                             (fn [txn]
-                               (if-let [[mutations result] @ready]
-                                 (do (replay! txn mutations)
-                                     (lmdb/store! txn applied-key (str lsn))
-                                     result)
-                                 (let [mutations (volatile! [])
+        (let [{id :committed chain :chain fd :fd} @state
+              _ (io/check (< id 9223372036854775807) "Journal sequence is exhausted" {:committed id})
+              lsn (inc id)
+              ready (volatile! nil)
+              staged (volatile! nil)
+              publishing? (volatile! false)]
+          (try
+            (let [result (write handle
+                           (fn [txn]
+                             (if-let [[mutations result token] @ready]
+                               (do (retry! txn journal @staged id chain mutations)
+                                   (mark! txn lsn token)
+                                   result)
+                               (do
+                                 (discard-staged! fd staged state)
+                                 (let [mutations (volatile! [(log/seal store-id chain)])
                                        result (binding [lmdb/*record-mutation*
-                                                        (fn [op name k v] (vswap! mutations conj [op name k v]))]
+                                                        (partial record! fd staged mutations)]
                                                 (f txn))]
-                                   (when (seq @mutations)
+                                   (when (< 1 (count @mutations))
                                      (frame/with-encoded lsn @mutations
                                        (fn [ptr size]
-                                         (lmdb/store! txn applied-key (str lsn))
-                                         (vreset! publishing? true)
-                                         (file/append-bytes! fd ptr size)
-                                         (swap! state assoc :appended lsn)
-                                         (file/flush! fd)
-                                         (swap! state assoc :durable lsn)
-                                         (vreset! ready [@mutations result]))))
-                                   result))))]
-                (when @ready (swap! state assoc :committed lsn))
-                result)
-              (catch cpp/jank.runtime.object_ref failure
-                (when @publishing? (swap! state assoc :failure failure))
-                (throw failure))
-              (catch :default _
-                (let [failure (ex-info "Native journal transaction failed" {})]
-                  (when @publishing? (swap! state assoc :failure failure))
-                  (throw failure))))))))
+                                         (let [token (str (io/be32 ptr 12))]
+                                           (mark! txn lsn token)
+                                           (vreset! publishing? true)
+                                           (file/append-bytes! fd ptr size)
+                                           (swap! state assoc :appended lsn)
+                                           (signal! :before-flush)
+                                           (file/flush! fd)
+                                           (swap! state assoc :durable lsn)
+                                           (signal! :after-flush)
+                                           (vreset! ready [(next @mutations) result token])))))
+                                   result)))))]
+              (when @ready
+                (swap! state assoc :committed lsn :chain (nth @ready 2))
+                (signal! :after-commit))
+              result)
+            (catch cpp/jank.runtime.object_ref failure
+              (if @publishing? (swap! state assoc :failure failure) (discard-staged! fd staged state))
+              (throw failure))
+            (catch :default _
+              (let [failure (ex-info "Native journal transaction failed" {})]
+                (if @publishing? (swap! state assoc :failure failure) (discard-staged! fd staged state))
+                (throw failure)))))))
     (write handle f)))
 
 (defn transact-growing [handle f]
@@ -152,22 +220,22 @@
   (transact* handle #(lmdb/transact %1 true %2) f))
 
 (defn sync! [handle force]
-  (if-let [{:keys [state fd]} (:journal handle)]
+  (if-let [{:keys [state]} (:journal handle)]
     (lmdb/locked
       (fn []
         (check-open! state)
-        (file/flush! fd)
+        (file/flush! (:fd @state))
         (lmdb/sync-env! handle force)))
     (lmdb/sync-env! handle force)))
 
 (defn close! [handle]
-  (when-let [{:keys [state fd]} (:journal handle)]
+  (when-let [{:keys [state]} (:journal handle)]
     (lmdb/locked
       (fn []
         (when-not (:closed? @state)
           (swap! state assoc :closed? true)
           (try (lmdb/sync-env! handle 1)
-               (finally (file/close! fd))))))))
+               (finally (file/close! (:fd @state)))))))))
 
 (defn watermarks [handle]
   (let [{:keys [state opts]} (:journal handle)]

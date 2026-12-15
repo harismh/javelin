@@ -1,0 +1,159 @@
+(ns checkpoint-checks
+  (:include "cstdio" "dlmdb.h" "string" "unistd.h")
+  (:require [javelin.checkpoint :as checkpoint]
+            [javelin.columns.io :as io]
+            [javelin.lmdb :as lmdb]
+            [javelin.wal :as wal]))
+
+(def root (first *command-line-args*))
+(defn path [leaf] (str root "/" leaf))
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Checkpoint check failed" {:expected expected :actual actual}))))
+(defn raises? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(defn await! [job]
+  (loop [attempts 1000]
+    (cond
+      (realized? job) @job
+      (zero? attempts) (throw (ex-info "Concurrent checkpoint writer blocked" {}))
+      :else (do (cpp/usleep 5000) (recur (dec attempts))))))
+
+(defn flip-first-byte! [path]
+  (let [handle (io/open-file path "r+b")
+        fd (cpp/unbox (:* FILE) handle)]
+    (try
+      (let [old (cpp/fgetc fd)]
+        (assert (not (neg? old)))
+        (cpp/rewind fd)
+        (assert (not (neg? (cpp/fputc (bit-xor old 1) fd)))))
+      (finally (io/close-file handle)))))
+
+(defn verify-restored! [target expected]
+  (let [raw (lmdb/open target 0 cpp/MDB_NOTLS 8)]
+    (try
+      (lmdb/transact raw false
+        (fn [txn]
+          (check expected (lmdb/lookup txn "version"))
+          (check "named-value"
+                 (lmdb/lookup (assoc txn 1 (lmdb/named-dbi txn "items" 0) 3 "items") "k"))))
+      (finally (lmdb/close-env raw)))))
+
+(let [source (path "source")
+      journal (str source "/" wal/filename)
+      raw (lmdb/open source (* 24 1024 1024) cpp/MDB_NOTLS 8)
+      copy (path "copy")
+      blocks (path "blocks")
+      large (cpp/std.string (cpp/size_t (* 9 1024 1024)) (cpp/char 65))]
+  ;; Seed a second block before journaling, then record named DBI mutations.
+  (lmdb/transact raw true #(lmdb/store! % "large" large))
+  (let [handle (wal/attach raw source {:wal? true} identity)]
+    (try
+      (wal/transact handle
+        (fn [txn]
+          (let [items (lmdb/named-dbi txn "items" cpp/MDB_CREATE)]
+            (lmdb/store! (assoc txn 1 items 3 "items") "k" "named-value"))
+          (lmdb/store! txn "version" "first")))
+      (let [result (binding [checkpoint/*checkpoint-hook*
+                             (fn [step]
+                               (when (= step :copy-prepared)
+                                 (let [before (lmdb/map-size raw)
+                                       growth (try
+                                                (lmdb/transact-growing raw
+                                                  (fn [txn]
+                                                    (lmdb/store! txn "unused-1" large)
+                                                    (lmdb/store! txn "unused-2" large)))
+                                                (catch cpp/jank.runtime.object_ref e (:code (ex-data e))))]
+                                   (check cpp/MDB_MAP_FULL growth)
+                                   (check before (lmdb/map-size raw)))
+                                 (check :committed
+                                        (await! (future (wal/transact handle
+                                                          (fn [txn]
+                                                            (lmdb/store! txn "version" "second")
+                                                            :committed)))))))]
+                     (checkpoint/create! handle copy))]
+        (check result (checkpoint/metadata copy))
+        (check result (checkpoint/verify! copy))
+        (check 1 (:applied-lsn result))
+        (check nil (:revision result))
+        (check "second" (lmdb/transact raw false #(lmdb/lookup % "version"))))
+      (let [manifest (checkpoint/create! handle blocks {:format :blocks})]
+        (check 2 (count (:blocks manifest)))
+        (check 2 (:applied-lsn manifest))
+        (check manifest (checkpoint/verify! blocks)))
+      (let [lost (str blocks "/block-1.bin") hidden (str blocks "/hidden.bin")]
+        (io/replace-file! lost hidden)
+        (try
+          (check true (raises? #(checkpoint/restore! blocks journal (path "lost"))))
+          (check false (io/exists? (path "lost")))
+          (finally (io/replace-file! hidden lost))))
+      (let [damaged (str blocks "/block-0.bin")]
+        (flip-first-byte! damaged)
+        (try
+          (check true (raises? #(checkpoint/verify! blocks)))
+          (check true (raises? #(checkpoint/restore! blocks journal (path "damaged"))))
+          (check false (io/exists? (path "damaged")))
+          (finally (flip-first-byte! damaged))))
+      (let [a (str blocks "/block-0.bin") b (str blocks "/block-1.bin")
+            parking (str blocks "/parking.bin")]
+        (io/replace-file! a parking)
+        (io/replace-file! b a)
+        (io/replace-file! parking b)
+        (try
+          (check true (raises? #(checkpoint/restore! blocks journal (path "swapped"))))
+          (check false (io/exists? (path "swapped")))
+          (finally
+            (io/replace-file! b parking)
+            (io/replace-file! a b)
+            (io/replace-file! parking a))))
+      (let [manifest-path (str copy "/manifest.edn")
+            original (io/read-text manifest-path)]
+        (io/remove-file! manifest-path)
+        (io/write-text! manifest-path (str original " "))
+        (try
+          (check true (raises? #(checkpoint/metadata copy)))
+          (check true (raises? #(checkpoint/restore! copy journal (path "modified"))))
+          (check false (io/exists? (path "modified")))
+          (finally
+            (io/remove-file! manifest-path)
+            (io/write-text! manifest-path original))))
+      (binding [checkpoint/*checkpoint-hook*
+                #(when (= :before-publish %) (throw (ex-info "Interrupted copy" {})))]
+        (check true (raises? #(checkpoint/create! handle (path "interrupted"))))
+        (check false (io/exists? (path "interrupted"))))
+      (binding [checkpoint/*checkpoint-hook*
+                #(when (= :before-restore %) (throw (ex-info "Interrupted restore" {})))]
+        (check true (raises? #(checkpoint/restore! copy journal (path "restore-interrupted"))))
+        (check false (io/exists? (path "restore-interrupted"))))
+      (let [other (path "other")
+            other-raw (lmdb/open other 1048576 cpp/MDB_NOTLS 8)
+            wrong-journal (str other "/" wal/filename)]
+        (try
+          (let [other-handle (wal/attach other-raw other {:wal? true} identity)]
+            (try
+              (wal/transact other-handle #(lmdb/store! % "version" "wrong"))
+              (check true (raises? #(checkpoint/restore! copy wrong-journal (path "wrong"))))
+              (check false (io/exists? (path "wrong")))
+              (finally (wal/close! other-handle))))
+          (finally (lmdb/close-env other-raw))))
+      (doseq [[i checkpoint-dir] (map-indexed vector [copy blocks])]
+        (let [target (path (str "restore-" i))
+              receipt (checkpoint/restore! checkpoint-dir journal target)]
+          (check 2 (:restored-lsn receipt))
+          (verify-restored! target "second")
+          (check true (raises? #(checkpoint/restore! checkpoint-dir journal target)))))
+      (finally
+        (wal/close! handle)
+        (lmdb/close-env raw))))
+  ;; The captured copy owns its reader even if the original handle is closed.
+  (let [handle (lmdb/open source 0 cpp/MDB_NOTLS 8)
+        closed (path "closed")]
+    (try
+      (let [manifest (binding [checkpoint/*checkpoint-hook*
+                               #(when (= % :copy-prepared) (lmdb/close-env handle))]
+                       (checkpoint/create! handle closed))]
+        (check 2 (:applied-lsn manifest))
+        (check true (raises? #(lmdb/transact handle false identity))))
+      (finally (lmdb/close-env handle)))))
+(println :jank-checkpoint-passed)

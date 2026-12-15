@@ -533,12 +533,12 @@ of matching terms, then by TF-IDF within each group.
 
 ### Write-ahead journal
 
-With `{:wal? true}`, the [journal](src/javelin/wal.jank) records the
-key-value mutations for each physical commit in one checksummed frame. The
-[encoder](src/javelin/wal_frame.jank) builds the frame in one buffer and
-the journal writes directly from that buffer. It calls `fsync` before
-DLMDB commits. DLMDB stores the last applied sequence number in the same
-transaction as the data.
+With `{:wal? true}`, the [journal](src/javelin/wal.jank) records each
+physical commit in a checksummed frame. For imports and compaction, the
+[encoder](src/javelin/wal_frame.jank) first streams binary values in chunks
+of at most 1 MiB. The commit frame lists their checksums in order. The
+journal calls `fsync` before DLMDB commits the data, applied sequence
+number and commit checksum together.
 
 Local `d/transact-ack!` shares validation, persistence and snapshot
 publication with `d/transact!`. It skips building the transaction report
@@ -560,10 +560,21 @@ and the byte length of each field. The decoder checks those lengths
 and builds the result in one pass. Other data uses EDN. Journal frames
 carry the encoded bytes unchanged.
 
-On reopen, recovery checks the sequence and checksums, replays complete
-frames beyond that marker and trims an incomplete final frame. One process
-owns the journal. It supports ordinary on-disk Datalog and key-value writes.
-Loading binary columns in bulk requires a store without journaling.
+On reopen, recovery checks the store identity, sequence and checksum chain.
+It replays complete commits beyond the applied marker and trims an
+incomplete tail. The ordinary writer can import and compact journaled
+columns. Keep the connection open when borrowing those columns.
+
+### Checkpoints and recovery
+
+`d/checkpoint!` captures a local journaled Datalog or KV store at a physical
+commit boundary. Writers can continue during the copy. `d/export-journal!` seals
+the later commits through a specific sequence number. Keep both artifacts
+to [restore a fresh directory](examples/jank/README.md#checkpoints-and-recovery).
+The [recovery tests and measurements](benchmarks/recovery/README.md)
+cover concurrent writes, process exits and damaged inputs. Earlier
+development journals lack the new store identity and checksum chain.
+This build cannot reopen those journals.
 
 ### Loopback service
 

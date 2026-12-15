@@ -29,7 +29,8 @@ attributes. A bulk fact encodes its attribute number in one byte.
 A transactional store can combine several compatible catalogs.
 
 Typed loops can skip absent values and decode strings late. The cost of
-a sparse column depends on its ID span. Column imports require a
-non-journaled store. [Importer tests](../../test/jank/columns.jank)
+a sparse column depends on its ID span. Ordinary imports can use the
+[journal](0007-journal-and-group-commit.md). The bounded writer still
+requires a non-journaled store. [Importer tests](../../test/jank/columns.jank)
 and the [sparse layout analysis](../../benchmarks/stats-ceb/overlay-analysis.md)
 cover the format and its space cost.

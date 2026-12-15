@@ -1,0 +1,207 @@
+(ns javelin.checkpoint
+  "Local durable checkpoints of journaled DLMDB stores."
+  (:include "dlmdb.h")
+  (:require [clojure.string :as str]
+            [javelin.checkpoint-file :as file]
+            [javelin.columns.io :as io]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.wal :as wal]))
+
+(def ^:dynamic *checkpoint-hook* nil)
+(def ^:private manifest-name "manifest.edn")
+(def ^:private checksum-name "manifest.crc32")
+(def ^:private block-size (* 8 1024 1024))
+(def ^:private manifest-limit (* 32 1024 1024))
+
+(defn- signal! [stage]
+  (when *checkpoint-hook* (*checkpoint-hook* stage)))
+
+(defn- under [directory name] (str directory "/" name))
+(defn- block-path [directory ordinal] (under directory (str "block-" ordinal ".bin")))
+(defn- data-path [directory] (under directory "data.mdb"))
+
+(defn- check-path! [path]
+  (io/check (and (string? path) (seq path) (not (str/includes? path (str (char 0)))))
+            "Invalid checkpoint path" {:path path}))
+
+(defn- snapshot-metadata [txn]
+  (let [store-id (lmdb/lookup txn "javelin/wal-id")
+        chain (lmdb/lookup txn "javelin/wal-chain")
+        lsn (parse-long (or (lmdb/lookup txn "javelin/wal-applied") "0"))
+        header (some-> (lmdb/lookup txn "javelin/header") edn/read-string)]
+    (io/check (and (wal/journaled? txn) (string? store-id) (seq store-id)
+                   (nat-int? lsn)
+                   (if (zero? lsn) (nil? chain) (and (string? chain) (seq chain))))
+              "Checkpoint requires a journaled database with a store identity" {})
+    (when header
+      (io/check (and (= 1 (:javelin/format header)) (nat-int? (:revision header))
+                     (nat-int? (:high-id header)) (map? (:schema header)))
+                "Invalid checkpoint database header" {}))
+    {:store-id store-id :applied-lsn lsn :chain chain
+     :revision (:revision header) :schema (:schema header) :high-id (:high-id header)
+     :generation (get-in header [:transactional-base :revision])}))
+
+(defn- check-metadata! [actual manifest]
+  (io/check (= actual (select-keys manifest (keys actual)))
+            "Checkpoint snapshot does not match its manifest" {}))
+
+(defn- write-manifest! [directory manifest]
+  (let [path (under directory manifest-name)
+        checksum-path (under directory checksum-name)]
+    (io/write-text! path (edn/encode manifest))
+    (file/sync! path false)
+    (io/write-text! checksum-path (str (:crc32 (file/text-record path manifest-limit))))
+    (file/sync! checksum-path false)))
+
+(defn- entry? [entry]
+  (and (map? entry) (= #{:bytes :crc32} (set (keys entry)))
+       (pos-int? (:bytes entry))
+       (int? (:crc32 entry)) (<= -2147483648 (:crc32 entry) 2147483647)))
+
+(defn- read-manifest! [directory]
+  (let [{checksum :text} (file/text-record (under directory checksum-name) 11)
+        {:keys [text crc32]} (file/text-record (under directory manifest-name) manifest-limit)]
+    (io/check (= (parse-long checksum) crc32) "Checkpoint manifest checksum mismatch" {})
+    (let [{:keys [format version image blocks store-id applied-lsn chain revision schema
+                  high-id generation] :as manifest} (edn/read-string text)]
+      (io/check (and (= version 1) (entry? image)
+                     (string? store-id) (seq store-id)
+                     (nat-int? applied-lsn)
+                     (if (zero? applied-lsn)
+                       (nil? chain)
+                       (and (string? chain) (seq chain)))
+                     (if (nil? revision)
+                       (every? nil? [schema high-id generation])
+                       (and (nat-int? revision) (map? schema) (nat-int? high-id)
+                            (or (nil? generation) (and (nat-int? generation) (<= generation revision)))))
+                     (case format
+                       :copy (nil? blocks)
+                       :blocks (and (vector? blocks) (seq blocks) (every? entry? blocks)
+                                    (every? #(= (:bytes %) block-size) (pop blocks))
+                                    (<= (:bytes (peek blocks)) block-size)
+                                    (= (:bytes image) (reduce +' 0 (map :bytes blocks))))
+                       false))
+                "Invalid checkpoint manifest"
+                {:format format :version version :image image :applied-lsn applied-lsn
+                 :chain? (some? chain) :revision revision :generation generation})
+      manifest)))
+
+(defn metadata
+  "Read a checkpoint manifest and verify its checksum and representation."
+  [directory]
+  (check-path! directory)
+  (read-manifest! directory))
+
+(defn- split! [directory source buffer]
+  (file/with-input source
+    (fn [input total]
+      (loop [left total blocks []]
+        (if (zero? left) blocks
+          (let [n (min left block-size)
+                path (block-path directory (count blocks))
+                crc (file/with-output path
+                      #(file/transfer! input source % buffer n))]
+            (recur (- left n) (conj blocks {:bytes n :crc32 crc}))))))))
+
+(defn- verify-blocks! [directory buffer image blocks]
+  (let [combined (reduce-kv
+                   (fn [crc i block]
+                     (let [{:keys [crc32 bytes]} (file/content! (block-path directory i) nil buffer block)]
+                       (file/combine-crc crc crc32 bytes)))
+                   0 blocks)]
+    (io/check (= (:crc32 image) combined) "Checkpoint blocks do not reconstruct the image" {})))
+
+(defn verify!
+  "Verify the manifest and every image file without modifying the checkpoint."
+  [directory]
+  (let [{:keys [format image blocks] :as manifest} (metadata directory)]
+    (file/with-buffer
+      (fn [buffer]
+        (case format
+          :copy (file/content! (data-path directory) nil buffer image)
+          :blocks (verify-blocks! directory buffer image blocks))))
+    manifest))
+
+(defn- transfer-image! [source staging {:keys [format image blocks]} buffer]
+  (let [output (data-path staging)]
+    (file/with-output output
+      (fn [fd]
+        (case format
+          :copy (file/content! (data-path source) fd buffer image)
+          :blocks (doseq [[i block] (map-indexed vector blocks)]
+                    (file/content! (block-path source i) fd buffer block)))))
+    (when (= format :blocks)
+      (file/content! output nil buffer image))))
+
+(defn create!
+  "Capture and publish one independent checkpoint. :blocks packs the same
+   DLMDB image as :copy into bounded transfer files. The destination must be new."
+  ([handle directory] (create! handle directory {}))
+  ([handle directory {:keys [format] :or {format :copy} :as opts}]
+   (check-path! directory)
+   (when-let [state (get-in handle [:journal :state])]
+     (wal/check-open! state))
+   (io/check (and (#{:copy :blocks} format) (every? #{:format} (keys opts)))
+             "Unsupported checkpoint options" {:options opts})
+   (io/check (not (io/exists? directory)) "Checkpoint destination already exists" {:path directory})
+   (let [staging (io/create-staging! directory)]
+     (try
+       (lmdb/copy-to! handle staging cpp/MDB_CP_COMPACT #(signal! :copy-prepared))
+       (let [source (data-path staging)
+             metadata (lmdb/with-read-only staging snapshot-metadata)
+             manifest (file/with-buffer
+                        (fn [buffer]
+                          (file/sync! source false)
+                          (let [image (file/content! source nil buffer nil)]
+                            (cond-> (assoc metadata :version 1 :format format :image image)
+                              (= format :blocks) (assoc :blocks (split! staging source buffer))))))]
+         (io/remove-file! (under staging "lock.mdb"))
+         (write-manifest! staging manifest)
+         (io/check (= manifest (read-manifest! staging)) "Checkpoint manifest failed verification" {})
+         (when (= format :blocks)
+           (file/with-buffer #(verify-blocks! staging % (:image manifest) (:blocks manifest)))
+           (file/remove! source))
+         (file/publish! staging directory #(signal! :before-publish))
+         (signal! :after-publish)
+         manifest)
+       (finally (file/remove-tree! staging))))))
+
+(defn- restore-image!
+  "Verify a checkpoint and replay a supplied journal into a new independent
+   database directory. The input checkpoint and journal remain unchanged."
+  [directory journal-path target sealed?]
+  (run! check-path! [directory journal-path target])
+  (io/check (not (io/exists? target)) "Restore destination already exists" {:path target})
+  (let [manifest (read-manifest! directory)
+        staging (io/create-staging! target)]
+    (try
+      (file/with-buffer
+        (fn [buffer]
+          (transfer-image! directory staging manifest buffer)
+          (file/with-output (under staging wal/filename)
+            #(file/content! journal-path % buffer nil))))
+      (let [handle (lmdb/open staging 0 cpp/MDB_NOTLS 32766)
+            restored (try
+                       (check-metadata! (lmdb/transact handle false snapshot-metadata) manifest)
+                       (let [lsn (wal/recover-copy! handle staging (assoc manifest :sealed? sealed?))
+                             metadata (lmdb/transact handle false snapshot-metadata)]
+                         (io/check (= lsn (:applied-lsn metadata)) "Unexpected restored journal position" {})
+                         (lmdb/sync-env! handle 1)
+                         (assoc manifest :restored-lsn lsn :restored-revision (:revision metadata)))
+                       (finally (lmdb/close-env handle)))]
+        (io/remove-file! (under staging "lock.mdb"))
+        (file/publish! staging target #(signal! :before-restore))
+        (signal! :after-restore)
+        restored)
+      (finally (file/remove-tree! staging)))))
+
+(defn restore!
+  "Restore an internal copy with either its raw journal or a sealed suffix."
+  [directory journal-path target]
+  (restore-image! directory journal-path target false))
+
+(defn restore-export!
+  "Require the complete, exact extent promised by export-journal!."
+  [directory journal-path target]
+  (restore-image! directory journal-path target true))

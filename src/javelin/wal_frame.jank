@@ -1,14 +1,17 @@
 (ns javelin.wal-frame
-  "Javelin JVW1 frames with ASCII database names."
+  "JVW1 commit records and bounded JVWC binary chunks."
   (:include "string" "jtl/immutable_string.hpp" "zlib.h")
   (:require [javelin.columns.io :as io]
             [javelin.native-string :as native-string]))
 
 (def ^:private magic 0x4a565731)
+(def ^:private chunk-magic 0x4a565743)
+(def chunk-size 1048576)
 (def header-size 16)
 (def ^:private u32-mask 0xffffffff)
 (def ^:private max-body 2147483647)
-(def ^:private write-ops {:put 1 :del 2 :create 3 :clear 4 :drop 5})
+(def ^:private write-ops {:put 1 :del 2 :create 3 :clear 4 :drop 5
+                          :delete-prefix 6 :mapping 7 :seal 8 :segment 9})
 
 (defmacro ^:private write-be! [ptr at width value]
   `(let [data# ~ptr
@@ -58,8 +61,8 @@
       (append-be! buffer 2 (long (.size bytes)))
       (.append out (.data bytes) (.size bytes))
       (case op
-        :put (do (field! buffer k) (field! buffer v))
-        :del (field! buffer k)
+        (:put :mapping :seal :segment) (do (field! buffer k) (field! buffer v))
+        (:del :delete-prefix) (field! buffer k)
         :create (append-be! buffer 4 k)
         (:clear :drop) nil))))
 
@@ -84,6 +87,28 @@
 (defn encode [lsn mutations]
   (with-encoded lsn mutations
     (fn [ptr size] (native-string/owned (cpp/unbox (:* char) ptr) size))))
+
+(defn slice [ptr at]
+  (cpp/box (cpp/+ (cpp/unbox (:* char) ptr) (cpp/size_t at))))
+
+(defn stage!
+  "Stream an ephemeral mapping while its owning callback is active. The
+   ordered checksums go into the frame that commits these chunks together."
+  [{:keys [ptr size]} append!]
+  (let [header (cpp/std.string (cpp/size_t header-size) (cpp/char 0))
+        data (.data header)]
+    (write-be! data 0 4 chunk-magic)
+    (loop [at 0 checks []]
+      (if (< at size)
+        (let [n (min chunk-size (- size at))
+              crc (long (mapping-crc ptr at n))]
+          (write-be! data 4 4 n)
+          (write-be! data 8 4 (bit-and u32-mask (bit-not n)))
+          (write-be! data 12 4 crc)
+          (append! (cpp/box data) header-size)
+          (append! (slice ptr at) n)
+          (recur (+ at n) (conj checks crc)))
+        checks))))
 
 (defn- need! [position length end]
   (io/check (<= length (- end position))
@@ -111,13 +136,13 @@
                     "Journal requires an ASCII database name" {:offset position})
           (recur
             (case op
-              1 (let [[k next] (read-field ptr payload end)
-                      [v next] (read-field ptr next end)]
-                  (f :put db-name k v)
-                  next)
-              2 (let [[k next] (read-field ptr payload end)]
-                  (f :del db-name k nil)
-                  next)
+              (1 7 8 9) (let [[k next] (read-field ptr payload end)
+                               [v next] (read-field ptr next end)]
+                           (f (case op 1 :put 7 :mapping 8 :seal 9 :segment) db-name k v)
+                           next)
+              (2 6) (let [[k next] (read-field ptr payload end)]
+                      (f (if (= op 2) :del :delete-prefix) db-name k nil)
+                      next)
               3 (do (need! payload 4 end)
                     (f :create db-name (io/be32 ptr payload) nil)
                     (+ payload 4))
@@ -136,7 +161,8 @@
             complement (io/be32 ptr (+ at 8))
             expected (io/be32 ptr (+ at 12))
             start (+ at header-size)]
-        (io/check (and (= tag magic) (<= 11 n max-body)
+        (io/check (and (or (and (= tag magic) (<= 11 n max-body))
+                           (and (= tag chunk-magic) (<= 1 n chunk-size)))
                        (= (bit-and u32-mask (bit-not n)) complement))
                   "Invalid journal frame header" {:offset at})
         (if (> n (- remaining header-size))
@@ -144,4 +170,6 @@
           (do
             (io/check (= expected (mapping-crc ptr start n))
                       "Journal checksum mismatch" {:offset at})
-            {:lsn (io/be64 ptr start) :start start :end (+ start n)}))))))
+            (if (= tag chunk-magic)
+              {:chunk? true :ptr (slice ptr start) :size n :crc expected :end (+ start n)}
+              {:lsn (io/be64 ptr start) :crc expected :start start :end (+ start n)})))))))

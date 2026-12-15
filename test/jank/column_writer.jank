@@ -41,8 +41,8 @@
                        {:db/id 4 :row/score 40 :row/label "four"}])
   (d/export-columns! @source columns-dir))
 
-;; Invalid inputs leave the path reusable. A journaled store cannot
-;; publish binary columns outside its journal.
+;; Invalid inputs leave the path reusable. The standalone lazy writer
+;; remains unavailable for journaled stores.
 (assert (fails? #(d/open-column-writer nil)))
 (assert (fails? #(d/fill-columns-lazy! target-dir schema columns-dir 6)))
 (assert (fails? #(d/fill-columns-lazy! target-dir

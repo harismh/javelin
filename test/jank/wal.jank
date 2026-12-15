@@ -4,7 +4,8 @@
             [javelin.lmdb :as lmdb]
             [javelin.wal :as wal]
             [javelin.wal-file :as file]
-            [javelin.wal-frame :as frame]))
+            [javelin.wal-frame :as frame]
+            [javelin.wal-log :as log]))
 
 (defn check [expected actual]
   (when-not (= expected actual)
@@ -97,7 +98,11 @@
 
     ;; Deliberately leave a complete durable frame absent from the LMDB transaction,
     ;; then exercise both a partial header and a partial body on later frames.
-    (let [second (frame/encode 2 [[:del nil "first" nil]
+    (let [h (attach directory {})
+          {:keys [store-id state]} (:journal h)
+          _ (close! h)
+          second (frame/encode 2 [(log/seal store-id (:chain @state))
+                                  [:del nil "first" nil]
                                   [:create "sub" 0x40000 nil]
                                   [:put "sub" "nested" value]
                                   [:put nil "replayed" value]])

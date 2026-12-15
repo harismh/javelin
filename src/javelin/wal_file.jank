@@ -1,15 +1,21 @@
 (ns javelin.wal-file
   "Exclusive ownership, append, fsync and truncation for a local journal."
-  (:include "cerrno" "fcntl.h" "sys/file.h" "unistd.h" "jtl/immutable_string.hpp")
+  (:include "cerrno" "fcntl.h" "sys/file.h" "sys/stat.h" "unistd.h" "jtl/immutable_string.hpp")
   (:require [javelin.columns.io :as io]))
 
 (cpp/raw "
 namespace javelin_wal_file {
-constexpr int open_flags = O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC;
+constexpr int open_flags = O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW;
 constexpr int dir_flags = O_RDONLY | O_CLOEXEC;
 constexpr int lock_flags = LOCK_EX | LOCK_NB;
 constexpr int interrupted = EINTR;
+constexpr int end = SEEK_END;
 int error_number() { return errno; }
+bool current_file(int fd, char const *path) {
+  struct stat opened{}, named{};
+  return fstat(fd, &opened) == 0 && lstat(path, &named) == 0 && S_ISREG(opened.st_mode)
+    && opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
 }")
 
 (defn- check [op result]
@@ -31,6 +37,9 @@ int error_number() { return errno; }
         locked? (volatile! false)]
     (try
       (check :lock (cpp/flock fd cpp/javelin_wal_file.lock_flags))
+      ;; A rotation could have replaced the pathname between open and flock.
+      (io/check (cpp/javelin_wal_file.current_file fd (cpp/cast (:* (:const char)) path))
+                "Journal changed while acquiring ownership" {:path path})
       (let [parent (check :open-directory (cpp/open (cpp/cast (:* (:const char)) root) cpp/javelin_wal_file.dir_flags))]
         (try (flush! parent) (finally (close! parent))))
       (vreset! locked? true)
@@ -40,6 +49,9 @@ int error_number() { return errno; }
 (defn truncate! [fd size]
   (check :truncate (cpp/ftruncate fd (cpp/cast cpp/off_t size)))
   (flush! fd))
+
+(defn size [fd]
+  (long (check :seek (cpp/lseek fd 0 cpp/javelin_wal_file.end))))
 
 (defn append-bytes! [fd address size]
   (let [ptr (cpp/unbox (:* char) address)]

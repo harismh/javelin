@@ -1,7 +1,9 @@
 (ns javelin.core
   "Javelin on jank. Embedded databases, read-only column snapshots and loopback clients."
   (:refer-clojure :exclude [sync])
-  (:require [javelin.columns :as columns]
+  (:require [javelin.checkpoint :as checkpoint]
+            [javelin.wal-segment :as segment]
+            [javelin.columns :as columns]
             [javelin.columns.ingest :as ingest]
             [javelin.columns.source :as column-source]
             [javelin.csv :as csv]
@@ -104,6 +106,44 @@
 (defn conn? [conn]
   (if (remote/datalog? conn) (and (not (remote/tx? conn)) (not (closed? conn)))
       (store/conn? conn)))
+
+(defn- checkpoint-handle [db]
+  (when (remote/handle? db)
+    (throw (ex-info "Checkpoints require a local store" {})))
+  (let [handle (if (and (map? db) (:env db))
+                 (do
+                   (when (or (:environment-view? db) (kv/closed-kv? db))
+                     (throw (ex-info "Expected an open KV store or Datalog connection" {})))
+                   (:env db))
+                 (store/checkpoint-handle db))]
+    (when-not (:journal handle)
+      (throw (ex-info "Checkpoints require a journaled store" {})))
+    handle))
+
+(defn checkpoint!
+  "Publish a consistent copy of a local journaled connection or KV store
+   in a new directory. Choose :copy (default) or :blocks as :format."
+  ([db directory] (checkpoint! db directory {}))
+  ([db directory options]
+   (checkpoint/create! (checkpoint-handle db) directory options)))
+
+(defn export-journal!
+  "Write the commits since a checkpoint to a new, sealed file. Keep the
+   original journal intact. Returns the inclusive :through LSN."
+  [db directory path]
+  (segment/export! (checkpoint-handle db) (checkpoint/metadata directory) path))
+
+(defn rotate-journal!
+  "Verify the checkpoint and replace the live journal with its suffix.
+   Retain the prior file at the returned :archive path."
+  [db directory]
+  (segment/rotate! (checkpoint-handle db) (checkpoint/verify! directory)))
+
+(defn restore-checkpoint!
+  "Verify a checkpoint and its sealed export-journal! file, then publish
+   an independent database at a new path."
+  [directory journal-path target]
+  (checkpoint/restore-export! directory journal-path target))
 
 (defn db [conn]
   (if (remote/datalog? conn) (remote/db conn) (store/db conn)))

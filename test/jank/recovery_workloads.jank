@@ -1,0 +1,140 @@
+(ns recovery-workloads
+  "Small deterministic recovery checks, adapted from Datalevin fc56446e.
+   Sources are write-bench/src/datalevin_bench/core.clj (person identity,
+   indexed read and upsert) and tpcc-bench/src/datalevin_tpcc/{txns,common}.clj
+   (new-order, stock replenishment, invalid-item rollback and payment).
+   These fixtures only check recovery."
+  (:require [javelin.core :as d]))
+
+(def root (first *command-line-args*))
+(def source (str root "/source"))
+(def schema
+  {:person/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :person/first-name {:db/valueType :db.type/string}
+   :person/last-name {:db/valueType :db.type/string}
+   :person/age {:db/valueType :db.type/long}
+   :warehouse/ytd {:db/valueType :db.type/double}
+   :district/next-order {:db/valueType :db.type/long}
+   :district/ytd {:db/valueType :db.type/double}
+   :customer/balance {:db/valueType :db.type/double}
+   :customer/ytd-payment {:db/valueType :db.type/double}
+   :customer/payment-count {:db/valueType :db.type/long}
+   :item/id {:db/valueType :db.type/long :db/unique :db.unique/identity}
+   :item/price {:db/valueType :db.type/double}
+   :stock/item {:db/valueType :db.type/ref}
+   :stock/quantity {:db/valueType :db.type/long}
+   :stock/ytd {:db/valueType :db.type/long}
+   :stock/order-count {:db/valueType :db.type/long}
+   :stock/remote-count {:db/valueType :db.type/long}
+   :order/id {:db/valueType :db.type/long}
+   :order/customer {:db/valueType :db.type/ref}
+   :line/order {:db/valueType :db.type/ref}
+   :line/stock {:db/valueType :db.type/ref}
+   :line/quantity {:db/valueType :db.type/long}
+   :line/amount {:db/valueType :db.type/double}
+   :history/amount {:db/valueType :db.type/double}
+   :history/customer {:db/valueType :db.type/ref}})
+
+(defn- row [db id] (or (d/entity db id) (throw (ex-info "Missing fixture row" {:id id}))))
+(defn- eid [db id] (:db/id (row db id)))
+
+(defn- new-order! [conn items]
+  (d/with-transaction [tx conn]
+    (let [db @tx
+          district (row db 2)
+          order-id (:district/next-order district)
+          report (d/transact! tx [[:db/add 2 :district/next-order (inc order-id)]
+                                  {:db/id -1 :order/id order-id :order/customer 3}])
+          order (get-in report [:tempids -1])]
+      (loop [remaining (seq items)]
+        (if-let [[item-id qty remote?] (first remaining)]
+          (if-let [item (d/entity @tx [:item/id item-id])]
+            (let [stock (row @tx (if (= item-id 1) 6 7))
+                  quantity (- (:stock/quantity stock) qty)
+                  quantity (if (>= quantity 10) quantity (+ quantity 91))]
+              (d/transact! tx
+                [[:db/add (:db/id stock) :stock/quantity quantity]
+                 [:db/add (:db/id stock) :stock/ytd (+ (:stock/ytd stock) qty)]
+                 [:db/add (:db/id stock) :stock/order-count (inc (:stock/order-count stock))]
+                 [:db/add (:db/id stock) :stock/remote-count
+                  (+ (:stock/remote-count stock) (if remote? 1 0))]
+                 {:db/id -1 :line/order order :line/stock (:db/id stock)
+                  :line/quantity qty :line/amount (* qty (:item/price item))}])
+              (recur (next remaining)))
+            (do (d/abort-transact tx) :rolled-back))
+          :committed)))))
+
+(defn- payment! [conn amount]
+  (d/with-transaction [tx conn]
+    (let [db @tx customer (row db 3)]
+      (d/transact! tx
+        [[:db/add 1 :warehouse/ytd (+ (:warehouse/ytd (row db 1)) amount)]
+         [:db/add 2 :district/ytd (+ (:district/ytd (row db 2)) amount)]
+         [:db/add 3 :customer/balance (- (:customer/balance customer) amount)]
+         [:db/add 3 :customer/ytd-payment (+ (:customer/ytd-payment customer) amount)]
+         [:db/add 3 :customer/payment-count (inc (:customer/payment-count customer))]
+         {:db/id -1 :history/customer 3 :history/amount amount}])
+      :committed)))
+
+(defn- state [db]
+  {:revision (:revision db)
+   :eav (d/datoms db :eav)
+   :ave (d/datoms db :ave)
+   :people (d/q '[:find ?id ?first ?last ?age
+                   :where [?e :person/id ?id] [?e :person/first-name ?first]
+                          [?e :person/last-name ?last] [?e :person/age ?age]] db)
+   :lines (d/q '[:find ?order ?stock ?qty ?amount
+                  :where [?e :line/order ?order] [?e :line/stock ?stock]
+                         [?e :line/quantity ?qty] [?e :line/amount ?amount]] db)})
+
+(let [expected (volatile! nil)]
+  (d/with-conn [conn (d/create-conn source schema {:wal? true})]
+    ;; Bulk person load followed by an indexed read and identity upserts.
+    (d/transact! conn
+      [{:db/id 1 :warehouse/ytd 0.0}
+       {:db/id 2 :district/next-order 1 :district/ytd 0.0}
+       {:db/id 3 :customer/balance 0.0 :customer/ytd-payment 0.0 :customer/payment-count 0}
+       {:db/id 4 :item/id 1 :item/price 2.0}
+       {:db/id 5 :item/id 2 :item/price 3.0}
+       {:db/id 6 :stock/item 4 :stock/quantity 15 :stock/ytd 0 :stock/order-count 0 :stock/remote-count 0}
+       {:db/id 7 :stock/item 5 :stock/quantity 15 :stock/ytd 0 :stock/order-count 0 :stock/remote-count 0}
+       {:person/id "a" :person/first-name "Avery" :person/last-name "Adams" :person/age 20}
+       {:person/id "b" :person/first-name "Maya" :person/last-name "Chen" :person/age 30}])
+    (doseq [format [:copy :blocks]]
+      (d/checkpoint! conn (str root "/checkpoint-" (name format)) {:format format}))
+    (assert (= #{["a" "Avery" "Adams" 20]}
+               (d/q '[:find ?id ?first ?last ?age :in $ ?id
+                      :where [?e :person/id ?id] [?e :person/first-name ?first]
+                             [?e :person/last-name ?last] [?e :person/age ?age]] @conn "a")))
+    (let [a (eid @conn [:person/id "a"])
+          report (d/transact! conn [{:person/id "a" :person/age 21}
+                                    {:person/id "c" :person/first-name "Leo"
+                                     :person/last-name "Ali" :person/age 40}])]
+      (assert (= a (eid (:db-after report) [:person/id "a"]))))
+    (assert (= :committed (new-order! conn [[1 5 false] [2 7 true]])))
+    (let [before (state @conn)]
+      ;; The first line stages real updates before the missing item aborts.
+      (assert (= :rolled-back (new-order! conn [[1 1 false] [999 1 false]])))
+      (assert (= before (state @conn))))
+    (assert (= :committed (payment! conn 10.0)))
+    (assert (= [10 5 1 0] ((juxt :stock/quantity :stock/ytd :stock/order-count :stock/remote-count)
+                           (row @conn 6))))
+    (assert (= [99 7 1 1] ((juxt :stock/quantity :stock/ytd :stock/order-count :stock/remote-count)
+                           (row @conn 7))))
+    (assert (= [10.0 10.0 -10.0 10.0 1]
+               [(:warehouse/ytd (row @conn 1)) (:district/ytd (row @conn 2))
+                (:customer/balance (row @conn 3)) (:customer/ytd-payment (row @conn 3))
+                (:customer/payment-count (row @conn 3))]))
+    (vreset! expected (state @conn))
+    (doseq [format [:copy :blocks]]
+      (let [suffix (name format)
+            checkpoint (str root "/checkpoint-" suffix)
+            journal (str root "/journal-" suffix)
+            target (str root "/restored-" suffix)]
+        (d/export-journal! conn checkpoint journal)
+        (d/restore-checkpoint! checkpoint journal target)
+        (d/with-conn [restored (d/create-conn target)]
+          (assert (= @expected (state @restored)))))))
+  (assert (some? @expected)))
+
+(println :jank-recovery-workloads-passed)

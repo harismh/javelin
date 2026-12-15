@@ -4,11 +4,10 @@
 
 ## Problem
 
-[Recovery today](../../src/javelin/wal.jank) opens the existing DLMDB
-environment, reads its applied sequence number and verifies a journal
-starting at 1. It cannot consume an arbitrarily shortened log. A journal
-of key-value operations also needs a usable base from which to replay.
-A newer marker alone cannot establish that every referenced page survived.
+[Physical redo](../../src/javelin/wal.jank) needs a usable base and a
+contiguous sequence of changes. A newer marker alone cannot establish
+that every referenced page survived. Truncating a journal without a
+verified recovery point can make the remaining records unusable.
 
 ## Proposal
 
@@ -52,8 +51,28 @@ referenced file. Retain blocks needed by older snapshots, recoverable log
 segments, checkpoints and [replicas](0018-replicas-and-transport.md).
 Recover or collect unreferenced files left by interrupted publication.
 
-Keep journaled column operations disabled until the chosen path passes
-the recovery tests.
+## Prototype
+
+The [ordinary writer](../../test/jank/journal_columns.jank) stages binary
+values in chunks of up to 1 MiB. The commit frame records their ordered
+checksums, store identity and previous commit checksum. Redo reserves each
+value in DLMDB and copies the verified chunks directly into place.
+Recovery drops a trailing group of chunks that lacks a commit frame.
+The separate bounded writer still requires a non-journaled store.
+
+The [checkpoint API](../../examples/jank/README.md#checkpoints-and-recovery)
+publishes a compact DLMDB image as one file or as 8 MiB transfer blocks.
+Both contain the live columns and pools inside the image. Independently
+stored immutable columns remain an open experiment.
+
+An [export](../../src/javelin/wal_segment.jank) pins the journal extent
+under the writer lock. It declares the base and final LSN, their checksums
+and the exact number of bytes between them. Restore verifies the image
+and export, replays into a staging directory and syncs it before publication.
+The separate rotation operation holds the writer lock while installing
+the suffix and keeps the old log under a unique archive name.
+The [first recovery experiments](../../benchmarks/recovery/README.md)
+cover process exits. Archive reclamation and power loss remain open.
 
 ## Acceptance
 

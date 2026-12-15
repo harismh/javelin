@@ -1,0 +1,119 @@
+(ns javelin.checkpoint-file
+  "Bounded local file transfer and durable directory publication."
+  (:include "cerrno" "cstdint" "cstdio" "cstdlib" "fcntl.h" "filesystem" "sys/stat.h" "unistd.h" "zlib.h")
+  (:require [javelin.columns.io :as io]
+            [javelin.native-string :as native-string]
+            [javelin.wal-file :as wal-file]))
+
+(cpp/raw "
+namespace javelin_checkpoint_file {
+constexpr int read_flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+constexpr int write_flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
+constexpr int dir_flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY;
+constexpr int interrupted = EINTR;
+int error_number() { return errno; }
+int64_t regular_size(int fd) {
+  struct stat info{};
+  if (fstat(fd, &info) == -1) return -1;
+  if (!S_ISREG(info.st_mode)) { errno = EINVAL; return -1; }
+  return info.st_size;
+}
+}")
+
+(defn- checked [op path rc]
+  (io/check (not (neg? rc)) "Checkpoint file operation failed"
+            {:op op :path path :errno (cpp/javelin_checkpoint_file.error_number)})
+  rc)
+
+(defn sync! [path directory?]
+  (let [fd (checked :open path
+             (cpp/open (cpp/cast (:* (:const char)) path) (if directory? (cpp/int cpp/javelin_checkpoint_file.dir_flags)
+                                            (cpp/int cpp/javelin_checkpoint_file.read_flags))))]
+    (try (wal-file/flush! fd)
+         (finally (wal-file/close! fd)))))
+
+(defn remove-tree! [path]
+  (cpp/std.filesystem.remove_all
+    (cpp/std.filesystem.path (cpp/cast cpp/std.string path)))
+  nil)
+
+(defn remove! [path] (checked :unlink path (cpp/unlink path)) nil)
+
+(defn publish! [stage target ready!]
+  (let [parent (.parent_path (cpp/std.filesystem.path (cpp/cast cpp/std.string target)))
+        parent (if (.empty parent) "." (.string parent))]
+    (sync! stage true)
+    (ready!)
+    (io/publish! stage target)
+    (sync! parent true)))
+
+(defn with-input [path f]
+  (let [fd (checked :open path (cpp/open (cpp/cast (:* (:const char)) path) cpp/javelin_checkpoint_file.read_flags))]
+    (try
+      (f fd (checked :regular-file-size path (long (cpp/javelin_checkpoint_file.regular_size fd))))
+      (finally (wal-file/close! fd)))))
+
+(defn with-output [path f]
+  (let [fd (checked :create path (cpp/open (cpp/cast (:* (:const char)) path) cpp/javelin_checkpoint_file.write_flags 384))]
+    (try (let [result (f fd)]
+           (wal-file/flush! fd)
+           result)
+         (finally (wal-file/close! fd)))))
+
+(defn with-buffer [f]
+  (let [ptr (cpp/cast (:* char) (cpp/malloc 1048576))]
+    (io/check (cpp/!= ptr cpp/nullptr) "Cannot allocate checkpoint I/O buffer" {})
+    (try (f (cpp/box ptr))
+         (finally (cpp/free ptr)))))
+
+(defn transfer!
+  "Read exactly n bytes at the current position, optionally writing to output.
+   Return CRC32 of the transferred bytes. Scratch usage is at most 1 MiB."
+  [fd path output buffer n]
+  (let [ptr (cpp/unbox (:* char) buffer)
+        bytes (cpp/unsafe-cast (:* (:const Bytef)) ptr)]
+    (loop [left n crc 0]
+      (if (zero? left) crc
+        (let [got (long (cpp/read fd ptr (cpp/size_t (min left 1048576))))]
+          (cond
+            (pos? got)
+            (do
+              (when output (wal-file/append-bytes! output buffer got))
+              (recur (- left got) (long (cpp/int32_t (cpp/crc32 (cpp/uint32_t crc) bytes (cpp/uInt got))))))
+            (zero? got) (throw (ex-info "Truncated checkpoint input" {:path path :remaining left}))
+            (= cpp/javelin_checkpoint_file.interrupted (cpp/javelin_checkpoint_file.error_number)) (recur left crc)
+            :else (checked :read path got)))))))
+
+(defn content! [path output buffer expected]
+  (with-input path
+    (fn [input size]
+      (when expected
+        (io/check (= size (:bytes expected)) "Unexpected checkpoint file length" {:path path}))
+      (let [summary {:bytes size :crc32 (transfer! input path output buffer size)}]
+        (when expected
+          (io/check (= summary expected) "Checkpoint checksum mismatch" {:path path}))
+        summary))))
+
+(defn combine-crc [left right length]
+  (long (cpp/int32_t (cpp/crc32_combine (cpp/uint32_t left) (cpp/uint32_t right)
+                                           (cpp/long length)))))
+
+(defn text-record [path limit]
+  (with-input path
+    (fn [fd size]
+      (io/check (<= 1 size limit) "Invalid checkpoint manifest length" {:path path :size size})
+      (let [ptr (cpp/cast (:* char) (cpp/malloc (cpp/size_t size)))]
+        (io/check (cpp/!= ptr cpp/nullptr) "Cannot allocate checkpoint manifest buffer" {})
+        (try
+          (loop [at 0]
+            (if (= at size)
+              {:text (native-string/owned ptr size)
+               :crc32 (long (cpp/int32_t (cpp/crc32 0 (cpp/unsafe-cast (:* (:const Bytef)) ptr)
+                                                   (cpp/uInt size))))}
+              (let [got (long (cpp/read fd (cpp/+ ptr (cpp/long at)) (cpp/size_t (- size at))))]
+                (cond
+                  (pos? got) (recur (+ at got))
+                  (zero? got) (throw (ex-info "Truncated checkpoint manifest" {:path path}))
+                  (= cpp/javelin_checkpoint_file.interrupted (cpp/javelin_checkpoint_file.error_number)) (recur at)
+                  :else (checked :read path got)))))
+          (finally (cpp/free ptr)))))))

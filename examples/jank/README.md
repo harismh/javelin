@@ -191,8 +191,51 @@ To admit a column directory, use `(d/fill-transactional-columns! conn path n)`
 with the exact fact count and matching schema. Multiple admissions require
 disjoint attributes and no intervening regular writes. Alternatively, bind
 `d/*transactional-column-fill*` to `true` around `d/fill-db` to build and
-admit a temporary snapshot from datoms. Journaled writes reject binary
-column admission.
+admit a temporary snapshot from datoms. For a journaled import use the
+ordinary connection. Keep it open throughout `d/with-transactional-columns`
+so the reader can use the recovered database.
+
+### Checkpoints and recovery
+
+Use a local on-disk Datalog connection or KV handle with `{:wal? true}`.
+Each output path must be new. The source, checkpoint directory, exported
+file and recovered database are independent.
+
+```clojure
+(d/with-conn [conn (d/create-conn "./live" {:score {:db/valueType :db.type/long}}
+                                  {:wal? true})]
+  (d/transact! conn [[:db/add 1 :score 10]])
+  (d/checkpoint! conn "./base")
+  (d/transact! conn [[:db/add 1 :score 11]])
+  (d/export-journal! conn "./base" "./changes.wal"))
+
+(d/restore-checkpoint! "./base" "./changes.wal" "./restored")
+(d/with-conn [conn (d/get-conn "./restored")]
+  (assert (= 11 (:score (d/entity @conn 1)))))
+```
+
+The default checkpoint contains a compact DLMDB image. Pass
+`{:format :blocks}` to store the image in checksummed files of up to
+8 MiB each. Both formats include the catalog, imported columns, private
+pages that have been compacted and the applied journal position. A writer
+that needs to grow the map during the copy can receive `MDB_MAP_FULL`.
+
+Keep the checkpoint and its sealed export together. The export's
+`:through` value identifies the last included physical commit. Later
+writes require a new export. Restore checks the complete range and
+publishes the destination only after replay succeeds. Use the export
+file here, since a live journal can still be growing.
+
+`(d/rotate-journal! conn "./base")` verifies the checkpoint, pauses
+commits while it writes the suffix and replaces the live journal.
+The receipt's `:archive` path retains the old file. Rotation does not
+reclaim disk space automatically. Keep prior recovery artifacts until
+all readers and backup users have moved on.
+
+The journal format now requires a persistent store identity and a
+chain of commit checksums. Earlier development journals lack these
+fields and cannot be opened by this build. An established journal
+cannot be disabled by reopening with `{:wal? false}`.
 
 ### Editing a large import
 

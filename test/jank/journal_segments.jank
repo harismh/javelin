@@ -1,0 +1,66 @@
+(ns journal-segment-checks
+  (:require [javelin.core :as d]
+            [javelin.columns.io :as io]))
+
+(def root (first *command-line-args*))
+(defn path [part] (str root "/" part))
+(defn refused? [f] (try (f) false (catch :default _ true)))
+(defn read-value [db] (d/get-value db "items" "one" :string :long))
+(defn put! [db value] (d/transact-kv db "items" [[:put "one" value]] :string :long))
+
+(d/with-conn [plain (d/create-conn (path "plain"))]
+  (assert (refused? #(d/checkpoint! plain (path "unlogged"))))
+  (assert (not (io/exists? (path "unlogged")))))
+
+;; A Datalog environment view exposes watermarks without giving its
+;; caller permission to replace the journal.
+(d/with-conn [conn (d/create-conn (path "datalog") {} {:wal? true})]
+  (d/checkpoint! conn (path "datalog-base"))
+  (assert (refused? #(d/rotate-journal! (d/datalog-kv conn) (path "datalog-base")))))
+
+(let [source (path "source")
+      checkpoint (path "base")
+      fork (path "fork")
+      db (d/open-kv source {:mapsize 8 :wal? true})]
+  (try
+    (d/open-dbi db "items")
+    (put! db 1)
+    (let [base (d/checkpoint! db checkpoint)
+          empty-log (d/export-journal! db checkpoint (path "empty"))]
+      (assert (= (:applied-lsn base) (:through empty-log)))
+      (assert (zero? (:bytes empty-log)))
+      (assert (refused? #(d/export-journal! db checkpoint (path "empty"))))
+      (d/restore-checkpoint! checkpoint (path "empty") fork))
+    (put! db 2)
+    ;; A restored branch can have the same store ID, schema and LSN
+    ;; and still disagree with this writer about the last commit.
+    (let [branch (d/open-kv fork)]
+      (try
+        (assert (= 1 (read-value branch)))
+        (put! branch 3)
+        (d/checkpoint! branch (path "diverged"))
+        (assert (= (d/txlog-watermarks branch) (d/txlog-watermarks db)))
+        (assert (refused? #(d/export-journal! db (path "diverged") (path "bad"))))
+        (assert (refused? #(d/rotate-journal! db (path "diverged"))))
+        (assert (not (io/exists? (path "bad"))))
+        (finally (d/close-kv branch))))
+    (let [receipt (d/rotate-journal! db checkpoint)]
+      (assert (io/exists? (:archive receipt)))
+      (assert (pos? (:bytes receipt))))
+    ;; No intervening close. This append must go to the replacement file.
+    (put! db 4)
+    (d/open-dbi db "other")
+    (d/transact-kv db "other" [[:put "k" "v"]] :string :string)
+    (d/export-journal! db checkpoint (path "suffix"))
+    (finally (d/close-kv db)))
+  (assert (refused? #(d/checkpoint! db (path "closed"))))
+  (assert (refused? #(d/open-kv source {:wal? false})))
+  (d/restore-checkpoint! checkpoint (path "suffix") (path "recovered"))
+  (doseq [dir [source (path "recovered")]]
+    (let [db (d/open-kv dir)]
+      (try
+        (assert (= 4 (read-value db)))
+        (assert (= "v" (d/get-value db "other" "k" :string :string)))
+        (finally (d/close-kv db))))))
+
+(println :journal-segments-passed)
