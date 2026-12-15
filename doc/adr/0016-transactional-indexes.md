@@ -66,25 +66,41 @@ recovered edges from a checkpoint that predates the changes.
 ## Ordering
 
 U+10000 sorts before U+E000 in [Datalog's UTF-16 order](../../src/javelin/query/expression.jank)
-and after it in UTF-8. Compare [CESU-8](https://www.unicode.org/reports/tr26/tr26-4.html)
-as an internal sort key with big-endian UTF-16. Keep the original string
-as the value. For both candidates, escape a zero byte as `00 01` and
-terminate the field with `00 00` before appending the entity ID.
+and after it in UTF-8. Applying a limit in the wrong order can omit a row
+that belongs on the first page.
 
-Two assumptions in the [hex codec](../../src/javelin/index.jank) need
-to change for binary keys.
+The [format 2 codec](../../src/javelin/index.jank) uses
+[CESU-8](https://www.unicode.org/reports/tr26/tr26-4.html) internally
+for strings, keyword names and namespaces, including tuple components.
+It encodes supplementary characters as two three-byte surrogate units.
+This keeps ASCII at one byte per nonzero character and trades space for
+some non-ASCII text compared with big-endian UTF-16. Values in rows and
+query results retain their original representation.
 
-1. With the current `!` terminator, a CESU-8 key for `"a "` sorts before
-   `"a"` because space is byte `20` and `!` is `21`. The proposed
-   terminator sorts before every encoded continuation of the string.
-2. The [prepared scan](../../src/javelin/query/projection.jank) and
-   [AVE seek](../../src/javelin/core.jank) use `prefix + "~"` as an upper
-   bound. That excludes keys starting with `~` or a higher byte. Use the
-   exclusive successor of the attribute prefix or stop at the first key
-   outside the prefix.
+Escape a zero byte as `00 01` and end each string field with `00 00`.
+The terminator sorts before any continuation, so `"a"` precedes both
+`"a\u0000"` and `"a "`. The entity ID still breaks ties in AVE order.
+Numeric fields and entity IDs keep their fixed widths.
 
-Version the encoding and rebuild the affected indexes before using the
-new order. Retain fallback for incompatible collations and oversized keys.
+[Prepared scans](../../src/javelin/query/projection.jank),
+[public seeks](../../src/javelin/core.jank) and
+[disk snapshots](../../src/javelin/row_index.jank) use unsigned byte
+order. The exclusive upper bound for a prefix increments its rightmost
+byte below `ff` and drops any trailing `ff` bytes. An empty or all-`ff`
+prefix has no upper bound. This includes values starting with `~` or a
+higher byte. A value that cannot be encoded or exceeds the key limit
+disables persistent range scans for that attribute.
+
+### Upgrading a store
+
+After journal recovery, [opening a format 1 store](../../src/javelin/store.jank)
+through an ordinary connection rebuilds AVE from the current entity
+records and recomputes overflow counts. Transactional column bases have
+no persistent AVE to populate. The upgrade clears the retired-key cache
+and its coverage interval while keeping the remote entity history.
+The keys and format change commit together. A journaled upgrade advances
+the log sequence without creating a logical revision. The format check
+prevents older builds from writing hex keys into an upgraded store.
 
 ### Byte ordering check
 
@@ -99,8 +115,12 @@ through three over these Unicode code points, shown in hexadecimal.
 Sort the strings by UTF-16 code unit, encode each key with the same
 entity suffix and compare adjacent keys as unsigned bytes. Both candidates
 had 273 adjacent ordering violations with `!` and zero with `00 00`.
-This check covers framing only. Cursor bounds and end-to-end ordering
-still need database tests.
+The [database test](../../test/jank/binary_keys.jank) assigns entity IDs
+in reverse order and checks the same 4,369 strings through DLMDB and
+the public API. [Projection tests](../../test/jank/projection.jank)
+compare limited pages with the evaluator. The
+[recovery driver](../../test/jank/recovery_driver.jank) checks binary
+key insertion and removal across a checkpoint and journal replay.
 
 ## Acceptance
 

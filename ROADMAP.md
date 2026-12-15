@@ -47,7 +47,8 @@ still see revision 100 after the second write changes the same row.
 M0 measures the existing engine. M1 tests snapshot lifetime and paged
 columns. M2 adds recovery for both writers on imported stores.
 
-M3 now covers [incoming references](README.md#incoming-references).
+M3 now covers [incoming references](README.md#incoming-references)
+and [ordered string ranges](doc/adr/0016-transactional-indexes.md#ordering).
 Keep M2 recovery tests running as indexes change. Measure each new
 lookup and its write cost once its results match a scan. Save full
 comparisons for milestone reviews or reproducible regressions.
@@ -132,9 +133,13 @@ and [recovery tests](test/jank/recovery.py) cover intermediate reports,
 replay and restore. Measure lookup cost, write amplification and retained
 memory on graphs with different numbers of incoming edges per target.
 
-Next, test binary keys
-against Datalog's UTF-16 ordering, including prefix scans. Partition
-text and document postings so a write can update part of a common term.
+The [binary key tests](test/jank/binary_keys.jank) compare AVE scans with
+Datalog's UTF-16 ordering and check the format upgrade. [Prepared ranges](test/jank/projection.jank)
+and [retained disk snapshots](test/jank/disk_rows.jank) exercise limits,
+updates and compaction.
+
+Next, partition text and document postings so a write can update part
+of a common term.
 Compare an immutable vector graph plus recent changes with exact search.
 Let a selective index supply candidate entity IDs to a typed scan.
 

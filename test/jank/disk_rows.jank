@@ -1,7 +1,8 @@
 (ns disk-row-checks
   (:include "filesystem" "gc/gc.h")
   (:require [javelin.core :as d]
-            [javelin.generation :as gen]))
+            [javelin.generation :as gen]
+            [javelin.query :as query]))
 
 (def path (first *command-line-args*))
 (def disk {:snapshot-storage :disk})
@@ -177,5 +178,42 @@
         (check before old-flags)))
     (d/with-conn [c (d/get-conn dir nil {:snapshot-storage storage})]
       (check @c new-flags))))
+
+;; Retained ordered keys and overlay tombstones use the same byte order as
+;; the UTF-16 predicates, including NUL and supplementary characters.
+(let [dir (str path "-unicode")
+      fields {:key {:db/valueType :db.type/string :db/unique :db.unique/value}
+              :value {:db/valueType :db.type/long}}
+      keys ["" (str (char 0)) "a" (str "a" (char 0)) "é" "日"
+            "퟿" "𐀀" "😀" "􏿿" "" "￿"]
+      form '[:find ?key ?value :in $ ?start ?n
+             :where [?e :key ?key] [(>= ?key ?start)] [?e :value ?value]
+             :order-by ?key :limit ?n]]
+  (d/with-conn [c (d/create-conn dir fields disk)]
+    (d/transact! c (mapv (fn [i key] {:db/id (inc i) :key key :value i})
+                        (range) keys))
+    (d/compact-rows! c)
+    (let [old @c prepared (d/prepare-q old form)]
+      (d/transact! c [[:db/retractEntity [:key "é"]]
+                      [:db/add [:key "😀"] :value 99]
+                      [:db/add 100 :key "🦊"] [:db/add 100 :value 100]])
+      (let [edited @c
+            simulated (d/db-with old [[:db/retractEntity [:key "日"]]
+                                      [:db/add [:key "a"] :value 77]])]
+        (d/compact-rows! c)
+        (let [compacted @c]
+          (d/close c)
+          (doseq [db [old edited simulated compacted]
+                  start keys n [1 4 20]]
+            (d/evict-rows! db)
+            (assert (= (query/q form db start n)
+                       (d/execute-prepared prepared db [start n]))))
+          (assert (= (d/index-range edited :key "𐀀" "")
+                     (d/index-range compacted :key "𐀀" "")))))))
+  (d/with-conn [reopened (d/create-conn dir nil disk)]
+    (let [db @reopened prepared (d/prepare-q db form)]
+      (doseq [start keys]
+        (assert (= (query/q form db start 5)
+                   (d/execute-prepared prepared [start 5])))))))
 
 (println :jank-disk-rows-passed)

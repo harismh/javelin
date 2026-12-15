@@ -10,10 +10,10 @@ visible to its snapshot. Each has a different correctness condition.
 
 ## Current decision
 
-[AVE keys](../../src/javelin/index.jank) encode strings as hex digits in
-unsigned UTF-8 byte order. [Projection](../../src/javelin/query/projection.jank)
-limits ordered pushdown to a safe subset because Datalog compares strings
-in UTF-16 order. The [KV codec](../../src/javelin/kv_codec.jank) uses
+[AVE keys](../../src/javelin/index.jank) encode text as binary fields
+whose byte order matches Datalog's UTF-16 comparison. [Projection](../../src/javelin/query/projection.jank)
+can stop a Unicode range scan as soon as it finds enough complete rows.
+Rows retain their original strings. The [KV codec](../../src/javelin/kv_codec.jank) uses
 tagged JKV2 bytes for supported values and an EDN path for other data.
 
 When the reference attribute and target are bound, [ordinary lookups](../../src/javelin/query.jank)
@@ -25,7 +25,8 @@ its own persistent postings.
 
 ## Consequences
 
-Binary string keys could save space while retaining the same collation
-problem. [Search tests](../../test/jank/search.jank) provide a reference
+[Store format 2](0016-transactional-indexes.md#ordering) requires a one-time
+rebuild of format 1 AVE keys. An oversized field can still force a scan
+of its attribute. [Search tests](../../test/jank/search.jank) provide a reference
 for [transactional indexes](0016-transactional-indexes.md), including
 which rows match and how they rank.

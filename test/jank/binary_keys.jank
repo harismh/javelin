@@ -1,0 +1,183 @@
+(ns binary-key-checks
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.index :as index]
+            [javelin.lmdb :as lmdb]
+            [javelin.query.expression :as expr]
+            [javelin.store :as store]
+            [javelin.wal :as wal]))
+
+(def path (first *command-line-args*))
+(def nul (str (char 0)))
+(def a-nul (str "a" nul))
+
+;; Enumerate the ADR-0016 corpus in UTF-16 order without using the codec.
+;; Every prefix precedes its children. Assign IDs in the opposite order.
+(def alphabet [nul (str (char 1)) " " "!" "a" "~" "\u007f" "\u0080"
+               "\u07ff" "\u0800" "\ud7ff" "𐀀" "😀" "􏿿" "\ue000" "\uffff"])
+(defn- words [prefix depth]
+  (cons prefix (when (pos? depth)
+                 (mapcat #(words (str prefix %) (dec depth)) alphabet))))
+
+(let [expected (vec (words "" 3))]
+  (assert (= 4369 (count expected)))
+  (assert (every? (fn [[a b]] (neg? (expr/ordered-compare a b))) (partition 2 1 expected)))
+  (d/with-conn [c (d/create-conn nil {:word {:db/valueType :db.type/string}})]
+    (d/transact! c (mapv (fn [i v] {:db/id (- (count expected) i) :word v})
+                         (range (count expected)) expected))
+    (let [db @c]
+      (assert (empty? (:ave-overflow db)))
+      (assert (= expected (mapv :v (d/datoms db :ave :word))))
+      (assert (= (reverse expected) (map :v (d/rseek-datoms db :ave))))
+      (doseq [v alphabet]
+        (assert (= [v] (mapv :v (d/index-range db :word v v))))))))
+
+(def first-ref (keyword "𐀀" "ref"))
+(def last-ref (keyword "\ue000" "ref"))
+(def schema
+  {:word {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+   :words {:db/valueType :db.type/string}
+   :pair {:db/valueType :db.type/tuple :db/tupleTypes [:db.type/string :db.type/long]}
+   :tag {:db/valueType :db.type/keyword}
+   first-ref {:db/valueType :db.type/ref}
+   last-ref {:db/valueType :db.type/ref}})
+(def data
+  [{:db/id 1 :word ["a" "a!" a-nul "a " "~" "𐀀" "😀" "\ue000"] :words "other"
+    :pair ["a" 2] :tag last-ref first-ref 42 last-ref 42}
+   {:db/id 2 :word ["a" ""] :pair ["a" 1] :tag first-ref}
+   {:db/id 3 :word ["~" "\ue000"] :pair ["𐀀" 0]}
+   {:db/id 4 :pair ["\ue000" -1]}])
+(defn- pairs [ds] (mapv (juxt :v :e) ds))
+(defn- check-ranges [db]
+  (assert (= [["a" 1] ["a" 2]] (pairs (d/datoms db :ave :word "a"))))
+  (assert (= [["a" 2]] (pairs (d/datoms db :ave :word "a" 2))))
+  (assert (= [["" 2] ["a" 1] ["a" 2] [a-nul 1] ["a " 1] ["a!" 1]]
+             (pairs (d/index-range db :word nil "a!"))))
+  (assert (= [["~" 1] ["~" 3] ["𐀀" 1] ["😀" 1] ["\ue000" 1] ["\ue000" 3]]
+             (pairs (d/index-range db :word "~" nil))))
+  (assert (= [["a" 2] ["a" 1]] (pairs (d/rseek-datoms db :ave :word "a" nil 2))))
+  (assert (= [["a" 2] [a-nul 1]] (pairs (d/seek-datoms db :ave :word "a" 2 2))))
+  (assert (= [["\ue000" 3] ["\ue000" 1] ["😀" 1]]
+             (pairs (d/rseek-datoms db :ave :word nil nil 3))))
+  (assert (= ["\ue000" "😀"] (mapv :v (d/rseek-datoms db :eav 1 :word nil 2))))
+  (assert (= [2 1 3 4] (mapv :e (d/datoms db :ave :pair))))
+  (assert (= [1 3] (mapv :e (d/index-range db :pair ["a" 2] ["𐀀" 0]))))
+  (assert (= [first-ref last-ref] (mapv :v (d/datoms db :ave :tag))))
+  (assert (= [first-ref last-ref] (mapv :a (d/datoms db :vae 42))))
+  (assert (= [42] (mapv :v (d/datoms db :ave first-ref))))
+  (assert (= [last-ref first-ref] (mapv :a (d/rseek-datoms db :vae 42)))))
+
+(doseq [storage [:memory :disk]]
+  (let [dir (str path "-" (name storage))
+        opts {:snapshot-storage storage :wal? true}
+        huge (apply str (repeat 4096 "b"))]
+    (d/with-conn [c (d/create-conn dir schema opts)]
+      (d/transact! c data)
+      (let [before @c]
+        (check-ranges before)
+        (assert (= [[huge 5]] (pairs (d/index-range (d/db-with before [[:db/add 5 :word huge]])
+                                                   :word huge huge))))
+        (d/transact! c [[:db/add 5 :word huge]])
+        (assert (= {:word 1} (:ave-overflow @c)))
+        (check-ranges before)
+        (check-ranges @c)
+        (assert (= [[huge 5]] (pairs (d/index-range @c :word huge huge))))
+        (d/transact! c [[:db/retract 5 :word huge]])
+        (assert (empty? (:ave-overflow @c)))
+        (check-ranges @c)))
+    (d/with-conn [c (d/create-conn dir nil opts)] (check-ranges @c))))
+
+;; Simulate a v1 database with incomplete hex keys and stale overflow counts.
+;; Its authoritative records may be plain maps or revisioned rows.
+(defn- lsn [c]
+  (:last-committed-lsn (wal/watermarks (store/checkpoint-handle c))))
+
+(def legacy-key (str "a/0!776f7264!ee8080!" (index/value-key :db.type/ref 2)))
+(defn- seed-legacy [dir kind]
+  (d/with-conn [c (d/create-conn dir {:word {:db/valueType :db.type/string}
+                                      :large {:db/valueType :db.type/string}} {:wal? true})]
+    (let [forms [[:db/add 1 :word "old"] [:db/add 2 :word "\ue000"]
+                 [:db/add 3 :large (apply str (repeat 4096 "x"))]]]
+      (if (= kind :sparse) (store/fill-sparse! c forms) (d/transact! c forms)))
+    (when (= kind :remote) (store/enable-bounded-remote-writes! c))
+    (d/transact! c [[:db/add 1 :word "𐀀"]])
+    (wal/transact (store/checkpoint-handle c)
+      (fn [txn]
+        (let [h (edn/read-string (lmdb/lookup txn store/header-key))
+              legacy (assoc h :javelin/format 1)]
+          (lmdb/delete-prefix! txn "a/")
+          (lmdb/store! txn legacy-key (edn/encode [2 :word "\ue000"]))
+          (lmdb/store! txn store/header-key (edn/encode (assoc legacy :ave-overflow {:word 2}))))))
+    (when (= kind :ordinary) (d/checkpoint! c (str dir "-checkpoint")))
+    [(:revision @c) (lsn c)]))
+
+(doseq [kind [:ordinary :sparse :remote]]
+  (let [dir (str path "-legacy-" (name kind))
+        [rev last-lsn] (seed-legacy dir kind)]
+    (when (= kind :ordinary)
+      ;; An error after deleting the old keys and inserting the first row
+      ;; must leave a complete pre-upgrade transaction for the next open.
+      (let [persist index/persist-all!]
+        (with-redefs [index/persist-all! (fn [& args]
+                                           (apply persist args)
+                                           (throw (ex-info "Interrupted rebuild" {:interrupted true})))]
+          (assert (try (d/with-conn [c (d/create-conn dir)] false)
+                       (catch cpp/jank.runtime.object_ref e (:interrupted (ex-data e)))))))
+      (lmdb/with-read-only dir
+        (fn [txn]
+          (assert (= 1 (:javelin/format (edn/read-string (lmdb/lookup txn store/header-key)))))
+          (assert (= [legacy-key] (lmdb/reduce-prefix txn "a/" :keys
+                                    (fn [out k _] (conj out k)) []))))))
+    (doseq [storage [:disk :memory]]
+      (d/with-conn [c (d/create-conn dir nil {:snapshot-storage storage})]
+        (assert (= (inc last-lsn) (lsn c)))
+        (assert (= rev (:revision @c)))
+        (assert (= 2 (:javelin/format @c)))
+        (assert (= {:large 1} (:ave-overflow @c)))
+        (assert (= [["𐀀" 1] ["\ue000" 2]] (pairs (d/index-range @c :word nil nil))))
+        (when (and (= kind :ordinary) (= storage :memory))
+          (d/export-journal! c (str dir "-checkpoint") (str dir "-journal")))
+        (when (= kind :remote)
+          (assert (:remote-history @c))
+          (assert (nil? (:remote-ave-history @c))))))
+    (when (= kind :ordinary)
+      ;; Replay the upgrade from a format 1 image. An extra log entry
+      ;; here would mean that opening the restored store rebuilt it again.
+      (d/restore-checkpoint! (str dir "-checkpoint") (str dir "-journal") (str dir "-restored"))
+      (d/with-conn [c (d/create-conn (str dir "-restored"))]
+        (assert (= (inc last-lsn) (lsn c)))
+        (assert (= rev (:revision @c)))
+        (assert (= [["𐀀" 1] ["\ue000" 2]] (pairs (d/datoms @c :ave :word))))))
+    (lmdb/with-read-only dir
+      (fn [txn]
+        (assert (nil? (lmdb/lookup txn legacy-key)))
+        (assert (= 2 (lmdb/reduce-prefix txn "a/" :none (fn [n _ _] (inc n)) 0)))
+        (when (= kind :remote)
+          (assert (zero? (lmdb/reduce-prefix txn "r/" :none (fn [n _ _] (inc n)) 0)))
+          (assert (= 1 (lmdb/reduce-prefix txn "remote-history/" :none (fn [n _ _] (inc n)) 0))))))))
+
+;; A v1 column store can be borrowed before its first ordinary connection.
+;; An EDN patch needs the merged scan, which has no :columns descriptor.
+(let [dir (str path "-columns")]
+  (d/with-conn [c (d/create-conn dir {:word {:db/valueType :db.type/string}})]
+    (binding [d/*transactional-column-fill* true]
+      (d/fill-db @c [(d/datom 1 :word "\ue000") (d/datom 2 :word "𐀀")]))
+    (d/transact! c [[:db/add 1 :active false]])
+    (lmdb/transact (store/checkpoint-handle c) true
+      (fn [txn]
+        (let [h (edn/read-string (lmdb/lookup txn store/header-key))]
+          (lmdb/store! txn store/header-key (edn/encode (assoc h :javelin/format 1)))))))
+  (d/with-transactional-columns dir
+    (fn [db]
+      (assert (:scan db))
+      (assert (d/db? db))
+      (assert (= [2 1] (mapv :e (d/datoms db :ave :word))))))
+  (d/with-conn [c (d/create-conn dir)]
+    (assert (= 2 (:javelin/format @c)))
+    (assert (= [2 1] (mapv :e (d/datoms @c :ave :word))))
+    (assert (false? (:active (d/entity @c 1)))))
+  (lmdb/with-read-only dir
+    (fn [txn]
+      (assert (zero? (lmdb/reduce-prefix txn "a/" :none (fn [n _ _] (inc n)) 0))))))
+
+(println "JANK-BINARY-KEYS-PASSED")

@@ -6,6 +6,7 @@
             [javelin.columns.io :as io]
             [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
             [javelin.wal :as wal]))
 
 (def ^:dynamic *checkpoint-hook* nil)
@@ -35,8 +36,7 @@
                    (if (zero? lsn) (nil? chain) (and (string? chain) (seq chain))))
               "Checkpoint requires a journaled database with a store identity" {})
     (when header
-      (io/check (and (= 1 (:javelin/format header)) (nat-int? (:revision header))
-                     (nat-int? (:high-id header)) (map? (:schema header)))
+      (io/check (store/supported-header? header)
                 "Invalid checkpoint database header" {}))
     {:store-id store-id :applied-lsn lsn :chain chain
      :revision (:revision header) :schema (:schema header) :high-id (:high-id header)

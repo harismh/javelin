@@ -41,7 +41,7 @@
       (assert (= (rejected db args) (by-key c args rejected))))
     (assert (= [["one" "a"] ["three" "ba"]] (by-range c ["a" 2] rejected)))
     (assert (= [["one" "a"] ["three" "ba"]] (by-range c '("a" 2) rejected)))
-    (assert (= (rejected db ["c" 2]) (by-range c ["c" 2] rejected)))
+    (assert (= [["four" "c"] ["five" "日"]] (by-range c ["c" 2] rejected)))
     (assert (= (query/q reordered db "c" 2)
                (d/execute-prepared (d/prepare-q db reordered) ["c" 2])))
     (assert (= :unique-lookup (method point db "a")))
@@ -354,5 +354,40 @@
       (doseq [p following]
         (assert (fails? #(d/execute-prepared p ["a"])))
         (assert (= ["old" "a"] (d/execute-prepared p old ["a"])))))))
+
+;; String range pushdown must use the same UTF-16 order as predicates and
+;; sorting, including the surrogate interval and embedded NULs.
+(let [nul (str "a" (char 0))
+      keys ["" (str (char 0)) "A" "a" nul (str nul "z") "é" "日"
+            "퟿" "𐀀" "😀" "􏿿" "" "￿"]
+      schema {:key {:db/valueType :db.type/string :db/unique :db.unique/value}
+              :field {:db/valueType :db.type/string}
+              :required {:db/valueType :db.type/long}}]
+  (doseq [storage [:memory :disk]]
+    (d/with-conn [c (d/create-conn nil schema {:snapshot-storage storage})]
+      (d/transact! c (mapv (fn [key] {:key key :field key :required 1}) keys))
+      (let [old @c scan (d/prepare-q old page)]
+        (assert (= :ave-range (method page old "" 3)))
+        (doseq [start keys n [1 2 5 20]]
+          (assert (= (query/q page old start n)
+                     (d/execute-prepared scan old [start n]))))
+        (d/transact! c [[:db/add [:key "a"] :field "edited"]
+                        [:db/retractEntity [:key "é"]]
+                        [:db/add 100 :key "🦊"] [:db/add 100 :field "fox"]
+                        [:db/add 100 :required 1]])
+        (doseq [db [old @c (d/db-with old [[:db/retractEntity [:key "日"]]])]
+                start keys n [1 4 20]]
+          (assert (= (query/q page db start n)
+                     (d/execute-prepared scan db [start n]))))
+        ;; An oversized indexed value forces generic fallback for the
+        ;; complete attribute, including when it sorts before the limit.
+        (let [large (apply str (repeat 2000 "a"))]
+          (d/transact! c [[:db/add 101 :key large] [:db/add 101 :field "large"]
+                          [:db/add 101 :required 1]])
+          (doseq [start ["" "a" large "😀"] n [1 5 50]]
+            (assert (= (query/q page @c start n)
+                       (d/execute-prepared scan @c [start n]))))
+          (assert (= (query/q page old "a" 5)
+                     (d/execute-prepared scan old ["a" 5]))))))))
 
 (println :jank-projection-passed)

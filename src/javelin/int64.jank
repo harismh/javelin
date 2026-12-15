@@ -21,9 +21,9 @@
 ;; Decode directly from that suffix, without a substring or a bigint.
 (cpp/raw "
 namespace javelin_int64 {
-inline bool read_suffix(char const *data, size_t size, int64_t *id) {
-  if (size < 20) return false;
-  auto const end = data + size;
+inline bool read_suffix(char const *data, size_t size, size_t skip, int64_t *id) {
+  if (size < skip || size - skip < 20) return false;
+  auto const end = data + size - skip;
   uint64_t biased{};
   auto const [ptr, ec] = std::from_chars(end - 20, end, biased);
   if (ec != std::errc{} || ptr != end) return false;
@@ -32,9 +32,14 @@ inline bool read_suffix(char const *data, size_t size, int64_t *id) {
 }
 }")
 
-(defn key-suffix [key]
-  (let [s (cpp/cast cpp/jtl.immutable_string key)
-        id (cpp/int64_t 0)]
-    (when-not (cpp/javelin_int64.read_suffix (.data s) (.size s) (cpp/& id))
-      (throw (ex-info "Invalid signed integer key" {})))
-    (long id)))
+(defmacro ^:private decode-key [key skip]
+  `(let [s# (cpp/cast cpp/jtl.immutable_string ~key)
+         id# (cpp/int64_t 0)]
+     (when-not (cpp/javelin_int64.read_suffix (.data s#) (.size s#) ~skip (cpp/& id#))
+       (throw (ex-info "Invalid signed integer key" {})))
+     (long id#)))
+
+(defn key-suffix [key] (decode-key key 0))
+
+;; An ordered long or reference precedes the fixed-width entity ID.
+(defn ave-integer [key] (decode-key key 20))

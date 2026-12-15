@@ -58,7 +58,7 @@
         (fn [history {:keys [e a v added]}]
           (if (or added (get-in schema [a :db/noindex])) history
             (let [value (index/value-key (get-in schema [a :db/valueType]) v)
-                  key (when value (str "r/" (subs (index/attr-key a) 2) value
+                  key (when value (str (index/attr-key "r/" a) value
                                        (index/value-key :db.type/ref e)))]
               (if (and key (<= (count key) (nth txn 2)))
                 (do (lmdb/store! txn key (edn/encode [e a v])) history)

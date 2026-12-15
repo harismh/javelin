@@ -26,7 +26,7 @@
   (fn [txn]
     (let [id (index/value-key :db.type/ref 21)
           key (str "remote-history/" id "/" (index/value-key :db.type/long 1))
-          retired (str "r/" (subs (index/attr-key :name) 2) (index/value-key :db.type/string "old") id)]
+          retired (str (index/attr-key "r/" :name) (index/value-key :db.type/string "old") id)]
       (assert (= {:name #{"old"}} (edn/read-string (lmdb/lookup txn key))))
       (assert (= [21 :name "old"] (edn/read-string (lmdb/lookup txn retired)))))))
 (println "JANK-HISTORY-PASSED")

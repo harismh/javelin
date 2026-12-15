@@ -1,28 +1,101 @@
 (ns javelin.index
-  "The embedded AVE encoding, ordered by unsigned UTF-8 bytes."
-  (:include "cstring")
+  "The embedded AVE encoding, with binary UTF-16-ordered string fields."
+  (:include "cstdint" "cstring" "string" "string_view")
   (:require [javelin.int64 :as int64]
             [javelin.edn :as edn]
-            [javelin.lmdb :as lmdb]))
+            [javelin.lmdb :as lmdb]
+            [javelin.native-string :as bytes]))
 
 (def ^:private digits "0123456789abcdef")
 
-(defn- hex [s]
-  (let [in (cpp/cast cpp/std.string s)
-        out (cpp/std.string)
-        alphabet (cpp/cast cpp/std.string digits)]
-    (.reserve out (cpp/* (.size in) 2))
-    (dotimes [i (.size in)]
-      (let [b (cpp/cast cpp/uint8_t (.at in i))]
-        (.push_back out (.at alphabet (bit-shift-right b 4)))
-        (.push_back out (.at alphabet (bit-and b 15)))))
-    out))
+;; CESU-8 keeps UTF-8 bytes for the BMP and encodes each supplementary
+;; character as its two UTF-16 units. Only the sort key uses these bytes.
+;; 00 00 ends a field before any continuation, including an escaped 00 01.
+(cpp/raw "
+namespace javelin_index {
+inline bool string_field(std::string_view input, std::string &out) {
+  out.reserve(input.size() + 2);
+  for (size_t i = 0; i < input.size();) {
+    auto first = static_cast<unsigned char>(input[i++]);
+    if (first < 0x80) {
+      out.push_back(first);
+      if (first == 0) out.push_back(1);
+      continue;
+    }
+    unsigned tails = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+    if (first < 0xc2 || first > 0xf4 || tails > input.size() - i) return false;
+    uint32_t scalar = first & (0x7f >> (tails + 1));
+    for (unsigned j = 0; j < tails; ++j) {
+      auto next = static_cast<unsigned char>(input[i++]);
+      if ((next & 0xc0) != 0x80) return false;
+      scalar = (scalar << 6) | (next & 0x3f);
+    }
+    if ((tails == 2 && scalar < 0x800) || (tails == 3 && scalar < 0x10000)
+         || (scalar >= 0xd800 && scalar <= 0xdfff) || scalar > 0x10ffff) return false;
+    if (tails < 3) {
+      out.append(input.data() + i - tails - 1, tails + 1);
+    } else {
+      scalar -= 0x10000;
+      uint32_t units[] = {0xd800 + (scalar >> 10), 0xdc00 + (scalar & 0x3ff)};
+      for (auto unit : units) {
+        out.push_back(0xe0 | (unit >> 12));
+        out.push_back(0x80 | ((unit >> 6) & 0x3f));
+        out.push_back(0x80 | (unit & 0x3f));
+      }
+    }
+  }
+  out.append(2, 0);
+  return true;
+}
+
+inline bool prefix_end(std::string_view prefix, std::string &out) {
+  size_t i = prefix.size();
+  while (i && static_cast<unsigned char>(prefix[i - 1]) == 0xff) --i;
+  if (!i) return false;
+  out.assign(prefix.data(), i);
+  out.back() = static_cast<unsigned char>(out.back()) + 1;
+  return true;
+}
+}")
+
+(defn compare-keys
+  "Compare binary keys by unsigned bytes."
+  [left right]
+  (let [left (cpp/cast cpp/jtl.immutable_string left)
+        right (cpp/cast cpp/jtl.immutable_string right)
+        left-view (cpp/std.string_view (.data left) (.size left))
+        right-view (cpp/std.string_view (.data right) (.size right))]
+    (.compare left-view right-view)))
+
+(defn prefix-end
+  "Return the exclusive bytewise successor of a prefix, or nil if unbounded."
+  [prefix]
+  (let [prefix (cpp/cast cpp/jtl.immutable_string prefix)
+        view (cpp/std.string_view (.data prefix) (.size prefix))
+        out (cpp/std.string)]
+    (when (cpp/javelin_index.prefix_end view out)
+      (bytes/owned (.data out) (.size out)))))
+
+(defn- string-key [s]
+  (let [input (cpp/cast cpp/jtl.immutable_string s)
+        view (cpp/std.string_view (.data input) (.size input))
+        out (cpp/std.string)]
+    (when (cpp/javelin_index.string_field view out)
+      (bytes/owned (.data out) (.size out)))))
 
 (defn- keyword-key [kw]
-  (str (if-let [ns (namespace kw)] (str "1" (hex ns)) "0")
-       "!" (hex (name kw)) "!"))
+  (when-let [local (string-key (name kw))]
+    (if-let [ns (namespace kw)]
+      (when-let [encoded (string-key ns)]
+        (str "1" encoded local))
+      (str "0" local))))
 
-(defn attr-key [a] (str "a/" (keyword-key a)))
+(defn attr-key
+  ([a] (attr-key "a/" a))
+  ([prefix a]
+   (if-let [key (keyword-key a)]
+     (str prefix key)
+     (throw (ex-info "Invalid UTF-8 attribute name" {:attribute a})))))
 
 (defn- double-key [v]
   (let [n (cpp/double (if (zero? v) 0.0 v))
@@ -37,8 +110,8 @@
     (nil? v) "0"
     (int64/fits? v) (str "1" (int64/ordered-key v))
     (double? v) (str "2" (double-key v))
-    (string? v) (str "3" (hex v) "!")
-    (keyword? v) (str "4" (keyword-key v))
+    (string? v) (when-let [key (string-key v)] (str "3" key))
+    (keyword? v) (when-let [key (keyword-key v)] (str "4" key))
     (boolean? v) (if v "51" "50")))
 
 (defn value-key [type v]
@@ -46,7 +119,7 @@
     :db.type/tuple (when (vector? v)
                      (let [parts (mapv component v)]
                        (when (every? some? parts) (str (apply str parts) "!"))))
-    :db.type/string (when (string? v) (str (hex v) "!"))
+    :db.type/string (when (string? v) (string-key v))
     :db.type/boolean (when (boolean? v) (if v "1!" "0!"))
     :db.type/keyword (when (keyword? v) (keyword-key v))
     (:db.type/long :db.type/ref) (when (int64/fits? v) (int64/ordered-key v))

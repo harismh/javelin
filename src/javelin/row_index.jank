@@ -7,7 +7,7 @@
             [javelin.lmdb :as lmdb]))
 
 (defn- order [base changed]
-  {:base base :changed changed :keys (delay (vec (sort (keys changed))))})
+  {:base base :changed changed :keys (delay (vec (sort index/compare-keys (keys changed))))})
 
 (defn open [txn]
   (order (persistent! (lmdb/reduce-prefix txn "a/" :keys
@@ -28,7 +28,7 @@
     (loop [left 0 right (count keys)]
       (if (= left right) left
         (let [mid (quot (+ left right) 2)]
-          (if (neg? (compare (nth keys mid) lo))
+          (if (neg? (index/compare-keys (nth keys mid) lo))
             (recur (inc mid) right)
             (recur left mid)))))))
 
@@ -39,8 +39,8 @@
     (loop [i (lower-bound base lo) j (lower-bound recent lo) acc init]
       (let [b (nth base i nil)
             c (nth recent j nil)
-            k (if (and b (or (nil? c) (neg? (compare b c)))) b c)]
-        (if (or (nil? k) (and hi (not (neg? (compare k hi))))) acc
+            k (if (and b (or (nil? c) (neg? (index/compare-keys b c)))) b c)]
+        (if (or (nil? k) (and hi (not (neg? (index/compare-keys k hi))))) acc
           (let [out (if (and (= k c) (not (get changed k))) acc (step acc k))]
             (if (reduced? out) @out
               (recur (if (= b k) (inc i) i) (if (= c k) (inc j) j) out))))))))
@@ -56,7 +56,7 @@
 (defn integer-triple [attr k]
   ;; Longs and refs occupy the 20 ordered digits immediately before E.
   ;; The key already covers the entire datom, including many-valued facts.
-  [(int64/key-suffix k) attr (int64/key-suffix (subs k 0 (- (count k) 20)))])
+  [(int64/key-suffix k) attr (int64/ave-integer k)])
 
 (defn reduce-range [database attr low high step init]
   (let [schema (:schema database)

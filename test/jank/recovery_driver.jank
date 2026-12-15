@@ -17,6 +17,8 @@
   (when-not ok (throw (ex-info "Wrong restored database" {}))))
 
 (def row-schema (assoc schema :note {:db/valueType :db.type/string :db/noindex true}))
+(def old-code (str "~" (char 0)))
+(def new-code (str "😀" (char 0) "z"))
 
 (defn- check-refs! [dir revision]
   (doseq [storage [:memory :disk]]
@@ -27,6 +29,10 @@
                        #{[2 :link 1] [4 :link 1]})
             simulated (d/db-with db [[:db/retractEntity 1]])]
         (check (= revision (:revision db)))
+        ;; The restored cursor must see the original values in UTF-16 order
+        ;; after replaying both a binary key removal and an insertion.
+        (check (= (if (= revision 1) [old-code "𐀀" "\ue000"] ["𐀀" new-code "\ue000"])
+                  (mapv :v (d/index-range db :code "~" "\ue000"))))
         (check (index/vae-current? db))
         (check (= (:vae db) (index/build-vae (:schema db) (:ave db))))
         (check (= expected (set (index/vae-facts (:vae db) nil nil nil))))
@@ -120,13 +126,13 @@
     (case action
       "refs-init"
       (d/with-conn [c (d/create-conn dir schema {:wal? true})]
-        (d/transact! c [{:db/id 1 :code "a" :link 1}
-                        {:db/id 2 :code "b" :link 1}
-                        {:db/id 3 :code "c" :link 2}]))
+        (d/transact! c [{:db/id 1 :code old-code :link 1}
+                        {:db/id 2 :code "\ue000" :link 1}
+                        {:db/id 3 :code "𐀀" :link 2}]))
       "refs-edit"
       (d/with-conn [c (d/get-conn dir)]
         (d/transact! c [[:db/add 3 :link 1] [:db/retractEntity 1]
-                        [:db/add 2 :link 1] [:db/add 4 :code "d"]
+                        [:db/add 2 :link 1] [:db/add 4 :code new-code]
                         [:db/add 4 :link 1]])
         (ack!))
       "rows-init"

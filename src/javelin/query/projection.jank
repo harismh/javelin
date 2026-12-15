@@ -158,34 +158,17 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
       (when-let [row (if-let [entities (:entities db)] (get entities eid) (query/row db eid))]
         (project row)))))
 
-(defn- printable? [s]
-  ;; AVE string keys are UTF-8. Only push the limit through a prefix of
-  ;; ASCII keys, where byte order agrees with Datalog's UTF-16 ordering.
-  (let [bytes (cpp/cast cpp/jtl.immutable_string s)
-        n (.size bytes)
-        i (cpp/size_t 0)]
-    (loop []
-      (if (cpp/== i n)
-        true
-        (let [c (cpp/cast cpp/uint8_t (cpp/aget (.data bytes) i))]
-          (if (or (cpp/< c 32) (cpp/> c 126))
-            false
-            (do (cpp/= i (cpp/+ i 1)) (recur))))))))
-
-(defn- compile-page [attr type key-slot project]
+(defn- compile-page [attr project]
   (let [prefix (index/attr-key attr)
-        high (str prefix "~")
-        text? (= type :db.type/string)]
-    (fn [database start limit read-range]
+        high (index/prefix-end prefix)]
+    (fn [database start-key limit read-range]
       (let [entities (:entities database)
-            low (str prefix (index/value-key type start))
+            low (str prefix start-key)
             rows (read-range attr low high
                    (fn [rows eid]
                      (if-let [tuple (some-> (if entities (get entities eid) (query/row database eid)) project)]
-                       (if (and text? (not (printable? (nth tuple key-slot))))
-                         (reduced nil)
-                         (let [rows (conj! rows tuple)]
-                           (if (= limit (count rows)) (reduced rows) rows)))
+                       (let [rows (conj! rows tuple)]
+                         (if (= limit (count rows)) (reduced rows) rows))
                        rows))
                    (transient []))]
         (when rows (persistent! rows))))))
@@ -227,8 +210,7 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
              (when (and (distinct-vars? (concat [entity] (rest in) (keys attrs)))
                         (every? #(contains? attrs %) find))
                {:method :ave-range :attribute attr :schema schema :type type
-                :page (compile-page attr type (count (take-while #(not= key %) find))
-                                    (compile-row attrs find attr nil))}))))))))
+                :page (compile-page attr (compile-row attrs find attr nil))}))))))))
 
 (defn lookup-prepared
   "Run a unique lookup already validated for db's schema. A missing row returns nil."
@@ -239,13 +221,14 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
   (and (= schema (:schema db)) (or (:entities db) (:row-root db)) (:identity-index db)
        (not (:scan db)) (not (:columns db))))
 
-(defn- range-eligible? [{:keys [attribute schema type]} db args start limit]
-  (and (compatible? schema db)
-       (= 2 (count args)) (pos-int? limit)
-       (or (and (= type :db.type/string) (string? start) (printable? start))
-           (and (= type :db.type/long) (int? start)))
-       (not (:transactional-base db)) (not (neg? (:revision db)))
-       (not (get (:ave-overflow db) attribute))))
+(defn- range-start [{:keys [attribute schema type]} db args start limit]
+  (when (and (compatible? schema db)
+             (= 2 (count args)) (pos-int? limit)
+             (or (and (= type :db.type/string) (string? start))
+                 (and (= type :db.type/long) (int? start)))
+             (not (:transactional-base db)) (not (neg? (:revision db)))
+             (not (get (:ave-overflow db) attribute)))
+    (index/value-key type start)))
 
 (defn- bind-plan [{:keys [method attribute page schema] :as prepared} db args]
   (when prepared
@@ -257,12 +240,12 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
         :ave-range
         (let [limit (nth args 1 nil)
               conn (store/connection db)]
-          (when (and (range-eligible? prepared db args start limit)
-                     (or (store/ordered-range? db attribute)
-                         (and (store/conn? conn) (= (:revision db) (:revision @conn)))))
-            {:method method :attribute attribute :limit limit
-             :fallback-on #{:revision-change :incompatible-collation :oversized-key}
-             :run #(page db start limit (partial store/reduce-ave-ids db))}))))))
+          (when-let [start-key (range-start prepared db args start limit)]
+            (when (or (store/ordered-range? db attribute)
+                      (and (store/conn? conn) (= (:revision db) (:revision @conn))))
+              {:method method :attribute attribute :limit limit
+               :fallback-on #{:revision-change :incompatible-collation :oversized-key}
+               :run #(page db start-key limit (partial store/reduce-ave-ids db))})))))))
 
 (defn- reusable-plan [db form]
   ;; Keep one successful projection per connection. The unbound plan contains
@@ -313,9 +296,9 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
             limit (nth inputs 1 nil)
             [db rows] (store/with-current-ave conn
                         (fn [db read-range]
-                          (when (and read-range
-                                     (range-eligible? prepared db inputs start limit))
-                            (page db start limit read-range))))]
+                          (when read-range
+                            (when-let [start-key (range-start prepared db inputs start limit)]
+                              (page db start-key limit read-range)))))]
         (or rows (fallback db inputs))))))
 
 (defn compile-consumer [db form consumer]

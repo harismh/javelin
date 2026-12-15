@@ -17,17 +17,28 @@
             [javelin.transaction :as tx]))
 
 (def header-key "javelin/header")
-(def format-version 1)
+;; Format 2 replaces hex AVE keys. A format-1 writer must reject the
+;; upgraded store before it can interleave keys in the two collations.
+(def format-version 2)
 (defonce ^:private stores (atom {}))
 (defonce ^:private column-writers (atom {}))
 
-(defn snapshot? [data] (= format-version (:javelin/format data)))
+(defn- current-format? [data] (= format-version (:javelin/format data)))
+
+(defn snapshot? [data]
+  ;; A read-only column lease can precede the first ordinary open. Even a
+  ;; merged scan without a :columns descriptor is independent of the AVE.
+  (or (current-format? data)
+      (and (= 1 (:javelin/format data)) (some? (:transactional-base data)))))
+
+(defn supported-header? [h]
+  (and (or (current-format? h) (= 1 (:javelin/format h)))
+       (map? (:schema h)) (nat-int? (:high-id h)) (nat-int? (:revision h))))
 
 (defn- header [txn]
   (when-let [text (lmdb/lookup txn header-key)]
     (let [h (edn/read-string text)]
-      (when-not (and (snapshot? h)
-                     (map? (:schema h)) (nat-int? (:high-id h)) (nat-int? (:revision h)))
+      (when-not (supported-header? h)
         (throw (ex-info "Unrecognized database header" {})))
       (when-let [{:keys [id started]} (:remote-history h)]
         (when-not (and (string? id) (nat-int? started) (<= started (:revision h))
@@ -163,13 +174,34 @@
   (when (and schema (not= schema (:schema h)))
     (throw (ex-info "Stored schema differs from supplied schema" {:schema schema}))))
 
+(defn- rebuild-ave! [txn h]
+  ;; Rebuild from authoritative rows after recovery, in the same transaction
+  ;; as the version marker. Column bases never have a persistent AVE.
+  (lmdb/delete-prefix! txn "a/")
+  (when (:remote-history h)
+    ;; Retired keys are a cache. Keep the revisioned entity history and
+    ;; resume advertising retired-key coverage at the next write.
+    (lmdb/delete-prefix! txn "r/"))
+  (let [overflow (if (:transactional-base h) {}
+                   (reduce-stored txn h
+                     (fn [counts e attrs]
+                       (index/persist-all! txn (:schema h) counts
+                         (for [[a values] attrs v values] {:e e :a a :v v :added true})))
+                     {}))]
+    (-> h (dissoc :remote-ave-history)
+        (assoc :javelin/format format-version :ave-overflow overflow))))
+
 (defn- initialize! [txn schema opts]
   (if-let [h (header txn)]
     (do
       (validate-schema! schema h)
-      (let [effective (merge-with (fn [a b] (if (map? b) (merge a b) b)) (:opts h {}) opts)]
-        (if (= effective (:opts h {})) h
-          (write-header! txn (-> h (assoc :opts effective) (update :revision inc))))))
+      (let [effective (merge-with (fn [a b] (if (map? b) (merge a b) b)) (:opts h {}) opts)
+            current (if (current-format? h) h (rebuild-ave! txn h))]
+        (cond
+          (not= effective (:opts h {}))
+          (write-header! txn (-> current (assoc :opts effective) (update :revision inc)))
+          (identical? h current) h
+          :else (write-header! txn current))))
     (do
       (when (lmdb/populated? txn)
         (throw (ex-info "Directory contains another database format" {})))

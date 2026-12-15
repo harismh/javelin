@@ -12,6 +12,7 @@
             [javelin.query :as query]
             [javelin.query.branch :as branch]
             [javelin.query.count-tree :as count-tree]
+            [javelin.query.expression :as expr]
             [javelin.query.planner :as planner]
             [javelin.remote-client :as remote]
             [javelin.search :as search-engine]
@@ -521,7 +522,7 @@
     (when (and (or (nil? v) value) (or (nil? e) (and value (nat-int? e))))
       (let [prefix (str (if a (index/attr-key a) "a/") value
                         (when e (index/value-key :db.type/ref e)))]
-        (store/ave-range database a prefix (str prefix "~"))))))
+        (store/ave-range database a prefix (index/prefix-end prefix))))))
 
 (defn- index-coordinates [idx [x y z]]
   (case idx
@@ -540,7 +541,7 @@
     (when ave? (index/check-indexed! schema a))
     (as-datoms
       (or (when ave? (seek-ave database a v e))
-          (sort-by (partial index/key-of schema idx)
+          (sort-by (partial index/key-of schema idx) index/compare-keys
                    (case idx
                      :vae (query/reference-facts database v a e)
                      :ave (remove (fn [[_ attr]] (get-in schema [attr :db/noindex]))
@@ -571,12 +572,14 @@
     (when-not spec (throw (ex-info "Unknown attribute" {:attribute a})))
     (index/check-indexed! schema a)
     (if-let [rows (when (and (or (nil? low) lo) (or (nil? high) hi))
-                    (store/ave-range database a (str prefix lo) (str prefix hi "~")))]
+                    (store/ave-range database a (str prefix lo) (index/prefix-end (str prefix hi))))]
       (as-datoms rows)
       (filterv (fn [{:keys [v]}]
                  (let [key (index/ordered-value schema a v)]
-                   (and (or (nil? low) (not (neg? (if lo (compare key lo) (compare v low)))))
-                        (or (nil? high) (not (pos? (if hi (compare key hi) (compare v high))))))))
+                   (and (or (nil? low) (not (neg? (if lo (index/compare-keys key lo)
+                                                         (expr/ordered-compare v low)))))
+                        (or (nil? high) (not (pos? (if hi (index/compare-keys key hi)
+                                                          (expr/ordered-compare v high))))))))
                (datoms database :ave a)))))
 
 (defn index-range [database a low high]
@@ -588,14 +591,17 @@
   (let [[x _ _ limit] components
         schema (:schema database)
         coords (index-coordinates idx components)
-        bound (str (index/key-of schema idx coords) (when-not forward? "~"))
+        prefix (index/key-of schema idx coords)
         key (fn [d] (index/key-of schema idx [(:e d) (:a d) (:v d)]))]
     (when (or (> (count components) 4) (and limit (not (pos-int? limit))))
       (throw (ex-info "Expected up to three seek components and a positive limit" {})))
     (when (= idx :ave) (index/check-indexed! schema x))
     (let [all (datoms database idx)
-          rows (if forward? (drop-while #(neg? (compare (key %) bound)) all)
-                         (drop-while #(pos? (compare (key %) bound)) (reverse all)))]
+          rows (if forward?
+                 (drop-while #(neg? (index/compare-keys (key %) prefix)) all)
+                 (if-let [end (index/prefix-end prefix)]
+                   (drop-while #(not (neg? (index/compare-keys (key %) end))) (reverse all))
+                   (reverse all)))]
       (vec (if limit (take limit rows) rows)))))
 
 (defn seek-datoms [database idx & components]

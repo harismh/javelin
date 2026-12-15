@@ -406,9 +406,19 @@ in-memory AVE index. A range scan pins the DLMDB cursor and immutable
 snapshot to the same revision, then walks the index outside the
 connection lock. It reads the entity ID from the end of each index key
 and projects the fields from that snapshot, skipping the EDN payload.
-The scan stops after enough complete rows. If the key order cannot
-guarantee Datalog ordering, the generic query runs on the same snapshot.
-Later executions can see new commits without recompiling.
+The scan stops after enough complete rows. Later executions can see new
+commits without recompiling.
+
+[Binary AVE keys](src/javelin/index.jank) sort strings in Datalog's
+UTF-16 order. A page starting at `"𐀀"` (U+10000) can include `"\uE000"`
+even though UTF-8 would put them in the opposite order. The same rule
+applies to strings in tuples. If a key exceeds DLMDB's limit, ordered
+queries on that attribute use the snapshot's complete set of values.
+
+The first ordinary connection to a format 1 store [rebuilds the index](doc/adr/0016-transactional-indexes.md#ordering)
+from its rows in one transaction. This can make the first open slower.
+The upgrade preserves the logical revision. Older builds cannot open
+the resulting format 2 store.
 
 An attribute marked `:db/noindex true` stays on the entity row. Javelin
 omits it from both the persistent and in-memory AVE indexes. Bind the

@@ -1,12 +1,60 @@
 (ns javelin-index-build-checks
   (:require [javelin.index :as index]
-            [javelin.int64 :as int64]))
+            [javelin.int64 :as int64]
+            [javelin.native-string :as bytes]))
+
+(defn- octets [s]
+  (let [data (cpp/cast cpp/jtl.immutable_string s)]
+    (mapv #(long (cpp/uint8_t (cpp/aget (.data data) (cpp/size_t %))))
+          (range (long (.size data))))))
+
+(defn- from-octets [values]
+  (let [out (cpp/std.string)]
+    (doseq [b values] (.push_back out (cpp/cast cpp/char (cpp/int b))))
+    (bytes/owned (.data out) (.size out))))
+
+(doseq [bad [[128] [192 128] [226 130] [237 160 128] [244 144 128 128] [240 128 128 128]]]
+  (assert (nil? (index/value-key :db.type/string (from-octets bad)))))
+(assert (= [1] (octets (index/prefix-end (from-octets [0 255 255])))))
+(assert (= [255] (octets (index/prefix-end (from-octets [254])))))
+(assert (nil? (index/prefix-end (from-octets [255 255]))))
+
+(let [nul (str (char 0))
+      samples ["" nul (str nul "a") " " "a" (str "a" nul) "a " "a!" "~"
+               "\u007f" "\u0080" "\u07ff" "\u0800" "\ud7ff" "𐀀" "😀" "􏿿" "\ue000" "\uffff"]
+      key #(index/value-key :db.type/string %)
+      encoded (mapv key samples)
+      attr (index/attr-key :ns/field)
+      upper (index/prefix-end attr)]
+  (assert (= [0 0] (octets (key ""))))
+  (assert (= [97 0 1 0 0] (octets (key (str "a" nul)))))
+  (assert (= [237 160 128 237 176 128 0 0] (octets (key "𐀀"))))
+  (assert (= [237 175 191 237 191 191 0 0] (octets (key "􏿿"))))
+  (assert (= 8 (count (key "𐀀"))))
+  (assert (= encoded (sort index/compare-keys (reverse encoded))))
+  (assert (= encoded (sort (reverse encoded))))
+  (assert (= (count samples) (count (set encoded))))
+  (assert (= "😀" (get (zipmap encoded samples) (key "😀"))))
+  (assert (= (concat (butlast (octets attr)) [1]) (octets upper)))
+  (assert (nil? (index/prefix-end "")))
+  (doseq [v samples]
+    (let [full (str attr (key v) (int64/ordered-key 42))]
+      (assert (< (index/compare-keys attr full) 0))
+      (assert (< (index/compare-keys full upper) 0))
+      (assert (= 42 (int64/key-suffix full)))))
+  (let [tuple #(index/value-key :db.type/tuple [% :ns/ζ])]
+    (assert (neg? (index/compare-keys (tuple "𐀀") (tuple "\ue000"))))
+    (assert (not= (tuple "") (tuple nul)))))
 
 (doseq [eid [int64/minimum -1 0 1 23 int64/maximum]]
   (assert (= eid (int64/key-suffix (index/key-of {:a {:db/valueType :db.type/string}}
                                                :ave [eid :a "長い-key"])))))
 (doseq [bad ["short" "a/18446744073709551616" "a/0000000000000000000x"]]
   (assert (try (int64/key-suffix bad) false (catch cpp/jank.runtime.object_ref _ true))))
+(doseq [n [int64/minimum -1 0 int64/maximum]]
+  (assert (= n (int64/ave-integer (str (index/attr-key :ns/ζ) (int64/ordered-key n)
+                                       (int64/ordered-key 1))))))
+(assert (try (int64/ave-integer (int64/ordered-key 1)) false (catch :default _ true)))
 
 (let [entities
       {1 {:a #{10} :b #{"same"} :tuple #{[1 -2]}}
