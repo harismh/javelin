@@ -7,6 +7,7 @@
             [javelin.query.group-access :as access]
             [javelin.query.group-plan :as plan]
             [javelin.query.grouped :as grouped]
+            [javelin.query.group-exists :as exists]
             [javelin.query.hybrid :as hybrid]
             [javelin.query.many-count :as many]
             [javelin.query.spill :as spill]
@@ -67,15 +68,19 @@
         (let [{:keys [attrs ranked] :as request} (plan/request prepared inputs source)
               ids (when (and ranked (= :execute mode)) (hybrid/candidate-ids ranked))
               run (fn [db]
-                    (if (some #(get-in db [:columns % :many?]) attrs)
-                      (packed-count mode db request count?)
-                      (let [{:keys [root tree] :as physical} (plan/plan db request)
-                            leaves (branch/leaves tree root (:columns db))
-                            selected (access/plan db physical ids (= :explain mode))]
-                        (if (= :explain mode)
-                          [:result (describe db physical leaves selected)]
-                          [:result (finish request count?
-                                     #(reduce-groups db physical leaves selected %1 %2))]))))]
+                    (if-let [physical (exists/plan db request)]
+                      (if (= :explain mode)
+                        [:result (selected request (exists/describe physical))]
+                        [:result (finish request count? #(exists/execute db physical %1 %2))])
+                      (if (some #(get-in db [:columns % :many?]) attrs)
+                        (packed-count mode db request count?)
+                        (let [{:keys [root tree] :as physical} (plan/plan db request)
+                              leaves (branch/leaves tree root (:columns db))
+                              selected (access/plan db physical ids (= :explain mode))]
+                          (if (= :explain mode)
+                            [:result (describe db physical leaves selected)]
+                            [:result (finish request count?
+                                       #(reduce-groups db physical leaves selected %1 %2))])))))]
           (cond
             (:columns database) (run database)
             (:scan database) [:fallback :sparse-column-overlay]

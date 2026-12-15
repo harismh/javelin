@@ -1,0 +1,207 @@
+(ns javelin.query.filtered-sum
+  "Compiled integer arithmetic sums on a single typed entity alias."
+  (:include "cstdint" "cstring")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.int64 :as int64]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.query.masks :as masks]
+            [javelin.store :as store]))
+
+(defn- parse [form]
+  (let [items (if (map? form) (:find form) form)]
+    (when (and (sequential? items) (some #(and (seq? %) (= 'sum (first %))) items))
+      (let [q (query/sections form)]
+        (when (every? #{:find :with :where :in} (keys q)) q)))))
+
+(defn- bounds [op value]
+  (case op
+    < [int64/minimum (dec' value)]
+    <= [int64/minimum value]
+    > [(inc' value) int64/maximum]
+    >= [value int64/maximum]
+    = [value value]
+    nil))
+
+(def ^:private reverse-op '{< > <= >= > < >= <= = =})
+
+(defn- interval [fields call]
+  (when (and (seq? call) (= (count call) 3))
+    (let [[op a b] call]
+      (when (contains? reverse-op op)
+        (cond
+          (and (contains? fields a) (int64/fits? b)) [(get fields a) (bounds op b)]
+          (and (contains? fields b) (int64/fits? a)) [(get fields b) (bounds (reverse-op op) a)])))))
+
+(defn- shape [form]
+  (when-let [{:keys [find where with in]} (parse form)]
+    (when (and (= 1 (count find)) (= 1 (count with)) (seq? (first find))
+               (= 'sum (ffirst find)))
+      (let [[sum] find
+            root (first with)
+            patterns (filter #(and (vector? %) (= 3 (count %)) (keyword? (second %))) where)
+            expressions (remove #(and (vector? %) (= 3 (count %)) (keyword? (second %))) where)
+            fields (into {} (map (fn [[_ a v]] [v a])) patterns)
+            binding (filter #(and (vector? %) (= 2 (count %))) expressions)
+            [[arithmetic output]] binding
+            [op a b] (when (seq? arithmetic) arithmetic)
+            predicates (remove #(and (vector? %) (= 2 (count %))) expressions)
+            intervals (mapv (fn [form]
+                              (when (and (vector? form) (= 1 (count form)))
+                                (interval fields (first form))))
+                            predicates)]
+        (when (and (expr/variable? root)
+                   (or (nil? in) (= '[$] in)) (seq patterns)
+                   (every? (fn [[entity _ v]] (and (= root entity) (expr/variable? v)
+                                                  (not= root v))) patterns)
+                   (= (count fields) (count patterns))
+                   (= 1 (count binding)) (seq? arithmetic) (= 3 (count arithmetic))
+                   (#{'+ '- '*} op) (contains? fields a) (contains? fields b)
+                   (expr/variable? output) (not= root output) (not (contains? fields output))
+                   (= sum (list 'sum output))
+                   (every? some? intervals))
+          {:attributes (set (vals fields)) :operands [(fields a) (fields b)]
+           :arithmetic op
+           :filters (reduce (fn [filters [a [lo hi]]]
+                              (let [[old-lo old-hi] (get filters a [int64/minimum int64/maximum])]
+                                (assoc filters a [(max lo old-lo) (min hi old-hi)])))
+                            {} intervals)})))))
+
+(cpp/raw "
+namespace javelin_sum {
+inline int64_t load(const char *data, size_t row) {
+  int64_t n;
+  memcpy(&n, data + 8 * row, 8);
+  return n;
+}
+inline bool narrow(int64_t n) { return INT32_MIN <= n && n <= INT32_MAX; }
+inline bool add(int64_t a, int64_t b, int64_t *out) { return __builtin_add_overflow(a, b, out); }
+inline bool sub(int64_t a, int64_t b, int64_t *out) { return __builtin_sub_overflow(a, b, out); }
+inline bool mul(int64_t a, int64_t b, int64_t *out) { return __builtin_mul_overflow(a, b, out); }
+inline bool small_overflow(int64_t a, int64_t b, int64_t result) {
+  return narrow(a) && narrow(b) && !narrow(result);
+}
+}")
+
+(defmacro ^:private sum-kernel [operation]
+  `(fn [mask# left# right#]
+     (let [start# (:lo mask#)
+           active# (cpp/unbox (:* char) (:ptr mask#))
+           x# (cpp/+ (cpp/unbox (:* char) (get-in left# [:values :ptr]))
+                     (cpp/int64_t (* 8 (- start# (:lo left#)))))
+           y# (cpp/+ (cpp/unbox (:* char) (get-in right# [:values :ptr]))
+                     (cpp/int64_t (* 8 (- start# (:lo right#)))))
+           total# (cpp/int64_t 0)
+           seen# (cpp/bool false)
+           arithmetic-overflow# (cpp/bool false)
+           sum-overflow# (cpp/bool false)]
+       (masks/active-rows [i# (masks/size mask#)] active#
+         (let [a# (cpp/javelin_sum.load x# i#)
+               b# (cpp/javelin_sum.load y# i#)
+               value# (cpp/int64_t 0)
+               overflow# (~operation a# b# (cpp/& value#))]
+           (cpp/= seen# true)
+           (if (cpp/!= 0 (cpp/| overflow# (cpp/javelin_sum.small_overflow a# b# value#)))
+             (do (cpp/= arithmetic-overflow# true) nil)
+             (when (cpp/javelin_sum.add total# value# (cpp/& total#))
+               (cpp/= sum-overflow# true) nil))))
+       (cond
+         arithmetic-overflow# :arithmetic-overflow
+         sum-overflow# :sum-overflow
+         seen# (long total#)
+         :else nil))))
+
+(def ^:private kernels {'+ (sum-kernel cpp/javelin_sum.add)
+                       '- (sum-kernel cpp/javelin_sum.sub)
+                       '* (sum-kernel cpp/javelin_sum.mul)})
+
+(defn- boxed-sum [mask a b op]
+  (let [ptr (:ptr mask)
+        exact (case op + +' - -' * *')]
+    (reduce (fn [total e]
+              (if (zero? (io/u8 ptr (- e (:lo mask)))) total
+                (+' total (exact (columns/cell-at nil a e) (columns/cell-at nil b e)))))
+            0 (range (:lo mask) (inc' (:hi mask))))))
+
+(defn- sum-window [cols {:keys [attributes operands filters arithmetic]} lo hi]
+  (let [mask (masks/allocate {:lo lo :hi hi} 1)]
+    (try
+      (doseq [a attributes]
+        (masks/presence! mask (cols a) false))
+      (doseq [[a [low high]] filters]
+        (masks/numeric! mask (cols a) low high false))
+      (let [[left right] (mapv cols operands)
+            kernel (kernels arithmetic)]
+        (reduce
+          (fn [total [part a]]
+            (let [subtotal
+                  (reduce (fn [total [slice b]]
+                            (let [n (kernel slice a b)]
+                              (case n
+                                :arithmetic-overflow (reduced n)
+                                :sum-overflow (+' (or total 0) (boxed-sum slice a b arithmetic))
+                                (if (some? n) (+' (or total 0) n) total))))
+                          nil (masks/column-slices part right))]
+              (cond
+                (= :arithmetic-overflow subtotal) (reduced subtotal)
+                (some? subtotal) (+' (or total 0) subtotal)
+                :else total)))
+          nil (masks/column-slices mask left)))
+      (finally (masks/release! mask)))))
+
+(defn- execute [db {:keys [attributes filters] :as plan}]
+  (columns/with-read db
+    (fn []
+      (let [cols (:columns db)
+            used (map cols attributes)]
+        (if (or (some #(zero? (:count %)) used)
+                (some (fn [[lo hi]] (> lo hi)) (vals filters)))
+          []
+          (let [start (apply min-key :count used)
+                low (reduce max (map :lo used))
+                high (reduce min (map :hi used))
+                total (reduce
+                        (fn [total [lo hi]]
+                          (let [n (loop [at (max lo low) subtotal total]
+                                    (let [last (min hi high)]
+                                      (if (> at last) subtotal
+                                        (let [end (min last (+' at 65535))
+                                              n (sum-window cols plan at end)]
+                                          (if (= :arithmetic-overflow n) n
+                                            (recur (inc' end)
+                                                   (if (some? n) (+' (or subtotal 0) n) subtotal)))))))]
+                            (if (= :arithmetic-overflow n) (reduced n) n)))
+                        nil (columns/pieces start))]
+            (cond
+              (= :arithmetic-overflow total) nil
+              (nil? total) []
+              :else [[total]])))))))
+
+(defn dispatch [mode count? form inputs]
+  (when (and (= 1 (count inputs))
+             (or (:columns (first inputs)) (:transactional-base (first inputs))))
+    (when-let [plan (shape form)]
+      (let [database (first inputs)
+            use-view (fn [view]
+                       (when (every? (fn [attr]
+                                       (let [col (get-in view [:columns attr])]
+                                         (and (= "l" (:type col)) (not (:many? col)))))
+                                     (:attributes plan))
+                         (if (= mode :explain)
+                           (let [report (assoc plan :method :compiled-filtered-sum
+                                                    :kernel :masked-long-arithmetic
+                                                    :overflow-fallback :general-arithmetic
+                                                    :basis :root-entity)]
+                             [:result {:access-path-selected? true
+                                       :preferred-access-plan report
+                                       :selected-plan-alternative report}])
+                           (when-let [rows (execute view plan)]
+                             [:result (if count? (count rows) rows)]))))]
+        (cond
+          (and (:columns database) (:state database)) (use-view database)
+          (and (:transactional-base database) (not (:scan database))
+               (every? #(and (= :db.type/long (get-in database [:schema % :db/valueType]))
+                             (not (get-in database [:schema % :db/noindex])))
+                       (:attributes plan)))
+          (store/with-query-fields database (:attributes plan) (constantly nil) use-view))))))

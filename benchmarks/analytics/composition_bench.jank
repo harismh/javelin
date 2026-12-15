@@ -1,0 +1,43 @@
+(ns composition-bench
+  "Compare the same executable with and without the composable planner."
+  (:include "gc/gc.h" "cstdio")
+  (:require [analytics-bench :as bench]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.pipeline :as pipeline]))
+
+(defn- measure! [db {:keys [facts inputs answers]} workload control?]
+  (assert (= (inc facts) (d/count-datoms db nil nil nil)))
+  (let [entries (edn/read-string (slurp workload))
+        forms (into {} entries)]
+    (doseq [round (range 4)
+            [id spec] (concat (drop round entries) (take round entries))]
+      (let [form (if (keyword? spec) (forms spec) spec)
+            args (get inputs id [])
+            prior (long (cpp/GC_get_total_bytes))
+            gc (long (cpp/GC_get_gc_no))
+            start (bench/nanos)
+            actual (vec (apply d/q form db args))
+            ns (- (bench/nanos) start)
+            bytes (-' (long (cpp/GC_get_total_bytes)) prior)
+            collections (- (long (cpp/GC_get_gc_no)) gc)
+            plan (:selected-plan-alternative (apply d/explain {} form db args))]
+        (when-not (= (answers id) actual)
+          (throw (ex-info "Answer differs from SQLite" {:id id :actual actual :expected (answers id)})))
+        (when (and control? (= :compiled-aggregate (:method plan)))
+          (throw (ex-info "Composition remained active in control" {:id id})))
+        (println (str round "," (name id) "," ns "," (count actual) ","
+                      (name (:method plan)) "," (or (some-> plan :source :method name) "") ","
+                      bytes "," collections))
+        (cpp/fflush cpp/nullptr)))))
+
+(defn -main [dir workload phase]
+  (let [meta (edn/read-string (slurp (str dir "/manifest.edn")))
+        path (str dir "/javelin")]
+    (if (= "load" phase)
+      (bench/load! dir path meta)
+      (d/with-conn [c (d/get-conn path)]
+        (case phase
+          "composition" (measure! @c meta workload false)
+          "without" (with-redefs [pipeline/dispatch (constantly nil)]
+                      (measure! @c meta workload true)))))))

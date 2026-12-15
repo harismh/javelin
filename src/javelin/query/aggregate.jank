@@ -1,0 +1,181 @@
+(ns javelin.query.aggregate
+  "Composable arithmetic and aggregation over streamed physical rows."
+  (:require [clojure.set :as set]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.query.spill :as spill]))
+
+(def ^:private arithmetic {'+ + '- - '* * '+' +' '-' -' '*' *'})
+(def ^:private aggregates '#{sum avg count min max})
+(def ^:private integers #{"r" "l"})
+(def ^:private ordered-types #{"r" "l" "s" "d"})
+
+(defn- operand [slots types term]
+  (cond
+    (contains? integers (types term)) #(nth % (slots term))
+    (integer? term) (constantly term)))
+
+(defn- bind-arithmetic [source bindings]
+  (reduce
+    (fn [{:keys [slots types kernels] :as plan} clause]
+      (if (and (vector? clause) (= 2 (count clause)) (seq? (first clause)))
+        (let [[[op a b :as expression] result] clause
+              f (arithmetic op)
+              left (operand slots types a)
+              right (operand slots types b)]
+          (if (and (= 3 (count expression)) f left right
+                   (expr/variable? result) (not (contains? slots result)))
+            {:slots (assoc slots result (count slots))
+             :types (assoc types result "l")
+             :kernels (conj kernels (fn [row] (conj row (f (left row) (right row)))))}
+            (reduced nil)))
+        (reduced nil)))
+    {:slots (zipmap (:variables source) (range)) :types (:types source) :kernels []}
+    bindings))
+
+(defn- projection [slots types form]
+  (cond
+    (contains? slots form) {:var form :slot (slots form)}
+    (and (seq? form) (= 2 (count form)) (aggregates (first form)))
+    (let [[op var] form
+          type (types var)]
+      (when (and (contains? slots var)
+                 (case op
+                   (sum avg) (integers type)
+                   (min max) (ordered-types type)
+                   count true))
+        {:op op :var var :slot (slots var)}))))
+
+(defn- window-order [query groups]
+  (if (and (seq groups) (seq (:order-by query)) (or (:limit query) (:offset query)))
+    (let [order (:order-by query)
+          order (if (and (= 1 (count order)) (vector? (first order))) (first order) order)]
+      ;; Each group has a unique projection. Add group columns only as
+      ;; final tie-breakers so both actual top-k heaps see the same order.
+      (assoc query :order-by (into (vec order) groups)))
+    query))
+
+(defn plan
+  "Compile arithmetic and aggregate readers for a source with a unique row basis."
+  [query bindings {:keys [variables types basis] :as source}]
+  (when (and (seq (:find query)) (empty? (:having query)) (vector? variables)
+             (every? expr/variable? variables) (= (count variables) (count (set variables)))
+             (map? types) (every? types variables)
+             (set? basis) (set/subset? basis (set variables)))
+    (when-let [{:keys [slots types kernels]} (bind-arithmetic source bindings)]
+      (let [projections (mapv (partial projection slots types) (:find query))
+            with (:with query)
+            grouped (vec (distinct (keep #(when-not (:op %) (:var %)) projections)))
+            aggregate-forms (vec (filter :op projections))
+            refs (into (set with) (map :var) projections)]
+        (when (and (every? some? projections) (seq aggregate-forms)
+                   (every? #(contains? slots %) with))
+          (let [group-slot (zipmap grouped (range))]
+            {:query (window-order query grouped)
+             :group-sort? (and (some #(= "d" (types %)) grouped)
+                               (or (:limit query) (:offset query)))
+             :kernels kernels :groups grouped :group-slots (mapv slots grouped)
+             :aggregate-forms aggregate-forms
+             :aggregate-slots (mapv :slot aggregate-forms) :with-slots (mapv slots with)
+             :unique? (set/subset? basis refs) :basis basis
+             :bindings bindings
+             :output (second
+                       (reduce (fn [[n output] {:keys [op var]}]
+                                 (if op [(inc n) (conj output [:aggregate n])]
+                                   [n (conj output [:group (group-slot var)])]))
+                               [0 []] projections))}))))))
+
+(defn describe [{:keys [aggregate-forms groups unique? basis bindings]}]
+  (cond-> {:method :compiled-aggregate
+           :aggregates (mapv #(select-keys % [:op :var]) aggregate-forms)
+           :arithmetic-bindings bindings :group-by groups :basis basis
+           :distinct-basis? (not unique?)}
+    (or (seq groups) (not unique?))
+    (assoc :spill (select-keys (spill/limits) [:budget-bytes :fan-in]))))
+
+(defn- accumulate [forms [row-count accumulators] value-at weight]
+  [(+' row-count weight)
+   (reduce-kv
+     (fn [out slot {:keys [op]}]
+       (let [old (nth out slot)
+             value (value-at slot)]
+         (assoc out slot
+           (case op
+             count nil
+             (sum avg) (+' (or old 0) (if (= weight 1) value (*' weight value)))
+             min (if (or (nil? old) (neg? (expr/ordered-compare value old))) value old)
+             max (if (or (nil? old) (pos? (expr/ordered-compare value old))) value old)))))
+     accumulators forms)])
+
+(defn- result-row [{:keys [aggregate-forms output]} group [n accumulators]]
+  (let [values (mapv (fn [{:keys [op]} value]
+                       (case op count n avg (/ (double value) n) value))
+                     aggregate-forms accumulators)]
+    (mapv (fn [[kind i]] (nth (if (= kind :group) group values) i)) output)))
+
+(defn- direct-fold [plan produce! rf init]
+  (let [{:keys [kernels aggregate-forms aggregate-slots]} plan
+        state (volatile! [0 (vec (repeat (count aggregate-forms) nil))])]
+    (produce!
+      (fn [source-row]
+        (let [row (reduce (fn [row kernel] (kernel row)) source-row kernels)]
+          (vswap! state (fn [acc]
+                          (accumulate aggregate-forms acc #(nth row (nth aggregate-slots %)) 1))))))
+    (if (zero? (first @state)) init
+      (unreduced (rf init (result-row plan [] @state))))))
+
+(defn- grouped-fold [plan produce! rf init]
+  (let [{:keys [kernels group-slots aggregate-slots with-slots aggregate-forms unique?]} plan
+        empty-state [0 (vec (repeat (count aggregate-forms) nil))]
+        {:keys [result]}
+        (spill/aggregate {:sorted? true}
+          (fn [emit!]
+            (produce! (fn [source-row]
+                        (let [row (reduce (fn [row kernel] (kernel row)) source-row kernels)]
+                          (emit! [(mapv row group-slots)
+                                  (mapv row aggregate-slots)
+                                  (mapv row with-slots)] 1)))))
+          (fn [[current state out] [group values _] weight]
+            (let [same? (and (= current group) (= (hash current) (hash group)))
+                  out (if (or (nil? current) same?) out (rf out (result-row plan current state)))]
+              (if (reduced? out)
+                (reduced [nil empty-state @out])
+                [group (accumulate aggregate-forms (if same? state empty-state)
+                                   values (if unique? weight 1)) out])))
+          [nil empty-state init])
+        [current state out] result]
+    (if current (unreduced (rf out (result-row plan current state))) out)))
+
+(defn- merge-states [forms [left-count left] [right-count right]]
+  [(+' left-count right-count)
+   (mapv (fn [{:keys [op]} a b]
+           (case op
+             count nil
+             (sum avg) (+' a b)
+             min (if (neg? (expr/ordered-compare b a)) b a)
+             max (if (pos? (expr/ordered-compare b a)) b a)))
+         forms left right)])
+
+(defn- unique-group-fold [plan produce! rf init]
+  (let [{:keys [kernels group-slots aggregate-slots aggregate-forms]} plan]
+    (:result
+      (spill/combine {:sorted? (:group-sort? plan)}
+        (fn [emit!]
+          (produce!
+            (fn [source-row]
+              (let [row (reduce (fn [row kernel] (kernel row)) source-row kernels)]
+                (emit! (mapv row group-slots)
+                       [1 (mapv (fn [{:keys [op]} slot] (when-not (= 'count op) (nth row slot)))
+                                aggregate-forms aggregate-slots)])))))
+        (partial merge-states aggregate-forms)
+        (fn [out group state] (rf out (result-row plan group state)))
+        init))))
+
+(defn execute
+  "Consume a synchronous (produce! emit!) stream and finish the relation."
+  [plan count? produce!]
+  (let [fold (cond
+               (not (:unique? plan)) grouped-fold
+               (empty? (:groups plan)) direct-fold
+               :else unique-group-fold)]
+    (query/finish-relation (:query plan) {} count? false #(fold plan produce! %1 %2))))

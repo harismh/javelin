@@ -10,7 +10,6 @@
             [javelin.index :as index]
             [javelin.kv :as kv]
             [javelin.query :as query]
-            [javelin.query.branch :as branch]
             [javelin.query.count-tree :as count-tree]
             [javelin.query.expression :as expr]
             [javelin.query.group-plan :as group-plan]
@@ -435,7 +434,7 @@
   (checked database)
   (let [conn (store/connection database)
         compiler (when (seq options) (count-compiler form options))
-        binder (or (group-plan/prepare form) (branch/prepare-inputs form))
+        binder (planner/prepare-inputs form)
         current (when (and conn (empty? options) (not (neg? (:revision database))))
                   (planner/prepare-current database form))
         point? (and current (vector? (first (:find (query/sections form)))))

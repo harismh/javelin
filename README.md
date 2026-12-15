@@ -575,6 +575,37 @@ measures compilation separately from execution. The
 [compiler roadmap](ROADMAP.md#m4-compile-more-datalog-to-jank) describes
 how selectivity and reuse could guide the next operator choices.
 
+### Filtered sums and existence checks
+
+Two [TPC-H queries](benchmarks/analytics/README.md) illustrate when it is
+safe to combine filtering and aggregation. In Q6, two line items can
+produce the same revenue. Keeping the line ID in `:with` ensures both
+contribute to the sum. The [compiled sum](src/javelin/query/filtered_sum.jank)
+checks presence and numeric bounds, then multiplies price by discount
+and accumulates the result directly from the surviving rows.
+
+In Q4, several late line items on the same order contribute **one** order
+to its priority group. The [existence check](src/javelin/query/group_exists.jank)
+compares commit and receipt dates on each line. It marks each matching
+order in a mask shared across batches. When the order IDs are too far
+apart for that mask, the reducer deduplicates order IDs across spill runs.
+
+### Composing joins and aggregates
+
+A query can filter readings, follow references from sensor to site,
+scale each reading and rank regions by their totals. The
+[planner](src/javelin/query/pipeline.jank) connects a typed row source
+to the arithmetic and grouping steps. Several aggregates share one
+traversal. Each completed group can enter the same top-k heap used for
+counts.
+
+Which rows should count twice? For scalar references, the reading ID
+determines the joined values. Traversing a multivalued reference adds
+the destination to that key. If the query drops part of the key, the
+reducer deduplicates the projected bindings before aggregating them.
+See the [worked tests](test/jank/pipeline.jank) and the
+[composition experiment](benchmarks/analytics/composition.md).
+
 ### Grouped counts across blocks
 
 How many actor–director pairs are there in each genre? With a separate
@@ -664,6 +695,11 @@ The [cyclic join](src/javelin/query/cyclic.jank) intersects the outgoing
 neighbors of `?b` with the incoming neighbors of `?a`. Without a reverse
 index it can check the closing edge directly. The planner recognizes
 simple cycles of three to eight typed reference edges.
+
+For this count, the [triangle operator](src/javelin/query/triangle.jank)
+marks the IDs that point to `?a` and scans the packed neighbors of each
+`?b`. It sends one count per qualifying `?a` to the reducer. Keeping
+the three variables in the count's basis makes that shortcut safe.
 
 The [group reducer](src/javelin/query/spill.jank) buffers keys and counts.
 When the buffer fills, it writes a sorted run to a temporary directory and
@@ -801,7 +837,8 @@ over imported columns. We also run STATS-CEB after
 workloads. [Time-based runs](benchmarks/ycsb/steady.md) cover A, B, C
 and E. Remote clients and timed runs of D and F remain open.
 The [analytics checks](benchmarks/analytics/README.md) cover TPC-H Q4
-and Q6 and LDBC SNB IS1 and IS3. The remaining work from
+and Q6 and LDBC SNB IS1 and IS3. The [composition experiment](benchmarks/analytics/composition.md)
+adds TPC-H Q1 and Q3 and multihop queries on SNB data. The remaining work from
 [Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
 includes the following suites.
 

@@ -1,0 +1,100 @@
+(ns row-source-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.row-source :as source]
+            [javelin.store :as store]))
+
+(defn- be [width value]
+  (let [out (cpp/std.string)]
+    (dotimes [i width]
+      (.push_back out (cpp/cast cpp/char
+                        (cpp/int (bit-and 255 (unsigned-bit-shift-right value (* 8 (- width i 1))))))))
+    out))
+
+(defn- encoded [[e a v]]
+  (str (be 8 e) (be 1 a)
+       (if (string? v)
+         (let [s (cpp/cast cpp/std.string v)] (str (be 4 (.size s)) s))
+         (str (be 8 v)))))
+
+(def cases
+  [[ '[[?a :node/next ?b] [?b :node/next ?c] [?c :node/name ?name]]
+     '[[(= ?name "green")]]]
+   [ '[[?a :node/links ?b] [?b :node/links ?c] [?c :node/score ?score]]
+     '[[(>= ?score 3)]]]
+   [ '[[?a :node/links ?b] [?b :node/next ?c] [?a :node/score ?x] [?c :node/score ?y]]
+     '[[(not= ?x ?y)] [(<= 1 ?x 9)]]]
+   [ '[[?a :node/name "red"] [?a :node/links ?b] [?b :node/name "blue"]]
+     '[]]
+   [ '[[?a :node/tags ?tag] [?a :node/links ?b] [?b :node/name ?name]]
+     '[[(in ?tag ["x" "y"])]]]
+   [ '[[?a :node/next ?b] [?a :node/links ?c] [?b :node/score ?x] [?c :node/score ?y]]
+     '[[(< ?x ?y)]]]
+   [ '[[?a :node/links _] [?a :node/name ?name]] '[[(not= ?name "missing")]]]
+   [ '[[?a :node/score ?x] [?a :node/name ?name]] '[[(and (>= ?x 2) (or (= ?name "red") (= ?name "green")))]]]])
+
+(defn- check! [db facts [patterns predicates]]
+  (let [plan (source/plan db patterns predicates)
+        rows (atom [])]
+    (assert plan)
+    (source/produce! db plan #(swap! rows conj %))
+    (let [variables (:variables plan)
+          basis (:basis plan)
+          oracle (query/q {:find variables :where (into patterns predicates)} facts)
+          indices (zipmap variables (range))
+          basis-rows (map #(mapv (fn [v] (nth % (get indices v))) basis) @rows)]
+      (assert (= (set oracle) (set @rows)))
+      (assert (= (count @rows) (count (set basis-rows))))
+      (assert (= :typed-row-source (:method (source/describe plan)))))))
+
+(let [dir (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-row-source"))
+      facts-path (str dir "/facts") schema-path (str dir "/schema") target (str dir "/columns")
+      rows [[1 0 "red"] [2 0 "blue"] [3 0 "green"] [4 0 "red"] [5000 0 "green"] [9000 0 "empty"]
+            [1 1 1] [2 1 2] [3 1 3] [4 1 4] [5000 1 5]
+            [1 2 2] [2 2 3] [3 2 5000] [4 2 999]
+            [1 3 2] [1 3 3] [2 3 3] [2 3 4] [3 3 5000] [4 3 999]
+            [1 4 "x"] [1 4 "y"] [2 4 "z"] [3 4 "y"]]]
+  (try
+    (io/write-text! schema-path ":node/name s\n:node/score l\n:node/next r\n:node/links r+\n:node/tags s+\n")
+    (io/write-text! facts-path (apply str (map encoded rows)))
+    (let [n (columns/import! facts-path schema-path target)
+          db (columns/open-db target)]
+      (try
+        (let [facts (vec (columns/datoms db))]
+          (doseq [c cases] (check! db facts c))
+          (assert (nil? (source/plan db '[[?a :node/links ?b] [?b :node/links ?a]] [])))
+          (assert (nil? (source/plan db '[[?a :node/name ?x] [?a :node/name ?x]] [])))
+          (assert (nil? (source/plan db '[[?a :node/name ?x]] '[[(unknown ?x)]])))
+          (let [plan (source/plan db (ffirst cases) (second (first cases)))
+                changed (assoc-in db [:columns :node/name :type] "l")
+                failure (try (source/produce! changed plan (fn [_] nil)) nil
+                             (catch cpp/jank.runtime.object_ref e e))]
+            (assert failure)))
+        (finally (columns/close-db db)))
+      (let [schema {:node/name {:db/valueType :db.type/string}
+                    :node/score {:db/valueType :db.type/long}
+                    :node/next {:db/valueType :db.type/ref}
+                    :node/links {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+                    :node/tags {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}}
+            attrs (set (map second (mapcat first cases)))
+            verify (fn [snapshot]
+                     (store/with-query-fields snapshot attrs
+                       (fn [reason] (throw (ex-info "Unexpected typed fallback" {:reason reason})))
+                       (fn [view]
+                         (let [facts (vec (columns/datoms view))]
+                           (doseq [c cases] (check! view facts c))))))]
+        (d/with-conn [conn (d/create-conn (str dir "/db") schema {:wal? true})]
+          (d/fill-transactional-columns! conn target n)
+          (let [before @conn]
+            (verify before)
+            (d/transact! conn [[:db/add 4 :node/links 2] [:db/retract 2 :node/next 3]
+                               [:db/add 3 :node/name "blue"]])
+            (assert (= :snapshot-not-current
+                       (store/with-query-fields before attrs identity (fn [_] :unexpected))))
+            (verify @conn)))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+
+(println :jank-row-source-passed)

@@ -1,0 +1,84 @@
+(ns filtered-sum-checks
+  (:include "filesystem")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.ingest :as ingest]
+            [javelin.columns.io :as io]
+            [javelin.columns.source :as source]
+            [javelin.core :as d]
+            [javelin.int64 :as int64]
+            [javelin.query :as query]))
+
+(def schema (zipmap [:ship :discount :quantity :price]
+                   (repeat {:db/valueType :db.type/long})))
+(def q6 '[:find (sum ?revenue) :with ?l
+          :where [?l :ship ?day] [(>= ?day 19940101)] [(< ?day 19950101)]
+                 [?l :discount ?discount] [(>= ?discount 5)] [(<= ?discount 7)]
+                 [?l :quantity ?quantity] [(< ?quantity 24)]
+                 [?l :price ?price] [(* ?price ?discount) ?revenue]])
+(def sum-form '[:find (sum ?value) :with ?e
+                :where [?e :price ?p] [?e :discount ?d] [(* ?p ?d) ?value]])
+
+(defn rows [e day discount quantity price]
+  (into [] (keep (fn [[a v]] (when (some? v) {:e e :a a :v v :added true})))
+        [[:ship day] [:discount discount] [:quantity quantity] [:price price]]))
+
+(defn with-fixture [facts f]
+  (ingest/with-columns schema facts
+    (fn [path _]
+      (let [db (source/source (columns/open-db path))]
+        (try (f db path)
+             (finally (columns/close-db db)))))))
+
+(defn check [db form expected]
+  (assert (= expected (d/q form db) (query/q form db))))
+
+(with-fixture
+  (into [] cat [(rows 1 19940101 5 20 100) (rows 2 19940201 5 23 100)
+                (rows 3 19950101 5 20 100) (rows 4 19940101 4 20 100)
+                (rows 5 19940101 5 24 100) (rows 6 19940101 5 20 nil)])
+  (fn [db path]
+    (check db q6 [[1000]])
+    (assert (= :compiled-filtered-sum (:method (:preferred-access-plan (d/explain {} q6 db)))))
+    (assert (= 1 (d/count-query q6 db)))
+    (let [distinct (vec (concat (take 2 q6) (drop 4 q6)))]
+      (check db distinct [[500]]))
+    (let [empty-query (conj q6 '[(< ?quantity -100)])]
+      (check db empty-query [])
+      (assert (zero? (d/count-query empty-query db))))
+    (let [root (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/sum-test"))]
+      (try
+        (d/with-conn [conn (d/create-conn (str root "/db") schema)]
+          (d/fill-transactional-columns! conn path 23)
+          (check @conn q6 [[1000]])
+          (let [eid 4294967313]
+            (d/transact! conn (mapv (fn [{:keys [e a v]}] [:db/add e a v])
+                                   (rows eid 19940101 6 23 75)))
+            (check @conn q6 [[1450]])
+            (assert (= :compiled-filtered-sum
+                       (:method (:preferred-access-plan (d/explain {} q6 @conn)))))))
+        (finally (cpp/std.filesystem.remove_all
+                   (cpp/std.filesystem.path (cpp/cast cpp/std.string root))))))))
+
+(with-fixture
+  (into [] cat [(rows 1 nil 1 nil int64/maximum) (rows 2 nil 1 nil int64/maximum)])
+  (fn [db _] (check db sum-form [[18446744073709551614N]])))
+
+(with-fixture (rows 1 nil 50000 nil 50000)
+  (fn [db _] (check db sum-form [[-1794967296]])))
+
+(with-fixture (rows 1 nil 2 nil int64/maximum)
+  (fn [db _] (check db sum-form [[-2]])))
+
+;; Cross a 65,536-row boundary and keep the shared literal endpoint.
+(with-fixture (into [] cat [(rows 1 nil 2 nil 7) (rows 65536 nil 3 nil 9)
+                            (rows 65537 nil 2 nil 10)])
+  (fn [db _]
+    (doseq [[op expected] [['+ 21] ['- 13] ['* 34]]]
+      (let [form {:find '[(sum ?total)] :with '[?e]
+                  :where [['?e :price '?p] ['?e :discount '?d]
+                          '[(>= 2 ?d)] '[(>= ?d 2)] [(list op '?p '?d) '?total]]}]
+        (assert (= :compiled-filtered-sum
+                   (get-in (d/explain {} form db) [:preferred-access-plan :method])))
+        (check db form [[expected]])))))
+
+(println :jank-filtered-sum-passed)

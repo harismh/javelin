@@ -31,8 +31,38 @@
     (assert (= -1 (.read in)))
     (d/transact! conn [patch])))
 
+(defn passes [workload phase]
+  (let [queries (edn/read-string (slurp workload))]
+    (case phase
+      "composition" (let [forms (into {} queries)]
+                      (for [round (range 4)
+                            [id spec] (concat (drop round queries) (take round queries))]
+                        [id (if (keyword? spec) (forms spec) spec)]))
+      "traversal" (repeat 5 (first (filter #(= :triangles (first %)) queries)))
+      "orders-repeat" (repeat 5 (first (filter #(= :q4 (first %)) queries)))
+      queries)))
+
+(defn same-answer? [form expected actual]
+  ;; A JVM avg can land on the double adjacent to SQLite's rounded mean.
+  ;; Only that projection gets a one-ULP allowance. All keys, counts and
+  ;; monetary sums still require exact equality, in the requested order.
+  (let [columns (take-while (complement keyword?) (rest form))]
+    (and (= (count expected) (count actual))
+         (every? true?
+           (map (fn [xs ys]
+                  (and (= (count xs) (count ys) (count columns))
+                       (every? true?
+                         (map (fn [column x y]
+                                (or (= x y)
+                                    (and (seq? column) (= 'avg (first column))
+                                         (double? x) (double? y)
+                                         (<= (Math/abs (- (double x) (double y)))
+                                             (Math/ulp (double x))))))
+                              columns xs ys))))
+                expected actual)))))
+
 (defn measure! [dir workload phase]
-  (let [{:keys [schema facts answers person] :as manifest}
+  (let [{:keys [schema facts answers person inputs] :as manifest}
         (edn/read-string (slurp (io/file dir "manifest.edn")))
         path (str (io/file dir "datalevin"))]
     (if (= "load" phase)
@@ -41,12 +71,12 @@
         (let [db @c]
           (assert (= (inc facts) (d/count-datoms db nil nil nil)))
           (binding [q/*cache?* false cache/*cache?* false u/*reservoir-sampling-seed* 396]
-            (doseq [[id form] (edn/read-string (slurp workload))]
-              (let [args (if (#{:is1 :is3} id) [person] [])
+            (doseq [[id form] (passes workload phase)]
+              (let [args (if (#{:is1 :is3} id) [person] (get inputs id []))
                     start (System/nanoTime)
                     actual (vec (apply d/q form db args))
                     elapsed (- (System/nanoTime) start)]
-                (when-not (= actual (get answers id))
+                (when-not (same-answer? form (get answers id) actual)
                   (throw (ex-info "Answer differs from SQLite" {:id id :actual actual})))
                 (println (str (name id) "," elapsed "," (count actual)))
                 (flush)))))))))

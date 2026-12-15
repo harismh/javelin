@@ -6,6 +6,7 @@
             [javelin.query.group-count :as group-count]
             [javelin.query.grouped :as grouped]
             [javelin.query.postings :as postings]
+            [javelin.query.triangle :as triangle]
             [javelin.store :as store]))
 
 (defn- edge? [db clause]
@@ -74,7 +75,7 @@
         (recur (if (= node a) b a) (disj pending edge)
                (conj steps [node attr (if (= node a) b a) (not= node a)]))))))
 
-(defn- choose-path [db {:keys [edges values attrs]}]
+(defn- choose-path [db {:keys [edges values attrs] :as request}]
   (when (every? #(= "r" (get-in db [:columns % :type])) attrs)
     (let [indexed (into #{} (filter #(postings/available? db %)) attrs)
           readable? (fn [[_ a _ rev?]] (or (not rev?) (contains? indexed a)))]
@@ -84,10 +85,12 @@
                   (when-let [chain (path edges seed)]
                     (let [steps (pop chain) close (reverse-step (peek chain))]
                       (when (every? readable? steps)
-                        (let [intersect? (readable? close)]
-                          {:root root :steps steps :close close :intersect? intersect?
-                           :cost [(if (contains? values root) 0 1) (if intersect? 0 1)
-                                  (get-in db [:columns a :count])]})))))
+                        (let [intersect? (readable? close)
+                              path {:root root :steps steps :close close :intersect? intersect?}
+                              packed (triangle/plan db request path)]
+                          (assoc path :packed packed
+                                 :cost [(if (contains? values root) 0 1) (if intersect? 0 1)
+                                        (if packed 0 1) (get-in db [:columns a :count])]))))))
                 edges))))))
 
 (defn- intersect! [left right emit!]
@@ -192,7 +195,7 @@
             @out))))))
 
 (defn- run [mode count? db {:keys [query values aggregate] :as request}]
-  (when-let [{:keys [root steps close intersect?] :as plan} (choose-path db request)]
+  (when-let [{:keys [root steps close intersect? packed] :as plan} (choose-path db request)]
     (let [reverse-attrs (into #{} (keep (fn [[_ a _ rev?]] (when rev? a)))
                               (cond-> steps intersect? (conj close)))
           window (query/describe-window query values)]
@@ -200,6 +203,7 @@
         (let [report (cond-> {:method :cyclic-join :root root :steps steps :closing-edge close
                               :strategy (if intersect? :posting-intersection :forward-check)
                               :reverse-attributes reverse-attrs}
+                       packed (merge packed)
                        window (assoc :window window))]
           [:result (if aggregate
                      (group-count/selected request (assoc report :aggregate aggregate))
@@ -207,7 +211,12 @@
                       :selected-plan-alternative report})])
         (let [indexes (into {} (map (fn [a] [a (postings/open-index db a)])) reverse-attrs)]
           (when (every? some? (vals indexes))
-            [:result (execute request count? #(traverse! db request plan indexes %))]))))))
+            [:result
+             (if packed
+               (group-count/finish request count?
+                 (fn [rf init]
+                   (grouped/reduce-groups #(triangle/produce! db plan packed indexes %) rf init)))
+               (execute request count? #(traverse! db request plan indexes %)))]))))))
 
 (defn dispatch [mode count? form inputs]
   (let [database (first inputs)]

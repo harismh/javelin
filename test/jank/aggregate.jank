@@ -1,0 +1,77 @@
+(ns aggregate-checks
+  (:require [javelin.index :as index]
+            [javelin.query :as query]
+            [javelin.query.aggregate :as aggregate]
+            [javelin.query.spill :as spill]))
+
+(def source '{:variables [?e ?label ?x ?y]
+              :types {?e "r" ?label "s" ?x "l" ?y "l"} :basis #{?e}})
+(def where '[[?e :label ?label] [?e :x ?x] [?e :y ?y]])
+(def schema {:label {:db/valueType :db.type/string}
+             :x {:db/valueType :db.type/long}
+             :y {:db/valueType :db.type/long}})
+
+(defn- reference-db [rows]
+  (let [entities (into {} (map (fn [[e label x y]] [e {:label #{label} :x #{x} :y #{y}}])) rows)]
+    {:schema schema :entities entities :ave (index/build schema entities)}))
+
+(defn- check [form bindings rows ordered?]
+  (let [plan (aggregate/plan (query/sections form) bindings source)
+        produce! #(doseq [row rows] (% row))
+        expected (query/q form (reference-db rows))]
+    (assert (some? plan))
+    (assert (= :compiled-aggregate (:method (aggregate/describe plan))))
+    (assert (= (count expected) (aggregate/execute plan true produce!)))
+    (let [result (aggregate/execute plan false produce!)]
+      (assert (= (if ordered? expected (set expected))
+                 (if ordered? result (set result)))))
+    plan))
+
+(let [rows [[1 "a" 50000 50000] [2 "a" 50000 50000] [3 "a" 2 3]
+            [4 "􏿿" 8 5] [5 "b" 8 5] [6 "b" 2 3]]
+      chain '[[(* ?x ?y) ?product] [(+' ?product 3000000000) ?value] [(-' ?value 3) ?adjusted]]
+      grouping {:find '[?label (sum ?adjusted) (avg ?adjusted) (count ?x)
+                        (min ?value) (max ?adjusted)]
+                :keys '[label total average n minimum maximum]
+                :with '[?e]
+                :where (into where chain)
+                :order-by '[?label :asc]
+                :limit 2 :offset 1}
+      single {:find '[(sum ?adjusted) (avg ?adjusted) (count ?e) (min ?label) (max ?label)]
+              :with '[?e] :where (into where chain)}
+      duplicate {:find '[?label (sum ?adjusted) (count ?x) (max ?y)]
+                 :where (into where chain)}]
+  (assert (not (:distinct-basis? (aggregate/describe (check grouping chain rows true)))))
+  (check single chain rows true)
+  (assert (:distinct-basis? (aggregate/describe (check duplicate chain rows false))))
+  (check (assoc grouping :order-by '[1 :desc]) chain rows true)
+  (check single chain [] true)
+  (assert (nil? (aggregate/plan (assoc single :having '[[(> (sum ?adjusted) 0)]]) chain source)))
+  (assert (nil? (aggregate/plan single '[[(* ?x 2) ?y]] source)))
+  (assert (nil? (aggregate/plan single '[[(* ?label 2) ?result]] source))))
+
+(let [rows (mapv (fn [i] [(inc i) (str "group-" (mod i 61)) 50000 (+ 50000 (mod i 2))])
+                 (range 210))
+      chain '[[(*' ?x ?y) ?product] [(-' ?product 1) ?value]]
+      form {:find '[?label (sum ?value) (avg ?value) (count ?x) (min ?value) (max ?value)]
+            :with '[?e] :where (into where chain) :order-by '[?label :asc]}]
+  (binding [spill/*options* {:budget-bytes 2048 :fan-in 3}]
+    (check form chain rows true)
+    (check (dissoc form :with) chain rows true)))
+
+(let [rows (mapv (fn [i] [(inc i) (str "group-" (mod i 50)) 9223372036854775807 2])
+                 (range 100))
+      chain '[[(*' ?x ?y) ?product] [(+' ?product 9223372036854775808N) ?value]]
+      form {:find '[?label (sum ?value)] :with '[?e] :where (into where chain)
+            :order-by '[1 :desc] :limit 4 :offset 1}
+      produce! #(doseq [row rows] (% row))
+      run (fn [form] (aggregate/execute (aggregate/plan form chain source) false produce!))
+      expected (query/q (assoc form :order-by '[1 :desc ?label]) (reference-db rows))]
+  (assert (= expected (run form)))
+  (binding [spill/*options* {:budget-bytes 2048 :fan-in 3}]
+    (assert (= expected (run form)))
+    (let [distinct (dissoc form :with)]
+      (assert (= (query/q (assoc distinct :order-by '[1 :desc ?label]) (reference-db rows))
+                 (run distinct))))))
+
+(println :jank-aggregate-passed)

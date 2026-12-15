@@ -24,18 +24,7 @@ def cents(value):
     return int(Decimal(value) * 100)
 
 
-def prepare(tbl, snb, out):
-    out.mkdir(parents=True)
-    sql = sqlite3.connect(":memory:")
-    sql.executescript("""
-        CREATE TABLE orders(id INTEGER PRIMARY KEY, day INT, priority TEXT, customer INT, price INT);
-        CREATE TABLE lines(id INTEGER PRIMARY KEY, ord INT, quantity INT, price INT,
-                           discount INT, ship INT, committed INT, receipt INT);
-        CREATE INDEX lines_by_order ON lines(ord);
-        CREATE TABLE people(eid INTEGER PRIMARY KEY, id INT UNIQUE, first TEXT, last TEXT,
-                            gender TEXT, birthday INT, created INT, ip TEXT, browser TEXT, city INT);
-        CREATE TABLE knows(a INT, b INT, since INT, PRIMARY KEY (a,b)) WITHOUT ROWID;
-    """)
+def fact_writer(out):
     attributes = {}
     count = 0
     raw = (out / "facts.bin").open("xb")
@@ -52,6 +41,43 @@ def prepare(tbl, snb, out):
             raw.write(struct.pack(">q", value))
         count += 1
 
+    def finish(patch, person, answers, inputs=None):
+        raw.close()
+        types = {"s": "string", "l": "long", "r": "ref", "r+": "ref"}
+        schema = []
+        with (out / "schema.tsv").open("w") as tsv:
+            for attr, (_, code) in attributes.items():
+                print(f":{attr}\t{code}", file=tsv)
+                many = " :db/cardinality :db.cardinality/many" if code.endswith("+") else ""
+                schema.append(f":{attr} {{:db/valueType :db.type/{types[code]}{many}}}")
+        meta = (f"{{:facts {count} :patch {patch} :person {person}\n"
+                + (":inputs {" + " ".join(f":{k} {json.dumps(v)}" for k, v in inputs.items())
+                   + "}\n" if inputs else "")
+                + ":attrs [" + " ".join(":" + k for k in attributes) + "]\n"
+                + ":schema {" + "\n".join(schema) + "}\n"
+                + ":answers {" + "\n".join(f":{k} {json.dumps(v, ensure_ascii=False)}"
+                                             for k, v in answers.items()) + "}}\n")
+        (out / "manifest.edn").write_text(meta, encoding="utf-8")
+        for path in sorted(out.iterdir()):
+            print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
+        print(count + 1, "facts including the edit")
+
+    return fact, finish
+
+
+def prepare(tbl, snb, out):
+    out.mkdir(parents=True)
+    sql = sqlite3.connect(":memory:")
+    sql.executescript("""
+        CREATE TABLE orders(id INTEGER PRIMARY KEY, day INT, priority TEXT, customer INT, price INT);
+        CREATE TABLE lines(id INTEGER PRIMARY KEY, ord INT, quantity INT, price INT,
+                           discount INT, ship INT, committed INT, receipt INT);
+        CREATE INDEX lines_by_order ON lines(ord);
+        CREATE TABLE people(eid INTEGER PRIMARY KEY, id INT UNIQUE, first TEXT, last TEXT,
+                            gender TEXT, birthday INT, created INT, ip TEXT, browser TEXT, city INT);
+        CREATE TABLE knows(a INT, b INT, since INT, PRIMARY KEY (a,b)) WITHOUT ROWID;
+    """)
+    fact, finish = fact_writer(out)
     for row in records(tbl / "customer.tbl"):
         fact(int(row[0]), "customer/id", "l", int(row[0]))
     order_base = max(int(r[0]) for r in records(tbl / "customer.tbl"))
@@ -94,7 +120,6 @@ def prepare(tbl, snb, out):
             fact(e, "friend/from", "r", src)
             fact(e, "friend/to", "r", dst)
             fact(e, "friend/since", "l", int(date))
-    raw.close()
 
     def lookup(statement, args=()):
         return [list(r) for r in sql.execute(statement, args)]
@@ -124,22 +149,7 @@ def prepare(tbl, snb, out):
             WHERE x.a<x.b AND x.b<y.b GROUP BY x.a ORDER BY count(*) DESC,x.a LIMIT 10"""),
     }
     assert all(answers.values())
-    types = {"s": "string", "l": "long", "r": "ref", "r+": "ref"}
-    schema = []
-    with (out / "schema.tsv").open("w") as tsv:
-        for attr, (_, code) in attributes.items():
-            print(f":{attr}\t{code}", file=tsv)
-            many = " :db/cardinality :db.cardinality/many" if code.endswith("+") else ""
-            schema.append(f":{attr} {{:db/valueType :db.type/{types[code]}{many}}}")
-    meta = (f"{{:facts {count} :patch {patch} :person {person}\n"
-            + ":attrs [" + " ".join(":" + k for k in attributes) + "]\n"
-            + ":schema {" + "\n".join(schema) + "}\n"
-            + ":answers {" + "\n".join(f":{k} {json.dumps(v, ensure_ascii=False)}"
-                                         for k, v in answers.items()) + "}}\n")
-    (out / "manifest.edn").write_text(meta, encoding="utf-8")
-    for path in sorted(out.iterdir()):
-        print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name)
-    print(count + 1, "facts including the edit")
+    finish(patch, person, answers)
 
 
 if __name__ == "__main__":

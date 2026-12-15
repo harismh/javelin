@@ -7,8 +7,11 @@
             [javelin.query.count-tree :as count-tree]
             [javelin.query.cyclic :as cyclic]
             [javelin.query.expression :as expr]
+            [javelin.query.filtered-sum :as filtered-sum]
             [javelin.query.group-count :as group-count]
+            [javelin.query.group-plan :as group-plan]
             [javelin.query.hybrid :as hybrid]
+            [javelin.query.pipeline :as pipeline]
             [javelin.query.projection :as projection]
             [javelin.query.reduce-tree :as tree]
             [javelin.query.semijoin :as semijoin]
@@ -75,6 +78,12 @@
 (defn prepare-consumer [database form consumer]
   (projection/compile-consumer database form consumer))
 
+(defn prepare-inputs [form]
+  (let [binder (or (group-plan/prepare form) (branch/prepare-inputs form))]
+    (if-let [template (pipeline/prepare form)]
+      {::template template ::binder binder}
+      binder)))
+
 (defn- generic-query [mode count? form inputs source reason]
   (let [inputs (query/map-sources form source inputs)]
     (case mode
@@ -132,10 +141,20 @@
         (let [report (projection/describe indexed)]
           {:access-path-selected? true
            :preferred-access-plan report :selected-plan-alternative report}))
-      (if-let [[status result] (or (cyclic/dispatch mode count? form inputs)
-                                   (group-count/dispatch mode count? form inputs binder source))]
-        (if (= status :result) result (generic-query mode count? form inputs source result))
-        (if-let [plan (hybrid/plan database form inputs source)]
-          (hybrid/run mode count? database plan
-            #(generic-query mode count? form inputs source %))
-          (dispatch-other mode count? form inputs (when-not (map? binder) binder) source))))))
+      (let [template (if (= :auto binder) :auto (::template binder))
+            binder (if (::template binder) (::binder binder) binder)
+            specialized (or (cyclic/dispatch mode count? form inputs)
+                            (filtered-sum/dispatch mode count? form inputs)
+                            (group-count/dispatch mode count? form inputs binder source))
+            ;; A single-count reducer can reject a valid mixed aggregate.
+            ;; Keep successful kernels and try composition before falling back.
+            [status result] (if (= :result (first specialized)) specialized
+                              (or (pipeline/dispatch mode count? form inputs template)
+                                  specialized))]
+        (cond
+          (= status :result) result
+          (= status :fallback) (generic-query mode count? form inputs source result)
+          :else (if-let [plan (hybrid/plan database form inputs source)]
+                  (hybrid/run mode count? database plan
+                    #(generic-query mode count? form inputs source %))
+                  (dispatch-other mode count? form inputs (when-not (map? binder) binder) source)))))))

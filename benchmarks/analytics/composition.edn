@@ -1,0 +1,31 @@
+[[:q1 [:find ?flag ?status (sum ?qty) (sum ?price) (sum ?net) (sum ?charge)
+             (avg ?qty) (avg ?price) (avg ?discount) (count ?line)
+       :where [?line :line/ship ?ship] [(<= ?ship 19980902)]
+              [?line :line/return ?flag] [?line :line/status ?status]
+              [?line :line/quantity ?qty] [?line :line/price ?price]
+              [?line :line/discount ?discount] [?line :line/tax ?tax]
+              [(- 100 ?discount) ?rate] [(*' ?price ?rate) ?net]
+              [(+ 100 ?tax) ?factor] [(*' ?net ?factor) ?charge]
+       :order-by [0 :asc 1 :asc]]]
+ [:q3 [:find ?key (sum ?net) ?day ?priority :with ?line
+       :where [?customer :customer/segment "BUILDING"]
+              [?order :order/customer ?customer] [?order :order/day ?day] [(< ?day 19950315)]
+              [?order :order/key ?key] [?order :order/ship-priority ?priority]
+              [?line :line/order ?order] [?line :line/ship ?ship] [(> ?ship 19950315)]
+              [?line :line/price ?price] [?line :line/discount ?discount]
+              [(- 100 ?discount) ?rate] [(*' ?price ?rate) ?net]
+       :order-by [1 :desc 2 :asc 0 :asc] :limit 10]]
+ [:two [:find ?id (count ?via) :with ?start ?end :in $ ?anchor
+        :where [?start :person/id ?anchor] [?start :person/knows ?via]
+               [?via :person/knows ?end] [(not= ?start ?end)]
+               [?end :person/id ?id]
+        :order-by [1 :desc 0 :asc] :limit 10]]
+ [:hub :two]
+ [:three [:find ?city (count ?end) :with ?start ?a ?b :in $ ?anchor
+          :where [?start :person/id ?anchor] [?start :person/knows ?a]
+                 [?a :person/birthday ?first] [(>= ?first 473385600000)]
+                 [?a :person/knows ?b] [(not= ?b ?start)]
+                 [?b :person/birthday ?second] [(>= ?second 473385600000)]
+                 [?b :person/knows ?end] [(not= ?end ?a)] [(not= ?end ?start)]
+                 [?end :person/city ?city]
+          :order-by [1 :desc 0 :asc] :limit 10]]]

@@ -1,0 +1,243 @@
+(ns javelin.query.group-exists
+  "Grouped distinct roots qualified by an incoming row and a column comparison."
+  (:include "cstdint" "cstring")
+  (:require [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.expression :as expr]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.masks :as masks]
+            [javelin.query.reduce-tree :as tree]))
+
+(cpp/raw "
+namespace javelin_group_exists {
+inline int64_t read_long(char const *data, int64_t index) {
+  int64_t value;
+  std::memcpy(&value, data + index * 8, 8);
+  return value;
+}
+inline bool matches(int op, int64_t a, int64_t b) {
+  switch (op) {
+    case 0: return a == b;
+    case 1: return a != b;
+    case 2: return a < b;
+    case 3: return a <= b;
+    case 4: return a > b;
+    case 5: return a >= b;
+    default: return false;
+  }
+}
+}")
+
+(def ^:private ops {'= 0 'not= 1 '< 2 '<= 3 '> 4 '>= 5})
+(def ^:private max-scan-rows 536870912)
+(def ^:private max-root-span 1048576)
+
+(defn- literal? [type value]
+  (case type
+    "s" (string? value)
+    "l" (int64/fits? value)
+    "r" (and (int64/fits? value) (pos? value))
+    false))
+
+(defn- pattern? [cols clause]
+  (and (vector? clause) (= 3 (count clause))
+       (let [[entity attr term] clause
+             col (get cols attr)]
+         (and (expr/variable? entity) (keyword? attr) (not (:many? col))
+              (contains? #{"l" "r" "s"} (:type col))
+              (or (= '_ term) (expr/variable? term) (literal? (:type col) term))))))
+
+(defn- comparison? [form]
+  (and (seq? form) (contains? ops (first form)) (= 3 (count form))))
+
+(defn plan
+  "Recognize a distinct root count with one incoming scalar reference and
+   one comparison between two long columns on the incoming entity."
+  [{:keys [columns]} {:keys [where groups aggregate query ranked]}]
+  (let [patterns (filterv #(pattern? columns %) where)
+        others (filterv #(not (pattern? columns %)) where)
+        [agg root] aggregate
+        entities (set (map first patterns))
+        links (filterv (fn [[e a v]]
+                         (and (= v root) (not= e root) (= "r" (get-in columns [a :type]))))
+                       patterns)
+        child (when (= 1 (count links)) (ffirst links))
+        link (first links)
+        fields (reduce (fn [out [e a v]]
+                         (if (and (expr/variable? v) (not= v root))
+                           (update out v (fnil conj []) [e a]) out))
+                       {} patterns)
+        bound (into entities (conj (set (keys fields)) root))
+        owner (fn [v]
+                (cond
+                  (= v root) root
+                  (= v child) child
+                  (= 1 (count (get fields v))) (ffirst (get fields v))
+                  :else nil))
+        filters (mapv first others)
+        cross (filterv (fn [form]
+                         (and (comparison? form)
+                              (let [[_ a b] form]
+                                (and (expr/variable? a) (expr/variable? b)
+                                     (not= a b) (= child (owner a) (owner b))
+                                     (= 1 (count (get fields a)))
+                                     (= 1 (count (get fields b)))
+                                     (let [[_ ca] (first (get fields a))
+                                           [_ cb] (first (get fields b))]
+                                       (and (not= ca cb) (= "l" (get-in columns [ca :type])
+                                                            (get-in columns [cb :type]))))))))
+                       filters)]
+    (when (and (nil? ranked) (= 2 (count aggregate)) (contains? '#{count count-distinct} agg)
+               (expr/variable? root) child (not= child root)
+               (every? #{root child} entities) (<= 2 (count patterns) 12)
+               (not-any? #(and (= root (first %)) (= child (nth % 2))) patterns)
+               (= 1 (count cross)) (seq groups) (every? #(= root (owner %)) groups)
+               (every? #(= 1 (count %)) (vals fields))
+               (every? #(contains? bound %) (:with query))
+               (or (= agg 'count-distinct) (every? #(= root (owner %)) (:with query)))
+               (every? (fn [clause]
+                         (and (vector? clause) (= 1 (count clause))
+                              (let [form (first clause)]
+                                (and (comparison? form)
+                                     (let [[_ a b] form
+                                           vars (filter expr/variable? [a b])
+                                           owners (set (map owner vars))]
+                                       (and (seq vars) (every? bound vars)
+                                            (every? #(or (expr/variable? %) (string? %) (int64/fits? %)) [a b])
+                                            (or (= 1 (count owners)) (= form (first cross)))))))))
+                       others))
+      (let [[op a b] (first cross)
+            tests (filterv #(not= % (first cross)) filters)
+            roots (filterv #(= root (first %)) patterns)
+            children (filterv #(and (= child (first %)) (not= % link)) patterns)
+            ;; If all residual predicates belong to the parent, the child
+            ;; comparison and presence bits fully determine existence.
+            simple? (and (seq roots)
+                         (every? (fn [form]
+                                   (every? #(= root (owner %)) (filter expr/variable? (rest form))))
+                                 tests)
+                         (every? (fn [[_ _ v]]
+                                   (or (= '_ v) (and (expr/variable? v) (not (#{root child} v)))))
+                                 children))
+            domain (when simple?
+                     (let [cols (map #(get columns (second %)) roots)
+                           lo (reduce max (map :lo cols))
+                           hi (reduce min (map :hi cols))]
+                       (when (and (<= lo hi) (< (-' hi lo) max-root-span)) {:lo lo :hi hi})))
+            pushed (into []
+                     (keep (fn [[op x y]]
+                             (let [v (if (expr/variable? x) x y)
+                                   literal (if (= v x) y x)
+                                   attr (second (first (get fields v)))]
+                               (when (and (expr/variable? v) (not= v root)
+                                          (= "l" (get-in columns [attr :type]))
+                                          (int64/fits? literal))
+                                 (list op (if (= v x) attr literal) (if (= v x) literal attr))))))
+                     tests)]
+        {:root root :child child :reference (second link)
+         :root-patterns roots :child-patterns children
+         :groups (vec groups) :comparison [op (second (first (get fields a))) (second (first (get fields b)))]
+         :domain domain :pushed pushed :tests tests}))))
+
+(defn describe [{:keys [root child reference comparison groups domain]}]
+  {:method :grouped-count :strategy :cross-column-exists :root root :child child
+   :existence (if domain :root-mask :distinct-basis)
+   :reference reference :comparison comparison :group-fields groups})
+
+(defn- bind-row [db eid patterns bindings]
+  (reduce (fn [row [_ attr term]]
+            (let [value (columns/cell-at (:pool db) (get-in db [:columns attr]) eid)]
+              (cond
+                (nil? value) (reduced nil)
+                (= '_ term) row
+                (expr/variable? term)
+                (if (contains? row term)
+                  (if (= (get row term) value) row (reduced nil))
+                  (assoc row term value))
+                (= term value) row
+                :else (reduced nil))))
+          bindings patterns))
+
+(defn- scan-piece! [lo hi a b ref required op visit!]
+  (loop [start lo]
+    (when (<= start hi)
+      (let [end (min hi (+' start (dec blocks/block-rows)))
+            mask (masks/allocate {:lo start :hi end} 1)]
+        (try
+          (doseq [col (concat [a b ref] required)] (masks/presence! mask col false))
+          (let [active (cpp/unbox (:* char) (:ptr mask))
+                av (cpp/unbox (:* char) (get-in a [:values :ptr]))
+                bv (cpp/unbox (:* char) (get-in b [:values :ptr]))
+                ai (cpp/long (- start (:lo a)))
+                bi (cpp/long (- start (:lo b)))
+                code (cpp/int op)]
+            (masks/active-rows [i (masks/size mask)] active
+              (cpp/= (cpp/aget active i)
+                     (cpp/javelin_group_exists.matches code
+                       (cpp/javelin_group_exists.read_long av (cpp/+ ai i))
+                       (cpp/javelin_group_exists.read_long bv (cpp/+ bi i))))
+              nil)
+            (visit! mask ref))
+          (finally (masks/release! mask)))
+        (when (< end hi) (recur (+' end 1)))))))
+
+(defn- scan-children! [cols comparison reference required charge! visit!]
+  (let [[op a b] comparison
+        ac (get cols a) bc (get cols b) rc (get cols reference)]
+    (doseq [[alo ahi ap] (columns/pieces ac)
+            [blo bhi bp] (columns/pieces-between bc alo ahi)
+            [rlo rhi rp] (columns/pieces-between rc (max alo blo) (min ahi bhi))]
+      (let [lo (max alo blo rlo) hi (min ahi bhi rhi)]
+        (when (<= lo hi)
+          (charge! (inc (-' hi lo)))
+          (scan-piece! lo hi ap bp rp required (get ops op) visit!))))))
+
+(defn- mark-roots! [{:keys [columns] :as db}
+                    {:keys [domain root root-patterns groups pushed]} tests scan! add!]
+  (let [mask (masks/allocate domain 1)]
+    (try
+      (doseq [[_ attr] root-patterns] (masks/presence! mask (columns attr) false))
+      (doseq [form pushed] (tree/restrict! mask columns form true))
+      (when (masks/nonempty? mask)
+        (scan! #(masks/scatter-block! %1 %2 mask))
+        (masks/finish-scatter! mask)
+        (let [active (cpp/unbox (:* char) (:ptr mask))]
+          (masks/active-rows [i (masks/size mask)] active
+            (let [eid (+' (:lo mask) (long i))
+                  row (bind-row db eid root-patterns {root eid})]
+              (when (and row (every? #(% row {}) tests))
+                (add! (mapv row groups) 1))))))
+      (finally (masks/release! mask)))))
+
+(defn execute
+  "Scatter matching references into a bounded parent mask when possible.
+   Sparse parents and additional child predicates use spillable distinct keys."
+  [{:keys [columns] :as db}
+   {:keys [domain root child reference comparison root-patterns child-patterns groups tests] :as plan}
+   rf init]
+  (let [[_ a b] comparison
+        required (mapv columns (remove #{a b reference} (distinct (map second child-patterns))))
+        scanned (volatile! 0)
+        charge! (fn [n]
+                  (when (> (vswap! scanned +' n) max-scan-rows)
+                    (throw (ex-info "Cross-column scan requires ordinary evaluation"
+                             {:javelin.query.block-counts/fallback true :reason :scan-budget}))))
+        scan! #(scan-children! columns comparison reference required charge! %)
+        checks (mapv expr/compile-call tests)]
+    (columns/with-read db
+      (fn []
+        (if domain
+          (grouped/reduce-groups #(mark-roots! db plan checks scan! %) rf init)
+          (grouped/reduce-basis
+            (fn [add!]
+              (scan!
+                (fn [mask ref]
+                  (masks/values [i parent] ref mask
+                    (let [eid (+' (:lo mask) (long i))
+                          id (long parent)]
+                      (when-let [row (bind-row db eid child-patterns {child eid root id})]
+                        (when-let [row (bind-row db id root-patterns row)]
+                          (when (every? #(% row {}) checks)
+                            (add! [(mapv row groups) id] 1)))))))))
+            first rf init))))))

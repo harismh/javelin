@@ -1,0 +1,249 @@
+(ns javelin.query.row-source
+  "Streaming typed rows for directed reference trees."
+  (:require [clojure.set :as set]
+            [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.expression :as expr]
+            [javelin.query.masks :as masks]
+            [javelin.query.reduce-tree :as tree]))
+
+(def ^:private max-patterns 24)
+(def ^:private selector-limit 65536)
+
+(defn- literal-type [x]
+  (cond (string? x) "s" (int64/fits? x) "l" :else nil))
+
+(defn- compatible? [a b]
+  (or (= a b) (and (contains? #{"l" "r"} a) (contains? #{"l" "r"} b))))
+
+(defn- pattern? [cols p]
+  (and (vector? p) (= 3 (count p))
+       (let [[e a v] p col (get cols a) t (:type col)]
+         (and (expr/variable? e) (keyword? a) (contains? #{"l" "r" "s"} t)
+              (or (= '_ v) (expr/variable? v)
+                  (and (compatible? t (literal-type v))
+                       (or (not= t "r") (pos? v))))))))
+
+(defn- predicate? [form types]
+  (when (seq? form)
+    (let [[op & args] form
+          type-of #(if (expr/variable? %) (get types %) (literal-type %))
+          comparable? (fn [xs]
+                        (let [ts (map type-of xs)]
+                          (and (every? some? ts)
+                               (every? #(compatible? (first ts) %) (rest ts)))))]
+      (case op
+        (and or) (every? #(predicate? % types) args)
+        not (and (= 1 (count args)) (predicate? (first args) types))
+        (= not=) (and (= 2 (count args)) (comparable? args))
+        (< <= > >=) (and (<= 2 (count args) 3) (comparable? args))
+        (in not-in) (and (= 2 (count args)) (vector? (second args))
+                         (some? (type-of (first args)))
+                         (every? #(and (some? (literal-type %))
+                                       (compatible? (type-of (first args)) (literal-type %)))
+                                 (second args)))
+        false))))
+
+(defn- lowered-filter [form fields]
+  (when (and (seq? form) (contains? '#{= not= < <= > >=} (first form)) (= 3 (count form)))
+    (let [[op a b] form
+          v (if (expr/variable? a) a b)
+          literal (if (= v a) b a)
+          attr (get fields v)]
+      (when (and attr (some? (literal-type literal)))
+        (list op (if (= v a) attr literal) (if (= v a) literal attr))))))
+
+(defn- traversal [root entities links]
+  (loop [todo [root] seen #{} order []]
+    (if-let [node (peek todo)]
+      (if (contains? seen node) nil
+        (let [children (map #(nth % 2) (filter #(= node (first %)) links))]
+          (recur (into (pop todo) (reverse children)) (conj seen node) (conj order node))))
+      (when (= seen entities) order))))
+
+(defn plan
+  "Plan a directed reference tree. Patterns and singleton predicate clauses
+   are already parameter-bound. Return nil for unsupported shapes."
+  [{:keys [columns]} patterns predicates]
+  (when (and (vector? patterns) (<= 1 (count patterns) max-patterns)
+             (every? #(pattern? columns %) patterns)
+             (vector? predicates)
+             (every? #(and (vector? %) (= 1 (count %)) (seq? (first %))) predicates))
+    (let [entities (set (map first patterns))
+          links (filterv #(contains? entities (nth % 2)) patterns)
+          targets (map #(nth % 2) links)
+          roots (set/difference entities (set targets))
+          fields (filterv #(let [v (nth % 2)] (and (expr/variable? v) (not (entities v)))) patterns)
+          field-vars (map #(nth % 2) fields)
+          types (into (zipmap entities (repeat "r"))
+                      (map (fn [[_ a v]] [v (get-in columns [a :type])]) fields))]
+      (when (and (= 1 (count roots)) (= (count links) (count targets) (count (set targets)))
+                 (= (dec (count entities)) (count links))
+                 (every? (fn [[e a v]] (and (not= e v) (= "r" (get-in columns [a :type])))) links)
+                 (= (count field-vars) (count (set field-vars)))
+                 (every? #(predicate? (first %) types) predicates))
+        (let [root (first roots)
+              order (traversal root entities links)]
+          (when order
+            (let [ordered (vec
+                            (mapcat (fn [e]
+                                      (sort-by (fn [[_ a v]]
+                                                 [(if (and (not= '_ v) (not (expr/variable? v))) 0 1)
+                                                  (if (:many? (get columns a)) 1 0)
+                                                  (if (entities v) 1 0)])
+                                               (filter #(= e (first %)) patterns)))
+                                    order))
+                  ;; Each link and scalar destination has exactly one defining
+                  ;; step. Emit in binding order so a branch can extend its
+                  ;; immutable parent vector and share the prefix with siblings.
+                  vars (into [root] (keep (fn [[_ _ v]] (when (expr/variable? v) v))) ordered)
+                  basis (into #{root} (keep (fn [[_ a v]]
+                                             (when (and (:many? (get columns a)) (expr/variable? v)) v)))
+                              patterns)
+                  steps (loop [remaining (seq ordered) known #{root}
+                               pending (mapv first predicates) out []]
+                          (if-let [[e a v :as p] (first remaining)]
+                            (let [known (cond-> known (expr/variable? v) (conj v))
+                                  ready (filterv #(set/subset? (expr/variables %) known) pending)
+                                  later (filterv #(not (set/subset? (expr/variables %) known)) pending)]
+                              (recur (next remaining) known later (conj out [p ready])))
+                            out))
+                  ;; Only scalar fields can be pushed into a presence mask.
+                  scalar-fields (into {} (keep (fn [[e a v]]
+                                                 (when (and (expr/variable? v) (not (entities v))
+                                                            (not (:many? (get columns a))))
+                                                   [v [e a]]))) patterns)
+                  field-attrs (into {} (map (fn [[v [_ a]]] [v a])) scalar-fields)
+                  literal-pushes
+                  (reduce (fn [out [e a v]]
+                            (if (and (not= '_ v) (not (expr/variable? v))
+                                     (not (:many? (get columns a))))
+                              (update out e (fnil conj []) (list '= a v))
+                              out))
+                          {} patterns)
+                  pushes (reduce (fn [out [form]]
+                                   (let [v (first (filter expr/variable? (rest form)))
+                                         [e _] (get scalar-fields v)
+                                         lowered (lowered-filter form field-attrs)]
+                                     (if (and e lowered)
+                                       (update out e (fnil conj []) lowered) out)))
+                                 literal-pushes predicates)
+                  root-fields (filterv #(= root (first %)) patterns)
+                  anchor (apply min-key
+                                (fn [[_ a _]]
+                                  (let [c (get columns a)] (or (:owner-count c) (:count c))))
+                                root-fields)
+                  selector (first
+                             (sort-by (fn [[_ fs a]] [(if (some #(= '= (first %)) fs) 0 1)
+                                                        (:count (get columns a))])
+                               (keep (fn [[e fs]]
+                                       (when (and (not= e root) (seq fs))
+                                         (let [a (first (filter keyword? (rest (first fs))))
+                                               col (get columns a)]
+                                           (when (and col (not (:many? col)) (<= (:count col) selector-limit)
+                                                      (<= 0 (- (:hi col) (:lo col)) 1048576))
+                                             [e fs a]))))
+                                     pushes)))]
+              {:variables vars :types types :basis basis :root root :anchor (second anchor)
+               :root-fields root-fields :steps steps :pushes pushes :selector selector
+               :schema (into {} (map (fn [[_ a _]]
+                                       [a [(:type (get columns a)) (boolean (:many? (get columns a)))]])) patterns)})))))))
+
+(defn describe [{:keys [root anchor variables types basis selector pushes]}]
+  {:method :typed-row-source :root root :anchor anchor :variables variables :types types
+   :basis basis :pushed-predicates (count (mapcat val pushes))
+   :selective-anchor (when selector (first selector))})
+
+(defn- scan-scalar! [db col required filters visit!]
+  (let [cols (into {} (map (fn [[a c]] [a (assoc c :pool (or (:pool c) (:pool db)))]) (:columns db)))]
+    (doseq [[lo hi _] (columns/pieces col)]
+      (loop [start lo]
+        (when (<= start hi)
+          (let [end (min hi (+' start (dec blocks/block-rows)))
+                mask (masks/allocate {:lo start :hi end} 1)]
+            (try
+              (doseq [a required] (masks/presence! mask (get cols a) false))
+              (doseq [form filters] (tree/restrict! mask cols form true))
+              (let [active (cpp/unbox (:* char) (:ptr mask))]
+                (masks/active-rows [i (masks/size mask)] active
+                  (visit! (+' start (long i)))))
+              (finally (masks/release! mask)))
+            (when (< end hi) (recur (+' end 1)))))))))
+
+(defn- scan-owners! [col visit!]
+  (doseq [[lo hi physical] (columns/pieces col)]
+    (columns/reduce-owners physical lo hi (fn [_ eid] (visit! eid) nil) nil)))
+
+(defn- compile-test [slots [op a b :as form]]
+  ;; Common binary comparisons read two slots directly. Reuse the general
+  ;; predicate compiler for compound forms, binding just their input slots.
+  (if (and (= 3 (count form)) (contains? '#{= not= < <= > >=} op))
+    (let [reader (fn [x] (if-some [i (slots x)] #(nth % i) (constantly x)))
+          left (reader a) right (reader b)
+          test (case op
+                 = = not= not=
+                 < #(neg? (expr/ordered-compare %1 %2))
+                 > #(pos? (expr/ordered-compare %1 %2))
+                 <= #(not (pos? (expr/ordered-compare %1 %2)))
+                 >= #(not (neg? (expr/ordered-compare %1 %2))))]
+      (fn [row] (test (left row) (right row))))
+    (let [test (expr/compile-call form)
+          vars (vec (expr/variables form))
+          indices (mapv slots vars)]
+      (fn [row] (test (zipmap vars (mapv row indices)) {})))))
+
+(defn- compile-step [pool columns slots selected-e selected emit! [[e a term] checks]]
+  (let [col (columns a)
+        owner (slots e)
+        bind? (expr/variable? term)
+        match? (if (or bind? (= '_ term)) (constantly true) #(= % term))
+        allowed (when (= term selected-e) selected)
+        tests (mapv (partial compile-test slots) checks)
+        accept! (fn [row value]
+                  (when (and (match? value) (or (nil? allowed) (contains? allowed value)))
+                    (let [output (if bind? (conj row value) row)]
+                      (when (or (empty? tests) (every? #(% output) tests))
+                        (emit! output)))))]
+    (if (:many? col)
+      (fn [row]
+        (columns/reduce-values-at pool col (nth row owner)
+          (fn [_ value]
+            (accept! row value)
+            ;; A literal or wildcard is existential. Only free destinations
+            ;; add multiplicity to the Datalog basis.
+            (when (and (not bind?) (match? value)) (reduced nil)))
+          nil))
+      (fn [row]
+        (when-some [value (columns/cell-at pool col (nth row owner))]
+          (accept! row value))))))
+
+(defn produce!
+  "Emit vectors aligned with :variables under a pinned read lease. The plan
+   contains no mappings and is checked against the supplied schema."
+  [{:keys [columns pool] :as db}
+   {:keys [variables root anchor root-fields steps pushes selector schema]} emit!]
+  (columns/with-read db
+    (fn []
+      (when-not (every? (fn [[a [type many?]]]
+                          (let [c (get columns a)]
+                            (and (= type (:type c)) (= many? (boolean (:many? c))))))
+                        schema)
+        (throw (ex-info "Row source schema changed"
+                        {:javelin.query.block-counts/fallback true :reason :row-source-schema})))
+      (let [slots (zipmap variables (range))
+            [selected-e sel-forms sel-attr] selector
+            selected (when selector
+                       (let [ids (volatile! (transient #{}))]
+                         (scan-scalar! db (get columns sel-attr)
+                           (vec (distinct (mapcat #(filter keyword? (rest %)) sel-forms))) sel-forms
+                           #(vswap! ids conj! %))
+                         (persistent! @ids)))
+            required (mapv second (filter #(not (:many? (get columns (second %)))) root-fields))
+            root-col (get columns anchor)
+            consume! (reduce (partial compile-step pool columns slots selected-e selected)
+                             emit! (reverse steps))
+            visit! #(consume! [%])]
+        (if (:many? root-col)
+          (scan-owners! root-col visit!)
+          (scan-scalar! db root-col required (get pushes root) visit!))))))

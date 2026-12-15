@@ -1,0 +1,106 @@
+(ns javelin.query.pipeline
+  "Compose a typed row source with arithmetic, aggregation and a result window.
+   A prepared template owns only logical clauses. Types, pages and the proof
+   of row uniqueness belong to the snapshot borrowed for one invocation."
+  (:require [javelin.int64 :as int64]
+            [javelin.query :as query]
+            [javelin.query.aggregate :as aggregate]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.expression :as expr]
+            [javelin.query.row-source :as rows]
+            [javelin.store :as store]))
+
+(defn- candidate? [form]
+  ;; Leave simple extrema to the page and semijoin kernels.
+  (let [items (if (map? form) (:find form) form)]
+    (and (sequential? items)
+         (some #(and (seq? %) (contains? '#{sum avg max count min} (first %))) items))))
+
+(defn- split-clauses [where params]
+  (reduce
+    (fn [parts clause]
+      (cond
+        (not (vector? clause)) (reduced nil)
+        (and (= 3 (count clause)) (expr/variable? (first clause))
+             (not (params (first clause))) (keyword? (second clause)))
+        (update parts :patterns conj clause)
+        (and (= 1 (count clause)) (seq? (first clause)))
+        (update parts :predicates conj clause)
+        (and (= 2 (count clause)) (seq? (first clause))
+             (expr/variable? (second clause)) (not (params (second clause))))
+        (update parts :bindings conj clause)
+        :else (reduced nil)))
+    {:patterns [] :predicates [] :bindings []} where))
+
+(defn prepare [form]
+  (when (candidate? form)
+    (let [{:keys [find where with] :as q} (query/sections form)
+          in (get q :in '[$])
+          params (vec (rest in))
+          names (set params)]
+      (when (and (every? #{:find :where :with :in :order-by :limit :offset :keys :strs :syms}
+                         (keys q))
+                 (seq find) (seq where) (= '$ (first in))
+                 (= (count params) (count names)) (every? expr/variable? params)
+                 (not-any? names (expr/variables [find with (:order-by q)]))
+                 (not (every? #(and (seq? %) (= 'min (first %))) find)))
+        (when-let [{:keys [patterns] :as parts} (split-clauses where names)]
+          (when (seq patterns)
+            (assoc parts :query (assoc q :in '[$]) :params params
+                         :attrs (set (map second patterns)))))))))
+
+(defn- bind-clause [values clause]
+  ;; Substitution is restricted to value positions. Never turn a scalar
+  ;; argument into a predicate, variable binding, source or attribute.
+  (if (= 3 (count clause))
+    (assoc clause 2 (get values (nth clause 2) (nth clause 2)))
+    (let [[op & args] (first clause)]
+      (assoc clause 0 (apply list op (map #(get values % %) args))))))
+
+(defn- bind-inputs [{:keys [params patterns predicates bindings query] :as template} args]
+  (when (= (count params) (count args))
+    (if (empty? params)
+      template
+      (when (every? #(or (int64/fits? %) (string? %)) args)
+        (let [values (zipmap params args)
+              bind #(mapv (partial bind-clause values) %)
+              window (fn [q key]
+                       (let [v (get q key)
+                             term (if (sequential? v) (first v) v)]
+                         (if (contains? values term)
+                           (let [n (values term)]
+                             (when (and (integer? n) (not (neg? n))) (assoc q key n)))
+                           q)))]
+          (when-let [q (some-> query (window :limit) (window :offset))]
+            (assoc template :query q :patterns (bind patterns)
+                   :predicates (bind predicates) :bindings (bind bindings))))))))
+
+(defn- run [mode count? db {:keys [query patterns predicates bindings]}]
+  (when-let [source (rows/plan db patterns predicates)]
+    (when-let [sink (aggregate/plan query bindings source)]
+      (if (= :explain mode)
+        (let [window (query/describe-window query {})
+              report (cond-> (assoc (aggregate/describe sink) :source (rows/describe source))
+                       window (assoc :window window))]
+          [:result {:access-path-selected? true
+                    :preferred-access-plan report :selected-plan-alternative report}])
+        (when-some [answer (aggregate/execute sink count? #(rows/produce! db source %))]
+          [:result answer])))))
+
+(defn dispatch [mode count? form inputs template]
+  (let [db (first inputs)]
+    (when (or (:columns db) (and (:transactional-base db) (not (:scan db))))
+      (when-let [prepared (if (= :auto template) (prepare form) template)]
+        (when-let [{:keys [attrs] :as request} (bind-inputs prepared (rest inputs))]
+          (when-not (some #(get-in db [:schema % :db/noindex]) attrs)
+            (try
+              (cond
+                (:columns db) (run mode count? db request)
+                (or (neg? (:revision db)) (not (store/connection db)))
+                [:fallback :unpublished-snapshot]
+                :else (store/with-query-fields db attrs #(vector :fallback %)
+                        #(run mode count? % request)))
+              (catch cpp/jank.runtime.object_ref ex
+                (if (blocks/fallback? ex)
+                  [:fallback (:reason (ex-data ex))]
+                  (throw ex))))))))))

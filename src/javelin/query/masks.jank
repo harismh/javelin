@@ -433,17 +433,24 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
             (cpp/= (cpp/aget out index) (cpp/| mark (cpp/<< (cpp/& mark 1) 1))))
           nil)))))
 
-(defn scatter! [from col to]
-  (let [out (cpp/unbox (:* char) (:ptr to))
-        length (size to)]
-    ;; Temporarily mark surviving target bytes as 3. A missing target stays
-    ;; zero, and repeated references leave a mark unchanged.
+(defn scatter-block!
+  "Mark surviving targets as 3. Repeated references are idempotent.
+   Finish once after all source blocks have contributed."
+  [from col to]
+  (let [length (size to)]
     (if (:pages col)
       (doseq [[slice physical] (column-slices from col)]
         (mark-references! slice physical (:ptr to) (:lo to) length))
-      (mark-references! from col (:ptr to) (:lo to) length))
-    (rows [i length]
+      (mark-references! from col (:ptr to) (:lo to) length))))
+
+(defn finish-scatter! [to]
+  (let [out (cpp/unbox (:* char) (:ptr to))]
+    (rows [i (size to)]
       (cpp/= (cpp/aget out i) (cpp/>> (cpp/aget out i) 1)))))
+
+(defn scatter! [from col to]
+  (scatter-block! from col to)
+  (finish-scatter! to))
 
 (defn- numeric-interval! [mask col start end low high invert?]
   (let [base (cpp/unbox (:* char) (:ptr mask))

@@ -92,10 +92,14 @@
              (verify db ref (assoc query-map :find '[(count ?film) ?genre ?film] :with '[?a ?d]
                                               :order-by '[0 :desc ?film] :limit 2 :offset 1
                                               :keys '[pairs genre movie]) [2050])))
-  (let [unsupported '[:find ?genre (count ?title) :where
-                      [?film :movie/genre ?genre] [?film :movie/title ?title] :order-by [?genre]]]
-    (assert (= :unsupported-group-basis (:typed-fallback-reason (d/explain {} unsupported db))))
-    (assert (= (d/q unsupported ref) (d/q unsupported db)))))
+  ;; The count tree cannot prove that :movie/title identifies the film.
+  ;; The composed reducer can deduplicate the actual [genre title] pairs.
+  (let [titles '[:find ?genre (count ?title) :where
+                 [?film :movie/genre ?genre] [?film :movie/title ?title] :order-by [?genre]]
+        report (plan db titles [])]
+    (assert (= :compiled-aggregate (:method report)))
+    (assert (:distinct-basis? report))
+    (assert (= (d/q titles ref) (d/q titles db)))))
 
 (d/with-conn [src (d/create-conn nil schema)]
   (d/transact! src rows)

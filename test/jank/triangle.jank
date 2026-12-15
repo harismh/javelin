@@ -1,0 +1,80 @@
+(ns triangle-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.spill :as spill]))
+
+(def root (first *command-line-args*))
+(def many {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many})
+(def schema {:step many :via many :back many})
+
+;; Asymmetric edges, missing owners, a self-loop, and references outside
+;; the range of closing sources. Distinct b values can share the same c.
+(defn rows [offset]
+  (let [id #(+' offset %)]
+    [{:db/id (id 1) :step (mapv id [2 3 1 12]) :via [(id 3)]}
+     {:db/id (id 2) :step (mapv id [3 4]) :via (mapv id [4 3 1 15])}
+     {:db/id (id 3) :step (mapv id [1 2 4]) :via (mapv id [5 4]) :back [(id 1)]}
+     {:db/id (id 4) :step (mapv id [2 3]) :via (mapv id [5 3]) :back (mapv id [1 2])}
+     {:db/id (id 5) :back (mapv id [2 3 4])}]))
+
+(def edges '[[?b :via ?c] [?c :back ?a] [?a :step ?b]])
+(def all {:find '[?a (count ?b)] :with '[?c] :where edges :order-by '[0 :asc]})
+(def ordered (assoc all :where (into edges '[[(< ?a ?b)] [(< ?b ?c)]])))
+(defn- packed? [db form]
+  (= :packed-triangle-count (get-in (d/explain {} form db) [:selected-plan-alternative :kernel])))
+
+(defn- check [db ref]
+  (doseq [form [all ordered
+                (assoc all :where (conj edges '[(> ?c ?b ?a)]))
+                (assoc ordered :order-by '[1 :desc 0 :asc] :offset 1 :limit 1)
+                (assoc ordered :find '[(count ?c) ?a] :with '[?b] :order-by '[1])]]
+    (assert (packed? db form))
+    (let [expected (d/q form ref) prepared (d/prepare-q db form)]
+      (with-redefs [query/q (fn [& _] (throw (ex-info "Unexpected fallback" {})))]
+        (assert (= expected (d/q form db) (prepared db [])) [form expected])
+        (assert (= (count expected) (d/count-query form db))))))
+  (doseq [form [(dissoc ordered :with)
+                (assoc ordered :find '[?a (count-distinct ?b)])
+                (assoc all :where (conj edges '[(not= ?a ?c)]))]]
+    (assert (not (packed? db form)))
+    (assert (= (d/q form ref) (d/q form db))))
+  (let [stats (atom [])]
+    (binding [spill/*options* {:budget-bytes 256 :fan-in 2}
+              grouped/*observe-spill* #(swap! stats conj %)]
+      (assert (= (d/q all ref) (d/q all db))))
+    (assert (pos? (:runs (first @stats))))))
+
+(doseq [offset [0 4294967296]]
+  (let [dir (str root "-" offset "-columns")
+        path (str root "/" offset)]
+    (d/with-conn [ref (d/create-conn nil schema)]
+      (d/transact! ref (rows offset))
+      (let [n (d/export-columns! @ref dir)
+            bulk (d/open-column-db dir)]
+        (try (assert (not (packed? bulk ordered)))
+             (assert (= (d/q ordered @ref) (d/q ordered bulk)))
+             (d/prepare-ref-index! bulk)
+             (finally (d/close-db bulk)))
+        (let [indexed (d/open-column-db dir)]
+          (try (check indexed @ref) (finally (d/close-db indexed))))
+        (d/with-conn [c (d/create-conn path schema)]
+          (d/fill-transactional-columns! c dir n)
+          (check @c @ref)
+          (let [before @c answer (d/q ordered @ref)
+                edits [[:db/retract (+' offset 2) :via (+' offset 4)]
+                       [:db/add (+' offset 5) :back (+' offset 1)]]]
+            (d/transact! c edits)
+            (d/transact! ref edits)
+            (check @c @ref)
+            (assert (= answer (d/q ordered before)))
+            (d/compact-transactional-columns! c)
+            (check @c @ref)
+            ;; A very wide closing range must use sparse traversal.
+            (let [gap [[:db/add (+' offset 10000000) :back (+' offset 1)]]]
+              (d/transact! c gap)
+              (d/transact! ref gap)
+              (assert (not (packed? @c all)))
+              (assert (= (d/q all @ref) (d/q all @c))))))))))
+
+(println :jank-triangle-passed)

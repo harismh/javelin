@@ -1,0 +1,89 @@
+(ns group-exists-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.spill :as spill]))
+
+(def schema {:order/day {:db/valueType :db.type/long}
+             :order/priority {:db/valueType :db.type/string}
+             :line/order {:db/valueType :db.type/ref}
+             :line/commit {:db/valueType :db.type/long}
+             :line/receipt {:db/valueType :db.type/long}})
+(def rows [{:db/id 1 :order/day 19930701 :order/priority "high"}
+           {:db/id 2 :order/day 19930930 :order/priority "high"}
+           {:db/id 3 :order/day 19931001 :order/priority "low"}
+           {:db/id 4 :order/day 19930801 :order/priority "low"}
+           {:db/id 5 :order/day 19930810}
+           {:db/id 10 :line/order 1 :line/commit 5 :line/receipt 6}
+           {:db/id 11 :line/order 1 :line/commit 1 :line/receipt 2}
+           {:db/id 5000 :line/order 2 :line/commit 7 :line/receipt 7}
+           {:db/id 9000 :line/order 3 :line/commit 1 :line/receipt 2}
+           {:db/id 9001 :line/order 4 :line/commit 4 :line/receipt 3}
+           {:db/id 9002 :line/order 4 :line/commit 1}
+           {:db/id 9003 :line/order 5 :line/commit 1 :line/receipt 3}
+           {:db/id 9004 :line/order 999 :line/commit 1 :line/receipt 3}])
+
+(def q '[:find ?priority (count-distinct ?o)
+         :where [?o :order/day ?day] [(>= ?day 19930701)] [(< ?day 19931001)]
+                [?o :order/priority ?priority] [?l :line/order ?o]
+                [?l :line/commit ?commit] [?l :line/receipt ?receipt] [(< ?commit ?receipt)]
+         :order-by [0 :asc]])
+
+(defn- verify! [db reference]
+  (doseq [op '[< <= > >= = not=]]
+    (let [form (assoc (query/sections q) :where
+                      (mapv (fn [clause]
+                              (if (= clause '[(< ?commit ?receipt)]) [(list op '?commit '?receipt)] clause))
+                            (:where (query/sections q))))]
+      (assert (= (d/q form reference) (d/q form db)))
+      (assert (= (count (d/q form reference)) (d/count-query form db)))
+      (assert (= :cross-column-exists
+                 (get-in (d/explain {} form db) [:preferred-access-plan :strategy])))))
+  (assert (= :root-mask (get-in (d/explain {} q db) [:preferred-access-plan :existence])))
+  (assert (= [["high" 1]] (d/q q db)))
+  (let [filtered (update (query/sections q) :where conj '[(> ?commit 1)])
+        projected (assoc (query/sections q) :find '[?priority (count ?o)] :with '[?l])]
+    (assert (= :distinct-basis (get-in (d/explain {} filtered db) [:preferred-access-plan :existence])))
+    (assert (= (d/q filtered reference) (d/q filtered db)))
+    (assert (= [["high" 2]] (d/q projected db) (d/q projected reference)))))
+
+(let [dir (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-group-exists")
+      dir (io/create-staging! dir)
+      columns (str dir "/columns") path (str dir "/db")]
+  (try
+    (d/with-conn [reference (d/create-conn nil schema)]
+      (d/transact! reference rows)
+      (let [n (d/export-columns! @reference columns)
+            db (d/open-column-db columns)]
+        (try (verify! db @reference)
+             (finally (d/close-db db)))
+        (d/with-conn [conn (d/create-conn path schema {:wal? true})]
+          (d/fill-transactional-columns! conn columns n)
+          (verify! @conn @reference)
+          (let [before @conn
+                edits [[:db/add 5000 :line/receipt 8]
+                       [:db/retract 10 :line/receipt 6]
+                       [:db/retract 11 :line/commit 1]
+                       {:db/id 4294967301 :order/day 19930801 :order/priority "low"}
+                       {:db/id 4294967302 :line/order 4294967301 :line/commit 1 :line/receipt 2}]]
+            (d/transact! conn edits)
+            (d/transact! reference edits)
+            (assert (= :distinct-basis
+                       (get-in (d/explain {} q @conn) [:preferred-access-plan :existence])))
+            (let [stats (atom [])]
+              (binding [spill/*options* {:budget-bytes 512 :fan-in 2}
+                        grouped/*observe-spill* #(swap! stats conj %)]
+                (assert (= (d/q q @reference) (d/q q @conn))))
+              (assert (some #(and (= :basis (:stage %)) (pos? (:runs %))) @stats)))
+            (assert (= [["high" 1]] (d/q q before)))
+            (doseq [op '[< <= > >= = not=]]
+              (let [form (update (query/sections q) :where
+                           #(mapv (fn [c] (if (= c '[(< ?commit ?receipt)]) [(list op '?commit '?receipt)] c)) %))]
+                (assert (= (d/q form @reference) (d/q form @conn)))))
+            (d/compact-transactional-columns! conn)
+            (assert (= (d/q q @reference) (d/q q @conn)))))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+
+(println :jank-group-exists-passed)

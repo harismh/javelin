@@ -1,0 +1,110 @@
+(ns pipeline-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.pipeline :as pipeline]
+            [javelin.query.row-source :as rows]
+            [javelin.query.spill :as spill]))
+
+(def root (first *command-line-args*))
+(def schema {:reading/sensor {:db/valueType :db.type/ref}
+             :reading/value {:db/valueType :db.type/long}
+             :sensor/site {:db/valueType :db.type/ref}
+             :sensor/scale {:db/valueType :db.type/long}
+             :site/region {:db/valueType :db.type/string}
+             :site/active {:db/valueType :db.type/long}
+             :site/linked {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}})
+
+(def sample
+  [{:db/id 1 :site/region "east" :site/active 1 :site/linked [2 3]}
+   {:db/id 2 :site/region "west" :site/active 1 :site/linked [3 4]}
+   {:db/id 3 :site/region "east" :site/active 1 :site/linked [1 2 4]}
+   {:db/id 4 :site/region "north" :site/active 0 :site/linked [1]}
+   {:db/id 21 :sensor/site 1 :sensor/scale 50000}
+   {:db/id 22 :sensor/site 2 :sensor/scale 3}
+   {:db/id 23 :sensor/site 3 :sensor/scale 1}
+   {:db/id 24 :sensor/site 4 :sensor/scale 2}
+   {:db/id 101 :reading/sensor 21 :reading/value 50000}
+   {:db/id 102 :reading/sensor 21 :reading/value 50000}
+   {:db/id 103 :reading/sensor 22 :reading/value 31}
+   {:db/id 104 :reading/sensor 24 :reading/value -3}
+   {:db/id 105 :reading/sensor 22}
+   {:db/id 98000 :reading/sensor 23 :reading/value 8}])
+
+(def totals
+  '[:find ?region (sum ?net) (avg ?net) (count ?r) (min ?v) (max ?v)
+    :in $ ?low ?bias ?active ?n
+    :where [?site :site/active ?active] [?site :site/region ?region]
+           [?sensor :sensor/site ?site] [?r :reading/sensor ?sensor]
+           [?sensor :sensor/scale ?scale] [?r :reading/value ?v] [(>= ?v ?low)]
+           [(*' ?v ?scale) ?gross] [(-' ?gross ?bias) ?net]
+    :order-by [1 :desc 0 :asc] :limit ?n
+    :keys region total average count low high])
+
+(def paths
+  '[:find ?region (count ?end) (max ?active) :with ?site ?next
+    :in $ ?label
+    :where [?site :site/region ?label] [?site :site/linked ?next]
+           [?next :site/linked ?end] [(not= ?site ?end)]
+           [?end :site/region ?region] [?end :site/active ?active]
+    :order-by [1 :desc 0 :asc] :limit 2])
+
+(defn report [db form args]
+  (:selected-plan-alternative (apply d/explain {} form db args)))
+
+(defn check [db ref form args]
+  (let [expected (apply d/q form ref args)
+        plan (report db form args)
+        prepared (d/prepare-q db form)]
+    (assert (= :compiled-aggregate (:method plan)) plan)
+    (assert (= :typed-row-source (get-in plan [:source :method])))
+    (with-redefs [query/q (fn [& _] (throw (ex-info "Unexpected general execution" {})))]
+      (assert (= expected (apply d/q form db args)) [form expected])
+      (assert (= (count expected) (apply d/count-query form db args)))
+      (with-redefs [pipeline/prepare (fn [_] (throw (ex-info "Reparsed a prepared query" {})))]
+        (assert (= expected (prepared db args)))))))
+
+(defn verify [db ref]
+  (let [args [0 1 1 2]
+        totals-map (query/sections totals)
+        distinct-form (assoc totals-map :find '[?region (sum ?net)] :keys '[region total])]
+    (doseq [params [args [10 2 1 1] [50001 0 1 2] [-5 0 0 1]]]
+      (check db ref totals params))
+    (assert (= 2 (get-in (report db totals args) [:window :capacity])))
+    (binding [spill/*options* {:budget-bytes 768 :fan-in 2}]
+      (check db ref distinct-form args)
+      (check db ref (assoc distinct-form :with '[?r]) args)
+      (check db ref paths ["east"]))
+    (let [having (assoc totals-map :having '[[(> (count ?r) 1)]])]
+      (assert (not= :compiled-aggregate (:method (report db having args))))
+      (assert (= (apply d/q having ref args) (apply d/q having db args))))
+    ;; No partial contribution from a rejected execution may escape.
+    (with-redefs [rows/produce! (fn [_ _ _]
+                                  (throw (ex-info "Declined"
+                                           {:javelin.query.block-counts/fallback true
+                                            :reason :row-source-schema})))]
+      (assert (= (apply d/q totals ref args) (apply d/q totals db args))))))
+
+(d/with-conn [reference (d/create-conn nil schema)]
+  (d/transact! reference sample)
+  (let [dir (str root "-columns")
+        n (d/export-columns! @reference dir)
+        bulk (d/open-column-db dir)]
+    (try (verify bulk @reference) (finally (d/close-db bulk)))
+    (d/with-conn [conn (d/create-conn root schema)]
+      (d/fill-transactional-columns! conn dir n)
+      (verify @conn @reference)
+      (let [before @conn run (d/prepare-q before totals)
+            params [0 1 1 3] baseline (run params)
+            edits [[:db/add 21 :sensor/scale 2] [:db/retract 2 :site/linked 4]
+                   [:db/add 1 :site/linked 4] [:db/add 3 :site/region "west"]
+                   {:db/id 4294967302 :reading/sensor 22 :reading/value 81}]]
+        (d/transact! conn edits)
+        (d/transact! reference edits)
+        (assert (= baseline (run before params)))
+        (assert (= (apply d/q totals @reference params) (run params)))
+        (assert (not= baseline (run params)))
+        (verify @conn @reference)
+        (d/compact-transactional-columns! conn)
+        (verify @conn @reference)))))
+
+(println :jank-pipeline-passed)

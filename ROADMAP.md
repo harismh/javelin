@@ -57,9 +57,12 @@ comparisons for milestone reviews or reproducible regressions.
 M4 compiles [grouped counts across blocks](README.md#grouped-counts-across-blocks),
 chooses an access path for each incoming leaf and handles
 [multivalued attributes](README.md#counting-multivalued-attributes).
-The [analytics pilot](benchmarks/analytics/README.md) exercises grouped
-spilling, ordered limits, reference cycles and generated paged minima.
-Next, compile more of the arithmetic and filters used by analytical queries.
+The [analytics pilot](benchmarks/analytics/README.md) exercises filtered
+sums, cross-column existence checks, packed triangle counts, grouped
+spilling, ordered limits and generated paged minima.
+The [composition experiment](benchmarks/analytics/composition.md)
+checks how the same row source and aggregate handle several combinations
+of joins, arithmetic and top-k.
 
 ## M0 Measure contention
 
@@ -191,11 +194,25 @@ size and duplicate elimination. [Reference cycles](test/jank/cyclic.jank)
 intersect neighbors in one revision. [Generated minima](test/jank/paged_minimum.jank)
 scan overlapping page intervals across gaps larger than 32 bits.
 
-Next, compile filtered sums and comparisons between columns. TPC-H Q6
-needs arithmetic over filtered rows. Q4 needs an existence check with a
-comparison of two dates on each line item. Compare the resulting plans
-with the current [pilot](benchmarks/analytics/README.md), vary the
-4,096-row batch independently of storage layout and test skewed graphs.
+[TPC-H Q6](test/jank/filtered_sum.jank) compiles arithmetic over filtered
+rows. [Q4](test/jank/group_exists.jank) compares two date columns and
+counts each qualifying order once. [Triangle counts](test/jank/triangle.jank)
+can intersect packed references and emit a single weight per root.
+
+The [composed planner](src/javelin/query/pipeline.jank) binds scalar
+inputs and connects directed reference trees to grouped arithmetic.
+[Regression tests](test/jank/pipeline.jank) compare with the evaluator
+before and after writes and compaction. The
+[frozen workload](benchmarks/analytics/composition.edn) adds multiple
+aggregates, a three-way join, and two- and three-hop graph traversals.
+
+The [first comparison](benchmarks/analytics/composition.md) found lower
+median times on all five cases with composition enabled. Datalevin was
+still faster on each. Next, fuse scalar reads, arithmetic and accumulator
+updates in a batch loop. Track allocation per input row and time spent
+in garbage collection. Vary the 4,096-row batch independently of storage
+layout. Repeat these cases and reserve new queries for a second comparison
+with the engine frozen and the same operators disabled in the control.
 
 Check results against the general evaluator or independent reference
 answers. Track compilation time, reuse, execution time and peak footprint

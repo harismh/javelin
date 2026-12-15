@@ -1,0 +1,117 @@
+(ns javelin.query.triangle
+  "Count directed three-edge cycles without materializing each binding."
+  (:include "cstdint" "cstdlib" "cstring")
+  (:require [javelin.columns :as columns]
+            [javelin.query.masks :as masks]))
+
+(defn- ascending? [tests a b c]
+  (let [pairs (mapcat (fn [[op & args]]
+                        (case op
+                          < (partition 2 1 args)
+                          > (partition 2 1 (reverse args))
+                          [nil])) tests)]
+    (= #{[a b] [b c]} (set pairs))))
+
+(defn plan
+  "A count can consume one weight per root when all three variables
+   participate in the basis. Only the closing sources need dense markers."
+  [db {:keys [groups aggregate aliases query values tests]}
+   {:keys [root steps close intersect?]}]
+  (when (and (= 2 (count steps)) intersect? (= [root] groups)
+             (= 'count (first aggregate))
+             (= aliases (into (conj (set groups) (second aggregate)) (:with query)))
+             (not-any? #(contains? values %) aliases)
+             (not (nth (second steps) 3)) (nth close 3))
+    (let [[[_ first-attr b] [_ second-attr c]] steps
+          start (get-in db [:columns first-attr])
+          middle (get-in db [:columns second-attr])
+          end (get-in db [:columns (second close)])
+          slots (masks/size end)]
+      (when (and (:many? start) (:many? middle) (pos? (:lo start))
+                 (<= 1 slots 1048576)
+                 (or (empty? tests) (ascending? tests root b c)))
+        {:kernel :packed-triangle-count :ordered? (boolean (seq tests))
+         :marker-slots slots :base (:lo end)}))))
+
+(defn- ranges [col]
+  ;; Cache slot boundaries only. Values stay in the pinned physical pages.
+  (let [cache (volatile! {})]
+    (fn [id]
+      (or (get @cache id)
+          (let [[_ _ physical] (first (columns/pieces-between col id id))
+                span (when physical (columns/owner-range physical id))
+                result (if span
+                         (let [[start end] span
+                               {:keys [values width]} physical]
+                           (when-not (and (#{4 8} width) (:ptr values)
+                                          (<= 0 start end (quot (:size values) width)))
+                             (throw (ex-info "Invalid packed reference range" {:owner id})))
+                           [(:ptr values) width start end])
+                         [])]
+            (when (< (count @cache) 4096) (vswap! cache assoc id result))
+            result)))))
+
+(defmacro ^:private matches [width type [ptr start n] [marks base size stamp lower]]
+  `(let [values# (cpp/+ ~ptr (cpp/* ~start ~width))
+         hits# (cpp/int64_t 0)]
+     (masks/rows [i# ~n]
+       (let [value# (~type)]
+         (cpp/memcpy (cpp/& value#) (cpp/+ values# (cpp/* i# ~width)) ~width)
+         (let [id# (cpp/uint64_t value#)
+               slot# (cpp/- id# ~base)]
+           (when (cpp/!= 0 (cpp/& (cpp/> id# ~lower) (cpp/< slot# ~size)))
+             (when (cpp/== (cpp/aget ~marks slot#) ~stamp)
+               (cpp/= hits# (cpp/+ hits# 1))
+               nil)))))
+     (long hits#)))
+
+(defn- count-matches [[p width from to] markers base size a lower]
+  (if p
+    (let [ptr (cpp/unbox (:* char) p)
+          start (cpp/int64_t from)
+          n (cpp/int64_t (- to from))
+          marks (cpp/unbox (:* int64_t) markers)
+          offset (cpp/uint64_t base)
+          slots (cpp/uint64_t size)
+          stamp (cpp/int64_t a)
+          bound (cpp/uint64_t lower)]
+      (if (= 4 width)
+        (matches 4 cpp/uint32_t [ptr start n] [marks offset slots stamp bound])
+        (matches 8 cpp/int64_t [ptr start n] [marks offset slots stamp bound])))
+    0))
+
+(defn produce!
+  "Mark c → a once per a, then intersect each b → c range with that
+   neighborhood. Positive owner IDs act as stamps so no clearing is needed."
+  [db {:keys [steps close]} {:keys [marker-slots base ordered?]} indexes add!]
+  (columns/with-read db
+    (fn []
+      (let [start (get-in db [:columns (second (first steps))])
+            slots-for (ranges (get-in db [:columns (second (second steps))]))
+            incoming (:ids (get indexes (second close)))
+            marks (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t marker-slots) 8))]
+        (when (cpp/== marks cpp/nullptr)
+          (throw (ex-info "Cannot allocate triangle markers" {:slots marker-slots})))
+        (try
+          (let [markers (cpp/box marks)]
+            (doseq [[lo hi physical] (columns/pieces start)]
+              (columns/reduce-owner-ranges physical lo hi
+                (fn [_ a from to]
+                  (when-let [neighbors (seq (incoming a))]
+                    (doseq [c neighbors]
+                      (let [slot (- c base)]
+                        (when (and (<= 0 slot) (< slot marker-slots))
+                          (cpp/= (cpp/aget (cpp/unbox (:* int64_t) markers) (cpp/long slot))
+                                 (cpp/int64_t a))
+                          nil)))
+                    (let [weight (loop [i from n (identity 0)]
+                                   (if (< i to)
+                                     (let [b (columns/read-cell nil physical i)]
+                                       (recur (inc i)
+                                         (if (and ordered? (<= b a)) n
+                                           (+' n (count-matches (slots-for b) markers base
+                                                   marker-slots a (if ordered? b 0))))))
+                                     n))]
+                      (when (pos? weight) (add! [a] weight))))
+                  nil) nil)))
+          (finally (cpp/free marks)))))))

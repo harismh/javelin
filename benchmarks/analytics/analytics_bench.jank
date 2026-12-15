@@ -1,16 +1,16 @@
 (ns analytics-bench
-  (:include "time.h" "cstdio")
+  (:include "time.h" "cstdio" "gc/gc.h")
   (:require [javelin.core :as d]
             [javelin.edn :as edn]
             [javelin.query.grouped :as grouped]
             [javelin.query.spill :as spill]))
 
-(defn- nanos []
+(defn nanos []
   (let [ts (cpp/timespec)]
     (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts))
     (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
 
-(defn- load! [dir path {:keys [facts schema patch]}]
+(defn load! [dir path {:keys [facts schema patch]}]
   (let [cols (str dir "/columns")]
     (assert (= facts (d/import-columns! (str dir "/facts.bin") (str dir "/schema.tsv") cols)))
     (d/with-conn [c (d/create-conn path schema)]
@@ -18,16 +18,29 @@
       (d/transact! c [patch])
       (d/compact-transactional-columns! c))))
 
-(defn- verify-plan! [id db args query]
+(defn- verify-plan! [id db args query phase]
   (let [report (:selected-plan-alternative (apply d/explain {} query db args))]
     (case id
+      :q4 (assert (and (= :cross-column-exists (:strategy report))
+                       (= :root-mask (:existence report))) report)
+      :q6 (assert (= :compiled-filtered-sum (:method report)) report)
       :minimum (assert (= :paged (get-in report [:kernel :shape])) report)
       :orders (assert (= :grouped-count (:method report)) report)
       :degree (assert (:offset-count? report) report)
-      :triangles (assert (= :posting-intersection (:strategy report)) report)
+      :triangles (assert (and (= :posting-intersection (:strategy report))
+                              (= (when-not (= phase "control") :packed-triangle-count)
+                                 (:kernel report))) report)
       nil)
     (when (contains? #{:orders :degree :triangles} id)
       (assert (= 10 (get-in report [:window :capacity])) report))))
+
+(defn- passes [workload phase]
+  (let [queries (edn/read-string (slurp workload))]
+    (case phase
+      ("control" "traversal") (repeat 5 (first (filter #(= :triangles (first %)) queries)))
+      "orders-repeat" (repeat 5 (first (filter #(= :q4 (first %)) queries)))
+      ("spill" "isolated") (filter #(contains? #{:orders :triangles} (first %)) queries)
+      queries)))
 
 (defn -main [dir workload phase]
   (let [{:keys [facts answers person] :as meta} (edn/read-string (slurp (str dir "/manifest.edn")))
@@ -38,20 +51,24 @@
       (d/with-conn [c (d/get-conn path)]
         (let [db @c]
           (assert (= (inc facts) (d/count-datoms db nil nil nil)))
-          (doseq [[id query] (edn/read-string (slurp workload))
-                  :when (or (not stress?) (contains? #{:orders :triangles} id))]
+          (doseq [[id query] (passes workload phase)]
             (let [args (if (#{:is1 :is3} id) [person] [])
                   events (atom [])]
               (binding [spill/*options* (if stress? {:budget-bytes 32768 :fan-in 4} {})
                         grouped/*observe-spill* #(swap! events conj %)]
-                (let [start (nanos)
+                (let [before (long (cpp/GC_get_gc_no))
+                      prior (long (cpp/GC_get_total_bytes))
+                      start (nanos)
                       actual (vec (apply d/q query db args))
                       elapsed (- (nanos) start)
-                      runs (reduce + 0 (map :runs @events))]
+                      allocated (-' (long (cpp/GC_get_total_bytes)) prior)
+                      collections (- (long (cpp/GC_get_gc_no)) before)
+                      runs (reduce +' 0 (map :runs @events))]
                   (when-not (= actual (get answers id))
                     (throw (ex-info "Answer differs from SQLite" {:id id :actual actual})))
                   (when stress? (assert (pos? runs)))
-                  (verify-plan! id db args query)
+                  (verify-plan! id db args query phase)
                   (println (str (name id) "," elapsed "," (count actual) "," runs ","
-                                (reduce + 0 (map :bytes-written @events))))
+                                (reduce +' 0 (map :bytes-written @events)) ","
+                                allocated "," collections))
                   (cpp/fflush cpp/nullptr))))))))))

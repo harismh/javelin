@@ -137,22 +137,94 @@ only among retained tuples. An evicted tuple cannot beat the new cutoff.
 Expressions, `:with` and `:having` retain their projection semantics before
 windowing. Typed groups enter the heap as their counts become final.
 
+## Filtered arithmetic and existence
+
+The [sum operator](../../src/javelin/query/filtered_sum.jank) accepts a
+single entity with scalar long attributes, literal comparison bounds and
+one binary `+`, `-` or `*` expression. Requiring exactly the entity in
+`:with` preserves equal results from distinct entities. A mask covers
+at most 65,536 positions. The loop reads both operands only where their
+physical slices overlap and the required values are present. A subtotal
+overflow retries that slice with arbitrary precision. If the individual
+binary operation can overflow the evaluator's integer width, the operator
+defers the query to the general evaluator to preserve its semantics.
+
+The [existence operator](../../src/javelin/query/group_exists.jank)
+compares two scalar long attributes on a child with one reference to a
+parent. For eligible predicates and a parent span of at most 1,048,576 IDs,
+it filters a parent mask, then marks surviving parents from every matching
+child block. Only after the last block does each marked parent contribute
+one to its group. Larger spans and additional child predicates use the
+spillable distinct basis. A scan above 536,870,912 positions retries in
+the general evaluator. `d/explain` reports `:strategy :cross-column-exists`
+with `:existence :root-mask` or `:existence :distinct-basis`.
+
+## Composing a row source and an aggregate
+
+The [planner](../../src/javelin/query/planner.jank) keeps a successful
+specialized plan. Before returning to the evaluator it can connect a
+[typed row source](../../src/javelin/query/row_source.jank) to an
+[aggregate](../../src/javelin/query/aggregate.jank). A prepared
+[template](../../src/javelin/query/pipeline.jank) separates patterns,
+predicates and arithmetic bindings. Each call substitutes scalar inputs
+and borrows only the referenced columns from the requested revision.
+The physical plan lives inside that read. Explain reports the source,
+its root, the row basis, arithmetic bindings, aggregate functions and
+ordered limit.
+
+The source requires one directed tree with at most 24 patterns. It
+assigns a slot to each binding, pushes eligible scalar filters into
+4,096-position masks and checks other comparisons as soon as their
+inputs are bound. A selective downstream predicate can build a set of
+at most 65,536 eligible IDs. Each reference step hands the next step an
+immutable vector. Siblings share their parent's bindings. An unbound
+multivalued destination extends the unique row key. A literal or wildcard
+only tests membership or presence.
+
+The aggregate compiles slot readers and chains of binary integer
+operations into jank functions. Ordinary arithmetic follows the evaluator.
+The promoting operators `+'`, `-'` and `*'` preserve wide intermediate
+values. Multiple sums, means, minima, maxima and counts share the stream.
+If the projection and `:with` retain the unique row key, each group can
+merge partial states. Otherwise the spill reducer first deduplicates
+the projected basis across runs. Averages divide the merged sum by
+the merged count. Completed groups feed the existing result window.
+Explicit ordering takes precedence over group keys used to break ties.
+
+This path still allocates row vectors and accumulator states. It
+assembles reusable functions at runtime. It does not generate a single
+native loop for the whole query. Cycles, repeated field bindings,
+unsupported expressions and `:having` remain with other operators or
+the evaluator. [Integration tests](../../test/jank/pipeline.jank) cover
+prepared inputs, snapshots, compaction, spills and fallback.
+
 ## Reference cycles
 
 The [cycle planner](../../src/javelin/query/cyclic.jank) recognizes a single
 ring of three to eight reference patterns with optional ID comparisons.
 It prefers a bound start, then an available closing intersection, then
-the smaller starting column. It evaluates each comparison when its
-operands become available. The final step intersects two neighbor lists
-or tests membership in the snapshot's VAE set. When the closing reverse
-index is missing the operator can probe a forward edge. It never assumes
-that a reference is symmetric.
+a packed count if eligible, then the smaller starting column. It evaluates
+each comparison when its operands become available. The final step
+intersects two neighbor lists or tests membership in the snapshot's
+VAE set. When the closing reverse index is missing the operator can
+probe a forward edge. It never assumes that a reference is symmetric.
 
 Up to 4,096 decoded neighborhoods totaling at most 65,536 IDs can be
 reused during one traversal. Live adjacency lists, including a large hub,
 are separate from the aggregate budget. [Cycle tests](../../test/jank/cyclic.jank)
 cover incoming and outgoing edges, projection, optional reverse files,
 prepared queries, retained snapshots and compaction.
+
+For a [directed triangle](../../src/javelin/query/triangle.jank) with a
+count grouped by the first vertex, the planner checks that all three
+variables belong to the projected basis. It accepts an ascending chain
+of ID comparisons or no comparisons. The first two edges must be packed
+multivalued references. The closing edge needs a reverse index and a
+source span of at most 1,048,576 IDs. A query-local array uses the first
+vertex ID to mark its incoming neighbors, so the next vertex can reuse
+the same array without clearing it. The inner loop reads 32- or 64-bit
+references directly. Up to 4,096 owner ranges can point into the pinned
+pages until the read ends. Other cycle shapes retain the usual traversal.
 
 ## Execution across blocks
 
