@@ -69,9 +69,15 @@
             (masks/combine! mask removed :minus)
             (finally (masks/release! removed))))
     missing? (masks/presence! mask (get columns a) true)
-    (let [col (get columns (if (keyword? a) a b))]
-      (if (= "s" (:type col))
-        (text/restrict! mask col form)
+    (let [attr (if (keyword? a) a b)
+          col (get columns attr)]
+      (cond
+        (:pages col)
+        (do (masks/presence! mask col false)
+            (doseq [[part physical] (masks/column-slices mask col)]
+              (restrict! part (assoc columns attr physical) form)))
+        (= "s" (:type col)) (text/restrict! mask col form)
+        :else
         (case op
           in (any-of! mask columns (map #(list '= a %) b))
           not-in (doseq [value b] (compare! mask col 'not= a value))
@@ -172,6 +178,16 @@
     (minimum/string-value mask col)
     (masks/minimum-number mask col)))
 
+(defn- column-minimum [mask col]
+  (if (:pages col)
+    (reduce (fn [best [slice physical]]
+              (if (masks/nonempty? slice)
+                (let [value (minimum slice physical)]
+                  (if (or (nil? best) (neg? (compare value best))) value best))
+                best))
+            nil (masks/column-slices mask col))
+    (minimum mask col)))
+
 (defn- projected-minimum [{:keys [masks columns]} [alias attr optional]]
   (let [mask (get masks alias)
         col (get columns attr)]
@@ -182,10 +198,10 @@
           (when (masks/nonempty? present)
             (let [start (max (:lo col) (:lo mask))
                   data (cpp/unbox (:* char) (:ptr present))]
-              (minimum {:ptr (cpp/box (cpp/+ data (cpp/long (- start (:lo mask)))))
-                        :lo start :hi (min (:hi col) (:hi mask))} col)))
+              (column-minimum {:ptr (cpp/box (cpp/+ data (cpp/long (- start (:lo mask)))))
+                               :lo start :hi (min (:hi col) (:hi mask))} col)))
           (finally (masks/release! present))))
-      (minimum mask col))))
+      (column-minimum mask col))))
 
 (defn- release-all! [allocated]
   (doseq [mask (vals @allocated)] (masks/release! mask)))
@@ -230,7 +246,8 @@
             (when (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes))
                        (<= (reduce +' 0 (map masks/size (vals nodes))) 536870912))
               (f (assoc context :minima minima
-                                :kernel (filtered-minimum nodes (:columns context) minima))))))))))
+                                :kernel (when-not (some :pages (vals (:columns context)))
+                                          (filtered-minimum nodes (:columns context) minima)))))))))))
 
 (defn run
   "Return nil to defer to the general evaluator. A successful empty query returns ()."

@@ -93,13 +93,15 @@
   (verify! @conn)
   (assert (nil? (:item/group (d/entity @conn 10)))))
 
-;; A sparse extension and an EDN attribute require the merged scan. In
-;; particular, allocating a contiguous array up to far-id would be unsafe.
+;; Sparse pages keep the extension typed without allocating its full span.
+;; The subsequent EDN attribute still needs the merged scan.
 (d/with-conn [conn (d/get-conn path)]
   (verify! @conn)
   (d/transact! conn [{:db/id far-id :group/name "Distant" :group/rank -20}
                      {:db/id 10 :item/group far-id}])
   (verify! @conn)
+  (d/with-transactional-columns path
+    (fn [db] (assert (get-in db [:columns :group/name :pages]))))
   (d/transact! conn [[:db/add 10 :item/active false]])
   (verify! @conn)
   (d/with-transactional-columns path

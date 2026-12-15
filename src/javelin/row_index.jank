@@ -1,0 +1,77 @@
+(ns javelin.row-index
+  "Immutable ordered AVE keys for retained disk snapshots. Row values stay
+   in the generation. A request shares the base and updates only its keys."
+  (:require [javelin.generation :as generation]
+            [javelin.index :as index]
+            [javelin.int64 :as int64]
+            [javelin.lmdb :as lmdb]))
+
+(defn- order [base changed]
+  {:base base :changed changed :keys (delay (vec (sort (keys changed))))})
+
+(defn open [txn]
+  (order (persistent! (lmdb/reduce-prefix txn "a/" :keys
+                       (fn [out key _] (conj! out key)) (transient []))) {}))
+
+(defn overlay [{:keys [base changed]} schema updates]
+  (order base
+    (reduce (fn [out {:keys [a e v added]}]
+              (if (get-in schema [a :db/noindex])
+                out
+                (if-let [key (index/value-key (get-in schema [a :db/valueType]) v)]
+                  (assoc out (str (index/attr-key a) key (int64/ordered-key e)) added)
+                  out)))
+            changed updates)))
+
+(defn- lower-bound [keys lo]
+  (if (nil? lo) 0
+    (loop [left 0 right (count keys)]
+      (if (= left right) left
+        (let [mid (quot (+ left right) 2)]
+          (if (neg? (compare (nth keys mid) lo))
+            (recur (inc mid) right)
+            (recur left mid)))))))
+
+(defn- reduce-keys [{:keys [base changed keys]} lo hi step init]
+  ;; Both inputs include the low bound. At equal keys the transaction
+  ;; wins, including tombstones. Apply limits only after resolving them.
+  (let [recent @keys]
+    (loop [i (lower-bound base lo) j (lower-bound recent lo) acc init]
+      (let [b (nth base i nil)
+            c (nth recent j nil)
+            k (if (and b (or (nil? c) (neg? (compare b c)))) b c)]
+        (if (or (nil? k) (and hi (not (neg? (compare k hi))))) acc
+          (let [out (if (and (= k c) (not (get changed k))) acc (step acc k))]
+            (if (reduced? out) @out
+              (recur (if (= b k) (inc i) i) (if (= c k) (inc j) j) out))))))))
+
+(defn compact [index]
+  (if (empty? (:changed index)) index
+    (order (persistent! (reduce-keys index nil nil conj! (transient []))) {})))
+
+(defn reduce-ids [database low high step init]
+  (reduce-keys (:ordered-ave database) low high
+               (fn [out k] (step out (int64/key-suffix k))) init))
+
+(defn integer-triple [attr k]
+  ;; Longs and refs occupy the 20 ordered digits immediately before E.
+  ;; The key already covers the entire datom, including many-valued facts.
+  [(int64/key-suffix k) attr (int64/key-suffix (subs k 0 (- (count k) 20)))])
+
+(defn reduce-range [database attr low high step init]
+  (let [schema (:schema database)
+        integer? (#{:db.type/long :db.type/ref} (get-in schema [attr :db/valueType]))
+        many? (= :db.cardinality/many (get-in schema [attr :db/cardinality]))]
+    (reduce-keys (:ordered-ave database) low high
+      (if integer?
+        (fn [out k] (step out (integer-triple attr k)))
+        (fn [out k]
+          (let [e (int64/key-suffix k)
+                values (get (generation/row (:row-root database) e) attr)
+                visible (if many?
+                          (filter #(= k (index/key-of schema :ave [e attr %])) values)
+                          values)]
+            (when-not (seq visible)
+              (throw (ex-info "AVE key without a visible row" {:entity e :attribute attr})))
+            (step out [e attr (first visible)]))))
+      init)))

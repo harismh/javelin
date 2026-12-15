@@ -1,0 +1,17 @@
+{:schema {:fixture/label {:db/valueType :db.type/string}
+          :fixture/weight {:db/valueType :db.type/double}
+          :fixture/pair {:db/valueType :db.type/tuple
+                         :db/tupleTypes [:db.type/long :db.type/long]}}
+ :initial [[:db/add 19327352977 :fixture/label "original"]
+           [:db/add 19327352977 :fixture/weight 1.25]
+           [:db/add 19327352977 :fixture/pair [1 2]]
+           [:db/add 19327353049 :fixture/label "delete me"]]
+ :edits [[:db/add 19327352940 :postLinks/PostId 23622320676]
+         [:db/add 19330709621 :postLinks/CreationDate 1279723653]
+         [:db/add 19327352977 :postLinks/LinkTypeId 3]
+         [:db/add 23622320129 :posts/Score -1]
+         [:db/add 19327352940 :fixture/label "below"]
+         [:db/add 19327352977 :fixture/label "東京"]
+         [:db/retract 19327353049 :fixture/label "delete me"]
+         [:db/add 19327352977 :fixture/weight -2.5]
+         [:db/add 19327352977 :fixture/pair [5 8]]]}

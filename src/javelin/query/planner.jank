@@ -48,8 +48,8 @@
     (not (get-in database [:transactional-base :revision])) :no-transactional-columns
     (or (neg? (:revision database)) (not (store/connection database))) :unpublished-snapshot
     (nil? form) :unsupported-inputs
-    (and (not= (:revision database) (get-in database [:transactional-base :revision]))
-         (nil? (delta/current database))) :entity-overlay
+    ;; A pooled edit has no fixed-width delta. The borrowed view still
+    ;; constructs typed pages from its revision's entity replacements.
     (not (typed-shape count? form (candidate-catalog database))) :unsupported-query-shape
     (small-probe? form database) :selective-indexed-probe
     :else nil))

@@ -15,7 +15,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | [0002](0002-row-and-column-storage.md) | Row storage and typed imports | Column size depends on the entity ID span. |
 | [0003](0003-immutable-snapshots.md) | Immutable database values | Retained snapshots survive writes and close. Opening a store builds the maps. |
 | [0004](0004-column-writer.md) | Restricted column writer | Small edits can avoid building the maps. |
-| [0005](0005-column-overlays.md) | Cell deltas, overlays and compaction | A scan-only view is readable but cannot be compacted in that state. |
+| [0005](0005-column-overlays.md) | Cell deltas, overlays and compaction | Edits replace individual pages. Compaction streams them into one DLMDB commit. |
 | [0006](0006-snapshot-publication.md) | Snapshot publication and revision probes | A revision check releases the native read before query execution. |
 | [0007](0007-journal-and-group-commit.md) | Journal and group commit | One physical commit can cover several logical revisions. |
 | [0008](0008-join-trees.md) | Semijoins and weighted counts | Projection determines which combinations contribute to the result. |

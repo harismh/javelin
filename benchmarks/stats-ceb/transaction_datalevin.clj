@@ -56,9 +56,12 @@
           (throw (ex-info "Wrong base result" {:id id :actual result :expected expected-count})))
         (emit! "query" step run id result elapsed)))))
 
-(defn run-bench! [data changes store repeats]
+(defn run-bench! [data changes store repeats & [mode]]
   (let [queries (edn/read-string (slurp (io/file data "queries.edn")))
-        stages (edn/read-string (slurp (io/file changes "steps.edn")))
+        fixture (when (= "pages" mode) (edn/read-string (slurp changes)))
+        stages (if fixture
+                 [{:step 0 :total 0} {:step 1 :total (count (:edits fixture))}]
+                 (edn/read-string (slurp (io/file changes "steps.edn"))))
         columns (mapv #(str/split % #"\s+") (str/split-lines (slurp (io/file data "schema.tsv"))))
         attrs (mapv #(edn/read-string (first %)) columns)
         schema (zipmap attrs (map (fn [[_ t]] {:db/valueType (case t "r" :db.type/ref "l" :db.type/long)})
@@ -66,13 +69,21 @@
     (when (.exists (io/file store))
       (throw (ex-info "Use a fresh database directory" {:store store})))
     (emit! "loading")
-    (with-open [^AutoCloseable conn (d/create-conn store schema {:background-sampling? false})]
+    (with-open [^AutoCloseable conn (d/create-conn store (merge schema (:schema fixture))
+                                                  {:background-sampling? false})]
       (let [start (System/nanoTime)]
         (load-facts! conn data attrs)
+        (when fixture (d/transact! conn (:initial fixture)))
         (emit! "ready" (- (System/nanoTime) start)))
       (binding [q/*cache?* false cache/*cache?* false u/*reservoir-sampling-seed* 396]
         (doseq [{:keys [step total batches]} stages]
           (emit! "step" step total)
+          (when (and fixture (= step 1))
+            (commit! conn step 1 (:edits fixture))
+            (doseq [[op e a v] (:edits fixture)]
+              (when-not (= (if (= :db/add op) [v] []) (mapv :v (d/datoms @conn :eav e a)))
+                (throw (ex-info "Incorrect changed fact" {:entity e :attr a}))))
+            (emit! "checked" step (count (:edits fixture))))
           (doseq [[i batch] (map-indexed vector batches)]
             (commit! conn step (inc i) (edn/read-string (slurp (io/file changes batch)))))
           (dotimes [run (inc (parse-long repeats))]

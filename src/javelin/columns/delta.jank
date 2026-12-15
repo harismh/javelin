@@ -1,6 +1,6 @@
 (ns javelin.columns.delta
   "Persist and read incremental fixed-width column differences within DLMDB."
-  (:include "cstdint" "cstring" "dlmdb.h" "string" "string_view")
+  (:include "cstdint" "cstring" "dlmdb.h" "jtl/immutable_string.hpp" "string" "string_view")
   (:require [javelin.columns.io :as io]
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]))
@@ -8,7 +8,6 @@
 (def key-prefix "column-delta-v1/")
 (def ^:private version 1)
 (def ^:private record-bytes 18)
-(def ^:private u32-max 4294967295)
 
 ;; The catalog requires little-endian hosts. Keys use big-endian EIDs for
 ;; cursor ordering, while values use native-sized little-endian fields.
@@ -123,53 +122,20 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
       (io/check (pos? eid) "Invalid column delta entity" {:attribute-id id})
       eid)))
 
-(defn extents
-  "Get current patch bounds using the ordered cell keys, not historical extrema."
-  [txn id]
-  (let [prefix (attr-prefix id)
-        upper (str key-prefix id "0")
-        pick (fn [_ key _] (reduced (key-entity id key)))
-        low (lmdb/reduce-prefix txn prefix :keys pick nil)
-        high (lmdb/reduce-range txn false upper false prefix true :keys pick nil)]
-    (io/check (and low high (<= low high)) "Missing column delta records" {:attribute-id id})
-    [low high]))
-
-(defn incompatible? [error]
-  (::incompatible (ex-data error)))
-
-(defn- incompatible! []
-  (throw (ex-info "A column delta requires a wider representation" {::incompatible true})))
-
-(defmacro ^:private apply-cell! [width dst bitmap row value present]
-  `(let [byte# (cpp/>> ~row 3)
-         bit# (cpp/<< 1 (cpp/& ~row 7))
-         prior# (cpp/aget ~bitmap byte#)]
-     (if (cpp/== ~present 1)
-       (do
-         ~(when (= width 4)
-            `(when (cpp/> (cpp/uint64_t ~value) (cpp/uint64_t u32-max))
-               (incompatible!)))
-         (let [raw# (~(if (= width 4) 'cpp/uint32_t 'cpp/int64_t) ~value)]
-           (cpp/memcpy (cpp/+ ~dst (cpp/* ~row ~width)) (cpp/& raw#) ~width))
-         (cpp/= (cpp/aget ~bitmap byte#) (cpp/| prior# bit#))
-         nil)
-       (do (cpp/= (cpp/aget ~bitmap byte#) (cpp/& prior# (cpp/- 255 bit#))) nil))))
-
-(defn apply!
-  "Apply active fixed-width cell differences into private, caller-owned buffers."
-  [[box dbi] {:keys [id records]} {:keys [lo hi width values bitmap]}]
+(defn- apply-range!
+  "Apply ordered cell edits directly to a private 8-byte page while its
+   transaction is pinned. The cursor never survives a compaction write."
+  [[box dbi] id lo hi values bitmap]
   (let [txn (cpp/unbox (:* MDB_txn) box)
         cursor (#cpp (:* MDB_cursor))
-        prefix (cpp/cast cpp/jtl.immutable_string (attr-prefix id))
-        psize (cpp/size_t (.size prefix))
-        prefix-ptr (.data prefix)
-        k (cpp/MDB_val psize (cpp/unsafe-cast (:* char) prefix-ptr))
+        start (cpp/cast cpp/jtl.immutable_string (cell-key id lo))
+        prefix-size (cpp/- (.size start) (cpp/size_t 8))
+        k (cpp/MDB_val (.size start) (cpp/unsafe-cast (:* char) (.data start)))
         v (cpp/MDB_val)
         dst (cpp/unbox (:* char) (:ptr values))
         bits (cpp/unbox (:* char) (:ptr bitmap))
         begin (cpp/uint64_t lo)
         end (cpp/uint64_t hi)
-        narrow (cpp/bool (= width 4))
         visited (cpp/int64_t 0)
         code (cpp/int 0)]
     (lmdb/check :delta-cursor (cpp/mdb_cursor_open txn dbi (cpp/& cursor)))
@@ -178,31 +144,83 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
       (loop []
         (when (cpp/== code 0)
           (let [key (cpp/unsafe-cast (:* char) (.-mv_data k))]
-            (when (cpp/>= (.-mv_size k) psize)
-              (when (cpp/== 0 (cpp/memcmp key prefix-ptr psize))
-                (when-not (cpp/== (.-mv_size k) (cpp/+ psize 8))
-                  (throw (ex-info "Invalid column delta key length" {:attribute-id id})))
-                (when-not (cpp/== (.-mv_size v) 18)
-                  (throw (ex-info "Invalid column delta record length" {:attribute-id id})))
-                (let [cell (cpp/unsafe-cast (:* char) (.-mv_data v))
-                      present (cpp/aget cell 1)
-                      raw-eid (cpp/uint64_t 0)
-                      value (cpp/int64_t 0)]
-                  (cpp/memcpy (cpp/& raw-eid) (cpp/+ key psize) 8)
-                  (let [eid (cpp/javelin_delta.swap raw-eid)]
-                    (when (cpp/!= 0 (cpp/| (cpp/< eid begin) (cpp/> eid end)))
-                      (throw (ex-info "Column delta entity outside patched domain" {:attribute-id id})))
-                    (when (cpp/> (cpp/uint8_t present) 1)
-                      (throw (ex-info "Invalid column delta cell presence" {:attribute-id id})))
-                    (cpp/memcpy (cpp/& value) (cpp/+ cell 10) 8)
-                    (let [i (cpp/- eid begin)]
-                      (if narrow
-                        (apply-cell! 4 dst bits i value present)
-                        (apply-cell! 8 dst bits i value present)))))
-                (cpp/= visited (cpp/+ visited 1))
-                (cpp/= code (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_NEXT))
-                (recur))))))
+            (when (and (cpp/>= (.-mv_size k) prefix-size)
+                       (cpp/== 0 (cpp/memcmp key (.data start) prefix-size)))
+              (when-not (cpp/== (.-mv_size k) (.size start))
+                (throw (ex-info "Invalid column delta key length" {:attribute-id id})))
+              (let [eid-bytes (cpp/uint64_t 0)]
+                (cpp/memcpy (cpp/& eid-bytes) (cpp/+ key prefix-size) 8)
+                (let [eid (cpp/javelin_delta.swap eid-bytes)]
+                  (when (cpp/<= eid end)
+                    (when-not (and (cpp/>= eid begin) (cpp/== (.-mv_size v) 18))
+                      (throw (ex-info "Invalid column delta record" {:attribute-id id})))
+                    (let [cell (cpp/unsafe-cast (:* char) (.-mv_data v))
+                          present (cpp/aget cell 1)
+                          i (cpp/- eid begin)
+                          byte (cpp/>> i 3)
+                          bit (cpp/<< 1 (cpp/& i 7))
+                          prior (cpp/aget bits byte)]
+                      (when (cpp/> (cpp/uint8_t (cpp/| (cpp/aget cell 0) present)) 1)
+                        (throw (ex-info "Invalid column delta flags" {:attribute-id id})))
+                      (if (cpp/== present 1)
+                        (do (cpp/memcpy (cpp/+ dst (cpp/* i 8)) (cpp/+ cell 10) 8)
+                            (cpp/= (cpp/aget bits byte) (cpp/| prior bit)))
+                        (cpp/= (cpp/aget bits byte) (cpp/& prior (cpp/- 255 bit)))))
+                    (cpp/= visited (cpp/+ visited 1))
+                    (cpp/= code (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_NEXT))
+                    (recur))))))))
       (when (and (cpp/!= code 0) (cpp/!= code cpp/MDB_NOTFOUND))
         (lmdb/check :delta-next code))
-      (io/check (cpp/== visited (cpp/int64_t records)) "Unexpected column delta count" {:attribute-id id})
+      (long visited)
       (finally (cpp/mdb_cursor_close cursor)))))
+
+(defn- direct-pages [txn {:keys [id records net type]} prior size]
+  ;; Seek once per affected page. Extending a domain, widening a field
+  ;; or replacing an already paged source still uses the general patcher.
+  (when (and (= 8 (:width prior)) (= type (:type prior))
+             (pos? (:count prior 0)) (not (:pages prior)))
+    (let [prefix (attr-prefix id)
+          upper (str key-prefix id "0")
+          pick (fn [_ key _] (reduced (key-entity id key)))
+          last-id (lmdb/reduce-range txn false upper false prefix true :keys pick nil)
+          lo (:lo prior)
+          seen (volatile! 0)]
+      (when (and last-id (<= last-id (:hi prior)))
+        (loop [from prefix pages []]
+          (let [first-id (lmdb/reduce-entries txn from upper :keys pick nil)]
+            (when (and first-id (>= first-id lo))
+              (let [at (- first-id (mod (- first-id lo) size))
+                    pages (conj pages at)
+                    end (+' at size)]
+                (if (<= end last-id)
+                  (recur (cell-key id end) pages)
+                  {:page-starts pages :net net
+                   :apply! (fn [start through cells bits]
+                             (vswap! seen + (apply-range! txn id start through cells bits))
+                             (when (= start at)
+                               (io/check (= records @seen) "Unexpected column delta count"
+                                         {:attribute-id id})))})))))))))
+
+(defn- decoded-patches [txn attr {:keys [id records]}]
+  (let [decode (fn [rows key raw]
+                 (let [bytes (cpp/cast cpp/jtl.immutable_string raw)
+                       data (.data bytes)]
+                   (io/check (= record-bytes (long (.size bytes))) "Invalid column delta record" {})
+                   (let [old (long (cpp/uint8_t (cpp/aget data 0)))
+                         present (long (cpp/uint8_t (cpp/aget data 1)))
+                         value (cpp/int64_t 0)]
+                     (io/check (and (<= 0 old 1) (<= 0 present 1)) "Invalid column delta flags" {})
+                     (cpp/memcpy (cpp/& value) (cpp/+ data 10) 8)
+                     (assoc rows (key-entity id key)
+                            {:old-count old :values (if (pos? present) #{(long value)} #{})}))))
+        rows (lmdb/reduce-prefix txn (attr-prefix id) :entries decode {})]
+    (io/check (= records (count rows)) "Unexpected column delta record count" {:attribute attr})
+    rows))
+
+(defn patches [txn manifest columns size]
+  (reduce-kv
+    (fn [out attr {:keys [records] :as entry}]
+      (if (zero? records) out
+        (assoc out attr (or (direct-pages txn entry (get columns attr) size)
+                            (decoded-patches txn attr entry)))))
+    {} (:attributes manifest)))

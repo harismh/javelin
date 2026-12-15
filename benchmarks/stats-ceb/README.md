@@ -9,7 +9,9 @@ The [transactional experiment](transactions.md) repeats all 146 counts
 after cumulative writes to both Javelin and Datalevin. It reports the
 cost of opening each fresh view alongside the query times. The
 [column writer replay](transactions.md#column-writer) measures the same
-edits with only the affected entities in memory. A
+edits with only the affected entities in memory. The
+[page experiment](pages.md) varies block size across a dense edit,
+three sparse attributes and a small set of typed fixture values. A
 [planner check](results/2026-12-13/planner/README.md) compares ordinary
 snapshots and explicit column reads on the compacted database.
 The [filtered minimum experiment](#compiled-filtered-minima) uses the same

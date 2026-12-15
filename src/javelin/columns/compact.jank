@@ -1,66 +1,58 @@
 (ns javelin.columns.compact
-  "Fold a complete typed overlay into its base inside one DLMDB write."
-  (:require [javelin.columns :as columns]
-            [javelin.columns.delta :as delta]
+  "Publish changed column pages inside the caller's DLMDB write transaction."
+  (:require [javelin.columns.delta :as delta]
             [javelin.columns.io :as io]
+            [javelin.columns.overlay :as overlay]
             [javelin.columns.transactional :as transactional]
             [javelin.lmdb :as lmdb]))
 
-(defn- catalog [descriptors]
-  (columns/format-catalog (reduce + 0 (map :count descriptors)) descriptors))
+(defn- persist-page! [txn prefix prior {:keys [values bitmap pool] :as page}]
+  ;; Only the new private mappings are read after the first LMDB write.
+  (lmdb/store-mapping! txn (str prefix ".v") values)
+  (lmdb/store-mapping! txn (str prefix ".b") bitmap)
+  (lmdb/store-mapping! txn (str prefix ".pool") pool)
+  (when-let [old (:prefix prior)]
+    ;; Readers of the previous generation retain its pages via MVCC.
+    (lmdb/store! txn (str old ".v") nil)
+    (lmdb/store! txn (str old ".b") nil)
+    (lmdb/store! txn (str old ".pool") nil))
+  (assoc (select-keys page [:attr :type :width :count :lo :hi]) :prefix prefix))
 
-(defn- plan-group [txn revision [group changes]]
-  (if group
-    (transactional/with-group txn group
-      (fn [{:keys [attribute-order columns]}]
-        (let [by-attr (into {} (map (juxt :attr identity) changes))]
-          (doseq [{:keys [attr id]} changes]
-            (io/check (= id (get-in columns [attr :id])) "Invalid compaction slot" {:attr attr}))
-          {:group group :writes changes
-           :catalog (catalog (mapv (merge columns by-attr) attribute-order))})))
-    ;; A previously empty schema attribute can be absent from every import.
-    ;; Keep existing slot numbers stable by giving new attributes a new group.
-    (let [cols (mapv #(assoc %1 :id %2) (sort-by :attr changes) (range (count changes)))]
-      (io/check (<= (count cols) 256) "Too many new attributes to compact" {})
-      {:group revision :new? true :writes cols :catalog (catalog cols)})))
-
-(defn- publish-group! [txn {:keys [group new? writes catalog]}]
-  (let [prefix (transactional/prefix group)]
-    (when new?
-      (io/check (nil? (lmdb/borrowed txn (str prefix "catalog.tsv")))
-                "Compaction would overwrite an existing group" {:group group})
-      (lmdb/store! txn (str prefix "strings.bin") ""))
-    (doseq [{:keys [id values bitmap pool]} writes]
-      (lmdb/store-mapping! txn (str prefix id ".v") values)
-      (lmdb/store-mapping! txn (str prefix id ".b") bitmap)
-      (when (:patched? pool)
-        (lmdb/store-mapping! txn (str prefix id ".pool") pool)))
-    (lmdb/store! txn (str prefix "catalog.tsv") catalog)))
+(defn- page-manifest [before patched attributes]
+  (reduce (fn [manifest attr]
+            (assoc manifest attr
+              (select-keys (get patched attr)
+                [:attr :name :id :group :page-size :page-offset :type :count :lo :hi :pages])))
+          before attributes))
 
 (defn compact!
-  "Return [receipt new-snapshot]. The caller publishes the new header in
-   the same transaction. A scan-only overlay cannot safely replace its base."
+  "Return [receipt new-snapshot]. The caller publishes the header in the same
+   transaction. Build, persist and release each changed physical page in turn."
   [txn {:keys [transactional-base revision] :as before}]
   (io/check (and transactional-base (not lmdb/*record-mutation*))
             "Compaction requires a non-journaled transactional column store" {})
   (if (= revision (:revision transactional-base))
-    [{:revision revision :facts (:facts transactional-base) :columns 0 :entities 0} before]
-    (transactional/with-snapshot txn before
-      (fn [{:keys [columns] facts :count}]
-        (io/check (seq columns) "Compaction requires a complete typed overlay" {})
-        (let [next-revision (inc revision)
-              changed (filterv :patched? (vals columns))
-              groups (group-by :group changed)
-              plans (mapv (partial plan-group txn next-revision) groups)
-              counts (into {} (keep (fn [[a col]] (when (pos? (:count col)) [a (:count col)]))) columns)
-              base (cond-> (assoc transactional-base :facts facts :revision next-revision :attributes counts)
-                     (contains? groups nil) (update :groups conj next-revision))]
-          ;; A write invalidates borrowed pointers in this transaction. All
-          ;; catalogs are now owned strings and only private buffers are stored.
-          (doseq [plan plans] (publish-group! txn plan))
-          (let [entities (lmdb/delete-prefix! txn "e/")]
-            (lmdb/delete-prefix! txn "column-history/")
-            (lmdb/delete-prefix! txn delta/key-prefix)
-            [{:revision next-revision :facts facts :columns (count changed) :entities entities}
-             (-> before (dissoc :column-delta)
-                 (assoc :transactional-base base :revision next-revision))]))))))
+    [{:revision revision :facts (:facts transactional-base) :columns 0 :pages 0 :entities 0} before]
+    (let [{:keys [columns patches counts]} (transactional/compaction-input txn before)
+          next-revision (inc revision)
+          stats (volatile! overlay/empty-copy-stats)
+          patch-page
+          (fn [prior attr type at size rows]
+            (let [prefix (str "column-page/" next-revision "/" (:pages @stats))
+                  physical (transactional/borrow-physical txn prior)]
+              (overlay/with-page physical attr type at size rows
+                (fn [page]
+                  (vswap! stats overlay/measure-page size page true)
+                  (persist-page! txn prefix prior page)))))
+          patched (overlay/update-columns columns before patches counts patch-page)
+          facts (reduce + 0 (vals counts))
+          base (assoc transactional-base :facts facts :revision next-revision
+                      :attributes (into {} (filter (comp pos? val)) counts)
+                      :paged (page-manifest (:paged transactional-base {}) patched (keys patches)))
+          entities (lmdb/delete-prefix! txn "e/")]
+      (lmdb/delete-prefix! txn "column-history/")
+      (lmdb/delete-prefix! txn delta/key-prefix)
+      [{:revision next-revision :facts facts :columns (count patches) :pages (:pages @stats)
+        :copy-stats (when (pos? (:pages @stats)) @stats) :entities entities}
+       (-> before (dissoc :column-delta)
+           (assoc :transactional-base base :revision next-revision))])))

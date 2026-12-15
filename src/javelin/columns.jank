@@ -341,31 +341,76 @@
   (not (zero? (bit-and (io/u8 ptr (bit-shift-right i 3))
                        (bit-shift-left 1 (bit-and i 7))))))
 
+(defn block-start [e size offset]
+  (- e (mod (- e offset) size)))
+
+(defn pieces
+  "Disjoint [lo hi physical-column] intervals in entity order. The logical
+   column can share all untouched intervals with its original mapping."
+  [{:keys [pages base count lo hi page-size] :as col}]
+  (cond
+    (zero? count) []
+    (nil? pages) [[lo hi col]]
+    :else
+    (let [tail (fn [pieces from through]
+                 (let [start (max from (:lo base 0))
+                       end (min through (:hi base -1))]
+                   (if (and (pos? (:count base 0)) (<= start end))
+                     (conj pieces [start end base]) pieces)))
+          [out start] (reduce
+                        (fn [[out start] [at page]]
+                          [(cond-> (tail out start (dec at))
+                             (pos? (:count page)) (conj [(:lo page) (:hi page) page]))
+                           (+' at page-size)])
+                        [[] lo] pages)]
+      (tail out start hi))))
+
+(defn cell-at
+  "Read a cell while the caller holds the mappings open."
+  [pool {:keys [pages base page-size page-offset] :as col} e]
+  (let [{:keys [lo hi bitmap count] :as physical}
+        (if pages (get pages (block-start e page-size page-offset) base) col)]
+    (when (and (pos? (or count 0)) (<= lo e hi))
+      (let [i (- e lo)]
+        (when (occupied? (:ptr bitmap) i)
+          (read-cell (or (:pool physical) pool) physical i))))))
+
 (defn probe
   "Return the value for the supplied attribute and entity, or nil if absent."
   [{:keys [columns pool state] :as db} attr e]
   (begin-read! state)
   (try
-    (when-let [{:keys [lo hi bitmap] :as col} (get columns attr)]
-      (when (and (pos? (:count col)) (integer? e) (<= lo e hi))
-        (let [i (- e lo)]
-          (when (occupied? (:ptr bitmap) i)
-            (read-cell (or (:pool col) pool) col i)))))
+    (when-let [col (get columns attr)]
+      (when (and (integer? e) (<= 0 e 9223372036854775807))
+        (cell-at pool col e)))
     (finally (end-read! db))))
 
-(defn- next-cell [{:keys [pool state] :as db} {:keys [lo hi bitmap] :as col} start]
+(defn- next-physical-cell [pool {:keys [lo hi bitmap] :as col} start]
+  (let [ptr (:ptr bitmap)
+        last (- hi lo)]
+    (loop [i start]
+      (when (<= i last)
+        (let [byte (io/u8 ptr (bit-shift-right i 3))]
+          (cond
+            (zero? byte) (recur (+ i (- 8 (bit-and i 7))))
+            (zero? (bit-and byte (bit-shift-left 1 (bit-and i 7)))) (recur (inc i))
+            :else [i (read-cell (or (:pool col) pool) col i)]))))))
+
+(defn physical-values
+  "Copy values from a physical interval while the caller owns its borrow."
+  [pool {:keys [lo hi count] :as col} start end]
+  (if (and (pos? (or count 0)) (<= (max lo start) (min hi end)))
+    (let [bounded (assoc col :hi (min hi end))]
+      (loop [slot (- (max lo start) lo) out (transient {})]
+        (if-let [[i value] (next-physical-cell pool bounded slot)]
+          (recur (inc i) (assoc! out (+ lo i) value))
+          (persistent! out))))
+    {}))
+
+(defn- next-cell [{:keys [pool state] :as db} col start]
   (begin-read! state)
-  (try
-    (let [ptr (:ptr bitmap)
-          last (- hi lo)]
-      (loop [i start]
-        (when (<= i last)
-          (let [byte (io/u8 ptr (bit-shift-right i 3))]
-            (cond
-              (zero? byte) (recur (+ i (- 8 (bit-and i 7))))
-              (zero? (bit-and byte (bit-shift-left 1 (bit-and i 7)))) (recur (inc i))
-              :else [i (read-cell (or (:pool col) pool) col i)])))))
-    (finally (end-read! db))))
+  (try (next-physical-cell pool col start)
+       (finally (end-read! db))))
 
 (defn- scan-column [db {:keys [attr lo] :as col} start]
   (lazy-seq
@@ -377,8 +422,9 @@
   ([db] (mapcat #(datoms db %) (:attribute-order db)))
   ([db attr]
    (when-let [col (get (:columns db) attr)]
-     (when (pos? (:count col))
-       (scan-column db col 0)))))
+     (mapcat (fn [[lo hi physical]]
+               (scan-column db (assoc physical :hi hi) (- lo (:lo physical))))
+             (pieces col)))))
 
 (defn blob-mappings
   "Return named active blob mappings. Use only while holding the snapshot open."

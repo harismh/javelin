@@ -1,0 +1,108 @@
+(ns generation-checks
+  (:include "gc/gc.h")
+  (:require [javelin.generation :as generation]))
+
+(defn- fails? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(defn- collect [root]
+  (generation/reduce-rows root (fn [out eid attrs] (conj out [eid attrs])) []))
+
+(defn- collect-native! []
+  (cpp/GC_gcollect)
+  (cpp/GC_invoke_finalizers))
+
+(defn- retained-lease []
+  (let [root (generation/create {42 {:a #{"retained"}}} 424242)]
+    (generation/retire! root)
+    (generation/lease root)))
+
+(defn- lease-oldest [lease]
+  (:oldest-retained-revision (generation/metrics (:root @lease))))
+
+(let [large 9007199254740993
+      text (str "東京" (char 0) "text")
+      rows {1 {:a #{false} :text #{text}}
+            3 {:a #{3}}
+            257 {:a #{257}}
+            large {:a #{:large}}}
+      source (fn [f init]
+               (reduce (fn [acc id] (f acc id (get rows id)))
+                       init [257 large 3 1]))
+      root (generation/create-from source 99)]
+  (assert (= 0 (:cold-reads (generation/metrics root))))
+  (assert (= (get rows 1) (generation/row root 1)))
+  (assert (= (get rows 1) (generation/row root 1)))
+  (assert (= 1 (:cold-reads (generation/metrics root))))
+  (assert (nil? (generation/row root 2)))
+  (generation/evict! root)
+  (assert (= 0 (:cached-rows (generation/metrics root))))
+  (assert (= [[3 (get rows 3)]]
+             (generation/reduce-range root 2 257
+               (fn [out eid attrs] (conj out [eid attrs])) [])))
+  (assert (= 2 (:cold-reads (generation/metrics root))))
+  (let [simulated (generation/overlay root -1 {1 {:a #{:simulated}}})]
+    (assert (= {:a #{:simulated}} (generation/row simulated 1)))
+    (assert (= 99 (:oldest-retained-revision (generation/metrics simulated)))))
+  (let [next (generation/overlay root 100 {1 {:a #{true}} 3 nil 4 {:a #{4}}})
+        later (generation/overlay next 101 {1 {:a #{:later}} 257 nil})
+        lease (generation/lease next)]
+    (assert (= (:generation-id (generation/metrics root))
+               (:generation-id (generation/metrics next))
+               (:generation-id (generation/metrics later))))
+    (assert (= 1 (:active-leases (generation/metrics root))))
+    (generation/evict! root)
+    (assert (= {:a #{true}} (generation/lease-row lease 1)))
+    (assert (nil? (generation/lease-row lease 3)))
+    (assert (= [[1 {:a #{true}}] [4 {:a #{4}}] [257 (get rows 257)] [large (get rows large)]]
+               (collect next)))
+    (assert (= [[1 {:a #{:later}}] [4 {:a #{4}}] [large (get rows large)]]
+               (collect later)))
+    (assert (= (get rows 1) (generation/row root 1)))
+    (assert (= [1 4] (generation/reduce-range next nil nil
+                       (fn [out eid _]
+                         (let [out (conj out eid)] (if (= eid 4) (reduced out) out))) [])))
+    (let [compacted (generation/compact next)]
+      (assert (= 100 (:revision compacted)))
+      (assert (not= (:generation-id (generation/metrics next))
+                    (:generation-id (generation/metrics compacted))))
+      ;; Block zero was rewritten, while the distant block shares its file.
+      (assert (= 2 (:generations (generation/metrics compacted))))
+      (generation/retire! root compacted)
+      (assert (= 0 (:retired (generation/metrics next))))
+      (generation/retire! root)
+      (generation/evict! root)
+      (generation/evict! compacted)
+      (assert (= 1 (:retired (generation/metrics next))))
+      (assert (= (collect next) (collect compacted)))
+      (assert (= {:a #{true}} (generation/lease-row lease 1))))
+    (generation/release! lease)
+    (generation/release! lease)
+    (assert (= 0 (:active-leases (generation/metrics root))))
+    (assert (fails? #(generation/lease-row lease 1)))
+    (assert (fails? #(generation/lease-reduce lease conj [])))))
+
+(assert (fails? #(generation/create-from
+                   (fn [f init] (f (f init 1 {:a #{1}}) 1 {:a #{2}})) 0)))
+(assert (fails? #(generation/create {-1 {:a #{1}}} 0)))
+(assert (fails? #(generation/create {1 nil} 0)))
+
+;; A lease keeps a retired file readable. Once the last reference is released,
+;; finalizers close it and the global byte count returns to its prior level.
+(dotimes [_ 3] (collect-native!))
+(let [before (generation/stats)
+      lease (retained-lease)]
+  (collect-native!)
+  (assert (= 424242 (lease-oldest lease)))
+  (assert (= {:a #{"retained"}} (generation/lease-row lease 42)))
+  (assert (= (inc (:active-leases before)) (:active-leases (generation/stats))))
+  (generation/release! lease)
+  (loop [attempts 20]
+    (collect-native!)
+    (let [after (generation/stats)]
+      (when (or (> (:generations after) (:generations before))
+                (> (:bytes after) (:bytes before)))
+        (assert (pos? attempts) [before after])
+        (recur (dec attempts))))))
+
+(println :jank-generation-passed)

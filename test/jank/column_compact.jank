@@ -85,7 +85,8 @@
   (compact! conn 5)
   (d/transact! conn [[:db/add 4294967300 :weight 2.0]])
   (let [before @conn]
-    (assert (rejected? #(d/compact-transactional-columns! conn)))
-    (assert (= (:revision before) (:revision @conn)))
-    (check! before)))
+    (compact! conn 1)
+    (assert (= (inc (:revision before)) (:revision @conn)))
+    (assert (= 2.0 (:weight (d/entity @conn 4294967300))))
+    (check! @conn)))
 (println "JANK-COLUMN-COMPACT-PASSED")

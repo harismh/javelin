@@ -50,12 +50,15 @@
             (assert (not (realized? first-job)))
             (into [first-job] jobs)))))))
 
-(let [path (str root "/ordered")
-      retained (volatile! nil)]
+(doseq [storage [:memory :disk]]
+ (let [path (str root "/ordered-" (name storage))
+       opts (assoc opts :snapshot-storage storage)
+       retained (volatile! nil)]
   (d/with-conn [c (d/create-conn path schema opts)]
     (d/with-conn [other (d/create-conn path schema opts)]
       (assert (not (identical? c other)))
       (d/transact-ack! c [{:db/id 10 :key "base" :rank 0}])
+      (when (= :disk storage) (d/compact-rows! c))
       (let [old @c revision (:revision old) lsn (wal-lsn c)
             [one two bad three four]
             (mapv result
@@ -86,9 +89,20 @@
                           (:db-after report3) @c @other])))
         (assert (= 2 (:rank (d/entity (:db-after report2) created))))
         (assert (= 3 (:rank (d/entity (d/db c) created))))
+        (when (= :disk storage)
+          (assert (identical? (:row-root (:db-after report2)) (:row-root (:db-before report3))))
+          (assert (= (:generation-id (d/row-stats old))
+                     (:generation-id (d/row-stats (:db-after report3)))))
+          (d/evict-rows! old)
+          (let [fresh (d/compact-rows! other)]
+            (assert (= (:revision @c) (:revision fresh)))
+            (assert (not= (:generation-id fresh) (:generation-id (d/row-stats old)))))
+          (d/evict-rows! @c)
+          (assert (= [0 2 3 4] (mapv #(:rank (d/entity % [:key "base"]))
+                                      [old (:db-after report2) (:db-after report3) @c]))))
         (vreset! retained [created (:db-after report2) (:db-before report3) (:db-after report3)])
         (assert (= (+ revision 4) (:revision (d/db c)))))))
-  (d/with-conn [reopened (d/create-conn path)]
+  (d/with-conn [reopened (d/create-conn path nil {:snapshot-storage storage})]
     (assert (= 4 (:rank (d/entity (d/db reopened) 10))))
     (assert (= 3 (:rank (d/entity (d/db reopened) [:key "created"]))))
     ;; Three successful changes shared a physical commit. A retained report
@@ -102,7 +116,7 @@
       (assert (= #{10 created} (ids after3 3)))
       (assert (= #{created} (ids (d/db reopened) 3)))
       (assert (= #{10} (ids (d/db reopened) 4))))
-    (assert (= 3 (wal-lsn reopened)))))
+    (assert (= 3 (wal-lsn reopened))))))
 
 (let [path (str root "/rollback")]
   (d/with-conn [c (d/create-conn path schema opts)]

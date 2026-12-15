@@ -2,14 +2,12 @@
   "Present current entity replacements over borrowed cardinality-one columns."
   (:include "cstdint" "cstdlib" "cstring" "string")
   (:require [javelin.columns :as columns]
-            [javelin.columns.delta :as delta]
             [javelin.columns.io :as io]
             [javelin.int64 :as int64]))
 
-(def ^:private copy-budget (* 64 1024 1024))
 (def ^:private u32-max 4294967295)
 
-(defn- attribute-patches [base replacements]
+(defn attribute-patches [base replacements]
   (let [base-attrs (set (:attribute-order base))]
     (reduce-kv
      (fn [patches eid attrs]
@@ -25,12 +23,14 @@
         (into base-attrs (keys attrs))))
      {} replacements)))
 
-(defn- attribute-counts [base patches]
+(defn attribute-counts [base patches]
   (reduce-kv
    (fn [result attr rows]
-     (assoc result attr
-            (reduce (fn [n {:keys [old-count values]}] (+ n (- (count values) old-count)))
-                    (get result attr 0) (vals rows))))
+     (let [n (get result attr 0)]
+       (assoc result attr
+         (if (:page-starts rows) (+ n (:net rows))
+           (reduce (fn [n {:keys [old-count values]}] (+ n (- (count values) old-count)))
+                   n (vals rows))))))
    (into {} (map (fn [[a col]] [a (:count col)])) (:columns base)) patches))
 
 (defn- matching [values value]
@@ -121,45 +121,6 @@
     "t" 16
     0))
 
-(defn- copy-plan [base header patches counts]
-  (reduce-kv
-   (fn [{:keys [used entries]} attr changes]
-     (let [prior (get-in base [:columns attr])
-           type (get columns/type-codes (get-in header [:schema attr :db/valueType]))
-           n (get counts attr 0)
-           values (into {} (keep (fn [[eid {:keys [values]}]]
-                                   (when (seq values) [eid (first values)]))) changes)
-           ids (keys values)
-           prior? (pos? (:count prior 0))
-           lo (if prior? (:lo prior) (when (seq ids) (reduce min ids)))
-           hi (if prior? (reduce max (:hi prior) ids) (when (seq ids) (reduce max ids)))
-           ;; Retaining the base's lower bound preserves bit alignment. Wide
-           ;; spans and inserts below that bound use the sparse scan source.
-           span (if (and lo hi (pos? n)) (inc' (-' hi lo)) 0)]
-       (if-not (and type
-                    (or (nil? prior) (= type (:type prior)))
-                    (not= :db.cardinality/many (get-in header [:schema attr :db/cardinality]))
-                    (every? #(<= (count (:values %)) 1) (vals changes))
-                    (every? #(eligible-value? type %) (vals values))
-                    (or (zero? n) (every? #(and (pos? %) (<= lo %)) ids)))
-         (reduced nil)
-         (let [pool (if prior? (or (:pool prior) {:size 0}) {:size 0})
-               append (reduce +' 0 (map #(pooled-size type %) (vals values)))
-               pool-size (if (pos? append) (+' (:size pool) append) 0)
-               width (or (:width prior) (if (contains? #{"l" "d"} type) 8 4))
-               bytes (+' (*' span width) (quot (+' span 7) 8) pool-size)
-               new-used (+' used bytes)]
-           (if (or (> new-used copy-budget)
-                   (and (= "r" type) (= 4 width) (some #(> % u32-max) (vals values)))
-                   (and (= "s" type) (>= pool-size u32-max)))
-             (reduced nil)
-             {:used new-used
-              :entries (assoc entries attr {:prior prior :type type :width width :count n
-                                             :lo (if (zero? n) 0 lo) :hi (if (zero? n) 0 hi)
-                                             :span (long span) :pool-size (long pool-size) :pool pool
-                                             :changes changes :values values})})))))
-   {:used 0 :entries {}} patches))
-
 (defn- allocate! [allocations size]
   (if (zero? size)
     {:size 0}
@@ -172,12 +133,6 @@
 (defn- free-all! [allocations]
   (doseq [mapping @allocations]
     (cpp/free (cpp/unbox (:* char) (:ptr mapping)))))
-
-(defn- copy-back! [dest source]
-  (when (pos? (:size source 0))
-    (cpp/memcpy (cpp/unbox (:* char) (:ptr dest))
-                (cpp/unbox (:* char) (:ptr source)) (cpp/size_t (:size source)))
-    nil))
 
 (defn- write-big! [ptr at bytes value]
   (dotimes [i bytes]
@@ -203,123 +158,203 @@
     (cpp/memcpy (cpp/& bits) (cpp/& value) 8)
     (long bits)))
 
-(defn- patch-column! [allocations attr {:keys [prior type width count lo hi span pool-size pool changes values]}]
-  (let [cells (allocate! allocations (* width span))
-        bitmap (allocate! allocations (quot (+ span 7) 8))
-        patched-pool (if (pos? pool-size) (allocate! allocations pool-size) pool)]
-    (when (pos? span)
-      (copy-back! cells (:values prior))
-      (copy-back! bitmap (:bitmap prior))
-      (when (pos? pool-size) (copy-back! patched-pool pool))
-      (reduce-kv
-       (fn [offset eid _]
-         (let [i (- eid lo)
-               byte (quot i 8)
-               flag (bit-shift-left 1 (bit-and i 7))
-               bits (io/u8 (:ptr bitmap) byte)]
-           (if-let [entry (find values eid)]
-             (let [value (val entry)
-                   pooled? (contains? #{"s" "t"} type)
-                   raw (cond pooled? offset (= "d" type) (double-bits value) :else value)]
-               (io/write-value! (:ptr cells) (* i width) width raw)
-               (io/write-byte! (:ptr bitmap) byte (bit-or bits flag))
-               (if pooled? (write-pooled! patched-pool offset type value) offset))
-             (do
-               (io/write-byte! (:ptr bitmap) byte (bit-and bits (bit-not flag)))
-               offset))))
-       (:size pool) changes))
-    (assoc prior :attr attr :name (str attr) :type type :width width :count count :lo lo :hi hi
-           :values cells :bitmap bitmap :pool patched-pool :patched? true)))
+(def ^:dynamic *block-size* 65536)
 
-(defn- with-copied [base plan counts f]
-  (let [allocated (volatile! [])]
+(defn block-size []
+  (let [size *block-size*]
+    (io/check (and (integer? size) (<= 8 size 1048576)
+                   (zero? (bit-and size (dec size))))
+              "Invalid column block size" {:size size})
+    size))
+
+(defn- page-layout [prior]
+  (if (:pages prior)
+    (select-keys prior [:page-size :page-offset])
+    (let [size (block-size)]
+      {:page-size size :page-offset (mod (:lo prior 0) size)})))
+
+(defn physical-at [prior at]
+  (if (:pages prior) (get (:pages prior) at (:base prior)) prior))
+
+(defn- page-values [physical at size changes]
+  (let [last-id (min 9223372036854775807 (+' at (dec size)))
+        old (columns/physical-values (:pool physical) physical (max 0 at) last-id)]
+    (reduce-kv (fn [rows eid {:keys [values]}]
+                 (if (seq values) (assoc rows eid (first values)) (dissoc rows eid)))
+               (or old {}) changes)))
+
+(defn- encode-page! [allocations physical attr type at size changes]
+  (let [rows (page-values physical at size changes)
+        lo (reduce min 9223372036854775807 (keys rows))
+        hi (reduce max 0 (keys rows))
+        n (count rows)
+        span (if (pos? n) (inc (- hi lo)) 0)
+        width (if (contains? #{"s" "t"} type) 4 8)
+        pool-size (reduce +' 0 (map #(pooled-size type %) (vals rows)))]
+    (io/check (<= pool-size u32-max) "Column page pool is too large" {:attribute attr :page at})
+    (let [cells (allocate! allocations (* width span))
+          bitmap (allocate! allocations (quot (+ span 7) 8))
+          pool (allocate! allocations (long pool-size))
+          pooled? (contains? #{"s" "t"} type)]
+      (reduce-kv
+        (fn [offset eid value]
+          (let [i (- eid lo)
+                byte (quot i 8)
+                flag (bit-shift-left 1 (bit-and i 7))
+                bits (io/u8 (:ptr bitmap) byte)
+                raw (cond pooled? offset (= "d" type) (double-bits value) :else value)]
+            (io/write-value! (:ptr cells) (* i width) width raw)
+            (io/write-byte! (:ptr bitmap) byte (bit-or bits flag))
+            (if pooled? (write-pooled! pool offset type value) offset)))
+        0 rows)
+      {:attr attr :type type :width width :count n :lo (if (pos? n) lo 0) :hi hi
+       :values cells :bitmap bitmap :pool pool :patched? true})))
+
+(cpp/raw "
+namespace javelin_overlay {
+inline int64_t population(char const *bits, size_t n) {
+  int64_t count{};
+  for (size_t i = 0; i < n; ++i) count += __builtin_popcount(static_cast<unsigned char>(bits[i]));
+  return count;
+}
+}")
+
+(defn- copy-slice! [dest src offset]
+  (io/check (<= 0 offset (- (:size src) (:size dest))) "Invalid column page bounds" {})
+  (cpp/memcpy (cpp/unbox (:* char) (:ptr dest))
+              (cpp/+ (cpp/unbox (:* char) (:ptr src)) (cpp/size_t offset))
+              (cpp/size_t (:size dest)))
+  nil)
+
+(defn- copy-fixed! [allocations physical attr type at size changes]
+  ;; In-range fixed-width edits need no decoded map of the old page.
+  ;; Keep pooled values, widening and sparse extensions on the encoder.
+  (when (and (pos? (:count physical 0)) (= 8 (:width physical)) (#{"l" "r" "d"} type))
+    (let [lo (max at (:lo physical))
+          hi (min (+' at (dec size)) (:hi physical))
+          offset (- lo (:lo physical))]
+      (when (and (zero? (mod offset 8))
+                 (or (:apply! changes) (every? #(<= lo % hi) (keys changes))))
+        (let [span (inc (- hi lo))
+              cells (allocate! allocations (* 8 span))
+              bitmap (allocate! allocations (quot (+ span 7) 8))
+              bits (:ptr bitmap)]
+          (copy-slice! cells (:values physical) (* 8 offset))
+          (copy-slice! bitmap (:bitmap physical) (quot offset 8))
+          (if-let [apply! (:apply! changes)]
+            (apply! lo hi cells bitmap)
+            (doseq [[eid {:keys [values]}] changes]
+              (let [i (- eid lo) byte (quot i 8)
+                    flag (bit-shift-left 1 (bit-and i 7))
+                    old (io/u8 bits byte)]
+                (if-let [v (first values)]
+                  (do (io/write-value! (:ptr cells) (* 8 i) 8 (if (= type "d") (double-bits v) v))
+                      (io/write-byte! bits byte (bit-or old flag)))
+                  (io/write-byte! bits byte (bit-and old (bit-not flag)))))))
+          (let [last-byte (dec (:size bitmap))
+                keep (inc (bit-and (dec span) 7))]
+            (io/write-byte! bits last-byte
+                            (bit-and (io/u8 bits last-byte) (dec (bit-shift-left 1 keep)))))
+          (let [n (long (cpp/javelin_overlay.population (cpp/unbox (:* char) bits)
+                                                        (cpp/size_t (:size bitmap))))]
+            {:attr attr :type type :width 8 :count n :lo (if (pos? n) lo 0)
+             :hi (if (pos? n) hi 0) :patched? true :pool {:size 0}
+             ;; Even an empty result needed both scratch buffers.
+             :copied-value-bytes (:size cells) :copied-bitmap-bytes (:size bitmap)
+             :values (if (pos? n) cells {:size 0})
+             :bitmap (if (pos? n) bitmap {:size 0})}))))))
+
+(defn- build-page! [allocations physical attr type at size changes]
+  (or (copy-fixed! allocations physical attr type at size changes)
+      (encode-page! allocations physical attr type at size changes)))
+
+(defn with-page
+  "Build one private page over a physical source borrowed by the caller."
+  [physical attr type at size rows f]
+  (let [allocations (volatile! [])]
+    (try (f (build-page! allocations physical attr type at size rows))
+         (finally (free-all! allocations)))))
+
+(defn update-columns
+  "Build logical columns from changed blocks. patch-page owns page acquisition."
+  [columns header patches counts patch-page]
+  (reduce-kv
+    (fn [cols attr changes]
+      (let [prior (get cols attr)
+            type (get columns/type-codes (get-in header [:schema attr :db/valueType]))
+            {:keys [page-size page-offset] :as layout} (page-layout prior)
+            work (if-let [starts (:page-starts changes)]
+                   (map (fn [at] [at changes]) starts)
+                   (map (fn [[at rows]] [at (into {} rows)])
+                        (group-by #(columns/block-start (key %) page-size page-offset) changes)))
+            pages (reduce
+                    (fn [pages [at rows]]
+                      (assoc pages at (patch-page (physical-at prior at) attr type at page-size rows)))
+                    (or (:pages prior) (sorted-map)) work)
+            occupied (filter #(pos? (:count %)) (vals pages))
+            original (if (:pages prior) (:base prior) prior)
+            original? (pos? (:count original 0))
+            n (get counts attr)
+            lo (reduce min (if original? (:lo original) 9223372036854775807) (map :lo occupied))
+            hi (reduce max (if original? (:hi original) 0) (map :hi occupied))]
+        (assoc cols attr
+          (merge layout (select-keys prior [:id :group])
+                 {:attr attr :name (str attr) :type type :count n :lo (if (pos? n) lo 0)
+                  :hi (if (pos? n) hi 0) :patched? true :base original :pages pages}))))
+    columns patches))
+
+(def empty-copy-stats
+  {:pages 0 :block-sizes #{} :value-bytes 0 :bitmap-bytes 0 :pool-bytes 0
+   :bytes 0 :peak-bytes 0})
+
+(defn measure-page [stats block-size page reuse?]
+  (let [values (or (:copied-value-bytes page) (get-in page [:values :size]))
+        bits (or (:copied-bitmap-bytes page) (get-in page [:bitmap :size]))
+        pool (get-in page [:pool :size])
+        sizes (conj (:block-sizes stats) block-size)
+        bytes (+ values bits pool)
+        total (+ (:bytes stats) bytes)]
+    (-> stats
+        (update :pages inc)
+        (assoc :block-sizes sizes :block-size (when (= 1 (count sizes)) block-size)
+               :bytes total :peak-bytes (if reuse? (max (:peak-bytes stats) bytes) total))
+        (update :value-bytes + values)
+        (update :bitmap-bytes + bits)
+        (update :pool-bytes + pool))))
+
+(defn- patch-pages! [base header patches counts f]
+  (let [allocations (volatile! [])
+        stats (volatile! empty-copy-stats)]
     (try
-      (let [patched (reduce-kv (fn [cols attr patch]
-                                 (assoc cols attr (patch-column! allocated attr patch)))
-                               (:columns base) (:entries plan))]
+      (let [patch-page (fn [physical attr type at size rows]
+                         (let [page (build-page! allocations physical attr type at size rows)]
+                           (vswap! stats measure-page size page false)
+                           page))
+            patched (columns/with-read base
+                      #(update-columns (:columns base) header patches counts patch-page))]
         (f (assoc (dissoc base :directory) :columns patched
                   :attribute-order (vec (sort (keys patched)))
-                  :attribute-counts counts :count (reduce + 0 (vals counts)))))
-      (finally (free-all! allocated)))))
+                  :attribute-counts counts :count (reduce + 0 (vals counts))
+                  :copy-stats @stats)))
+      (finally (free-all! allocations)))))
 
-(defn- fixed-plan [base header txn manifest]
-  (reduce-kv
-    (fn [{:keys [used entries] :as plan} attr {:keys [id type records net] :as patch}]
-      (if (zero? records)
-        (do (io/check (zero? net) "Invalid reverted column delta count" {:attribute attr}) plan)
-        (let [prior (get-in base [:columns attr])
-              n (+ (:count prior 0) net)
-              prior? (pos? (:count prior 0))
-              width (:width prior 8)
-              spec (get-in header [:schema attr])
-              [first-edit last-edit] (delta/extents txn id)
-              low (if prior? (:lo prior) first-edit)
-              high (if prior? (max (:hi prior) last-edit) last-edit)
-              span (if (pos? n) (inc' (-' high low)) 0)
-              bytes (+' (*' span width) (quot (+' span 7) 8))
-              total (+' used bytes)]
-          (io/check (and (<= 0 n (inc' (-' high (min low first-edit)))) (pos-int? records)
-                         (<= last-edit (:high-id header)))
-                    "Invalid fixed-width column delta bounds" {:attribute attr :count n})
-          (if (and (or (nil? prior) (= type (:type prior)))
-                   (contains? #{"l" "r"} type)
-                   (= type (get columns/type-codes (:db/valueType spec)))
+(defn page-eligible? [base header patches]
+  (every? (fn [[attr changes]]
+            (let [prior (get-in base [:columns attr])
+                  spec (get-in header [:schema attr])
+                  type (get columns/type-codes (:db/valueType spec))]
+              (and type (or (nil? prior) (= type (:type prior)))
                    (not= :db.cardinality/many (:db/cardinality spec))
-                   (or (zero? n) (<= low first-edit))
-                   (<= total copy-budget))
-            {:used total
-             :entries (assoc entries attr
-                        (assoc patch :prior prior :width width :count n :span (long span)
-                               :lo (if (zero? n) 0 low) :hi (if (zero? n) 0 high)))}
-            (reduced nil)))))
-    {:used 0 :entries {}}
-    (:attributes manifest)))
+                   (or (:page-starts changes)
+                       (every? (fn [{:keys [values]}]
+                                 (and (<= (count values) 1) (every? #(eligible-value? type %) values)))
+                               (vals changes))))))
+          patches))
 
-(defn- patch-fixed! [txn allocations attr {:keys [prior type width count span lo hi] :as patch}]
-  (let [values (allocate! allocations (* width span))
-        bitmap (allocate! allocations (quot (+ span 7) 8))
-        column (assoc prior :attr attr :name (str attr) :type type :width width :count count
-                      :lo lo :hi hi :values values :bitmap bitmap :patched? true)]
-    (when (pos? span)
-      (copy-back! values (:values prior))
-      (copy-back! bitmap (:bitmap prior))
-      (delta/apply! txn patch column))
-    column))
-
-(defn- patch-fixed-columns [txn allocations base entries]
-  (try
-    (reduce-kv (fn [cols attr patch]
-                 (assoc cols attr (patch-fixed! txn allocations attr patch)))
-               (:columns base) entries)
-    (catch cpp/jank.runtime.object_ref e
-      (when-not (delta/incompatible? e) (throw e)))))
-
-(defn with-fixed-deltas
-  "Build private typed arrays by applying the latest fixed-width differences.
-   Use fallback for a layout outside the copy budget or representation."
-  [base header txn manifest fallback f]
-  (if-let [{:keys [entries]} (fixed-plan base header txn manifest)]
-    (if (empty? entries)
-      (f base)
-      (let [allocations (volatile! [])]
-        (try
-          (if-let [patched (patch-fixed-columns txn allocations base entries)]
-            (let [counts (into {} (map (fn [[attr col]] [attr (:count col)])) patched)]
-              (f (assoc (dissoc base :directory) :columns patched
-                        :attribute-order (vec (sort (keys patched)))
-                        :attribute-counts counts :count (reduce + 0 (vals counts)))))
-            (fallback))
-          (finally (free-all! allocations)))))
-    (fallback)))
-
-(defn with-overlay
-  "Apply complete per-entity replacements. Retain native typed access when
-   touched columns fit the copy budget; otherwise expose a streaming scan."
-  [base header replacements f]
-  (let [patches (attribute-patches base replacements)]
-    (if (empty? patches)
-      (f base)
-      (let [counts (attribute-counts base patches)]
-        (if-let [plan (copy-plan base header patches counts)]
-          (with-copied base plan counts f)
-          (f (scan-source base header patches counts)))))))
+(defn with-patches [base header patches f]
+  (if (empty? patches)
+    (f base)
+    (let [counts (attribute-counts base patches)]
+      (if (page-eligible? base header patches)
+        (patch-pages! base header patches counts f)
+        (f (scan-source base header patches counts))))))

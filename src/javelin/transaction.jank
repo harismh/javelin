@@ -320,12 +320,23 @@
                 (update-in sources [attr v] (fnil conj #{}) entity)))
             without-old new)))
 
+;; With a disk root, :entities is just the working set of this request.
+;; An absent changed row was deleted by an earlier operation. Never hydrate
+;; it again, even when the entity ID or an identity value is reused.
+(defn- load-row [state e]
+  (if-let [fetch (::fetch state)]
+    (if (or (contains? (:entities state) e) (contains? (:changed state) e))
+      state
+      (if-let [row (fetch e)] (assoc-in state [:entities e] row) state))
+    state))
+
 (defn- apply-op [schema unique tempids state form]
   (let [identity-lookup (::identity-lookup state)
         [_ raw-e attr _] form
         e (if (lookup-ref? raw-e)
             (or (get identity-lookup raw-e) (invalid "Nothing found for entity id" raw-e))
             (resolve-id tempids identity-lookup raw-e))
+        state (load-row state e)
         old-values (get-in state [:entities e attr] #{})
         next-state (change schema unique identity-lookup tempids state form)
         new-values (get-in next-state [:entities e attr] #{})
@@ -346,6 +357,7 @@
 
 (defn- retract-entity [schema unique tempids state raw-e]
   (let [e (resolve-id tempids (::identity-lookup state) raw-e)
+        state (load-row state e)
         entities (:entities state)
         outgoing (for [[a values] (get entities e), v values] [:db/retract e a v])
         inbound (for [[a targets] (::ref-sources state), source (get targets e)]
@@ -362,6 +374,7 @@
   (when-not (= :db.type/idoc (get-in schema [attr :db/valueType]))
     (invalid "Idoc patch requires an Idoc attribute" form))
   (let [e (resolve-id tempids (::identity-lookup state) raw-e)
+        state (load-row state e)
         prior (first (get-in state [:entities e attr]))]
     (when-not (some? prior)
       (invalid "Idoc patch requires an existing document" form))
@@ -372,6 +385,7 @@
 
 (defn- check-tuple-form [schema tempids state [_ raw-e a v :as form]]
   (let [e (resolve-id tempids (::identity-lookup state) raw-e)
+        state (load-row state e)
         expected (tuple-value (:entities state) e (get-in schema [a :db/tupleAttrs]))]
     (when-not (and (every? some? expected) (= expected v))
       (invalid "Cannot modify derived tuple attributes directly" form))
@@ -435,6 +449,8 @@
   ([schema entities high-id tx-data existing-index]
    (apply-tx schema entities high-id tx-data existing-index nil))
   ([schema entities high-id tx-data existing-index ave]
+   (apply-tx schema entities high-id tx-data existing-index ave nil))
+  ([schema entities high-id tx-data existing-index ave fetch]
    (let [dependents (reduce-kv (fn [out attr spec]
                                  (reduce #(update %1 %2 (fnil conj []) attr)
                                          out (:db/tupleAttrs spec))) {} schema)
@@ -509,12 +525,12 @@
                                (check-tuple-form schema tempids state form)
                                (apply-op schema unique tempids state form))))
                          {:entities entities :changed #{} :tx-data []
-                          ::identity-lookup existing-index ::ref-sources refs} ops)]
+                          ::identity-lookup existing-index ::ref-sources refs ::fetch fetch} ops)]
       (doseq [id (vals tempids)]
-        (when-not (contains? (:entities result) id)
+        (when-not (contains? (:entities (load-row result id)) id)
           (invalid "Unresolved temporary entity" id)))
       (-> result
           (assoc :identity-index (::identity-lookup result))
-          (dissoc ::identity-lookup ::ref-sources ::tuple-cursor)
+          (dissoc ::identity-lookup ::ref-sources ::tuple-cursor ::fetch)
           (assoc :tempids (apply dissoc tempids (filter (set implicit-ids) (keys tempids)))
                  :high-id high))))))

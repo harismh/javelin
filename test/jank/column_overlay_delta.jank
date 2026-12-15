@@ -59,10 +59,9 @@
           (fn [view]
             (assert (:patched? (get-in view [:columns :item/target])))
             (assert (= 10 (:item/target (d/entity view 10))))))
-        ;; A value beyond an existing narrow reference must use the scan,
-        ;; but reverting removes its delta and makes the typed view viable.
+        ;; Wide references use an eight-byte page beside the narrow base.
         (d/transact! writer [[:db/add 10 :item/target far]])
-        (view! path (fn [view] (assert (nil? (:columns view)))))
+        (view! path (fn [view] (assert (:columns view))))
         (compare-view! path @writer)
         (d/transact! writer [[:db/add 10 :item/target 11]])
         (view! path (fn [view] (assert (:columns view))))
@@ -71,7 +70,7 @@
         (compare-view! path @writer)
         (d/transact! writer [[:db/retract 9 :item/rank 4]])
         (d/transact! writer [[:db/add far :item/rank 4]])
-        (view! path (fn [view] (assert (nil? (:columns view)))))
+        (view! path (fn [view] (assert (:columns view))))
         (compare-view! path @writer)
         (d/transact! writer [[:db/retract far :item/rank 4] [:db/add 10 :item/rank 14]])
         (view! path (fn [view] (assert (:columns view))))))
@@ -82,7 +81,8 @@
         (fn [view]
           (assert (nil? (:column-delta view)))
           (assert (= "changed" (:item/label (d/entity view 10))))
-          (assert (get-in view [:columns :item/label :pool :patched?]))))
+          (assert (some #(get-in % [:pool :patched?])
+                        (vals (get-in view [:columns :item/label :pages]))))))
       (compare-view! path @writer))
     (finally (cpp/std.filesystem.remove_all
                (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))

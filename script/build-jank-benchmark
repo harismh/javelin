@@ -12,10 +12,11 @@ case "${1:-}" in
   ycsb) module=ycsb-bench; bench="$root/benchmarks/ycsb" ;;
   steady) module=steady-bench; bench=${JAVELIN_YCSB_BENCH:-"$root/benchmarks/ycsb"} ;;
   snapshots) module=snapshot-bench; bench=${JAVELIN_SNAPSHOT_BENCH:-"$root/benchmarks/ycsb"} ;;
+  revisions) module=revision-bench; bench="$root/benchmarks/ycsb" ;;
   lookup) module=allocator.lookup-probe; bench="$root/benchmarks/ycsb" ;;
   point-costs) module=allocator.point-costs; bench=${JAVELIN_YCSB_BENCH:-"$root/benchmarks/ycsb"} ;;
   allocator) module=allocator.allocator-probe; bench="$root/benchmarks/ycsb" ;;
-  *) echo "Usage: $0 job|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|lookup|point-costs|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
+  *) echo "Usage: $0 job|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|revisions|lookup|point-costs|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1

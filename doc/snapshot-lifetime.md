@@ -1,12 +1,45 @@
 # Owning disk-backed snapshots
 
-**M1 design proposal** · [ADR-0014](adr/0014-revision-bound-storage.md) · [Roadmap](../ROADMAP.md#m1-make-snapshots-disk-backed)
+**M1 prototype** · [ADR-0014](adr/0014-revision-bound-storage.md) · [Roadmap](../ROADMAP.md#m1-make-snapshots-disk-backed)
 
 A transaction report can be the only remaining reference to an intermediate
 revision. Its next read might happen after cache eviction, compaction and
-connection close. The first prototype should answer that read from immutable
-blocks and persistent maps of changes. Keep today's materialized snapshots
-as the reference for every query.
+connection close. The [disk snapshot checks](../test/jank/disk_rows.jank)
+compare those reads with the default materialized snapshots.
+
+## Implemented scope
+
+Pass `{:snapshot-storage :disk}` when opening an ordinary local store.
+The setting lasts for this open environment. DLMDB still stores the
+latest committed state. Opening or refreshing an external commit streams
+its rows into an anonymous temporary file and rebuilds the indexes. A
+snapshot owns the file through an immutable [generation](../src/javelin/generation.jank).
+A cold point read uses the entity's offset and a positional read. File
+handles remain valid even if the original directory now names another store.
+
+Each transaction request layers changed rows and tombstones over that
+base. The [ordered AVE](../src/javelin/row_index.jank) merges sorted
+base keys with visible additions and retractions. Long and reference
+keys contain the full datom. Other ranges retrieve the matching row from
+the same root. Identity and AVE maps, ordered keys, offsets, changes
+since the last compaction and up to 256 decoded rows per file still use
+memory. The writer commits the changes to DLMDB before publishing the root.
+
+`d/compact-rows!` rewrites affected 65,536-ID blocks and shares the
+remaining block descriptors. The old file stays open while any live block
+or retained reader uses it. The optional `:max-retired-bytes` limit
+applies to process-wide retired file bytes, including files awaiting the
+collector. Compaction can fail with `:retention-limit` while existing
+values remain usable. Explicit scopes release their leases on exit.
+`d/row-stats` counts file bytes once across shared roots. Metrics for a
+particular snapshot describe its backing files, which may also support
+other revisions.
+
+The [report comparison](../benchmarks/ycsb/revisions.md) measures
+reclamation with a prepared query alive. The [column experiment](../benchmarks/stats-ceb/pages.md)
+uses DLMDB-backed pages and scoped reads. Combining these storage modes,
+recovering old revisions after a process restart and checkpointing a
+journaled column writer remain open design questions.
 
 ## What a value owns
 
@@ -89,18 +122,16 @@ after a process restart would require a separate retention contract.
    defer compaction or reject a new write before admission. Preserve
    existing values and allow lease release and close to make progress.
 
-## Prototype decision
+## Choosing a retention model
 
 The [batch test](../test/jank/datalog_batch.jank) checks intermediate AVE
-results after reopen on today's engine. Run the same assertions after
-forced eviction and compaction, including a stalled reader, a delete and
-reinsert, an explicit prepared view and a different store at the original
-path. Verify reclamation after dropping reports while leaving a
-connection-following query alive.
+results after eviction, compaction, close and reopen. The
+[row tests](../test/jank/disk_rows.jank) cover a held reader, deletion,
+reuse of a unique key, an explicit prepared view and a different store at
+the original path. The [generation tests](../test/jank/generation.jank)
+check reclamation after releasing the last lease.
 
-Compare persistent changes with row and index versions keyed by logical
-revision under the same retention schedule. Measure commit p99, bytes
-written, retained bytes and cold point and range costs. Check the
-[sparse workload](../ROADMAP.md#m1-make-snapshots-disk-backed) before
-choosing a block size. Journaled publication remains a separate
+Compare commit p99, bytes written, retained bytes and cold point and
+range costs across larger retention windows before choosing a default.
+Journaled column publication remains a separate
 [recovery decision](adr/0015-checkpoints-and-recovery.md).

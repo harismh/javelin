@@ -1,0 +1,410 @@
+(ns javelin.generation
+  "Immutable row generations. Roots share an anonymous file and keep their own
+   persistent changes. File handles survive connection and pathname changes."
+  (:include "algorithm" "atomic" "cstdio" "cstdint" "map" "memory" "mutex" "new" "string"
+            "vector" "cerrno" "unistd.h" "gc/gc.h" "jtl/immutable_string.hpp")
+  (:require [javelin.edn :as edn]
+            [javelin.int64 :as int64]))
+
+;; The native owner is managed by the same collector as the jank box holding
+;; it. Its finalizer releases the file reference. Explicit leases release their
+;; reference immediately, including when the lease is abandoned to the GC.
+(cpp/raw "
+namespace javelin_gen {
+struct file {
+  std::FILE *stream;
+  std::mutex mutex;
+  int64_t size = 0;
+  bool sealed = false;
+  bool retired = false;
+  std::map<int64_t, size_t> roots;
+  size_t leases = 0;
+  std::atomic<int64_t> reads{0};
+  explicit file(std::FILE *s) : stream(s) {}
+  ~file() { if (stream) std::fclose(stream); }
+};
+struct handle {
+  std::mutex mutex;
+  std::shared_ptr<file> state;
+  int kind;
+  int64_t revision;
+  handle(std::shared_ptr<file> s, int k, int64_t r)
+    : state(std::move(s)), kind(k), revision(r) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (kind == 1) ++state->roots[revision];
+    if (kind == 2) ++state->leases;
+  }
+  void close() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!state) return;
+    {
+      std::lock_guard<std::mutex> guard(state->mutex);
+      if (kind == 1) {
+        auto it = state->roots.find(revision);
+        if (it != state->roots.end() && --it->second == 0) state->roots.erase(it);
+      }
+      if (kind == 2) --state->leases;
+    }
+    state.reset();
+  }
+  ~handle() { close(); }
+};
+inline std::mutex registry_mutex;
+inline std::vector<std::weak_ptr<file>> registry;
+inline size_t prune_at = 64;
+inline std::shared_ptr<file> get(handle *h) {
+  std::shared_ptr<file> result;
+  if (h) {
+    std::lock_guard<std::mutex> lock(h->mutex);
+    result = h->state;
+  }
+  GC_reachable_here(h);
+  return result;
+}
+inline handle *wrap(std::shared_ptr<file> s, int kind, int64_t revision) {
+  if (!s) return nullptr;
+  auto *mem = GC_malloc(sizeof(handle));
+  if (!mem) return nullptr;
+  handle *h;
+  try { h = new (mem) handle(std::move(s), kind, revision); }
+  catch (...) { GC_free(mem); return nullptr; }
+  GC_register_finalizer_no_order(h, [](void *p, void *) {
+    static_cast<handle *>(p)->~handle();
+  }, nullptr, nullptr, nullptr);
+  return h;
+}
+inline handle *open() {
+  auto *stream = std::tmpfile();
+  if (!stream) return nullptr;
+  try {
+    auto state = std::make_shared<file>(stream);
+    stream = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(registry_mutex);
+      if (registry.size() >= prune_at) {
+        registry.erase(std::remove_if(registry.begin(), registry.end(),
+          [](auto const &p) { return p.expired(); }), registry.end());
+        prune_at = registry.size() + 64;
+      }
+      registry.emplace_back(state);
+    }
+    return wrap(state, 0, 0);
+  } catch (...) {
+    if (stream) std::fclose(stream);
+    return nullptr;
+  }
+}
+inline handle *root(handle *h, int64_t revision) { return wrap(get(h), 1, revision); }
+inline handle *lease(handle *h) { return wrap(get(h), 2, 0); }
+inline void close(handle *h) { if (h) h->close(); GC_reachable_here(h); }
+inline bool retire(handle *h) {
+  auto s = get(h);
+  if (!s) return false;
+  std::lock_guard<std::mutex> lock(s->mutex);
+  s->retired = true;
+  return true;
+}
+inline int64_t append(handle *h, const char *data, size_t size) {
+  auto s = get(h);
+  if (!s) return -1;
+  std::lock_guard<std::mutex> lock(s->mutex);
+  if (s->sealed || size > static_cast<uint64_t>(INT64_MAX - s->size)) return -1;
+  auto offset = s->size;
+  if (std::fwrite(data, 1, size, s->stream) != size) return -1;
+  s->size += size;
+  return offset;
+}
+inline bool seal(handle *h) {
+  auto s = get(h);
+  if (!s) return false;
+  std::lock_guard<std::mutex> lock(s->mutex);
+  if (s->sealed || std::fflush(s->stream) != 0) return false;
+  s->sealed = true;
+  return true;
+}
+inline jank::runtime::object_ref read(handle *h, int64_t offset, int64_t size) {
+  static constexpr char empty[] = {0};
+  auto fail = [&] { return jank::runtime::make_box(jtl::immutable_string_view{empty, std::size_t{0}}); };
+  auto s = get(h);
+  if (!s || offset < 0 || size <= 0) return fail();
+  int fd;
+  {
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (!s->sealed || offset > s->size || size > s->size - offset) return fail();
+    fd = fileno(s->stream);
+  }
+  try {
+    std::string data(static_cast<size_t>(size), 0);
+    size_t done = 0;
+    while (done < data.size()) {
+      auto n = pread(fd, data.data() + done, data.size() - done, offset + done);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return fail();
+      done += n;
+    }
+    ++s->reads;
+    return jank::runtime::make_box(jtl::immutable_string_view{data.data(), data.size()});
+  } catch (...) { return fail(); }
+}
+// 0 bytes, 1 roots, 2 leases, 3 oldest revision, 4 retired, 5 reads,
+// 6 files, 7 pinned bytes, 8 reclaimable bytes, 9 retired bytes.
+inline int64_t measure(std::shared_ptr<file> const &s, int metric) {
+  std::lock_guard<std::mutex> lock(s->mutex);
+  size_t roots = 0;
+  for (auto const &r : s->roots) roots += r.second;
+  switch (metric) {
+    case 0: return s->size;
+    case 1: return roots;
+    case 2: return s->leases;
+    case 3: {
+      auto it = s->roots.lower_bound(0);
+      return it == s->roots.end() ? -1 : it->first;
+    }
+    case 4: return s->retired;
+    case 5: return s->reads.load();
+    case 6: return 1;
+    case 7: return roots || s->leases ? s->size : 0;
+    case 8: return roots || s->leases ? 0 : s->size;
+    case 9: return s->retired ? s->size : 0;
+  }
+  return 0;
+}
+inline int64_t metric(handle *h, int m) {
+  auto s = get(h);
+  return s ? measure(s, m) : 0;
+}
+inline int64_t total(int m) {
+  std::lock_guard<std::mutex> lock(registry_mutex);
+  int64_t result = 0;
+  bool found = false;
+  for (auto it = registry.begin(); it != registry.end();) {
+    if (auto s = it->lock()) {
+      auto v = measure(s, m);
+      if (m == 3) {
+        if (v >= 0 && (!found || v < result)) { result = v; found = true; }
+      } else result += v;
+      ++it;
+    } else it = registry.erase(it);
+  }
+  prune_at = registry.size() + 64;
+  return m == 3 && !found ? -1 : result;
+}
+}")
+
+(defn- valid-id? [id] (and (int64/fits? id) (not (neg? id))))
+(defn- valid-revision? [revision] (or (= -1 revision) (valid-id? revision)))
+
+(defmacro ^:private owned-handle [pointer]
+  `(let [p# ~pointer]
+     (when (cpp/== p# cpp/nullptr)
+       (throw (ex-info "Cannot allocate row generation" {})))
+     (cpp/box p#)))
+
+(defn- location! [owner attrs]
+  (when-not (map? attrs) (throw (ex-info "Expected an entity row" {:row attrs})))
+  (let [text (edn/encode attrs)
+        bytes (cpp/cast cpp/jtl.immutable_string text)
+        size (.size bytes)
+        offset (cpp/javelin_gen.append (cpp/unbox (:* javelin_gen.handle) owner) (.data bytes) size)]
+    (when (neg? offset) (throw (ex-info "Cannot write row generation" {})))
+    [offset (long size)]))
+
+(def ^:private block-size 65536)
+(defn- block-id [eid] (quot eid block-size))
+
+(defn- build-base [reduce-input]
+  (let [owner (owned-handle (cpp/javelin_gen.open))
+        ready (volatile! false)]
+    (try
+      (let [blocks (reduce-input
+                     (fn [out eid attrs]
+                       (when-not (and (valid-id? eid) (not (contains? (get out (block-id eid)) eid)))
+                         (throw (ex-info "Invalid or duplicate entity ID" {:entity eid})))
+                       (assoc-in out [(block-id eid) eid] (location! owner attrs))) {})]
+        (when-not (cpp/javelin_gen.seal (cpp/unbox (:* javelin_gen.handle) owner))
+          (throw (ex-info "Cannot seal row generation" {})))
+        (let [id (str (random-uuid))
+              base {:id id :blocks (reduce-kv (fn [out b locations]
+                                                (assoc out b {:file-id id :locations locations
+                                                              :ids (vec (sort (keys locations)))})) {} blocks)
+                    :block-ids (vec (sort (keys blocks)))
+                    :files {id {:owner owner :cache (atom (vec (repeat 256 nil)))}}}]
+          (vreset! ready true)
+          base))
+      (finally (when-not @ready (cpp/javelin_gen.close (cpp/unbox (:* javelin_gen.handle) owner)))))))
+
+(defn- make-root [base revision]
+  (let [refs (reduce-kv (fn [out id {:keys [owner]}]
+                          (assoc out id (owned-handle
+                                          (cpp/javelin_gen.root (cpp/unbox (:* javelin_gen.handle) owner)
+                                                                (cpp/int64_t revision)))))
+                        {} (:files base))]
+    {:base base :refs refs :revision revision :changes {} :change-ids (delay [])}))
+
+(defn create-from
+  "Stream unsorted rows from (reduce-input f init), where f takes acc, eid,
+   attrs. Duplicate IDs are rejected. The result owns its anonymous file."
+  [reduce-input revision]
+  (when-not (valid-revision? revision) (throw (ex-info "Invalid revision" {:revision revision})))
+  (make-root (build-base reduce-input) revision))
+
+(defn create [rows revision]
+  (create-from (fn [f init] (reduce-kv f init rows)) revision))
+
+(defn- base-row [{:keys [blocks files]} eid]
+  (when-let [block (get blocks (block-id eid))]
+    (when-let [[offset size] (get (:locations block) eid)]
+      (let [{:keys [owner cache]} (get files (:file-id block))
+            slot (mod eid 256)
+            entry (nth @cache slot)]
+        (if (and entry (= eid (first entry)))
+          (second entry)
+          (let [text (cpp/javelin_gen.read (cpp/unbox (:* javelin_gen.handle) owner)
+                                           (cpp/int64_t offset) (cpp/int64_t size))]
+            (when-not (seq text) (throw (ex-info "Cannot read row generation" {:entity eid})))
+            (let [attrs (edn/read-string text)]
+              (swap! cache assoc slot [eid attrs])
+              attrs)))))))
+
+(defn row "Fetch one row from exactly this root." [root eid]
+  (if (contains? (:changes root) eid)
+    (get (:changes root) eid)
+    (base-row (:base root) eid)))
+
+(defn- lower-bound [ids value]
+  (if (nil? value) 0
+    (loop [lo 0 hi (count ids)]
+      (if (< lo hi)
+        (let [mid (quot (+ lo hi) 2)]
+          (if (< (nth ids mid) value) (recur (inc mid) hi) (recur lo mid)))
+        lo))))
+
+(defn reduce-range
+  "Reduce visible rows in entity ID order, from low inclusive to high
+   exclusive. Nil bounds are unbounded. Honors reduced results."
+  [{:keys [base changes change-ids]} low high f init]
+  (let [blocks (:blocks base)
+        block-ids (:block-ids base)
+        start-block (lower-bound block-ids (when (some? low) (block-id low)))
+        start-ids (:ids (get blocks (nth block-ids start-block nil)))
+        change-ids @change-ids
+        cn (count change-ids)]
+    (loop [bi start-block ri (lower-bound (or start-ids []) low)
+           ci (lower-bound change-ids low) acc init]
+      (let [block (nth block-ids bi nil)
+            ids (when (some? block) (:ids (get blocks block)))]
+        (if (and ids (= ri (count ids)))
+          (recur (inc bi) 0 ci acc)
+          (let [b (when ids (nth ids ri))
+                c (when (< ci cn) (nth change-ids ci))
+                id (cond (nil? b) c (nil? c) b (< b c) b :else c)]
+            (if (or (nil? id) (and high (>= id high))) acc
+              (let [changed? (= id c)
+                    attrs (if changed? (get changes id) (base-row base id))
+                    result (if (some? attrs) (f acc id attrs) acc)]
+                (if (reduced? result) @result
+                  (recur bi (if (= id b) (inc ri) ri)
+                         (if changed? (inc ci) ci) result))))))))))
+
+(defn reduce-rows [root f init] (reduce-range root nil nil f init))
+
+(defn overlay
+  "Return a new root with eid -> row changes. A nil row retracts an entity."
+  [root revision updates]
+  (when-not (and (valid-revision? revision) (map? updates)
+                 (every? (fn [[id attrs]] (and (valid-id? id) (or (nil? attrs) (map? attrs)))) updates))
+    (throw (ex-info "Invalid row overlay" {:revision revision})))
+  (let [prior (:changes root)
+        changes (reduce-kv assoc prior updates)
+        refs (:refs (make-root (:base root) revision))]
+    (assoc root :refs refs :revision revision :changes changes
+           :change-ids (delay (vec (sort (keys changes)))))))
+
+(defn compact
+  "Rewrite changed blocks at the same revision. Unchanged blocks retain their
+   original file. The caller retires unused files after publication."
+  [root]
+  (let [base (:base root)
+        changed (set (map block-id (keys (:changes root))))
+        fresh (build-base
+                (fn [f init]
+                  (reduce (fn [out b]
+                            (reduce-range root (* b block-size)
+                              (when (< b (quot int64/maximum block-size)) (* (inc b) block-size)) f out))
+                          init changed)))
+        blocks (merge (reduce dissoc (:blocks base) changed) (:blocks fresh))
+        all-files (merge (:files base) (:files fresh))
+        files (reduce-kv (fn [out _ block]
+                           (let [id (:file-id block)] (assoc out id (get all-files id)))) {} blocks)
+        files (if (seq files) files (:files fresh))
+        next {:id (str (random-uuid)) :blocks blocks :files files
+              :block-ids (vec (sort (keys blocks)))}]
+    (assoc (make-root next (:revision root)) :store-id (:store-id root))))
+
+(defn lease [root]
+  (let [owner (:owner (first (vals (get-in root [:base :files]))))
+        handle (owned-handle (cpp/javelin_gen.lease (cpp/unbox (:* javelin_gen.handle) owner)))]
+    (atom {:root root :handle handle})))
+
+(defn- leased-root [lease]
+  (or (:root @lease) (throw (ex-info "Row lease is closed" {}))))
+
+(defn lease-row [lease eid] (row (leased-root lease) eid))
+(defn lease-reduce [lease f init] (reduce-rows (leased-root lease) f init))
+
+(defn release! [lease]
+  (loop []
+    (when-let [state @lease]
+      (if (compare-and-set! lease state nil)
+        (let [handle (:handle state)]
+          (cpp/javelin_gen.close (cpp/unbox (:* javelin_gen.handle) handle)))
+        (recur)))))
+
+(defn evict! [root]
+  (doseq [{:keys [cache]} (vals (get-in root [:base :files]))]
+    (reset! cache (vec (repeat 256 nil))))
+  nil)
+
+(defn retire!
+  "Mark files no longer used by the replacement as retired. With no
+   replacement, mark all files in the root. Existing roots remain readable."
+  ([root] (retire! root nil))
+  ([root replacement]
+   (doseq [[id {:keys [owner]}] (get-in root [:base :files])
+           :when (not (contains? (get-in replacement [:base :files]) id))]
+     (cpp/javelin_gen.retire (cpp/unbox (:* javelin_gen.handle) owner)))
+   nil))
+
+(defn- measurements [measure]
+  (let [oldest (measure 3)]
+    {:bytes (measure 0) :roots (measure 1) :active-leases (measure 2)
+     :oldest-retained-revision (when-not (neg? oldest) oldest)
+     :retired (measure 4) :cold-reads (measure 5) :generations (measure 6)
+     :pinned-bytes (measure 7) :reclaimable-bytes (measure 8) :retired-bytes (measure 9)}))
+
+(defn retirement-cost
+  "Bytes that would lose their last published block in the next compaction."
+  [{:keys [base changes]}]
+  (let [kept (reduce dissoc (:blocks base) (set (map block-id (keys changes))))
+        shared (set (map :file-id (vals kept)))]
+    (reduce-kv (fn [n id {:keys [owner]}]
+                 (if (contains? shared id) n
+                   (+ n (long (cpp/javelin_gen.metric (cpp/unbox (:* javelin_gen.handle) owner) 0)))))
+               0 (:files base))))
+
+(defn metrics [root]
+  (let [files (vals (get-in root [:base :files]))
+        measure (fn [m]
+                  (let [values (map (fn [{:keys [owner]}]
+                                      (long (cpp/javelin_gen.metric (cpp/unbox (:* javelin_gen.handle) owner)
+                                                                    (cpp/int m)))) files)]
+                    (if (= m 3) (if-let [revs (seq (filter #(>= % 0) values))] (apply min revs) -1)
+                      (reduce + 0 values))))]
+    (assoc (measurements measure)
+           :store-id (:store-id root)
+           :generation-id (get-in root [:base :id])
+           :cached-rows (reduce + 0 (map (fn [{:keys [cache]}] (count (filter some? @cache))) files))
+           :changes (count (:changes root)))))
+
+(defn stats []
+  (measurements (fn [m] (long (cpp/javelin_gen.total (cpp/int m))))))

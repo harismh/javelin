@@ -52,6 +52,51 @@
       :attribute-order (vec (sort (keys cols)))
       :count (reduce + 0 (map :count (vals cols))))))
 
+(defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi] :as page}]
+  (io/check (and (string? prefix) (re-matches #"column-page/[0-9]+/[0-9]+" prefix)
+                 (= type (:type page))
+                 (= width (get {"l" 8 "r" 8 "s" 4 "t" 4 "d" 8} type))
+                 (integer? count) (integer? lo) (integer? hi)
+                 (if (zero? count)
+                   (= 0 lo hi)
+                   (and (<= 0 lo hi)
+                        (<= at lo hi (+' at (dec block-size)))
+                        (<= 1 count (inc (- hi lo))))))
+            "Invalid compacted column page descriptor" {:attribute attr :page at})
+  (let [span (if (pos? count) (inc (- hi lo)) 0)
+        borrow (fn [file expected]
+                 (let [blob (lmdb/borrowed txn (str prefix file))]
+                   (io/check (and blob (or (nil? expected) (= expected (:size blob))))
+                             "Invalid compacted column page" {:attribute attr :file file})
+                   blob))]
+    (assoc page :attr attr :values (borrow ".v" (* width span))
+           :bitmap (borrow ".b" (quot (+ span 7) 8)) :pool (borrow ".pool" nil))))
+
+(defn- with-base [txn generation f]
+  (let [generation (if (vector? generation) {:groups generation} generation)]
+    (with-groups txn (:groups generation)
+      (fn [views]
+        (let [original (combined-view views)
+              cols (reduce-kv
+                     (fn [out attr {:keys [pages type page-size page-offset] :as descriptor}]
+                       (io/check (and (integer? page-size) (<= 8 page-size 1048576)
+                                      (zero? (bit-and page-size (dec page-size)))
+                                      (integer? page-offset) (<= 0 page-offset (dec page-size)))
+                                 "Invalid compacted column layout" {:attribute attr})
+                       (assoc out attr
+                         (assoc descriptor :base (get out attr)
+                                :pages (into (sorted-map)
+                                         (map (fn [[at page]]
+                                                (io/check (and (integer? at)
+                                                               (= at (columns/block-start at page-size page-offset)))
+                                                          "Unaligned compacted column page" {:attribute attr :page at})
+                                                [at (load-page txn attr type page-size at page)]))
+                                         pages))))
+                     (:columns original) (:paged generation {}))]
+          (f (assoc original :columns cols
+                    :attribute-order (vec (sort (keys cols)))
+                    :count (reduce + 0 (map :count (vals cols))))))))))
+
 (defn- read-replacements [txn high-id]
   (lmdb/reduce-prefix txn "e/" :entries
     (fn [out key value]
@@ -66,57 +111,97 @@
         (assoc out eid attrs)))
     {}))
 
+(defn- current-patches [txn db header]
+  (if-let [manifest (delta/current header)]
+    (delta/patches txn manifest (:columns db) (overlay/block-size))
+    (overlay/attribute-patches db (read-replacements txn (:high-id header)))))
+
+(defn- detach-physical [col]
+  (when col (dissoc col :values :bitmap :pool)))
+
+(defn- detach-column [col]
+  (if (:pages col)
+    (assoc (detach-physical col)
+           :base (detach-physical (:base col))
+           :pages (into (sorted-map)
+                        (map (fn [[at page]] [at (detach-physical page)])) (:pages col)))
+    (detach-physical col)))
+
+(defn compaction-input
+  "Prepare owned column metadata and changes without retaining any mappings."
+  [txn {:keys [transactional-base] :as header}]
+  (with-base txn transactional-base
+    (fn [db]
+      (io/check (= (:count db) (:facts transactional-base)) "Unexpected column snapshot fact count"
+                {:actual (:count db) :expected (:facts transactional-base)})
+      (let [patches (current-patches txn db header)]
+        (io/check (and (seq (:columns db)) (overlay/page-eligible? db header patches))
+                  "Compaction requires a complete typed overlay" {})
+        {:columns (into {} (map (fn [[attr col]] [attr (detach-column col)])) (:columns db))
+         :patches patches :counts (overlay/attribute-counts db patches)}))))
+
+(defn borrow-physical
+  "Refresh a detached physical descriptor before reading, after any writes."
+  [txn {:keys [group id type] page-prefix :prefix :as col}]
+  (when col
+    (let [group-prefix (when-not page-prefix (prefix group))
+          blob-prefix (or page-prefix (str group-prefix id))
+          pooled? (contains? #{"s" "t"} type)
+          values (lmdb/borrowed txn (str blob-prefix ".v"))
+          bitmap (lmdb/borrowed txn (str blob-prefix ".b"))
+          pool (cond
+                 page-prefix (lmdb/borrowed txn (str blob-prefix ".pool"))
+                 pooled? (or (lmdb/borrowed txn (str blob-prefix ".pool"))
+                             (lmdb/borrowed txn (str group-prefix "strings.bin"))))]
+      (io/check (and values bitmap (or pool (not pooled?)))
+                "Missing physical column page during compaction" {:attribute (:attr col)})
+      (assoc col :values values :bitmap bitmap :pool pool))))
+
 (defn with-snapshot
   "Call f with the current borrowed column view while txn is live.
    The callback must realize its results before returning. A typed-only
-   request returns nil if it would require reading entity replacements."
+   request returns nil when the merged view needs a general scan."
   ([txn header f] (with-snapshot txn header f false))
-  ([txn {:keys [revision high-id transactional-base] :as header} f typed-only?]
+  ([txn {:keys [revision transactional-base] :as header} f typed-only?]
    (io/check (and transactional-base (integer? (:revision transactional-base))
                   (<= (:revision transactional-base) revision)
                   (not (:sparse-base header)) (not (:remote-history header)))
              "Borrowed columns require a transactional base" {:revision revision})
-   (with-groups txn (:groups transactional-base)
-     (fn [views]
-       (let [db (combined-view views)]
+   (with-base txn transactional-base
+     (fn [db]
          (io/check (= (:count db) (:facts transactional-base)) "Unexpected column snapshot fact count"
                    {:actual (:count db) :expected (:facts transactional-base)})
          (if (= revision (:revision transactional-base))
            (f db)
-           (let [fallback (fn []
-                            (when-not typed-only?
-                              (overlay/with-overlay db header (read-replacements txn high-id) f)))]
-             (if-let [manifest (delta/current header)]
-               (overlay/with-fixed-deltas db header txn manifest fallback f)
-               (fallback)))))))))
+           (overlay/with-patches db header (current-patches txn db header)
+             (fn [view] (when (or (not typed-only?) (:columns view)) (f view)))))))))
 
 (defn entities
   "Return {entity {attribute #{value}}} for the specified groups."
-  [txn groups]
-  (with-groups txn groups
-    (fn [views]
-      (let [db (combined-view views)
-            entities (volatile! (transient {}))]
+  [txn generation]
+  (with-base txn generation
+    (fn [db]
+      (let [entities (volatile! (transient {}))]
         ;; Keep the borrowed mappings pinned for the whole scan. Reading the
         ;; bitmaps and typed arrays directly avoids one lazy-seq and one
         ;; begin/end-read pair per datom.
         (columns/with-read db
           (fn []
-            (doseq [attr (:attribute-order db)]
-              (let [{:keys [lo hi count bitmap pool] :as col}
-                    (get (:columns db) attr)]
-                (when (pos? count)
-                  (let [span (inc (- hi lo))
-                        bitmap-size (:size bitmap)
-                        bitmap-ptr (:ptr bitmap)]
-                    (loop [byte-index 0]
-                      (when (< byte-index bitmap-size)
+            (doseq [attr (:attribute-order db)
+                    [start end {:keys [lo bitmap pool] :as col}]
+                    (columns/pieces (get-in db [:columns attr]))]
+              (let [first-slot (- start lo)
+                    last-slot (- end lo)
+                    last-byte (quot last-slot 8)
+                    bitmap-ptr (:ptr bitmap)]
+                (loop [byte-index (quot first-slot 8)]
+                  (when (<= byte-index last-byte)
                         (let [bits (io/u8 bitmap-ptr byte-index)]
                           (loop [remaining bits]
                             (when (pos? remaining)
                               (let [bit-index (cpp/std.countr_zero (cpp/cast cpp/uint32_t remaining))
                                     slot (+ (* byte-index 8) bit-index)]
-                                (when (< slot span)
+                                (when (<= first-slot slot last-slot)
                                   (let [value (columns/read-cell (or pool (:pool db)) col slot)
                                         entity (+ lo slot)
                                         outer @entities
@@ -126,7 +211,7 @@
                                                 (transient {attr #{value}}))]
                                     (vreset! entities (assoc! outer entity attrs))))
                                 (recur (bit-and remaining (dec remaining))))))
-                          (recur (inc byte-index)))))))))))
+                          (recur (inc byte-index)))))))))
         (persistent!
           (reduce-kv (fn [result entity attrs]
                        (assoc! result entity (persistent! attrs)))
@@ -134,30 +219,20 @@
 
 (defn entities-at
   "Return existing entity rows for requested EIDs without scanning other rows."
-  [txn groups ids]
-  (with-groups txn groups
-    (fn [views]
-      (let [db (combined-view views)
-            out (volatile! (transient {}))]
-        (columns/with-read db
-          (fn []
-            (doseq [eid ids]
-              (let [attrs
-                    (reduce
-                      (fn [attrs attr]
-                        (let [{:keys [lo hi bitmap pool] :as col} (get (:columns db) attr)]
-                          (if (and col (pos? (:count col)) (<= lo eid hi))
-                            (let [slot (- eid lo)
-                                  bit (bit-shift-left 1 (bit-and slot 7))
-                                  byte (io/u8 (:ptr bitmap) (quot slot 8))]
-                              (if (pos? (bit-and byte bit))
-                                (assoc attrs attr #{(columns/read-cell (or pool (:pool db)) col slot)})
-                                attrs))
-                            attrs)))
-                      {} (:attribute-order db))]
-                (when (seq attrs)
-                  (vreset! out (assoc! @out eid attrs)))))))
-        (persistent! @out)))))
+  [txn generation ids]
+  (with-base txn generation
+    (fn [db]
+      (columns/with-read db
+        (fn []
+          (into {}
+            (keep (fn [eid]
+                    (let [attrs (into {}
+                                  (keep (fn [[attr col]]
+                                          (when-some [value (columns/cell-at (:pool db) col eid)]
+                                            [attr #{value}])))
+                                  (:columns db))]
+                      (when (seq attrs) [eid attrs]))))
+            ids))))))
 
 (defn stage!
   "Publish a validated snapshot's files into the transaction under group."

@@ -155,7 +155,7 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
 (defn- compile-lookup [attr project]
   (fn [db key]
     (when-let [eid (unique-owner db attr key)]
-      (when-let [row (get (:entities db) eid)]
+      (when-let [row (if-let [entities (:entities db)] (get entities eid) (query/row db eid))]
         (project row)))))
 
 (defn- printable? [s]
@@ -181,7 +181,7 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
             low (str prefix (index/value-key type start))
             rows (read-range attr low high
                    (fn [rows eid]
-                     (if-let [tuple (some-> (get entities eid) project)]
+                     (if-let [tuple (some-> (if entities (get entities eid) (query/row database eid)) project)]
                        (if (and text? (not (printable? (nth tuple key-slot))))
                          (reduced nil)
                          (let [rows (conj! rows tuple)]
@@ -198,7 +198,8 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
    pushing the limit through Datalog's distinct projection."
   ([db form] (prepare db form nil))
   ([{:keys [schema entities identity-index] :as db} form consumer]
-   (when (and (store/snapshot? db) entities identity-index (not (:columns db)) (not (:scan db)))
+   (when (and (store/snapshot? db) (or entities (:row-root db)) identity-index
+              (not (:columns db)) (not (:scan db)))
      (let [{:keys [find in where order-by limit] :as q} (query/sections form)
            [entity attr key :as anchor] (when (vector? (first where)) (first where))
            spec (get schema attr)
@@ -235,7 +236,7 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
   ((:lookup prepared) db key))
 
 (defn- compatible? [schema db]
-  (and (= schema (:schema db)) (:entities db) (:identity-index db)
+  (and (= schema (:schema db)) (or (:entities db) (:row-root db)) (:identity-index db)
        (not (:scan db)) (not (:columns db))))
 
 (defn- range-eligible? [{:keys [attribute schema type]} db args start limit]
@@ -257,7 +258,8 @@ inline jank::runtime::object_ref packed_tuple(Values const... values) {
         (let [limit (nth args 1 nil)
               conn (store/connection db)]
           (when (and (range-eligible? prepared db args start limit)
-                     (store/conn? conn) (= (:revision db) (:revision @conn)))
+                     (or (store/ordered-range? db attribute)
+                         (and (store/conn? conn) (= (:revision db) (:revision @conn)))))
             {:method method :attribute attribute :limit limit
              :fallback-on #{:revision-change :incompatible-collation :oversized-key}
              :run #(page db start limit (partial store/reduce-ave-ids db))}))))))

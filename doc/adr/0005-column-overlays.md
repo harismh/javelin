@@ -14,21 +14,36 @@ Keep current entity replacements and, when eligible, an
 for cardinality-one integers and references. Restoring the base value
 removes its delta. If an edit such as a string change invalidates the
 delta manifest, the reader can reconstruct patches from entity records.
+For in-range edits on contiguous eight-byte integer and reference
+columns, the reader seeks to each affected page in the ordered delta
+keys and applies its changes directly to private buffers. Other layouts
+use decoded patches.
 
-The [overlay](../../src/javelin/columns/overlay.jank) copies affected
-arrays within a 64 MiB budget per view. Both paths can retain typed
-access. An incompatible layout or excessive copy cost selects a
-streaming scan. [Compaction](../../src/javelin/columns/compact.jank)
-requires a complete typed view and publishes the changed columns,
-catalogs and removal of pending records in one transaction.
+The [overlay](../../src/javelin/columns/overlay.jank) partitions each
+edited attribute by entity ID. The first page layout fixes the block
+size and alignment for that attribute. Changed pages shadow their whole
+interval, including any absent cells. An empty page hides a deleted
+interval. Untouched intervals still refer to the original buffers.
+String and tuple offsets are local to the physical page that owns them.
+
+[Compaction](../../src/javelin/columns/compact.jank) detaches its plan
+from the borrowed mappings. After each write it borrows the source of
+the next page again because a write can invalidate native pointers.
+It persists one private page at a time. The descriptors, replacement
+pages and removal of obsolete page keys and pending records commit in
+one DLMDB transaction. Prior readers retain their versions through MVCC.
 
 ## Consequences
 
-Three sparse `postLinks` fields alone require a modeled 81,819,126 bytes
-to copy. The [larger mixed workload](../../benchmarks/stats-ceb/overlay-analysis.md#sparse-ranges-and-fallback)
-would require 92,053,655 bytes. Both exceed the budget.
+Copying three entire sparse `postLinks` columns would require
+[81,819,126 bytes](../../benchmarks/stats-ceb/overlay-analysis.md#sparse-ranges-and-fallback).
+The [page experiment](../../benchmarks/stats-ceb/pages.md) measures the
+replacement ranges. A borrowed read retains all changed pages for the
+callback. Compaction bounds private native buffers to one page, while the
+change set, manifest and DLMDB dirty pages have separate memory costs.
 
-A scan-only view remains readable. [Reverting a wide edit](../../test/jank/column_overlay_delta.jank)
-can restore typed access. [Compaction tests](../../test/jank/column_compact.jank)
-check that rejection leaves the revision intact. [M1](0014-revision-bound-storage.md)
-would allow compaction while retaining every edit.
+An incompatible value still needs the general scan and prevents typed
+compaction. A supported edit outside the old base range now survives
+[compaction and reopen](../../test/jank/column_pages.jank). A query
+that exceeds its mask budget uses the general evaluator even if the
+underlying view has typed pages. Journaled stores remain out of scope.

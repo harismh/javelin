@@ -1,0 +1,175 @@
+(ns revision-bench
+  "Compare a retained report with an experimental row and AVE history
+   written alongside the same mutations in the same DLMDB transaction."
+  (:include "gc/gc.h" "time.h" "filesystem")
+  (:require [clojure.string :as str]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.generation :as gen]
+            [javelin.index :as index]
+            [javelin.int64 :as int64]
+            [javelin.lmdb :as lmdb]
+            [javelin.row-index :as row-index]
+            [javelin.store :as store]))
+
+(def schema {:code {:db/valueType :db.type/long :db/unique :db.unique/identity}
+             :total {:db/valueType :db.type/long}
+             :text {:db/valueType :db.type/string :db/noindex true}})
+(def point '[:find [?t ?code] :in $ ?code :where [?e :code ?code] [?e :total ?t]])
+(defn- emit! [& fields] (println (str/join "," fields)))
+(defn- check [x] (when-not x (throw (ex-info "Incorrect revision benchmark" {}))))
+(defn- nanos []
+  (let [t (cpp/timespec)]
+    (check (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& t))))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec t)) 1000000000) (.-tv_nsec t)))))
+
+(defn- collect! []
+  (dotimes [_ 6] (cpp/GC_gcollect) (cpp/GC_invoke_finalizers)))
+
+(defn- percentile [sorted p]
+  (nth sorted (quot (dec (* p (count sorted))) 100)))
+
+(defn- summarize! [kind samples]
+  (let [xs (vec (sort samples))]
+    (emit! kind (count xs) (percentile xs 50) (percentile xs 99))))
+
+;; Version keys sort by logical AVE or entity key, then logical revision.
+;; Mirroring inside the transaction includes a failed commit in neither store.
+;; Both arms count ordinary ASCII mutation bytes. No sampling is timed.
+(defn- apply! [w forms durable? written]
+  (let [txn (:txn (::store/writer (meta w)))
+        suffix (str "/" (int64/ordered-key (inc (:revision @w))))]
+    (binding [lmdb/*record-mutation*
+              (fn [_ _ k v]
+                (vswap! written + (+ (count k) (count v)))
+                (when (and durable? (or (str/starts-with? k "e/") (str/starts-with? k "a/")))
+                  (binding [lmdb/*record-mutation* nil]
+                    (lmdb/store! txn (str "versions/" k suffix) (or v "!")))))]
+      (:db-after (d/transact! w forms)))))
+
+(defn- archive-bytes [handle]
+  (lmdb/transact handle false
+    #(lmdb/reduce-prefix % "versions/" (fn [n k v] (+ n (count k) (count v))) 0)))
+
+(defn- old-point [txn revision e]
+  (let [prefix (str "versions/e/" e "/")
+        raw (lmdb/reduce-range txn false (str prefix (int64/ordered-key revision)) true
+                              prefix true :values (fn [_ _ v] (reduced v)) nil)]
+    (when (and raw (not= raw "!")) (edn/read-string raw))))
+
+(defn- old-range [txn revision lo hi]
+  ;; Walk backward so the first visible version of each key wins.
+  (let [last-key (volatile! nil)]
+    (vec (reverse
+      (lmdb/reduce-range txn false (str "versions/" hi) false (str "versions/" lo) true
+        (fn [out k v]
+          (if (> (int64/key-suffix k) revision) out
+            (let [key (subs k 0 (- (count k) 21))]
+              (if (= key @last-key) out
+                (do (vreset! last-key key)
+                    (if (= v "!") out (conj out (row-index/integer-triple :total key)))))))) [])))))
+
+(defn- open-seeded! [path n durable?]
+  ;; Open the measured connection directly on revision 1. A zero-byte
+  ;; generation for a newly created store could otherwise survive on a
+  ;; conservative GC stack and obscure the oldest retained revision.
+  (d/with-conn [initial (d/create-conn path schema)]
+    (d/with-transaction [w initial]
+      (apply! w (mapv (fn [e] {:db/id e :code e :total (* 10 e)
+                                :text (str "row-" e "-abcdefghijklmnopqrstuvwxyz")})
+                      (range 1 (inc n))) durable? (volatile! 0))))
+  (d/create-conn path schema {:snapshot-storage :disk}))
+
+(defn- write! [c n durable?]
+  (let [held (atom nil)
+        written (volatile! 0)
+        samples
+        (mapv (fn [e]
+                (let [first-edit [[:db/add e :total (inc (* 10 e))]]
+                      second-edit [[:db/add e :total (+ 2 (* 10 e))]]
+                      start (nanos)
+                      report (d/with-transaction [w c]
+                               (let [a (apply! w first-edit durable? written)]
+                                 (apply! w second-edit durable? written)
+                                 a))
+                      elapsed (- (nanos) start)]
+                  (when (= e 1)
+                    (check (= 2 (:revision report)))
+                    (reset! held (if durable? (:revision report) report)))
+                  elapsed))
+              (range 1 (inc n)))]
+    (summarize! "commit_ns" samples)
+    (emit! "ordinary_mutation_bytes" @written)
+    (let [start (nanos)
+          result (d/compact-rows! c)]
+      (emit! "compact_ns" (- (nanos) start))
+      (check (= (inc (* 2 n)) (:revision result))))
+    held))
+
+(defn- cold! [handle held durable? loops n]
+  (let [snap @held
+        prefix (index/attr-key :total)
+        lo (str prefix (int64/ordered-key 10))
+        hi (str prefix (int64/ordered-key 160) "~")
+        expected (mapv (fn [i] [i :total (if (= 1 i) 11 (* 10 i))]) (range 1 17))
+        evict (fn [] (when-not durable? (d/evict-rows! snap)))
+        fetch (if durable? (fn [e] (lmdb/transact handle false #(old-point % snap e)))
+                  (fn [e] (gen/row (:row-root snap) e)))
+        scan (if durable? (fn [] (lmdb/transact handle false #(old-range % snap lo hi)))
+                 (fn [] (store/ave-range snap :total lo hi)))]
+    (check (= #{11} (:total (fetch 1))))
+    (check (= expected (scan)))
+    (summarize! "point_ns"
+      (mapv (fn [i]
+              (evict)
+              (let [eid (+ 2 (mod (* 17 i) (dec n)))
+                    start (nanos)
+                    row (fetch eid)
+                    elapsed (- (nanos) start)]
+                (check (= #{(* 10 eid)} (:total row)))
+                elapsed)) (range loops)))
+    (summarize! "range_ns"
+      (mapv (fn [_]
+              (evict)
+              (let [start (nanos)
+                    rows (scan)
+                    elapsed (- (nanos) start)]
+                (check (= expected rows))
+                elapsed)) (range loops)))))
+
+(defn- retention! [stage handle]
+  (collect!)
+  (let [{:keys [bytes generations active-leases oldest-retained-revision roots]} (d/row-stats)]
+    (emit! stage bytes generations active-leases oldest-retained-revision (archive-bytes handle) roots)))
+
+(defn- exercise! [c prepared handle writes durable? reads n]
+  ;; Keep the retired report and the lease off the caller's conservative
+  ;; GC stack once the read phase has returned.
+  (let [held (write! c writes durable?)
+        lease (when-not durable? (gen/lease (:row-root @held)))]
+    (try
+      (check (= [12 1] (prepared [1])))
+      (cold! handle held durable? reads n)
+      (retention! "held" handle)
+      (when lease (check (= #{11} (:total (gen/lease-row lease 1)))))
+      (finally (when lease (gen/release! lease)) (reset! held nil))))
+  (when durable?
+    (lmdb/transact handle true #(lmdb/delete-prefix! % "versions/")))
+  nil)
+
+(defn -main [path mode n writes reads]
+  (let [durable? (= "versions" mode)
+        n (parse-long n) writes (parse-long writes) reads (parse-long reads)]
+    (check (and (#{"versions" "overlay"} mode) (<= 16 writes n) (< n 65536) (pos? reads)))
+    (check (not (cpp/std.filesystem.exists (cpp/std.filesystem.path (cpp/cast cpp/std.string path)))))
+    (emit! "run" mode n writes reads)
+    (d/with-conn [c @(future (open-seeded! path n durable?))]
+      (let [handle (:env (store/datalog-kv c))
+            prepared @(future (d/prepare-q (d/db c) point))]
+        (check (= [10 1] (prepared [1])))
+        (retention! "seed" handle)
+        @(future (exercise! c prepared handle writes durable? reads n))
+        (retention! "released" handle)
+        (check (= [12 1] (prepared [1])))
+        (check (= (inc (* 2 writes)) (:oldest-retained-revision (d/row-stats))))))
+    (emit! "done")))

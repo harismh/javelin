@@ -116,14 +116,17 @@
           (assert (= [["Ada" 8]] (d/q minimum current) (d/execute-prepared rows [])))
           (assert (= 1 (d/count-query counts old 5) (d/execute-prepared count-rows old [5])))
           (assert (= 0 (d/count-query counts current 5) (d/execute-prepared count-rows [5]))))
+        (d/transact! writer [[:db/add 11 :person/name "Odin"]])
+        (assert (= :semijoin-minima (method (d/explain {} minimum (d/db writer)))))
+        (assert (= [["Ada" 8]] (d/execute-prepared rows [])))
         (d/transact! writer [[:db/add 4294967429 :post/owner 10]
                              [:db/add 4294967429 :post/rank -5]])
         (let [current (d/db writer)]
-          (assert (= :sparse-column-overlay (:typed-fallback-reason (d/explain {} minimum current))))
+          ;; The storage is typed. A mask spanning four billion IDs still
+          ;; exceeds the execution budget, so use the general evaluator.
+          (assert (= :unsupported-column-domain (:typed-fallback-reason (d/explain {} minimum current))))
           (assert (= [["Ada" -5]] (d/q minimum current)))
-          (assert (= 1 (d/count-query counts current 5))))
-        (d/transact! writer [[:db/add 11 :person/name "Odin"]])
-        (assert (= :entity-overlay (:typed-fallback-reason (d/explain {} minimum (d/db writer)))))))
+          (assert (= 1 (d/count-query counts current 5))))))
     (finally
       (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string temp))))))
 

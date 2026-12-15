@@ -1,9 +1,13 @@
 # Transactional overlay cost model
 
+This records the whole-column implementation from December 13. The
+[M1 experiment](pages.md) measures the replacement page layout and
+checks the sparse case described below.
+
 The [transactional benchmark](transactions.md) measures the cost of opening
 a fresh view. This model uses the imported STATS-CEB catalog, the
-[workload generator](transactions.py) and the [overlay copy
-planner](../../src/javelin/columns/overlay.jank) to explain how much data
+[workload generator](transactions.py) and the original overlay copy
+planner at `afc0d3ec` to explain how much data
 each view copies. The byte counts below come from the source layout and
 the copy algorithm. We did not instrument memory traffic.
 

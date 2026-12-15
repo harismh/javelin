@@ -44,10 +44,10 @@ still see revision 100 after the second write changes the same row.
 
 ## Work order
 
-Start the M0 experiments and design the M1 snapshot lifetime together.
-M1 can prototype paged columns on today's non-journaled stores. M2 is
-the point at which a unified journaled writer can be evaluated. The
-remaining milestones depend on those guarantees. All six are proposals.
+The M0 measurements and M1 prototypes exercise the current engine.
+M1 uses non-journaled stores for paged columns. M2 is the point at
+which a unified journaled writer can be evaluated. The remaining
+milestones depend on those guarantees.
 
 ## M0 Measure contention
 
@@ -71,19 +71,21 @@ breaking snapshot or handle lifetime tests.
 
 ## M1 Make snapshots disk-backed
 
-Let ordinary snapshots retain immutable storage generations independently
-of the connection. Test the two reports from the group commit above
-after eviction, compaction and close. Compare per-request changes over
-a shared base with persisted versions. Measure retained bytes while a
-reader holds an old revision and after it releases the last reference.
+The opt-in disk row store now retains ordinary snapshots independently
+of the connection. [Grouped reports](test/jank/datalog_batch.jank)
+keep their own rows and AVE after eviction, compaction and close.
+The [retention experiment](benchmarks/ycsb/revisions.md) compares
+per-request changes with persisted versions and checks file release
+while a prepared query remains live.
 
-Exercise three sparse [`postLinks` attributes](benchmarks/stats-ceb/overlay-analysis.md#sparse-ranges-and-fallback)
-together with string edits. Share unchanged blocks and compact in bounded
-memory. Keep every edit through reopen. Compare all 146 counts
-and the changed facts with a reference snapshot. Report copied bytes,
-fresh-view time, opening cost and peak footprint against the
-[transactional STATS-CEB baseline](benchmarks/stats-ceb/transactions.md).
-Scale to IMDb only after testing eviction and reclamation.
+The [STATS-CEB experiment](benchmarks/stats-ceb/pages.md) combines
+three sparse `postLinks` attributes, a dense score and pooled values.
+It checks all 146 counts and the changed facts through compaction and
+reopen. The [255-commit replay](benchmarks/stats-ceb/pages.md#transactional-replay)
+exposed a regression in queries over edited columns that persisted after
+compaction. Profile scans and joins across page boundaries against the
+contiguous layout. Test longer retention windows and repeated compaction
+before choosing a default layout or scaling to IMDb.
 
 [ADR-0014 · Snapshot lifetime and paged columns](doc/adr/0014-revision-bound-storage.md) ·
 [Generation ownership and batch visibility](doc/snapshot-lifetime.md)

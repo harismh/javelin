@@ -249,8 +249,8 @@ measured allocation and contention.
 
 ## How Javelin works
 
-An ordinary [connection](src/javelin/store.jank) keeps entity and attribute
-maps in memory. A writer publishes a new immutable snapshot after commit.
+By default, an ordinary [connection](src/javelin/store.jank) keeps entity
+and attribute maps in memory. A writer publishes a new immutable snapshot after commit.
 Readers can keep using the old value. Dereferencing `@conn` reads the last
 locally published snapshot. Calling `d/db` also checks the DLMDB transaction
 ID for commits made outside the connection. A reader can claim one of
@@ -263,6 +263,16 @@ record that pairs the snapshot with its transaction ID. Readers verify
 that the ID matches and the record stayed the same while they read their
 view. On a mismatch, a reader can rebuild the snapshot while other readers
 continue. If another publication wins, it retries.
+
+For an ordinary row store, pass `{:snapshot-storage :disk}` to
+`d/create-conn` to try [disk-backed snapshots](doc/snapshot-lifetime.md).
+The connection builds a private file of rows from one DLMDB revision.
+Each successful request shares the file and keeps its own changes,
+including retractions. Two requests in the same physical commit can
+therefore return different versions of a row. Indexes, offsets and
+pending changes still occupy memory. `d/compact-rows!` folds edits into
+new blocks without changing the logical revision. Retained snapshots
+can still read the old blocks after eviction or connection close.
 
 KV point and range reads can reuse the same slots. They resolve the
 named database after claiming a slot and hold the transaction until the
@@ -326,21 +336,21 @@ even if another transaction commits. Collect results inside the callback.
 For cardinality-one integers and references, the writer also maintains a
 [delta](src/javelin/columns/delta.jank) for each changed cell. A second
 edit replaces the pending value. Restoring the imported value removes
-the delta. The reader walks those records by attribute and entity ID,
-patches private copies of the affected columns and borrows the rest.
+the delta. The reader groups those records by attribute and entity ID.
 
 If the delta cannot describe the full revision, the
 [overlay](src/javelin/columns/overlay.jank) compares the entity records
-with the base. Both paths keep typed execution when the layout permits
-it and the copies fit within 64 MiB. Otherwise the general evaluator
-merges the base and changes as it scans.
+with the base. Both paths build private pages for changed ranges and
+borrow the remaining ranges. Strings and tuples use page-local pools.
+A gap between sparse IDs costs no intervening pages. A query can still
+exceed the execution mask budget and use the general evaluator.
 
 Call [`d/compact-transactional-columns!`](src/javelin/columns/compact.jank)
 on the write connection to fold a typed overlay into the base. One DLMDB
-transaction rewrites the affected columns and their catalogs and retires
-the pending records. Readers already in progress keep their original
-revision. Compaction leaves a clean base alone and rejects scan-only
-views without changing the database.
+transaction writes the changed pages one at a time, publishes their
+descriptors and retires pending records. Readers already in progress
+keep their original revision. The [STATS-CEB page experiment](benchmarks/stats-ceb/pages.md)
+checks every query before and after compaction and again after reopen.
 
 ### Query planner
 
@@ -620,9 +630,9 @@ typed columns must return the same answer even if a writer commits
 between those steps.
 
 The [contention measurements](benchmarks/ycsb/m0.md) identify allocation
-and durable writes as areas for further work. The [snapshot design](doc/snapshot-lifetime.md)
-describes how database values could retain an older storage generation
-after eviction, compaction and connection close.
+and durable writes as areas for further work. The [snapshot experiment](benchmarks/ycsb/revisions.md)
+compares retaining a report over a shared generation with persisting each
+logical revision of its rows and index entries.
 
 | Milestone | What to prove |
 | --- | --- |

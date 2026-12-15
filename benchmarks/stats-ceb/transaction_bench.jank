@@ -4,6 +4,7 @@
   (:require [clojure.string :as str]
             [javelin.core :as d]
             [javelin.columns :as columns]
+            [javelin.columns.overlay :as overlay]
             [javelin.edn :as edn]
             [javelin.int64 :as int64]))
 
@@ -16,6 +17,8 @@
 (defn- emit! [& fields]
   (println (str/join "," fields))
   (cpp/fflush cpp/nullptr))
+
+(def ^:dynamic *report-copies* false)
 
 (defn- require! [ok message context]
   (when-not ok (throw (ex-info message context))))
@@ -99,6 +102,14 @@
         (let [snapshot-ns (- (nanos) start)
               typed? (some? (:columns view))]
           (emit! "view" step run snapshot-ns (:count view) (:revision view) (if typed? "typed" "scan"))
+          (when-let [{:keys [block-size pages value-bytes bitmap-bytes pool-bytes bytes]}
+                     (when *report-copies* (:copy-stats view))]
+            (emit! "copy" step run block-size pages value-bytes bitmap-bytes pool-bytes bytes)
+            (when (zero? run)
+              (doseq [[a col] (:columns view)
+                      page (vals (:pages col)) :when (:patched? page)]
+                (emit! "page" step a (:count page)
+                       (reduce + 0 (map #(get-in page [% :size] 0) [:values :bitmap :pool]))))))
           (require! (= revision (:revision view)) "Unexpected benchmark snapshot revision"
                     {:step step :run run :expected revision :actual (:revision view)})
           (require! typed? "Transactional benchmark exceeded the typed overlay budget" {:step step :run run})
@@ -168,7 +179,66 @@
       (passes! (if lazy? (inc @revision) (:revision @writer)) directory queries repeats step))
     (emit! "done")))
 
-(defn -main [data-directory changes-directory store-directory repeats-text & [mode]]
+(defn- check-edits! [directory edits step]
+  (d/with-transactional-columns directory
+    (fn [view]
+      (doseq [[op e a v] edits]
+        (require! (= (when (= :db/add op) v) (columns/probe view a e))
+                  "Sparse edit missing" {:step step :entity e :attr a}))
+      (emit! "checked" step (count edits)))))
+
+(defn- sparse! [data fixture directory repeats size]
+  (let [queries (corpus data)
+        columns (str data "/columns")
+        {schema :schema facts :count} (base-info columns)
+        {:keys [initial edits] extra :schema} (read-edn fixture)
+        combined (merge schema extra)
+        extra-dir (str directory "-fixture")]
+    (fresh-directory! directory)
+    (fresh-directory! extra-dir)
+    (let [n (d/with-conn [conn (d/create-conn nil extra)]
+              (d/transact! conn initial)
+              (d/export-columns! @conn extra-dir))]
+      (binding [overlay/*block-size* size *report-copies* true]
+        (emit! "loading")
+        (d/close (d/create-conn directory combined {:kv-opts {:mapsize 1024}}))
+        (let [start (nanos)
+              _ (d/fill-columns-lazy! directory combined columns facts)
+              base (- (nanos) start)
+              extra (d/fill-columns-lazy! directory combined extra-dir n)
+              writer (d/open-column-writer directory)
+              compacted
+              (try
+                (emit! "ready" (- (nanos) start) base)
+                (emit! "step" 0 0)
+                (passes! (:revision extra) directory queries repeats 0)
+                (emit! "step" 1 (count edits))
+                (let [begin (nanos)
+                      receipt (d/transact-columns! writer edits)]
+                  (emit! "write" 1 1 (count edits) (- (nanos) begin))
+                  (passes! (:revision receipt) directory queries repeats 1)
+                  (check-edits! directory edits 1))
+                (emit! "step" 2 (count edits))
+                (let [begin (nanos)
+                      receipt (d/compact-columns-lazy! writer)]
+                  (emit! "compact" (- (nanos) begin) (:columns receipt) (:entities receipt)
+                         (:pages receipt) (get-in receipt [:copy-stats :bytes])
+                         (get-in receipt [:copy-stats :peak-bytes]))
+                  (passes! (:revision receipt) directory queries repeats 2)
+                  (check-edits! directory edits 2)
+                  (:revision receipt))
+                (finally (d/close-column-writer! writer)))]
+          (emit! "step" 3 (count edits))
+          (let [begin (nanos)
+                writer (d/open-column-writer directory)]
+            (try
+              (emit! "reopen" (- (nanos) begin))
+              (passes! compacted directory queries repeats 3)
+              (check-edits! directory edits 3)
+              (finally (d/close-column-writer! writer)))))
+        (emit! "done")))))
+
+(defn- transactions! [data-directory changes-directory store-directory repeats-text mode]
   (let [repeats (parse-long repeats-text)
         queries (corpus data-directory)
         stages (steps changes-directory)
@@ -194,3 +264,8 @@
             (experiment! writer lazy? store-directory changes-directory queries repeats stages)
             (finally (when lazy? (d/close-column-writer! writer)))))
         (finally (when-not lazy? (d/close conn)))))))
+
+(defn -main [data changes store repeats & [mode size]]
+  (if (= "pages" mode)
+    (sparse! data changes store (parse-long repeats) (parse-long size))
+    (transactions! data changes store repeats mode)))

@@ -1,7 +1,8 @@
 (ns javelin.query.masks
   "Dense sets of candidate entity IDs. All raw pointers are query-local."
   (:include "array" "bit" "cstdint" "cstdlib" "cstring")
-  (:require [javelin.columns.io :as io]))
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]))
 
 ;; Bridge Clang vector operators which the jank analyzer cannot express.
 ;; The row iteration, packed bitmap reads, and edge handling are in jank.
@@ -213,7 +214,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
          (cpp/= cursor# (cpp/+ cursor# 1))
          (recur)))))
 
-(defn presence!
+(defn- presence-dense!
   "Intersect with the column's presence bits (or their complement)."
   [mask {:keys [bitmap lo hi count] :as col} missing?]
   (let [start (when (pos? (or count 0)) (max lo (:lo mask)))
@@ -237,6 +238,33 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
               (active-rows [i length] active
                 (presence-row! active bits i first-bit invert)))))))))
 
+(defn column-slices [mask col]
+  (let [data (cpp/unbox (:* char) (:ptr mask))]
+    (keep (fn [[lo hi physical]]
+            (let [start (max lo (:lo mask)) end (min hi (:hi mask))]
+              (when (<= start end)
+                (let [offset (- start (:lo mask))]
+                  [{:lo start :hi end :ptr (cpp/box (cpp/+ data (cpp/long offset)))}
+                   physical offset]))))
+          (columns/pieces col))))
+
+(defn- zero-interval! [mask lo hi]
+  (when (<= lo hi)
+    (let [p (cpp/unbox (:* char) (:ptr mask))]
+      (cpp/memset (cpp/+ p (cpp/long (- lo (:lo mask)))) 0 (cpp/size_t (inc (- hi lo)))))
+    nil))
+
+(defn presence! [mask col missing?]
+  (if (:pages col)
+    (loop [lo (:lo mask) slices (seq (column-slices mask col))]
+      (if-let [[part physical] (first slices)]
+        (do
+          (when-not missing? (zero-interval! mask lo (dec (:lo part))))
+          (presence-dense! part physical missing?)
+          (recur (inc' (:hi part)) (next slices)))
+        (when-not missing? (zero-interval! mask lo (:hi mask)))))
+    (presence-dense! mask col missing?)))
+
 ;; Read through memcpy for borrowed columns whose addresses need not be aligned.
 (defmacro values [[i v] col mask & body]
   (let [emit (fn [width type]
@@ -259,12 +287,20 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
       (when (cpp/> v hi) (cpp/= hi v) nil))
     {:lo (long lo) :hi (long hi)}))
 
-(defn ref-bounds [col]
-  (let [mask (allocate col 1)]
+(defn- ref-range [range col]
+  (let [mask (allocate range 1)]
     (try
-      (presence! mask col false)
+      (presence-dense! mask col false)
       (min-max mask col)
       (finally (release! mask)))))
+
+(defn ref-bounds [col]
+  (if (:pages col)
+    (reduce (fn [bounds [lo hi physical]]
+              (let [part (ref-range {:lo lo :hi hi} physical)]
+                {:lo (min (:lo bounds) (:lo part)) :hi (max (:hi bounds) (:hi part))}))
+            {:lo 9223372036854775807 :hi 0} (columns/pieces col))
+    (ref-range col col)))
 
 (defn- gather-scalar! [from col to]
   (let [src (cpp/unbox (:* char) (:ptr from))
@@ -346,7 +382,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
         (cpp/= cursor (cpp/+ cursor 1))
         (recur)))))
 
-(defn gather! [from col to]
+(defn- gather-dense! [from col to]
   (let [base (:lo to)
         length (size to)]
     (if (and cpp/javelin_mask_simd.available
@@ -360,19 +396,32 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
       (gather-u32! from col to (min length (- 0x100000000 base)))
       (gather-scalar! from col to))))
 
-(defn scatter! [from col to]
-  (let [out (cpp/unbox (:* char) (:ptr to))
-        base (cpp/size_t (:lo to))
-        length (size to)
-        n (cpp/size_t length)]
-    ;; Temporarily mark surviving target bytes as 3. A missing target stays
-    ;; zero, and repeated references leave a mark unchanged.
+(defn gather! [from col to]
+  (if (:pages col)
+    (doseq [[slice physical] (column-slices from col)]
+      (gather-dense! slice physical to))
+    (gather-dense! from col to)))
+
+(defn- mark-references! [from col out base n]
+  (let [out (cpp/unbox (:* char) out)
+        base (cpp/size_t base)
+        n (cpp/size_t n)]
     (values [i v] col from
       (let [index (cpp/- (cpp/size_t v) base)]
         (when (cpp/< index n)
           (let [mark (cpp/aget out index)]
             (cpp/= (cpp/aget out index) (cpp/| mark (cpp/<< (cpp/& mark 1) 1))))
-          nil)))
+          nil)))))
+
+(defn scatter! [from col to]
+  (let [out (cpp/unbox (:* char) (:ptr to))
+        length (size to)]
+    ;; Temporarily mark surviving target bytes as 3. A missing target stays
+    ;; zero, and repeated references leave a mark unchanged.
+    (if (:pages col)
+      (doseq [[slice physical] (column-slices from col)]
+        (mark-references! slice physical (:ptr to) (:lo to) length))
+      (mark-references! from col (:ptr to) (:lo to) length))
     (rows [i length]
       (cpp/= (cpp/aget out i) (cpp/>> (cpp/aget out i) 1)))))
 

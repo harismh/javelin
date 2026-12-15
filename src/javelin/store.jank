@@ -6,9 +6,11 @@
             [javelin.columns.delta :as delta]
             [javelin.columns.transactional :as transactional]
             [javelin.edn :as edn]
+            [javelin.generation :as generation]
             [javelin.index :as index]
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]
+            [javelin.row-index :as row-index]
             [javelin.sparse :as sparse]
             [javelin.wal :as wal]
             [javelin.writer :as async-writer]
@@ -97,24 +99,55 @@
           (throw (ex-info "Borrowed columns require a non-journaled store" {}))))
       f false)))
 
-(defn- read-entities [txn h]
-  (let [base (:transactional-base h)
-        initial (if base (transactional/entities txn (:groups base)) {})]
-    (lmdb/reduce-entries txn "e/" "e/~"
-      (fn [entities key value]
-        (let [id (parse-long (subs key 2))
-              record (edn/read-string value)
-              attrs (if (or (:sparse-base h) (and (:remote-history h) (vector? record)))
-                      (sparse/unpack record (:revision h)) record)]
-          (when-not (and (nat-int? id) (map? attrs) (every? set? (vals attrs)))
-            (throw (ex-info "Malformed entity record" {:key key})))
-          (if (seq attrs) (assoc entities id attrs) (dissoc entities id))))
-      initial)))
+(defn- reduce-stored [txn h step init]
+  (lmdb/reduce-entries txn "e/" "e/~"
+    (fn [out key value]
+      (let [id (parse-long (subs key 2))
+            record (edn/read-string value)
+            attrs (if (or (:sparse-base h) (and (:remote-history h) (vector? record)))
+                    (sparse/unpack record (:revision h)) record)]
+        (when-not (and (nat-int? id) (map? attrs) (every? set? (vals attrs)))
+          (throw (ex-info "Malformed entity record" {:key key})))
+        (step out id attrs)))
+    init))
 
 (defn- materialize [txn h]
-  (let [entities (read-entities txn h)]
+  (let [initial (if-let [base (:transactional-base h)] (transactional/entities txn base) {})
+        entities (reduce-stored txn h
+                   (fn [rows id attrs] (if (seq attrs) (assoc rows id attrs) (dissoc rows id)))
+                   initial)]
     (assoc h :entities entities :ave (index/build entities)
            :identity-index (tx/identity-index (:schema h) entities))))
+
+(defn- open-snapshot [txn h storage store-id]
+  (if (= storage :disk)
+    (do
+      (when (:transactional-base h)
+        (throw (ex-info "Disk row snapshots require an ordinary row store" {})))
+      ;; Decode each row once. The generation and persistent indexes come
+      ;; from the same native read, without building a second full row map.
+      (let [ave (volatile! (transient {}))
+            root (generation/create-from
+                   (fn [append init]
+                     (reduce-stored txn h
+                       (fn [out id attrs]
+                         (if (seq attrs)
+                           (do (vreset! ave (index/index-row! @ave id attrs))
+                               (append out id attrs))
+                           out))
+                       init))
+                   (:revision h))
+            index (index/finish! @ave)
+            identities (reduce-kv
+                         (fn [out a spec]
+                           (if (:db/unique spec)
+                             (reduce-kv (fn [out v ids] (assoc out [a v] (first ids)))
+                                        out (get index a {}))
+                             out))
+                         {} (:schema h))]
+        (assoc h :row-root (assoc root :store-id store-id) :ordered-ave (row-index/open txn)
+                 :ave index :identity-index identities)))
+    (materialize txn h)))
 
 (defn- validate-schema! [schema h]
   (when (and schema (not= schema (:schema h)))
@@ -136,7 +169,8 @@
 (defn- validate-options! [opts]
   (let [kv (:kv-opts opts {})]
     (when-not (and (map? opts) (map? kv)
-                   (every? #{:closed-schema? :kv-opts :vector-opts :wal?} (keys opts))
+                   (every? #{:closed-schema? :kv-opts :vector-opts :wal? :snapshot-storage} (keys opts))
+                   (#{:memory :disk} (:snapshot-storage opts :memory))
                    (every? #{:inmemory? :mapsize :flags} (keys kv))
                    (boolean? (:wal? opts false))
                    (boolean? (:closed-schema? opts false))
@@ -150,7 +184,7 @@
                    (integer? (:mapsize kv 256)) (<= 1 (:mapsize kv 256) 8796093022207))
       (throw (ex-info "Unsupported embedded database options" {:opts opts})))))
 
-(defn- new-store [path schema opts]
+(defn- new-store [path schema opts storage]
   (let [kv (:kv-opts opts {})
         existing? (and path (not (contains? kv :mapsize))
                        (cpp/std.filesystem.exists (cpp/std.filesystem.path
@@ -162,13 +196,16 @@
         ready (volatile! false)]
     (try
       (let [published (atom {:id nil :snapshot nil})
+            store-id (when (= storage :disk) (str (random-uuid)))
             active (wal/attach handle path opts
                      (fn [h]
                        (reset! published
                          (lmdb/transact-growing h
                            (fn [txn]
-                             {:id nil :snapshot (materialize txn (initialize! txn schema opts))})))))
-            store {:path path :handle active :members (atom []) :published published
+                             {:id nil :snapshot (open-snapshot txn (initialize! txn schema opts)
+                                                              storage store-id)})))))
+            store {:path path :handle active :members (atom []) :published published :storage storage
+                   :store-id store-id
                    :scopes (atom 0) :writing (atom false)
                    :batch (when (get-in active [:journal :opts :wal?])
                             (async-writer/batch-queue))}]
@@ -208,14 +245,17 @@
       (doseq [c @(:members store)] (reset! c (view c data))))
     ;; An empty write can leave its candidate ID unused. A nil ID forces
     ;; the next read to validate the header.
-    (reset! (:published store) {:id id :snapshot data})))
+    (reset! (:published store) {:id id :snapshot data})
+    (when-let [old (:row-root prior)]
+      (when-not (identical? (:base old) (:base (:row-root data)))
+        (generation/retire! old (:row-root data))))))
 
 (defn- read-current [store txn]
   (let [h (header txn)
         cached (:snapshot @(:published store))]
     (if (and (= (:revision h) (:revision cached))
              (= (:remote-history h) (:remote-history cached)))
-      cached (materialize txn h))))
+      cached (open-snapshot txn h (:storage store) (:store-id store)))))
 
 (defn- refresh! [conn {:keys [published handle] :as store}]
   ;; Capture the root with the read transaction. A newer local publication
@@ -258,6 +298,8 @@
   (when (some? schema) (tx/check-schema schema))
   (let [opts (or opts {})
         _ (validate-options! opts)
+        storage (:snapshot-storage opts)
+        opts (dissoc opts :snapshot-storage)
         memory? (or (nil? dir) (get-in opts [:kv-opts :inmemory?])
                     (contains? (get-in opts [:kv-opts :flags]) :inmemory))
         path (when-not memory? (lmdb/directory! dir))
@@ -266,12 +308,13 @@
       (fn []
         (when (and path (contains? @column-writers path))
           (throw (ex-info "A column writer owns this database directory" {:path path})))
-        (let [store (or (get @stores path) (new-store path schema opts))
+        (let [store (or (get @stores path) (new-store path schema opts (or storage :memory)))
               existing (first @(:members store))
               current (if existing (db existing) (:snapshot @(:published store)))]
           (validate-schema! schema current)
           (when (and existing
-                     (or (not= (dissoc opts :kv-opts)
+                     (or (and storage (not= storage (:storage store)))
+                         (not= (dissoc opts :kv-opts)
                                (select-keys (:opts current) (keys (dissoc opts :kv-opts))))
                          (not= (:kv-opts opts {})
                                (select-keys (get-in current [:opts :kv-opts]) (keys (:kv-opts opts))))))
@@ -291,7 +334,7 @@
   (lmdb/locked
     (fn []
       (when-not (closed? conn)
-        (let [{:keys [writing scopes members handle path]} (live conn)]
+        (let [{:keys [writing scopes members handle path published]} (live conn)]
           (when (or @writing (pos? @scopes))
             (throw (ex-info "Cannot close a store during an active scope" {})))
           (or @(::tail (meta conn))
@@ -301,6 +344,10 @@
                 (swap! members #(filterv (fn [c] (not (identical? c conn))) %))
                 (when (empty? @members)
                   (when path (swap! stores dissoc path))
+                  ;; A following prepared plan may keep this closed connection
+                  ;; alive. Retained reports own their roots independently.
+                  (when-let [root (:row-root (:snapshot @published))] (generation/retire! root))
+                  (reset! published {:id nil :snapshot nil})
                   (try (wal/close! handle) (finally (lmdb/close-env handle))))
                 nil)))))))
 
@@ -325,6 +372,61 @@
     (when-not (owner?) (throw (ex-info "A borrowed column view belongs to its reader thread" {}))))
   database)
 
+(defn- disk-root [database]
+  (or (:row-root (check-view database))
+      (throw (ex-info "Expected a disk-backed row snapshot" {}))))
+
+(defn evict-rows! [database] (generation/evict! (disk-root database)))
+
+(defn row-stats
+  ([] (generation/stats))
+  ([database] (generation/metrics (disk-root database))))
+
+(defn- check-retirement! [limit cost]
+  (when limit
+    (let [retired (:retired-bytes (generation/stats))]
+      (when (> (+ retired cost) limit)
+        (throw (ex-info "Compaction would exceed the retired row file budget"
+                        {:op :retention-limit :retired-bytes retired
+                         :additional-bytes cost :limit limit}))))))
+
+(defn- compact-root! [conn limit]
+  (when (writer conn) (throw (ex-info "Cannot compact inside a write transaction" {})))
+  (let [{:keys [published writing] :as store} (live conn)]
+    (loop []
+      (let [database (db conn)
+            source (disk-root database)
+            cost (when limit (generation/retirement-cost source))
+            _ (check-retirement! limit cost)
+            ordered (row-index/compact (:ordered-ave database))
+            candidate (generation/compact source)
+            installed (volatile! false)]
+        (try
+          (lmdb/locked
+            (fn []
+              (live conn)
+              (when @writing (throw (ex-info "Cannot compact inside a write transaction" {})))
+              (when (identical? source (:row-root (db conn)))
+                (check-retirement! limit cost)
+                (let [{:keys [snapshot id]} @published]
+                  (publish! store (assoc snapshot :row-root candidate :ordered-ave ordered) id)
+                  (vreset! installed true)))))
+          (finally (when-not @installed (generation/retire! candidate source))))
+        (if @installed
+          (assoc (generation/metrics candidate) :revision (:revision candidate))
+          (recur))))))
+
+(defn compact-rows!
+  "Stream changed blocks outside the publication lock. Retry concurrent
+   writes without advancing the revision. An optional :max-retired-bytes
+   limits the process-wide anonymous file bytes retired by compaction."
+  ([conn] (compact-root! conn nil))
+  ([conn options]
+   (when-not (and (map? options) (= #{:max-retired-bytes} (set (keys options)))
+                  (nat-int? (:max-retired-bytes options)))
+     (throw (ex-info "Expected a nonnegative :max-retired-bytes" {})))
+   (compact-root! conn (:max-retired-bytes options))))
+
 (defn with-db [conn f]
   (let [active (atom true)
         snapshot (lmdb/locked
@@ -332,7 +434,10 @@
                      (let [data (db conn)]
                        (swap! (:scopes (group conn)) inc)
                        (vary-meta data assoc ::scope active))))]
-    (try (f snapshot)
+    (try (if-let [root (:row-root snapshot)]
+           (let [lease (generation/lease root)]
+             (try (f snapshot) (finally (generation/release! lease))))
+           (f snapshot))
          (finally (reset! active false) (swap! (:scopes (group conn)) dec)))))
 
 (defn with-query-columns
@@ -366,23 +471,29 @@
         (if (= status :result) x (fallback x)))
       (fallback :snapshot-not-current))))
 
-(defn- changes [before forms]
+(defn- changes [before forms revision]
   (let [schema (tx/schema-for-tx (:schema before) (get-in before [:opts :closed-schema?]) forms)
-        {:keys [entities high-id identity-index tx-data] :as result}
-        (tx/apply-tx schema (:entities before) (:high-id before) forms
-                     (:identity-index before) (:ave before))
-        updates (remove :report-only tx-data)]
+        root (:row-root before)
+        {:keys [entities changed high-id identity-index tx-data] :as result}
+        (tx/apply-tx schema (:entities before {}) (:high-id before) forms
+                     (:identity-index before) (:ave before)
+                     (when root #(generation/row root %)))
+        updates (remove :report-only tx-data)
+        after (assoc before :revision revision :schema schema :high-id high-id
+                            :identity-index identity-index
+                            :ave (reduce index/change (:ave before) updates))]
     (assoc result :updates updates
-           :after (-> before (assoc :schema schema :entities entities :high-id high-id
-                                    :identity-index identity-index
-                                    :ave (reduce index/change (:ave before) updates))
-                      (update :revision inc)))))
+           :after (if root
+                    (let [rows (reduce (fn [out e] (assoc out e (get entities e))) {} changed)]
+                      (assoc after :row-root (generation/overlay root revision rows)
+                                   :ordered-ave (row-index/overlay (:ordered-ave before) schema updates)))
+                    (assoc after :entities entities)))))
 
 (defn db-with [database forms]
   (check-view database)
-  (assoc (:after (changes database forms)) :revision -1))
+  (:after (changes database forms -1)))
 
-(defn- persist-result! [txn before {:keys [after changed updates] :as result}]
+(defn- persist-result! [txn before {:keys [after entities changed updates] :as result}]
   (let [;; An imported base has no complete on-disk AVE, so ave-range always
         ;; uses the immutable in-memory index. Persist the column differences
         ;; instead of maintaining a second, partial index of changed values.
@@ -396,7 +507,7 @@
                 (assoc :remote-ave-history
                        (sparse/retire! txn before (:schema after) updates (:revision after))))]
     (doseq [e changed]
-      (let [attrs (get-in after [:entities e])]
+      (let [attrs (get entities e)]
         (if (or (:sparse-base before) (:remote-history before))
           (sparse/put! txn e (:revision after) attrs (get-in before [:remote-history :started]))
           ;; Borrowed column readers pin their revision in DLMDB. The latest
@@ -406,10 +517,10 @@
     (assoc result :after after)))
 
 (defn- persist-header! [txn data]
-  (write-header! txn (dissoc data :entities :ave :identity-index)))
+  (write-header! txn (dissoc data :entities :ave :identity-index :row-root :ordered-ave)))
 
 (defn- persist-changes! [txn before forms]
-  (let [result (persist-result! txn before (changes before forms))]
+  (let [result (persist-result! txn before (changes before forms (inc (:revision before))))]
     (persist-header! txn (:after result))
     result))
 
@@ -445,7 +556,7 @@
         (if (history-eligible? before)
           (let [after (assoc before :remote-history
                              {:id (str (random-uuid)) :started (:revision before)})]
-            (write-header! txn (dissoc after :entities :ave :identity-index))
+            (persist-header! txn after)
             [nil after])
           [nil before])))))
 
@@ -496,7 +607,7 @@
                   (let [[ok value] (async-writer/attempt
                                      (fn []
                                        (live conn)
-                                       (changes data forms)))]
+                                       (changes data forms (inc (:revision data)))))]
                     (if ok
                       ;; Only pure validation errors are request-local. A
                       ;; persistence error may have partially changed txn.
@@ -581,7 +692,7 @@
   "Stage a disjoint group and construct its next header. The caller validates
    any materialized indexes before publishing the header in the same txn."
   [txn {:keys [schema revision transactional-base] :as before} dir expected]
-  (when-not (and (not (:remote-history before)) (not (:sparse-base before))
+  (when-not (and (not (:row-root before)) (not (:remote-history before)) (not (:sparse-base before))
                  (or (zero? revision) (= revision (:revision transactional-base)))
                  (not-any? #(= :db.cardinality/many (:db/cardinality %)) (vals schema)))
     (throw (ex-info "Column admission requires an unmodified cardinality-one store" {})))
@@ -591,9 +702,10 @@
                    (every? (fn [[a t]] (= t (get-in schema [a :db/valueType]))) types)
                    (not-any? #(contains? (:attributes transactional-base) %) (keys attributes)))
       (throw (ex-info "Column count, type or overlap mismatch" {:expected expected :receipt receipt})))
-    (let [base {:revision revision :facts (+ facts (:facts transactional-base 0))
+    (let [base (merge (select-keys transactional-base [:paged])
+                      {:revision revision :facts (+ facts (:facts transactional-base 0))
                 :groups (conj (:groups transactional-base []) revision)
-                :attributes (merge (:attributes transactional-base) attributes)}]
+                :attributes (merge (:attributes transactional-base) attributes)})]
       [(assoc receipt :revision revision)
        (-> before (dissoc :entities :ave :identity-index)
            (assoc :revision revision :high-id (max high-id (:high-id before)) :transactional-base base))])))
@@ -708,7 +820,7 @@
   forms)
 
 (defn- writer-rows [txn before ids]
-  (let [base (transactional/entities-at txn (get-in before [:transactional-base :groups]) ids)]
+  (let [base (transactional/entities-at txn (:transactional-base before) ids)]
     (reduce (fn [rows eid]
               (let [raw (lmdb/lookup txn (str "e/" eid))
                     attrs (if raw (edn/read-string raw) (get base eid))]
@@ -736,7 +848,7 @@
 (defn- compact-store! [txn before]
   (let [[receipt after] (compact/compact! txn before)]
     (when-not (identical? before after)
-      (write-header! txn (dissoc after :entities :ave :identity-index)))
+      (persist-header! txn after))
     [receipt after]))
 
 (defn compact-columns-lazy!
@@ -812,14 +924,22 @@
             ;; the caller's immutable fallback intact.
             (when-not (= :env-closed (:op (ex-data error))) (throw error))))))))
 
+(defn ordered-range? [database attr]
+  (and (:ordered-ave database) attr (not (neg? (:revision database)))
+       (not (get (:ave-overflow database) attr))))
+
 (defn reduce-ave-ids [database attr low high step init]
-  (with-ave-range database attr low high
-    #(reduce-pinned-ids % low high step init)))
+  (if (ordered-range? database attr)
+    (row-index/reduce-ids database low high step init)
+    (with-ave-range database attr low high
+      #(reduce-pinned-ids % low high step init))))
 
 (defn reduce-ave [database attr low high step init]
-  (with-ave-range database attr low high
-    #(lmdb/reduce-entries % low high :values
-       (fn [acc _ raw] (step acc (edn/read-string raw))) init)))
+  (if (ordered-range? database attr)
+    (row-index/reduce-range database attr low high step init)
+    (with-ave-range database attr low high
+      #(lmdb/reduce-entries % low high :values
+         (fn [acc _ raw] (step acc (edn/read-string raw))) init))))
 
 (defn ave-range [database attr low high]
   (reduce-ave database attr low high conj []))

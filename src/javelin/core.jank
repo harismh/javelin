@@ -119,6 +119,9 @@
       (store/call-with-transaction conn options f)))
 
 (def enable-bounded-remote-writes! store/enable-bounded-remote-writes!)
+(def compact-rows! store/compact-rows!)
+(def evict-rows! store/evict-rows!)
+(def row-stats store/row-stats)
 (def fill-transactional-columns! store/fill-columns!)
 (def fill-columns-lazy! store/fill-columns-lazy!)
 (def open-column-writer store/open-column-writer)
@@ -129,7 +132,7 @@
 (defn compact-transactional-columns!
   "Fold committed changes into the typed base atomically. Return the new
    revision, fact count, number of rewritten columns and retired entity
-   records. A clean base is unchanged. Scan-only views cannot be compacted."
+   records. A clean base is unchanged."
   [conn]
   (store/compact-columns! conn))
 
@@ -228,7 +231,8 @@
      (store/transact-ack! conn (tx-forms data)))))
 
 (defn db-with [database data]
-  (when-not (:entities (checked database))
+  (checked database)
+  (when-not (or (:entities database) (:row-root database))
     (throw (ex-info "Column snapshots are read only" {})))
   (store/db-with database (tx-forms data)))
 
@@ -302,7 +306,7 @@
     (let [attrs (if (or (:columns database) (:scan database))
                   (reduce (fn [m [_ a v]] (update m a (fnil conj #{}) v))
                           {} (triples database eid nil nil))
-                  (get (:entities database) eid))]
+                  (query/row database eid))]
       (when (seq attrs)
         (reduce-kv (fn [out a vs]
                      (assoc out a (if (tx/many? (:schema database) a) vs (first vs))))

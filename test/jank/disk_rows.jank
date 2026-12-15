@@ -1,0 +1,152 @@
+(ns disk-row-checks
+  (:include "filesystem" "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.generation :as gen]))
+
+(def path (first *command-line-args*))
+(def disk {:snapshot-storage :disk})
+(def schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :total {:db/valueType :db.type/long}
+             :pair {:db/valueType :db.type/tuple :db/tupleAttrs [:key :total]}
+             :owner {:db/valueType :db.type/ref}
+             :data {:db/valueType :db.type/idoc}})
+(def seed [{:db/id 1 :key "a" :total 5 :owner 2}
+           {:db/id 2 :key "b" :total 10}
+           {:db/id 3 :key "c" :total 15 :owner 2}
+           {:db/id 4 :key "d" :total 20 :data {:count 1}}])
+(def edit [[:db/add [:key "a"] :total 10]
+           [:db/retractEntity 2]
+           [:db/add 5 :key "b"] [:db/add 5 :total 30]
+           [:db/add 1 :owner 5]
+           [:db.fn/patchIdoc 4 :data [[:set [:count] 2]]]])
+(def point '[:find [?v ?k] :in $ ?k :where [?e :key ?k] [?e :total ?v]])
+(def page '[:find ?k ?v :in $ ?start ?limit
+            :where [?e :key ?k] [(>= ?k ?start)] [?e :total ?v]
+            :order-by ?k :limit ?limit])
+(def join '[:find ?key ?parent :where [?x :key ?key] [?x :owner ?y] [?y :key ?parent]])
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+
+(defn- verify! [reference snapshot get-one get-page]
+  (d/evict-rows! snapshot)
+  (assert (zero? (:cached-rows (d/row-stats snapshot))))
+  (assert (= (d/datoms reference :eav) (d/datoms snapshot :eav)))
+  (assert (= (d/index-range reference :total 5 20) (d/index-range snapshot :total 5 20)))
+  (assert (= (d/q join reference) (d/q join snapshot)))
+  (doseq [key ["a" "b" "c" "d" "missing"]]
+    (assert (= (d/entity reference [:key key]) (d/entity snapshot [:key key])))
+    (assert (= (d/q point reference key) (d/q point snapshot key) (get-one snapshot [key]))))
+  (assert (= (d/q page reference "b" 2) (d/q page snapshot "b" 2) (get-page snapshot ["b" 2]))))
+
+(assert (seq path))
+(d/with-conn [memory (d/create-conn nil schema)]
+  (let [before (:db-after (d/transact! memory seed))
+        after (:db-after (d/transact! memory edit))
+        disk-conn (d/create-conn path schema disk)]
+    (assert (fails? #(d/create-conn path nil {:snapshot-storage :memory})))
+    (assert (fails? #(d/compact-rows! memory)))
+    (try
+      (d/transact! disk-conn seed)
+      (d/compact-rows! disk-conn)
+      (let [old @disk-conn
+            get-one (d/prepare-q old point)
+            get-page (d/prepare-q old page)
+            simulated (d/db-with old edit)
+            fixed (d/prepare-q simulated point)
+            lease (gen/lease (:row-root old))]
+        (assert (nil? (:entities old)))
+        (assert (= (get-one ["b"]) [10 "b"]))
+        (assert (= [30 "b"] (fixed ["b"])))
+        (assert (= [10 "b"] (get-one ["b"])))
+        (verify! after simulated get-one get-page)
+        (assert (fails? #(d/transact! disk-conn [[:db/add 1 :total 11] [:db/add 2 :total "x"]])))
+        (assert (= (:revision old) (:revision (d/db disk-conn))))
+        (assert (= 2 (d/with-db disk-conn #(:active-leases (d/row-stats %)))))
+        (assert (fails? #(d/with-db disk-conn (fn [_] (throw (ex-info "Leave the scope" {}))))))
+        (assert (= 1 (:active-leases (d/row-stats old))))
+        (let [report (d/transact! disk-conn edit)
+              snapshot (:db-after report)
+              prior-id (:generation-id (d/row-stats old))
+              denied (try (d/compact-rows! disk-conn {:max-retired-bytes 0}) nil
+                          (catch cpp/jank.runtime.object_ref e (ex-data e)))
+              _ (assert (= :retention-limit (:op denied)))
+              _ (assert (= prior-id (:generation-id (d/row-stats @disk-conn))))
+              fresh (d/compact-rows! disk-conn)]
+          (assert (= prior-id (:generation-id (d/row-stats snapshot))))
+          (assert (= (:store-id fresh) (:store-id (d/row-stats snapshot))))
+          (assert (= (:bytes (d/row-stats old)) (:retired-bytes (d/row-stats old))))
+          (assert (not= prior-id (:generation-id fresh)))
+          (assert (zero? (:changes fresh)))
+          (assert (= (:revision fresh) (:revision snapshot)))
+          (assert (= [30 "b"] (get-one ["b"])))
+          (assert (= (d/q page after "b" 2) (get-page ["b" 2])))
+          (assert (= 1 (:active-leases (d/row-stats old))))
+          (verify! before (:db-before report) get-one get-page)
+          (verify! after @disk-conn get-one get-page)
+          (let [expired (d/with-db disk-conn #(d/prepare-q % point))]
+            (assert (fails? #(expired ["b"]))))
+          ;; Rebuild the same EID inside one request. The deleted fields must stay gone.
+          (d/transact! disk-conn [[:db/retractEntity 4] [:db/add 4 :key "z"]])
+          (assert (nil? (:data (d/entity @disk-conn 4))))
+          (assert (nil? (:total (d/entity @disk-conn 4))))
+          (d/close disk-conn)
+          (d/with-conn [reopened (d/create-conn path nil disk)]
+            (assert (not= (:store-id fresh) (:store-id (d/row-stats @reopened))))
+            (assert (= 30 (:total (d/entity @reopened 5))))
+            (assert (nil? (:data (d/entity @reopened 4))))
+            (assert (= 0 (:changes (d/row-stats @reopened)))))
+          (cpp/std.filesystem.rename (cpp/std.filesystem.path (cpp/cast cpp/std.string path))
+                                     (cpp/std.filesystem.path (cpp/cast cpp/std.string (str path "-moved"))))
+          (d/with-conn [replacement (d/create-conn path schema)]
+            (d/transact! replacement [{:db/id 2 :key "b" :total 99}])
+            (cpp/GC_gcollect)
+            (assert (fails? #(get-one ["b"])))
+            (verify! before old get-one get-page)
+            (verify! after snapshot get-one get-page)
+            (assert (= [30 "b"] (fixed ["b"])))
+            (d/evict-rows! old)
+            (assert (= #{10} (:total (gen/lease-row lease 2))))
+            (gen/release! lease)
+            (assert (zero? (:active-leases (d/row-stats old)))))))
+      (finally (d/close disk-conn)))))
+
+;; A writer can advance the source while compaction streams it. Only the
+;; replacement built from the new root may be installed.
+(d/with-conn [c (d/create-conn (str path "-race") schema disk)]
+  (d/transact! c seed)
+  (let [real-compact gen/compact
+        attempts (atom 0)]
+    (with-redefs [gen/compact (fn [source]
+                                (let [candidate (real-compact source)]
+                                  (when (= 1 (swap! attempts inc))
+                                    (d/transact! c [[:db/add 1 :total 21]]))
+                                  candidate))]
+      (d/compact-rows! c))
+    (assert (= 2 @attempts))
+    (assert (= 21 (:total (d/entity (d/db c) 1))))))
+
+;; A historical AVE must return every visible many-valued fact in key
+;; order. A retracted key can be added again before the next compaction.
+(let [fields {:amount {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+              :label {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}}
+      rows [{:db/id 1 :label ["a" "z"] :amount [-5 0 7]}
+            {:db/id 65539 :label ["b" "a"] :amount [-5 4]}]
+      edits [[:db/retract 1 :amount -5] [:db/add 1 :amount -5]
+             [:db/retract 1 :amount 0] [:db/retract 1 :label "a"] [:db/add 1 :label "c"]]]
+  (d/with-conn [ref (d/create-conn nil fields)]
+    (d/with-conn [conn (d/create-conn (str path "-many") fields disk)]
+      (d/transact! ref rows)
+      (d/transact! conn rows)
+      (d/compact-rows! conn)
+      (let [before @conn
+            expected @ref
+            current (:db-after (d/transact! conn edits))
+            updated (:db-after (d/transact! ref edits))]
+        (d/compact-rows! conn)
+        (assert (identical? (get-in before [:row-root :base :blocks 1])
+                            (get-in @conn [:row-root :base :blocks 1])))
+        (d/close conn)
+        (doseq [[snapshot materialized] [[before expected] [current updated]]
+                [a lo hi] [[:amount -5 4] [:label "a" "c"]]]
+          (d/evict-rows! snapshot)
+          (assert (= (d/index-range materialized a lo hi) (d/index-range snapshot a lo hi))))))))
+(println :jank-disk-rows-passed)

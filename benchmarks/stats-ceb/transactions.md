@@ -3,6 +3,7 @@
 How much does a fresh read cost after a commit? The [read-only benchmark](README.md)
 starts timing queries with columns already available. Here we charge each
 pass for opening a fresh view once and running all 146 counts against it.
+See the [M1 page experiment](pages.md) for results with the newer layout.
 
 ## Column writer
 

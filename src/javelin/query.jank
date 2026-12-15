@@ -1,16 +1,23 @@
 (ns javelin.query
   "Execute Datalog against immutable EAV snapshots or indexed scan callbacks."
   (:require [clojure.set :as set]
+            [javelin.generation :as generation]
             [javelin.query.expression :as expr]))
 
 (def register-function! expr/register-function!)
 
-(defn facts [{:keys [entities ave]} e a v]
+(defn row [database eid]
+  (if-let [entities (:entities database)]
+    (get entities eid)
+    (when-let [root (:row-root database)] (generation/row root eid))))
+
+(defn facts [{:keys [entities ave] :as database} e a v]
   (cond
     (some? e)
-    (for [[attr values] (if (some? a) [[a (get-in entities [e a])]] (get entities e))
-          value (if (some? v) (when (contains? values v) [v]) values)]
-      [e attr value])
+    (let [attrs (row database e)]
+      (for [[attr values] (if (some? a) [[a (get attrs a)]] attrs)
+            value (if (some? v) (when (contains? values v) [v]) values)]
+        [e attr value]))
 
     (some? ave)
     (for [[attr values] (if (some? a) [[a (get ave a)]] ave)
@@ -35,7 +42,8 @@
                        (some? e) (if (some? a) 1 8)
                        (and (some? a) (some? v) (:ave database)) (count (get-in database [:ave a v]))
                        (some? a) (+ 10 (count (get-in database [:ave a])))
-                       :else (+ 100 (count (:entities database))))))}
+                       :else (+ 100 (if (:row-root database) (:high-id database)
+                                        (count (:entities database)))))))}
     (if (sequential? database)
       {:scan (fn [e a v]
                (filter (fn [[id attr value]]

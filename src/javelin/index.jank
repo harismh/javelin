@@ -89,29 +89,26 @@
           updated (if (seq ids) (assoc values v ids) (dissoc values v))]
       (if (seq updated) (assoc ave a updated) (dissoc ave a)))))
 
-(defn build [entities]
-  (let [index (volatile! (transient {}))]
+(defn index-row! [index e attrs]
+  (reduce-kv
+    (fn [result a values]
+      (reduce (fn [outer v]
+                (let [by-value (or (get outer a) (transient {}))
+                      ids (conj! (or (get by-value v) (transient #{})) e)]
+                  (assoc! outer a (assoc! by-value v ids))))
+              result values))
+    index attrs))
+
+(defn finish! [index]
+  (persistent!
     (reduce-kv
-      (fn [result e attrs]
-        (reduce-kv
-          (fn [result a values]
-            (doseq [v values]
-              (let [outer @index
-                    by-value (or (get outer a) (transient {}))
-                    entities (or (get by-value v) (transient #{}))
-                    entities (conj! entities e)
-                    by-value (assoc! by-value v entities)]
-                (vreset! index (assoc! outer a by-value))))
-            result)
-          result attrs))
-      nil entities)
-    (let [outer (persistent! @index)]
-      (persistent!
-        (reduce-kv
-          (fn [result a values]
-            (let [values (persistent!
-                           (reduce-kv (fn [out v ids]
-                                        (assoc! out v (persistent! ids)))
-                                      (transient {}) (persistent! values)))]
-              (assoc! result a values)))
-          (transient {}) outer)))))
+      (fn [result a values]
+        (let [values (persistent!
+                       (reduce-kv (fn [out v ids]
+                                    (assoc! out v (persistent! ids)))
+                                  (transient {}) (persistent! values)))]
+          (assoc! result a values)))
+      (transient {}) (persistent! index))))
+
+(defn build [entities]
+  (finish! (reduce-kv index-row! (transient {}) entities)))

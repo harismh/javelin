@@ -11,6 +11,11 @@ that problem at the [cost of eager materialization](0003-immutable-snapshots.md)
 
 ## Proposal
 
+The [row prototype](../snapshot-lifetime.md) and [paged column writer](0005-column-overlays.md)
+implement separate parts of this proposal. See the [retained report
+comparison](../../benchmarks/ycsb/revisions.md) and [STATS-CEB page measurements](../../benchmarks/stats-ceb/pages.md).
+The default row representation and a shared recovery contract remain open.
+
 Give each published snapshot an immutable root identifying the store,
 schema, logical revision, base generation and visible changes. All row
 lookups, AVE ranges, column blocks and later secondary indexes resolve

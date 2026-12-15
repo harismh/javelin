@@ -9,10 +9,14 @@ A transaction report also needs stable values for both sides of the write.
 
 ## Current decision
 
-On open, [the store](../../src/javelin/store.jank) materializes entity,
+By default, [the store](../../src/javelin/store.jank) materializes entity,
 attribute–value–entity (AVE) and identity maps. Transactions produce new
 maps. A caller holding an old database value can keep reading it after a
 later commit or connection close.
+
+The [M1 prototype](../snapshot-lifetime.md) also supports
+`{:snapshot-storage :disk}`. It moves base rows into private files and
+shares the in-memory indexes and changes between immutable snapshots.
 
 `@conn` reads the last locally published value. `d/db` also checks for
 external commits. A value borrowed through `d/with-db` expires when the

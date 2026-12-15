@@ -62,6 +62,17 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
 * `@conn` returns the last locally published immutable snapshot. `d/db` also
   checks for commits from other processes. Ordinary snapshots remain usable
   after a close. A view obtained through `d/with-db` is scoped to the callback.
+* Use `(d/create-conn path schema {:snapshot-storage :disk})` for the
+  experimental row store. This option applies to the open environment.
+  Other handles can inherit the setting. Reopening defaults to `:memory`.
+  On disk, DLMDB holds the latest state. Private files let old snapshots
+  read evicted rows. This option requires an ordinary store without imported
+  columns and still builds in-memory indexes. Use `(d/evict-rows! snapshot)`
+  to clear decoded rows and `(d/row-stats snapshot)` to inspect the files.
+  `(d/compact-rows! conn)` rewrites changed blocks at the current revision.
+  The optional second argument `{:max-retired-bytes 67108864}` defers
+  compaction with `:op :retention-limit` if it would leave more than 64 MiB
+  in retired files across the process. Check `(d/row-stats)` before retrying.
 * Bind `d/*sparse-fill*` to `true` around `d/fill-db` on a fresh or sparse disk
   store to persist revisioned EAV records. Supply explicit entity and reference
   IDs and declared attributes. Reads still materialize the current maps.
@@ -163,12 +174,12 @@ reads an unchanged base, so it borrows every column directly.
 
 For integer and reference edits, the reader can apply a complete
 per-cell delta directly. Other changes require comparing saved entity
-records with the imported columns. The reader can patch private
-copies of affected columns and pools up to 64 MiB per read. Larger changes,
-sparse extensions and values outside the typed encoding can use a merged
-scan through the general evaluator. The budget covers native copies only.
-Replacement records, query results and working memory are additional.
-Ordinary connections still materialize entity and attribute maps in memory.
+records with the imported columns. The reader borrows untouched ranges
+and builds private pages for edited ranges, including page-local pools
+for strings and tuples. Inspect `(:copy-stats view)` inside the callback.
+The `:bytes` counter covers private values, bitmaps and pools. Replacement
+records, query results and working memory are additional. Values outside
+the typed encoding use a merged scan through the general evaluator.
 
 An open connection can commit while the callback reads its original
 snapshot. If a write needs a larger DLMDB mapping, it returns

@@ -118,10 +118,23 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
       (multiply-sums! parent weights sums)
       (finally (release-weights! sums)))))
 
+(defn- weights-at [weights offset]
+  (cpp/box (cpp/+ (cpp/unbox (:* int64_t) weights) (cpp/long offset))))
+
 (defn- absorb! [parent weights child child-weights col out?]
-  (if out?
-    (gather-weights! parent weights col child child-weights)
-    (with-sums! parent weights #(scatter-sums! child child-weights col parent %))))
+  (cond
+    (not (:pages col))
+    (if out?
+      (gather-weights! parent weights col child child-weights)
+      (with-sums! parent weights #(scatter-sums! child child-weights col parent %)))
+    out?
+    (doseq [[slice physical offset] (masks/column-slices parent col)]
+      (gather-weights! slice (weights-at weights offset) physical child child-weights))
+    :else
+    (with-sums! parent weights
+      (fn [sums]
+        (doseq [[slice physical offset] (masks/column-slices child col)]
+          (scatter-sums! slice (weights-at child-weights offset) physical parent sums))))))
 
 (defn- leaf-branches [{:keys [graph nodes columns root]}]
   ;; A leaf contributes one per qualifying row. Only an incoming reference
@@ -131,9 +144,10 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
       (fn [out alias edges]
         (let [{:keys [attr out? other]} (first edges)]
           (if (and out? (not= root alias) (= 1 (count edges)))
-            (if-let [leaf (branch/describe (get nodes alias) attr columns)]
-              (assoc out alias (assoc leaf :parent other))
-              out)
+            (let [leaf (branch/describe (get nodes alias) attr columns)]
+              (if (and leaf (not-any? #(:pages (get columns %)) (:columns leaf)))
+                (assoc out alias (assoc leaf :parent other))
+                out))
             out)))
       {} graph)))
 
