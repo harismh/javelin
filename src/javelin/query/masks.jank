@@ -238,46 +238,66 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
               (active-rows [i length] active
                 (presence-row! active bits i first-bit invert)))))))))
 
-(defn column-slices [mask col]
-  (let [data (cpp/unbox (:* char) (:ptr mask))]
-    (keep (fn [[lo hi physical]]
-            (let [start (max lo (:lo mask)) end (min hi (:hi mask))]
-              (when (<= start end)
-                (let [offset (- start (:lo mask))]
-                  [{:lo start :hi end :ptr (cpp/box (cpp/+ data (cpp/long offset)))}
-                   physical offset]))))
-          (columns/pieces col))))
+(defn- presence-interval!
+  [ptr offset length start {:keys [bitmap lo hi count]} missing?]
+  (let [p (cpp/unbox (:* char) ptr)
+        active (cpp/+ p (cpp/long offset))]
+    (if (= count (inc (- hi lo)))
+      (when missing? (cpp/memset active 0 (cpp/size_t length)) nil)
+      (let [bits (cpp/unbox (:* char) (:ptr bitmap))
+            first-bit (cpp/long (- start lo))
+            invert (cpp/int (if missing? 1 0))]
+        (if (and cpp/javelin_mask_simd.available (>= length 128))
+          (presence-vector! active bits length first-bit invert)
+          (active-rows [i length] active
+            (presence-row! active bits i first-bit invert)))))))
 
-(defn- zero-interval! [mask lo hi]
+(defn- zero-interval! [ptr base lo hi]
   (when (<= lo hi)
-    (let [p (cpp/unbox (:* char) (:ptr mask))]
-      (cpp/memset (cpp/+ p (cpp/long (- lo (:lo mask)))) 0 (cpp/size_t (inc (- hi lo)))))
+    (let [p (cpp/unbox (:* char) ptr)]
+      (cpp/memset (cpp/+ p (cpp/long (- lo base))) 0 (cpp/size_t (inc (- hi lo)))))
     nil))
 
-(defn presence! [mask col missing?]
+(defn column-slices [mask col]
+  (let [{base :lo high :hi ptr :ptr} mask
+        data (cpp/unbox (:* char) ptr)]
+    (map (fn [[lo hi physical]]
+           (let [start (max lo base)
+                 offset (- start base)]
+             [{:lo start :hi (min hi high) :ptr (cpp/box (cpp/+ data (cpp/long offset)))}
+              physical offset]))
+         (columns/pieces-between col base high))))
+
+(defn presence! [{base :lo high :hi ptr :ptr :as mask} col missing?]
   (if (:pages col)
-    (loop [lo (:lo mask) slices (seq (column-slices mask col))]
-      (if-let [[part physical] (first slices)]
-        (do
-          (when-not missing? (zero-interval! mask lo (dec (:lo part))))
-          (presence-dense! part physical missing?)
-          (recur (inc' (:hi part)) (next slices)))
-        (when-not missing? (zero-interval! mask lo (:hi mask)))))
+    (loop [lo base slices (seq (columns/pieces-between col base high))]
+      (if-let [[from through physical] (first slices)]
+        (let [start (max base from)
+              end (min high through)]
+          (when-not missing? (zero-interval! ptr base lo (dec start)))
+          (presence-interval! ptr (- start base) (inc (- end start)) start physical missing?)
+          (when (< end high)
+            (recur (inc end) (next slices))))
+        (when-not missing? (zero-interval! ptr base lo high))))
     (presence-dense! mask col missing?)))
 
 ;; Read through memcpy for borrowed columns whose addresses need not be aligned.
-(defmacro values [[i v] col mask & body]
+;; The active pointer and the first physical value describe the same entity.
+(defmacro interval-values [[i v] col active start length & body]
   (let [emit (fn [width type]
                `(let [raw# (cpp/unbox (:* char) (get-in ~col [:values :ptr]))
-                      data# (cpp/+ raw# (cpp/long (* ~width (- (:lo ~mask) (:lo ~col)))))
-                      active# (cpp/unbox (:* char) (:ptr ~mask))]
-                  (active-rows [~i (size ~mask)] active#
+                      data# (cpp/+ raw# (cpp/long (* ~width (- ~start (:lo ~col)))))]
+                  (active-rows [~i ~length] ~active
                     (let [x# (~type)]
                       (cpp/memcpy (cpp/& x#) (cpp/+ data# (cpp/* ~i ~width)) ~width)
                       (let [~v (cpp/long x#)] ~@body nil)))))]
     `(if (= 4 (:width ~col))
        ~(emit 4 'cpp/uint32_t)
        ~(emit 8 'cpp/int64_t))))
+
+(defmacro values [binding col mask & body]
+  `(let [active# (cpp/unbox (:* char) (:ptr ~mask))]
+     (interval-values ~binding ~col active# (:lo ~mask) (size ~mask) ~@body)))
 
 (defn- min-max [mask col]
   (let [lo (cpp/long 9223372036854775807)
@@ -425,13 +445,22 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
     (rows [i length]
       (cpp/= (cpp/aget out i) (cpp/>> (cpp/aget out i) 1)))))
 
-(defn numeric! [mask col low high invert?]
-  (let [out (cpp/unbox (:* char) (:ptr mask))
+(defn- numeric-interval! [mask col start end low high invert?]
+  (let [base (cpp/unbox (:* char) (:ptr mask))
+        out (cpp/+ base (cpp/long (- start (:lo mask))))
         lo (cpp/long low) hi (cpp/long high)
         flip (cpp/bool invert?)]
-    (values [i v] col mask
+    (interval-values [i v] col out start (inc (- end start))
       (let [inside (cpp/& (cpp/>= v lo) (cpp/<= v hi))]
         (cpp/= (cpp/aget out i) (cpp/!= inside flip))))))
+
+(defn numeric!
+  "Filter candidates with known presence. Reuse the mask across physical pages."
+  [{:keys [lo hi] :as mask} col low high invert?]
+  (if (:pages col)
+    (doseq [[from through physical] (columns/pieces-between col lo hi)]
+      (numeric-interval! mask physical (max lo from) (min hi through) low high invert?))
+    (numeric-interval! mask col lo hi low high invert?)))
 
 (defn minimum-number [mask col]
   (let [best (cpp/long 9223372036854775807)]

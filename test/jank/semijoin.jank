@@ -51,4 +51,21 @@
                                                '[[(<= 2000 ?year 2020)] [?title-id :title/title "Title"]])
                                         db)]
                (update (get-in plan [:nodes '?title-id]) :filters reverse)))))
+(let [filters (fn [predicates]
+                (let [where (into '[[?t :title/year ?year] [?t :title/title ?title]]
+                                  (map vector predicates))
+                      plan (semijoin/count-plan {:find '[?t] :where where} db)]
+                  (get-in plan [:nodes '?t :filters])))]
+  (assert (= '[(<= 2000 :title/year 2020)] (filters '[(>= ?year 2000) (<= ?year 2020)])))
+  (assert (= '[(<= 2000 :title/year 2020)] (filters '[(>= 2020 ?year) (<= 2000 ?year)])))
+  (assert (= '[(< 2020 :title/year 2000)] (filters '[(< ?year 2000) (> ?year 2020)])))
+  (assert (= '[(>= :title/year 2000) (< :title/year 2020)]
+             (filters '[(>= ?year 2000) (< ?year 2020)])))
+  (assert (= '[(>= :title/year 2000) (>= :title/year 2020)]
+             (filters '[(>= ?year 2000) (>= ?year 2020)])))
+  (assert (= '[(or (<= :title/year 2000) (>= :title/year 2020))]
+             (filters '[(or (<= ?year 2000) (>= ?year 2020))])))
+  (assert (= '[(>= :title/title "A") (<= :title/title "Z")]
+             (filters '[(>= ?title "A") (<= ?title "Z")]))))
+
 (println "JANK-SEMIJOIN-PLAN-PASSED")

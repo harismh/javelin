@@ -19,9 +19,18 @@
       < (if (= value int64/minimum) [1 0] [int64/minimum (dec value)])
       > (if (= value int64/maximum) [1 0] [(inc value) int64/maximum]))))
 
-(defn- compare! [mask col operator a b]
-  (let [[lo hi] (comparison-bounds operator a b)]
-    (masks/numeric! mask col lo hi (= 'not= operator))))
+(defn- restrict-column! [mask col [op a b c :as form]]
+  (if (= "s" (:type col))
+    (if (:pages col)
+      (doseq [[part physical] (masks/column-slices mask col)]
+        (text/restrict! part (if (:pool physical) physical (assoc physical :pool (:pool col))) form))
+      (text/restrict! mask col form))
+    (let [[lo hi] (comparison-bounds op a b)
+          [lo hi] (if (some? c)
+                    (let [[next-lo next-hi] (comparison-bounds op b c)]
+                      [(max lo next-lo) (min hi next-hi)])
+                    [lo hi])]
+      (masks/numeric! mask col lo hi (= 'not= op)))))
 
 (defn- filtered-minimum [nodes columns minima]
   ;; The semijoin planner has already checked variable bindings and types.
@@ -45,44 +54,42 @@
 
 (declare restrict!)
 
-(defn- any-of! [mask columns expressions]
+(defn- any-of! [mask columns expressions present?]
   (let [hits (masks/allocate mask 0)]
     (try
       (doseq [expression expressions]
         (let [branch (masks/clone-mask mask)]
           (try
-            (restrict! branch columns expression)
+            (restrict! branch columns expression present?)
             (masks/combine! hits branch :or)
             (finally (masks/release! branch)))))
       (masks/combine! mask hits :and)
       (finally (masks/release! hits)))))
 
 (defn restrict!
-  "Apply a lowered local predicate to a typed-column candidate mask."
-  [mask columns [op a b :as form]]
-  (case op
-    and (doseq [child (rest form)] (restrict! mask columns child))
-    or (any-of! mask columns (rest form))
-    not (let [removed (masks/clone-mask mask)]
-          (try
-            (restrict! removed columns a)
-            (masks/combine! mask removed :minus)
-            (finally (masks/release! removed))))
-    missing? (masks/presence! mask (get columns a) true)
-    (let [attr (if (keyword? a) a b)
-          col (get columns attr)]
-      (cond
-        (:pages col)
-        (do (masks/presence! mask col false)
-            (doseq [[part physical] (masks/column-slices mask col)]
-              (restrict! part (assoc columns attr physical) form)))
-        (= "s" (:type col)) (text/restrict! mask col form)
-        :else
-        (case op
-          in (any-of! mask columns (map #(list '= a %) b))
-          not-in (doseq [value b] (compare! mask col 'not= a value))
-          (doseq [[x y] (partition 2 1 (rest form))]
-            (compare! mask col op x y)))))))
+  "Apply a lowered local predicate. With present? true, the node mask already
+   requires the attributes bound by its patterns."
+  ([mask columns form] (restrict! mask columns form false))
+  ([mask columns [op a b :as form] present?]
+   (case op
+     and (doseq [child (rest form)] (restrict! mask columns child present?))
+     or (any-of! mask columns (rest form) present?)
+     not (let [removed (masks/clone-mask mask)]
+           (try
+             (restrict! removed columns a present?)
+             (masks/combine! mask removed :minus)
+             (finally (masks/release! removed))))
+     missing? (masks/presence! mask (get columns a) true)
+     (let [col (get columns (if (keyword? a) a b))]
+       (when-not present? (masks/presence! mask col false))
+       (cond
+         (and (not= "s" (:type col)) (= 'in op))
+         (any-of! mask columns (map #(list '= a %) b) true)
+
+         (and (not= "s" (:type col)) (= 'not-in op))
+         (doseq [value b] (restrict! mask columns (list 'not= a value) true))
+
+         :else (restrict-column! mask col form))))))
 
 (defn- connect [graph [from attr to]]
   (-> graph
@@ -113,7 +120,7 @@
   (loop [predicates (seq predicates)]
     (if-let [predicate (first predicates)]
       (do
-        (restrict! mask columns predicate)
+        (restrict! mask columns predicate true)
         (when (masks/nonempty? mask) (recur (next predicates))))
       (masks/nonempty? mask))))
 
@@ -182,7 +189,7 @@
   (if (:pages col)
     (reduce (fn [best [slice physical]]
               (if (masks/nonempty? slice)
-                (let [value (minimum slice physical)]
+                (let [value (minimum slice (if (:pool physical) physical (assoc physical :pool (:pool col))))]
                   (if (or (nil? best) (neg? (compare value best))) value best))
                 best))
             nil (masks/column-slices mask col))

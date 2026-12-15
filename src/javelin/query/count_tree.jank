@@ -51,7 +51,7 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
         (masks/presence! mask (get columns a) false))
       (doseq [predicate (:filters node)]
         (when (masks/nonempty? mask)
-          (tree/restrict! mask columns predicate)))
+          (tree/restrict! mask columns predicate true)))
       mask
       (catch cpp/jank.runtime.object_ref e (masks/release! mask) (throw e)))))
 
@@ -145,7 +145,10 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
         (let [{:keys [attr out? other]} (first edges)]
           (if (and out? (not= root alias) (= 1 (count edges)))
             (let [leaf (branch/describe (get nodes alias) attr columns)]
-              (if (and leaf (not-any? #(:pages (get columns %)) (:columns leaf)))
+              ;; A paged reference may change width between physical pieces.
+              ;; Paged presence and filter columns can share the same kernel
+              ;; by intersecting their physical intervals at execution time.
+              (if (and leaf (not (:pages (get columns attr))))
                 (assoc out alias (assoc leaf :parent other))
                 out))
             out)))
@@ -154,8 +157,19 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
 (defn- absorb-leaf! [mask weights node cols {:keys [shape columns cutoff]}]
   (let [{:keys [cache compile]} *compiler*
         f (branch/resolve! cache shape compile)
-        inputs (mapv cols columns)]
-    (with-sums! mask weights #(f node inputs mask % cutoff))))
+        [presence reference filter :as inputs] (mapv cols columns)]
+    (with-sums! mask weights
+      (fn [sums]
+        (if (or (:pages presence) (:pages filter))
+          ;; Every intersection is disjoint, and each kernel adds to the same
+          ;; parent sums. The kernel checks all three presence bitmaps.
+          (doseq [[lo hi filter] (columns/pieces-between filter (:lo node) (:hi node))
+                  [plo phi presence] (columns/pieces-between presence (max lo (:lo node))
+                                                             (min hi (:hi node)))]
+            (let [lo (max lo plo (:lo node)) hi (min hi phi (:hi node))]
+              (when (<= lo hi)
+                (f (assoc node :lo lo :hi hi) [presence reference filter] mask sums cutoff))))
+          (f node inputs mask sums cutoff))))))
 
 (defn- initialize-weights! [mask weights]
   (let [p (cpp/unbox (:* int64_t) weights)

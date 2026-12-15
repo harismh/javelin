@@ -81,11 +81,11 @@ while a prepared query remains live.
 The [STATS-CEB experiment](benchmarks/stats-ceb/pages.md) combines
 three sparse `postLinks` attributes, a dense score and pooled values.
 It checks all 146 counts and the changed facts through compaction and
-reopen. The [255-commit replay](benchmarks/stats-ceb/pages.md#transactional-replay)
-exposed a regression in queries over edited columns that persisted after
-compaction. Profile scans and joins across page boundaries against the
-contiguous layout. Test longer retention windows and repeated compaction
-before choosing a default layout or scaling to IMDb.
+reopen. The [paged scan and join comparison](benchmarks/stats-ceb/paged-queries.md)
+shows that the 255-commit replay recovered its query performance before
+and after compaction. Investigate the extra write time and peak footprint
+relative to the contiguous layout. Test longer retention windows and
+repeated compaction before choosing a default layout or scaling to IMDb.
 
 [ADR-0014 · Snapshot lifetime and paged columns](doc/adr/0014-revision-bound-storage.md) ·
 [Generation ownership and batch visibility](doc/snapshot-lifetime.md)

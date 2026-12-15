@@ -1,7 +1,10 @@
 (ns column-page-checks
-  (:require [javelin.columns.overlay :as overlay]
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.columns.overlay :as overlay]
             [javelin.core :as d]
-            [javelin.query.count-tree :as count-tree]))
+            [javelin.query.count-tree :as count-tree]
+            [javelin.query.masks :as masks]))
 
 (def root (first *command-line-args*))
 (def schema {:user/id {:db/valueType :db.type/long}
@@ -22,11 +25,52 @@
            {:db/id 335601 :link/owner 10 :link/kind 3 :link/label "other"}])
 (def far 4294967390)
 
+(defn- check-presence! [view attr lo hi]
+  (let [col (get-in view [:columns attr])
+        layout (columns/pieces col)]
+    (when (:pages col)
+      (assert (identical? layout (columns/pieces col)))
+      (assert (= (vec (filter (fn [[from through]] (and (<= from hi) (<= lo through))) layout))
+                 (columns/pieces-between col lo hi))))
+    (doseq [missing? [false true]]
+      (let [mask (masks/allocate {:lo lo :hi hi} 1)]
+        (try
+          (doseq [eid (range lo (inc hi)) :when (zero? (mod eid 3))]
+            (io/write-byte! (:ptr mask) (- eid lo) 0))
+          (masks/presence! mask col missing?)
+          (doseq [eid (range lo (inc hi))]
+            (assert (= (if (and (not (zero? (mod eid 3)))
+                                (= missing? (nil? (columns/probe view attr eid)))) 1 0)
+                       (io/u8 (:ptr mask) (- eid lo)))))
+          (finally (masks/release! mask)))))))
+
+(defn- check-numeric! [view attr]
+  ;; Clip both ends of a page, cross empty intervals, and preserve the
+  ;; candidates already rejected by a different attribute.
+  (let [col (get-in view [:columns attr])]
+    (doseq [[lo hi] [[4 27] [3 38] [10 10] [19 26] [27 37]]
+            invert? [false true]]
+      (let [mask (masks/allocate {:lo lo :hi hi} 1)]
+        (try
+          (when (<= lo 9 hi) (io/write-byte! (:ptr mask) (- 9 lo) 0))
+          (masks/presence! mask col false)
+          (masks/numeric! mask col 8 27 invert?)
+          (doseq [eid (range lo (inc hi))]
+            (let [value (columns/probe view attr eid)
+                  keep? (and (not= 9 eid) (some? value) (not= invert? (<= 8 value 27)))]
+              (assert (= (if keep? 1 0) (io/u8 (:ptr mask) (- eid lo))))))
+          (finally (masks/release! mask)))))))
+
 (defn- compare! [path reference expected-count]
   (d/with-transactional-columns path
     (fn [view]
       (assert (= (d/datoms reference :eav) (d/datoms view :eav)))
       (assert (= expected-count (count-tree/run query view) (d/count-query query view)))
+      (check-presence! view :link/owner 75 171)
+      (check-presence! view :link/owner 200 220)
+      (check-presence! view :link/owner 335599 335610)
+      (check-presence! view :link/score 99 110)
+      (check-presence! view :link/score (- far 4) (+ far 4))
       (:copy-stats view))))
 
 (let [path (str root "/store")
@@ -100,6 +144,7 @@
           (assert (= @expected (d/datoms view :eav)))
           (assert (= [3 19 35] (vec (keys (get-in view [:columns :a :pages])))))
           (assert (zero? (get-in view [:columns :a :pages 19 :count])))
+          (check-numeric! view :a)
           (let [{:keys [pages copy-stats]} (d/compact-transactional-columns! writer)]
             (assert (= 3 pages))
             (assert (= (+ 65 65 33) (:bytes copy-stats))))

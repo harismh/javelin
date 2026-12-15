@@ -84,14 +84,14 @@
                                       (integer? page-offset) (<= 0 page-offset (dec page-size)))
                                  "Invalid compacted column layout" {:attribute attr})
                        (assoc out attr
-                         (assoc descriptor :base (get out attr)
+                         (columns/cache-pieces (assoc descriptor :base (get out attr)
                                 :pages (into (sorted-map)
                                          (map (fn [[at page]]
                                                 (io/check (and (integer? at)
                                                                (= at (columns/block-start at page-size page-offset)))
                                                           "Unaligned compacted column page" {:attribute attr :page at})
                                                 [at (load-page txn attr type page-size at page)]))
-                                         pages))))
+                                         pages)))))
                      (:columns original) (:paged generation {}))]
           (f (assoc original :columns cols
                     :attribute-order (vec (sort (keys cols)))
@@ -117,7 +117,7 @@
     (overlay/attribute-patches db (read-replacements txn (:high-id header)))))
 
 (defn- detach-physical [col]
-  (when col (dissoc col :values :bitmap :pool)))
+  (when col (dissoc col :values :bitmap :pool :piece-cache)))
 
 (defn- detach-column [col]
   (if (:pages col)

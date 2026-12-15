@@ -162,6 +162,27 @@
     (column-type columns attr)
     [entity attr :sql-min]))
 
+(defn- ascending-bound [[op a b :as form]]
+  (when (= 3 (count form))
+    (case op
+      <  ['< a b]
+      >  ['< b a]
+      <= ['<= a b]
+      >= ['<= b a]
+      nil)))
+
+(defn- append-filter [columns filters form]
+  ;; Adjacent bounds on the same required numeric field can use the
+  ;; existing chained comparison. Keep boolean subexpressions opaque.
+  (if-let [[op a b] (when (seq filters) (ascending-bound form))]
+    (let [[prior x y] (ascending-bound (peek filters))
+          attr (if (keyword? a) a b)]
+      (if (and (= prior op) (or (= y attr a) (= b attr x))
+               (#{"l" "r"} (get-in columns [attr :type])))
+        (conj (pop filters) (if (= a attr) (list op x attr b) (list op a attr y)))
+        (conj filters form)))
+    (conj filters form)))
+
 (defn- lower-expressions [columns {:keys [attrs fields] :as indexed} clauses]
   (reduce
     (fn [out clause]
@@ -174,7 +195,7 @@
             (assoc-in out [:optional output] (optional-field columns indexed call output)))
           (let [{:keys [owners replace]} (predicate-on columns attrs fields call)
                 owner (first (sort owners))]
-            (update-in out [:filters owner] (fnil conj []) (replace owner))))))
+            (update-in out [:filters owner] #(append-filter columns (or % []) (replace owner)))))))
     {:filters {} :optional {}}
     clauses))
 

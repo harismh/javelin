@@ -25,6 +25,9 @@
   '[:find ?post ?owner :in $ ?cutoff
     :where [?post :post/owner ?owner] [?owner :person/name _] [?post :post/rank ?rank]
            [(<= ?rank ?cutoff)]])
+(def bounded-ranks
+  '[:find ?post :in $ ?low ?high
+    :where [?post :post/rank ?rank] [(>= ?rank ?low)] [(<= ?rank ?high)]])
 (def point
   '[:find (min ?rank) :where [?post :post/rank ?rank] [?post :post/owner 10]])
 (def options {:result :count})
@@ -44,6 +47,8 @@
     ;; Each shape must fuse presence, comparison and reduction without a mask.
     (with-redefs [masks/allocate (fn [& _] (throw (ex-info "Unexpected row mask" {})))]
       (assert (= [[3]] (d/q parameterized-minimum db 3)))
+      (assert (= [[8]] (d/q '[:find (min ?r) :where [?p :post/rank ?r]
+                               [(>= ?r 4)] [(<= ?r 8)]] db)))
       (assert (= [[1999]] (d/q filtered-year db 5)))
       (assert (= [[int64/maximum]] (d/q sparse db 6)))
       (assert (= [[int64/minimum]] (d/q sparse db -2)))
@@ -108,6 +113,13 @@
           (d/abort-transact pending))
         (d/transact! writer [[:db/add 20 :post/rank 9]])
         (let [current (d/db writer)]
+          (d/with-transactional-columns path
+            (fn [view]
+              (assert (get-in view [:columns :post/rank :pages]))
+              (doseq [[low high expected] [[8 8 1] [8 9 2] [9 8 0]
+                                            [int64/minimum int64/maximum 2]]]
+                (assert (= expected (d/count-query bounded-ranks view low high)
+                            (count (d/q bounded-ranks view low high)))))))
           (assert (= [[2000]] (d/execute-prepared ranked [9])))
           (assert (empty? (d/execute-prepared ranked old [9])))
           (assert (= :weighted-tree (method (d/explain options counts current 5))))

@@ -136,7 +136,7 @@ def capture(process, observations, memory):
         raise RuntimeError("Incomplete benchmark output")
 
 
-def measure(engine, data, folder, out, tree, runs, lazy):
+def measure(engine, data, folder, out, tree, runs, lazy, binary=None):
     check_data(data)
     digest = change_digest(folder)
     if digest != CHANGES:
@@ -152,7 +152,7 @@ def measure(engine, data, folder, out, tree, runs, lazy):
             raise ValueError("Supply --tree pointing to the compiled Datalevin source directory")
         cmd = ["clojure", "-J-Xmx5g", "-M:dev", HERE / "transaction_datalevin.clj"]
     else:
-        cmd = [DATA / "transaction-bench"]
+        cmd = [binary.resolve() if binary else DATA / "transaction-bench"]
         tree = ROOT
     cmd += [data, folder, store, str(runs)]
     metadata = {"engine": engine, "passes": runs, "inputs": INPUTS,
@@ -179,17 +179,20 @@ def main():
     parser.add_argument("workdir", type=Path)
     parser.add_argument("--data", type=Path, default=DATA)
     parser.add_argument("--tree", type=Path, help="Datalevin source tree for the JVM driver")
+    parser.add_argument("--binary", type=Path, help="Use a separately built Javelin transaction-bench")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--lazy", action="store_true", help="Use Javelin's bounded column writer")
     args = parser.parse_args()
     if args.lazy and args.action != "javelin":
         parser.error("--lazy requires javelin")
+    if args.binary and args.action != "javelin":
+        parser.error("--binary requires javelin")
     out = args.workdir.resolve()
     folder = out / "updates"
     if args.action == "prepare":
         prepare(args.data.resolve(), folder)
     else:
-        measure(args.action, args.data.resolve(), folder, out, args.tree, args.runs, args.lazy)
+        measure(args.action, args.data.resolve(), folder, out, args.tree, args.runs, args.lazy, args.binary)
 
 
 if __name__ == "__main__":

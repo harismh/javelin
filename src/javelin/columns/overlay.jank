@@ -331,7 +331,9 @@ inline int64_t population(char const *bits, size_t n) {
                            (vswap! stats measure-page size page false)
                            page))
             patched (columns/with-read base
-                      #(update-columns (:columns base) header patches counts patch-page))]
+                      #(reduce (fn [cols attr] (update cols attr columns/cache-pieces))
+                               (update-columns (:columns base) header patches counts patch-page)
+                               (keys patches)))]
         (f (assoc (dissoc base :directory) :columns patched
                   :attribute-order (vec (sort (keys patched)))
                   :attribute-counts counts :count (reduce + 0 (vals counts))

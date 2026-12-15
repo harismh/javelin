@@ -98,8 +98,9 @@ replay matched Datalevin on 2,628 timed counts before compaction and
 The paged writer regressed on this workload. Before any edits the
 two passes took 544 ms each, compared with 522 ms previously. At 25%
 the gap widened to about 152 ms. Only about 3 ms of that difference
-was view setup. The gap persisted after compaction, so the next step
-is to profile scans and joins over many page boundaries. The comparison
+was view setup. The gap persisted after compaction. A
+[follow-up experiment](paged-queries.md) measures changes to scans and
+joins over many page boundaries. The original comparison
 uses archived December 13 baselines. It cannot isolate the cost of
 page boundaries from other changes between builds. Datalevin builds
 indexes at admission and returns full reports. The Javelin column writer

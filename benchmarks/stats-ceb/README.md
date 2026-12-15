@@ -11,7 +11,9 @@ cost of opening each fresh view alongside the query times. The
 [column writer replay](transactions.md#column-writer) measures the same
 edits with only the affected entities in memory. The
 [page experiment](pages.md) varies block size across a dense edit,
-three sparse attributes and a small set of typed fixture values. A
+three sparse attributes and a small set of typed fixture values. The
+[paged query comparison](paged-queries.md) measures how much time the
+same scans and joins take on contiguous and paged columns. A
 [planner check](results/2026-12-13/planner/README.md) compares ordinary
 snapshots and explicit column reads on the compacted database.
 The [filtered minimum experiment](#compiled-filtered-minima) uses the same

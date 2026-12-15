@@ -344,26 +344,60 @@
 (defn block-start [e size offset]
   (- e (mod (- e offset) size)))
 
-(defn pieces
-  "Disjoint [lo hi physical-column] intervals in entity order. The logical
-   column can share all untouched intervals with its original mapping."
-  [{:keys [pages base count lo hi page-size] :as col}]
+(defn- build-pieces [{:keys [pages base count lo hi page-size] :as col}]
   (cond
-    (zero? count) []
+    (zero? (or count 0)) []
     (nil? pages) [[lo hi col]]
     :else
-    (let [tail (fn [pieces from through]
-                 (let [start (max from (:lo base 0))
-                       end (min through (:hi base -1))]
-                   (if (and (pos? (:count base 0)) (<= start end))
-                     (conj pieces [start end base]) pieces)))
-          [out start] (reduce
-                        (fn [[out start] [at page]]
-                          [(cond-> (tail out start (dec at))
-                             (pos? (:count page)) (conj [(:lo page) (:hi page) page]))
-                           (+' at page-size)])
-                        [[] lo] pages)]
-      (tail out start hi))))
+    (let [base? (pos? (:count base 0))
+          base-lo (:lo base 0)
+          base-hi (:hi base -1)
+          shared (fn [out from through]
+                   (let [start (max from base-lo)
+                         end (min through base-hi)]
+                     (if (and base? (<= start end))
+                       (conj! out [start end base]) out)))]
+      (loop [out (transient []) start lo remaining (seq pages)]
+        (if-let [[at page] (first remaining)]
+          (let [out (shared out start (dec at))]
+            (recur (if (pos? (:count page)) (conj! out [(:lo page) (:hi page) page]) out)
+                   (+' at page-size) (next remaining)))
+          (persistent! (shared out start hi)))))))
+
+(defn cache-pieces
+  "Retain the immutable interval layout for this borrowed column view."
+  [col]
+  (assoc col :piece-cache (delay (build-pieces col))))
+
+(defn pieces
+  "Disjoint [lo hi physical-column] intervals in entity order."
+  [col]
+  (if-let [cached (:piece-cache col)] @cached (build-pieces col)))
+
+(defn- first-piece-ending-at-or-after [sections lo]
+  (loop [l 0 r (count sections)]
+    (if (< l r)
+      (let [mid (+ l (quot (- r l) 2))]
+        (if (< (nth (nth sections mid) 1) lo)
+          (recur (inc mid) r)
+          (recur l mid)))
+      l)))
+
+(defn pieces-between
+  "Return whole physical intervals that intersect the inclusive range."
+  [{from :lo through :hi cnt :count :as col} lo hi]
+  (cond
+    (or (zero? (or cnt 0)) (> lo hi) (> lo through) (< hi from)) []
+    (<= lo from through hi) (pieces col)
+    :else
+    (let [sections (pieces col)
+          start (first-piece-ending-at-or-after sections lo)
+          end (first-piece-ending-at-or-after sections hi)
+          end (if (and (< end (count sections))
+                       (<= (nth (nth sections end) 0) hi))
+                (inc end)
+                end)]
+      (if (< start end) (subvec sections start end) []))))
 
 (defn cell-at
   "Read a cell while the caller holds the mappings open."

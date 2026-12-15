@@ -26,6 +26,14 @@ interval, including any absent cells. An empty page hides a deleted
 interval. Untouched intervals still refer to the original buffers.
 String and tuple offsets are local to the physical page that owns them.
 
+Each borrowed view builds an ordered list of visible intervals for a
+paged column on first use. Scans seek to the intervals that overlap
+their entity range and write directly into the query's candidate mask.
+The list contains borrowed addresses. Compaction drops it when detaching
+the plan, and later views resolve their own mappings. A compiled count
+branch can accumulate across page intersections when the reference
+column is contiguous. Its code cache retains only the branch shape.
+
 [Compaction](../../src/javelin/columns/compact.jank) detaches its plan
 from the borrowed mappings. After each write it borrows the source of
 the next page again because a write can invalidate native pointers.
