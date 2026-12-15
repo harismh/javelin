@@ -4,9 +4,13 @@
   (:require [clojure.string :as str]
             [clojure.walk :as walk]))
 
+(def ^:private nul (str (char 0)))
+
 (defn- escape-nul [text]
   ;; jank 0.1 prints embedded NUL literally but its reader treats it as EOF.
-  (str/replace text (str (char 0)) "\\u0000"))
+  (if (str/includes? text nul)
+    (str/replace text nul "\\u0000")
+    text))
 
 (defn encode [value]
   (binding [*print-readably* true]

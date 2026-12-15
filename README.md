@@ -214,6 +214,10 @@ kept all ten checks on both engines. At four workers Javelin reached
 **1,167,450 reads/s** and Datalevin reached **842,026**. At eight,
 Javelin fell to **557,765** while Datalevin reached **1,463,473**.
 
+The [Datalog write comparison](benchmarks/ycsb/application.md) revisits
+A and B after changes to transaction processing. It reports results
+separately from the eight-workload run above.
+
 See the [chart, latency and CPU results](benchmarks/ycsb/steady.md),
 [allocation controls](benchmarks/ycsb/allocator/README.md),
 [worker profiles](benchmarks/ycsb/contention/prepared-runtime.md),

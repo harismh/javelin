@@ -1,0 +1,39 @@
+--- a/trace/src/javelin/store.jank
++++ b/trace/src/javelin/store.jank
+@@ -487,4 +487,5 @@
+
+ (defn- changes [before forms revision]
++  (lmdb/trace-mark 17)
+   (let [schema (tx/schema-for-tx (:schema before) (get-in before [:opts :closed-schema?]) forms)
+         root (:row-root before)
+@@ -493,4 +494,5 @@
+                      (:identity-index before) (:ave before)
+                      (when root #(generation/row root %)))
++        _ (lmdb/trace-mark 18)
+         updates (remove :report-only tx-data)
+         after (assoc before :revision revision :schema schema :high-id high-id
+@@ -509,4 +511,5 @@
+
+ (defn- persist-result! [txn before {:keys [after entities changed updates] :as result}]
++  (lmdb/trace-mark 19)
+   (let [;; An imported base has no complete on-disk AVE, so ave-range always
+         ;; uses the immutable in-memory index. Persist the column differences
+@@ -521,4 +524,5 @@
+                 (assoc :remote-ave-history
+                        (sparse/retire! txn before (:schema after) updates (:revision after))))]
++    (lmdb/trace-mark 20)
+     (doseq [e changed]
+       (let [attrs (get entities e)]
+@@ -529,8 +533,11 @@
+           (lmdb/store! txn (str "e/" e)
+                        (when (or (:transactional-base before) attrs) (edn/encode (or attrs {})))))))
++    (lmdb/trace-mark 21)
+     (assoc result :after after)))
+
+ (defn- persist-header! [txn data]
+-  (write-header! txn (dissoc data :entities :ave :identity-index :row-root :ordered-ave)))
++  (lmdb/trace-mark 22)
++  (write-header! txn (dissoc data :entities :ave :identity-index :row-root :ordered-ave))
++  (lmdb/trace-mark 23))
+
+ (defn- persist-changes! [txn before forms]

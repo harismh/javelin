@@ -54,4 +54,61 @@
 (check true (fails? #(tx/apply-tx {:n {:db/valueType :db.type/double}}
                                    {} 0 [{:db/id -1 :n (/ 0.0 0.0)}])))
 
+(defn- outcome [f]
+  (try [:ok (f)]
+       (catch cpp/jank.runtime.object_ref e [:error (ex-message e) (ex-data e)])))
+
+(let [schema {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+              :email {:db/valueType :db.type/string :db/unique :db.unique/value}
+              :name {:db/valueType :db.type/string}
+              :active {:db/valueType :db.type/boolean}
+              :score {:db/valueType :db.type/double}
+              :friend {:db/valueType :db.type/ref}
+              :labels {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+              :pair {:db/valueType :db.type/tuple :db/tupleTypes [:db.type/ref :db.type/long]}}
+      entities {0 {:key #{"zero"} :email #{"zero@example"} :active #{false}}
+                2 {:key #{"two"} :name #{"before"} :score #{0.0} :labels #{1 2} :friend #{0}}}
+      index (tx/identity-index schema entities)
+      forms [[:db/add [:key "two"] :name "after"]
+             [:db/add [:email "zero@example"] :active true]
+             [:db/add [:key "zero"] :active false]
+             [:db/add 0 :name "zero"]
+             [:db/retract 0 :active false]
+             [:db/retract 0 :active true]
+             [:db/retract 2 :name "before"]
+             [:db/retract 7 :name "missing"]
+             [:db/add 4294967311 :name "new"]
+             [:db/add 2 :score -0.0]
+             [:db/add 2 :score 1]
+             [:db/add 2 :score (/ 0.0 0.0)]
+             [:db/add 2 :active 3]
+             [:db/add [:key "missing"] :name "unresolved"]
+             [:db/add [:name "two"] :name "not a lookup"]
+             [:db/add 2 :unknown 1]
+             [:db/add 2 :friend [:key "zero"]]
+             [:db/add 2 :labels 3]
+             [:db/add 2 :pair [0 3]]
+             [:db/add 2 :key "zero"]
+             [:db/add -1 :name "temporary"]
+             [:db/retract -1 :name "unresolved-tempid"]
+             {:db/id [:key "two"] :name "map"}]]
+  (check true (fails? #(tx/schema-for-tx schema false [[:db/add 2 :db/id 7]])))
+  (doseq [form forms
+          [rows fetch] [[entities nil] [{} #(get entities %)]]]
+    (check (outcome #(tx/apply-tx schema rows 2 (list form) index nil fetch))
+           (outcome #(tx/apply-tx schema rows 2 [form] index nil fetch))))
+  (let [fetches (atom 0)
+        result (tx/apply-tx schema {} 2 [[:db/add [:key "two"] :name "after"]]
+                           index nil (fn [eid] (swap! fetches inc) (get entities eid)))]
+    (check 1 @fetches)
+    (check [{:e 2 :a :name :v "before" :added false}
+            {:e 2 :a :name :v "after" :added true}] (:tx-data result))
+    (check #{2} (:changed result))
+    (check #{0} (get-in result [:entities 2 :friend]))
+    (check index (:identity-index result)))
+  (let [with-tuple (assoc schema :key-name {:db/valueType :db.type/tuple
+                                           :db/tupleAttrs [:key :name]})
+        result (tx/apply-tx with-tuple entities 2 [[:db/add 2 :name "after"]] index)]
+    (check #{["two" "after"]} (get-in result [:entities 2 :key-name]))))
+
 (println :jank-transaction-checks-passed)

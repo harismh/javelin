@@ -1,6 +1,8 @@
 (ns datalog-batch-checks
   (:include "unistd.h" "string")
   (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.index :as index]
             [javelin.lmdb :as lmdb]
             [javelin.store :as store]
             [javelin.wal :as wal]
@@ -198,5 +200,33 @@
   (d/with-conn [c (d/create-conn path)]
     (assert (= 2 (wal-lsn c)))
     (assert (= 3 (:revision (d/db c)) (:rank (d/entity @c 6))))))
+
+;; Attribute prefixes are reused within a write, including replacements of
+;; the same value. A native commit outside the published root must still
+;; force a header read before applying the next ordinary transaction.
+(let [path (str root "/write-current")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (d/transact-ack! c [{:db/id 10 :key "a" :rank 0}])
+    (let [encode index/attr-key calls (atom [])]
+      (with-redefs [index/attr-key (fn [a] (swap! calls conj a) (encode a))]
+        (d/transact-ack! c [[:db/add 10 :rank 1] [:db/add 10 :rank 2]
+                            [:db/add 11 :rank 3]]))
+      (assert (= [:rank] @calls)))
+    (let [handle (store/checkpoint-handle c)]
+      (wal/transact handle
+        (fn [txn]
+          (let [h (edn/read-string (lmdb/lookup txn store/header-key))]
+            (lmdb/store! txn store/header-key
+              (edn/encode (-> h (assoc-in [:schema :extra] {:db/valueType :db.type/long})
+                              (update :revision inc))))))))
+    (let [report (d/transact! c [[:db/add 10 :extra 42]])]
+      (assert (= 3 (:revision (:db-before report))))
+      (assert (= 4 (:revision (:db-after report))))
+      (assert (= 42 (:extra (d/entity @c 10)))))
+    (d/transact-ack! c [[:db/add 10 :note (str "a" (char 0) "b")]]))
+  (d/with-conn [c (d/create-conn path)]
+    (assert (= (str "a" (char 0) "b") (:note (d/entity @c 10))))
+    (assert (= #{10} (set (map :e (d/index-range @c :rank 2 2)))))
+    (assert (= #{11} (set (map :e (d/index-range @c :rank 3 3)))))))
 
 (println :jank-datalog-batch-passed)

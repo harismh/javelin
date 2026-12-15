@@ -252,11 +252,19 @@
     (when (sequential? value)
       (keep (fn [[t v]] (when (= :db.type/ref t) v)) (map vector types value)))))
 
-(defn- change [schema unique identity-lookup tempids state [op raw-e a raw-v :as form]]
-  (let [e (if (lookup-ref? raw-e)
-            (or (get identity-lookup raw-e) (invalid "Nothing found for entity id" raw-e))
-            (resolve-id tempids identity-lookup raw-e))
-        type (when-let [spec (get schema a)] (:db/valueType spec :db.type/edn))
+(defn- resolve-entity [tempids identity-lookup raw-e]
+  (if (lookup-ref? raw-e)
+    (or (get identity-lookup raw-e) (invalid "Nothing found for entity id" raw-e))
+    (resolve-id tempids identity-lookup raw-e)))
+
+(defn- report-values [data e a old new added?]
+  (reduce (fn [data v]
+            (if (contains? new v) data
+              (conj data {:e e :a a :v v :added added?})))
+          data old))
+
+(defn- change-at [spec identity-lookup tempids state e [op _ a raw-v :as form]]
+  (let [type (when spec (:db/valueType spec :db.type/edn))
         v (if (= type :db.type/ref)
             (if (lookup-ref? raw-v)
               (or (get identity-lookup raw-v)
@@ -267,31 +275,33 @@
               :db.type/vec (try (mapv #(cpp/cast cpp/double (cpp/cast cpp/float (double %))) raw-v)
                                 (catch :default _
                                   (invalid "Invalid vector" form)))
-              :db.type/tuple (if-let [types (get-in schema [a :db/tupleTypes])]
+              :db.type/tuple (if-let [types (:db/tupleTypes spec)]
                                (explicit-tuple types raw-v tempids form) raw-v)
               :db.type/double (if (number? raw-v)
                                 (let [n (double raw-v)] (if (zero? n) 0.0 n))
                                 raw-v)
               raw-v))
         _ (when-not (value? type v) (invalid "Unknown attribute or invalid value" form))
-        owner (when (and (= op :db/add) (contains? unique a))
+        owner (when (and (= op :db/add) (:db/unique spec))
                 (get identity-lookup [a v]))
         _ (when (and owner (not= e owner))
             (invalid (str "Cannot add identity value " (pr-str [a v])
                           " because it belongs to entity " owner) form))
         old (get-in state [:entities e a] #{})
-        new (case op :db/retract (disj old v) :db/add (if (many? schema a) (conj old v) #{v}))]
+        new (case op
+              :db/retract (disj old v)
+              :db/add (if (= :db.cardinality/many (:db/cardinality spec))
+                        (conj old v)
+                        (if (and (= 1 (count old)) (contains? old v)) old #{v})))]
     (if (= old new) state
         (let [{:keys [entities changed tx-data]} state
               attrs (get entities e {})
               attrs (if (seq new) (assoc attrs a new) (dissoc attrs a))
               data (if (::scalar? state)
                      (conj tx-data {:e e :a a})
-                     (into tx-data
-                       (concat (for [x old :when (not (contains? new x))]
-                                 {:e e :a a :v x :added false})
-                               (for [x new :when (not (contains? old x))]
-                                 {:e e :a a :v x :added true}))))]
+                     (-> tx-data
+                         (report-values e a old new false)
+                         (report-values e a new old true)))]
           (assoc state
                  :entities (if (seq attrs) (assoc entities e attrs) (dissoc entities e))
                  :changed (conj changed e)
@@ -306,7 +316,8 @@
                    (= :db.cardinality/many (:db/cardinality %))) (vals schema))
     (invalid "Scalar transaction requires a cardinality-one nonunique schema" schema))
   (select-keys
-    (reduce (fn [state form] (change schema #{} {} {} state form))
+    (reduce (fn [state [_ raw-e a _ :as form]]
+              (change-at (get schema a) {} {} state (resolve-entity {} {} raw-e) form))
             {:entities entities :changed #{} :tx-data [] ::scalar? true} forms)
     [:entities :changed :tx-data]))
 
@@ -350,15 +361,14 @@
 (defn- apply-op [schema unique tempids state form]
   (let [identity-lookup (::identity-lookup state)
         [_ raw-e attr _] form
-        e (if (lookup-ref? raw-e)
-            (or (get identity-lookup raw-e) (invalid "Nothing found for entity id" raw-e))
-            (resolve-id tempids identity-lookup raw-e))
+        e (resolve-entity tempids identity-lookup raw-e)
+        spec (get schema attr)
         state (load-row state e)
         old-values (get-in state [:entities e attr] #{})
-        next-state (change schema unique identity-lookup tempids state form)
+        next-state (change-at spec identity-lookup tempids state e form)
         new-values (get-in next-state [:entities e attr] #{})
         next-state (if (and (some? (::ref-sources state))
-                            (= :db.type/ref (get-in schema [attr :db/valueType]))
+                            (= :db.type/ref (:db/valueType spec))
                             (not= old-values new-values))
                      (update next-state ::ref-sources update-ref-sources
                              e attr old-values new-values)
@@ -460,15 +470,34 @@
                              [id resolved])))
                     tempid-keys)}))
 
-(defn apply-tx
-  ([schema entities high-id tx-data]
-   (apply-tx schema entities high-id tx-data (identity-index schema entities)))
-  ([schema entities high-id tx-data existing-index]
-   (apply-tx schema entities high-id tx-data existing-index nil))
-  ([schema entities high-id tx-data existing-index ave]
-   (apply-tx schema entities high-id tx-data existing-index ave nil))
-  ([schema entities high-id tx-data existing-index ave fetch]
-   (let [dependents (reduce-kv (fn [out attr spec]
+(def ^:private scalar-types
+  #{:db.type/string :db.type/boolean :db.type/keyword
+    :db.type/long :db.type/double :db.type/instant})
+
+(defn- try-one-scalar [schema entities high-id forms existing-index fetch]
+  ;; One explicit scalar change needs no tempid allocation or upsert
+  ;; planning. Derived tuples still require the general dependency pass.
+  (when (and (vector? forms) (= 1 (count forms)))
+    (let [form (first forms)]
+      (when (and (vector? form) (= 4 (count form)))
+        (let [[op raw-e attr _] form
+              spec (get schema attr)]
+          (when (and (#{:db/add :db/retract} op)
+                     (scalar-types (:db/valueType spec))
+                     (not= :db.cardinality/many (:db/cardinality spec))
+                     (nil? (:db/unique spec))
+                     (or (eid? raw-e) (lookup-ref? raw-e))
+                     (not (some :db/tupleAttrs (vals schema))))
+            (let [e (resolve-entity {} existing-index raw-e)
+                  state (load-row {:entities entities :changed #{} :tx-data [] ::fetch fetch} e)]
+              (-> (change-at spec existing-index {} state e form)
+                  (dissoc ::fetch)
+                  (assoc :identity-index existing-index :tempids {}
+                         :high-id (if (and (= :db/add op) (eid? raw-e))
+                                    (max high-id raw-e) high-id))))))))))
+
+(defn- apply-general [schema entities high-id tx-data existing-index ave fetch]
+  (let [dependents (reduce-kv (fn [out attr spec]
                                  (reduce #(update %1 %2 (fnil conj []) attr)
                                          out (:db/tupleAttrs spec))) {} schema)
         raw-ops (operations tx-data)
@@ -550,4 +579,15 @@
           (assoc :identity-index (::identity-lookup result))
           (dissoc ::identity-lookup ::ref-sources ::tuple-cursor ::fetch)
           (assoc :tempids (apply dissoc tempids (filter (set implicit-ids) (keys tempids)))
-                 :high-id high))))))
+                 :high-id high)))))
+
+(defn apply-tx
+  ([schema entities high-id tx-data]
+   (apply-tx schema entities high-id tx-data (identity-index schema entities)))
+  ([schema entities high-id tx-data existing-index]
+   (apply-tx schema entities high-id tx-data existing-index nil))
+  ([schema entities high-id tx-data existing-index ave]
+   (apply-tx schema entities high-id tx-data existing-index ave nil))
+  ([schema entities high-id tx-data existing-index ave fetch]
+   (or (try-one-scalar schema entities high-id tx-data existing-index fetch)
+       (apply-general schema entities high-id tx-data existing-index ave fetch))))

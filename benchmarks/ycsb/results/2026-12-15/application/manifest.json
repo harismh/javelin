@@ -1,0 +1,206 @@
+{
+  "datalevin": "fc56446e29e0384e4ce5e373c29b6c524c263255",
+  "seed": 17,
+  "records": 10000,
+  "trace": 10000,
+  "insert_pool": 524288,
+  "durations_ms": [
+    5000,
+    3000,
+    3000,
+    3000
+  ],
+  "stride": {
+    "c": 257,
+    "e": 13,
+    "a": 13,
+    "b": 41
+  },
+  "footprint_ms": 100,
+  "sha256": {
+    "a-1-measured.edn": "54de9f902bc439748b67217db8fbb066a33b9d176ad09060746685f6a3c535fa",
+    "a-1-warmup.edn": "94c0345aa7653634669acb3657404edd90d8f440d57a831819384d7135ae40f8",
+    "b-1-measured.edn": "5ad75f8069cdf686f34d9bf512d64dfcdf5eafad5c59b2826a582027783f81fc",
+    "b-1-warmup.edn": "e58dfb0c4bb43f9b0461def09b7e1448989ce9714143912852e2dffd3d343faf",
+    "base.edn": "a389c9c321c86b5145f52617093b5afc99b015f9a7250f28a0946386ade2ea68",
+    "c-1-measured.edn": "c73f1303529d9f5242f0df3630eaa2bb8ac29f7439fa059f689a04fcdfd196bb",
+    "c-1-warmup.edn": "2035922a7362b17ce6927378d4897909b3afd4946c292f5e553feea48b2e5d28",
+    "e-1-measured.edn": "30812608171575f0979398c369d345cf657e7f785bb59550fcc51dd9f9527adf",
+    "e-1-warmup.edn": "2ed50576fb1ab4384f1fbe53e9322fd6ab324a5b0dd49c48d524dfd89f41e569",
+    "insert-keys.edn": "8cc0613fefe3757c9281e2ed88f6f71b83613c7d4564be833073af5ed6ce644b",
+    "workload.clj": "c6c90eb5f439942e53bb4c26e60d964eb359483fb4cc11d527e803a895d9f32f"
+  },
+  "builds": {
+    "base": {
+      "source_sha256": "61702507284aca836b6f69d2f3bd2bc4d0346249d4e28c36cbef241d6c879dd0",
+      "binary_sha256": "1ce5c3eca1f0fe49fe151f28d000b2a0e55ebf7f23e7e9aee67cbe33e3427454",
+      "driver_sha256": {
+        "steady_bench.cljc": "9f42846536d3e8ad504ae47cb1ebd5f1d42c42d6e40d1d1d97d6c239c664f66c",
+        "ycsb_bench.cljc": "2733b511f141eed96a81b4a52834490181b0e02f632f9dd899bccebccdd263db",
+        "generate.clj": "520881a2100ef1c4aead0d1adb1413078ccc1fae5e1d79f58b07721f227e48bf"
+      }
+    },
+    "optimized": {
+      "source_sha256": "7cafdc819ccd3f265e9ea5918eae5fb3e1d8fbe80f3b6e286232e53a9c4cd529",
+      "binary_sha256": "33460ae10ab3c038aeb81d025f8747b024606dee03403b0b4d1efaa75fa9c6ad",
+      "driver_sha256": {
+        "steady_bench.cljc": "9f42846536d3e8ad504ae47cb1ebd5f1d42c42d6e40d1d1d97d6c239c664f66c",
+        "ycsb_bench.cljc": "2733b511f141eed96a81b4a52834490181b0e02f632f9dd899bccebccdd263db",
+        "generate.clj": "520881a2100ef1c4aead0d1adb1413078ccc1fae5e1d79f58b07721f227e48bf"
+      }
+    },
+    "datalevin": {
+      "driver_sha256": {
+        "steady_bench.cljc": "9f42846536d3e8ad504ae47cb1ebd5f1d42c42d6e40d1d1d97d6c239c664f66c",
+        "ycsb_bench.cljc": "2733b511f141eed96a81b4a52834490181b0e02f632f9dd899bccebccdd263db",
+        "generate.clj": "520881a2100ef1c4aead0d1adb1413078ccc1fae5e1d79f58b07721f227e48bf"
+      }
+    }
+  },
+  "order": [
+    [
+      1,
+      "base",
+      "default",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      1,
+      "optimized",
+      "default",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      1,
+      "datalevin",
+      "default",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      1,
+      "datalevin",
+      "default",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      1,
+      "optimized",
+      "default",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      1,
+      "base",
+      "default",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      2,
+      "base",
+      "default",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      2,
+      "optimized",
+      "default",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      2,
+      "datalevin",
+      "default",
+      "datalog",
+      "b",
+      [
+        2,
+        4,
+        8
+      ]
+    ],
+    [
+      2,
+      "datalevin",
+      "default",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      2,
+      "optimized",
+      "default",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ],
+    [
+      2,
+      "base",
+      "default",
+      "datalog",
+      "a",
+      [
+        4,
+        8,
+        2
+      ]
+    ]
+  ]
+}

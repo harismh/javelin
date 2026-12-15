@@ -109,6 +109,8 @@ including 145.692 ms during the preceding DLMDB data sync. The
 include warmup. The table above excludes it.
 
 Applying transactions consumed the most writer time across both traces.
+The [transaction comparison](../ycsb/application.md) breaks down that time
+and tests changes to snapshot reuse, scalar transactions and index writes.
 The two long waits point to different storage calls. A longer run that
 captures the original multi-second stall is needed to explain it. The
 [run manifest](results/2026-12-15/write-stalls/manifest.json) records

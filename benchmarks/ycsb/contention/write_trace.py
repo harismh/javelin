@@ -4,12 +4,14 @@ import csv
 from collections import Counter
 from math import ceil
 from pathlib import Path
+from statistics import median
 import sys
 
 # These intervals are nested inside commit.
 NATIVE = {"pages": ("pages0", "sync0"), "data_sync": ("sync0", "meta0"), "metadata": ("meta0", "meta1")}
 MAIN = ("apply", "encode", "append", "wal", "commit", "publish")
 INTERVALS = {stage: (stage + "0", stage + "1") for stage in MAIN} | NATIVE
+APPLICATION = ("setup_ns", "change_ns", "snapshot_ns", "index_ns", "row_ns", "header_ns")
 
 
 def check(condition, reason):
@@ -65,7 +67,29 @@ def window_phases(lanes, batches, waits, bounds):
                    **{name + "_ns": t for name, t in costs.items()})
 
 
-def inspect(work, api, mix, trial, outliers, windows):
+def application_costs(batches, sizes, bounds):
+    """Keep only complete batches, since repeated per-write costs cannot be split at a deadline."""
+    totals = Counter()
+    per_write = {key: [] for key in (*APPLICATION, "apply_ns")}
+    for key, r in batches.items():
+        elapsed = r["apply1"] - r["apply0"]
+        remainder = elapsed - sum(r[name] for name in APPLICATION)
+        check(remainder >= 0 and r["writes"] == sizes[key], "Inconsistent application counters")
+        if r["apply0"] >= bounds[0] and r["apply1"] <= bounds[-1]:
+            totals.update(batches=1, writes=sizes[key], apply_ns=elapsed, other_ns=remainder)
+            totals.update({name: r[name] for name in APPLICATION})
+            for name in APPLICATION:
+                per_write[name].append(r[name] / sizes[key])
+            per_write["apply_ns"].append(elapsed / sizes[key])
+    check(totals["batches"] > 0, "No measured applications")
+    # One observation per physical batch. These are amortized stage
+    # costs, distinct from the request latency percentiles in summary.csv.
+    for name, values in per_write.items():
+        totals["median_per_write_" + name] = round(median(values), 3)
+    return totals
+
+
+def inspect(work, api, mix, trial, outliers, windows, applications):
     with (work / f"javelin-{api}-{mix}.csv").open() as stream:
         lanes = [r for r in csv.reader(stream) if r[0] == "lane"]
     requests = sum(int(r[5]) for r in lanes if r[3] == "3")
@@ -100,6 +124,9 @@ def inspect(work, api, mix, trial, outliers, windows):
     if bounds:
         windows.extend(dict(trial=trial, api=api, workload=mix.upper(), **r)
                        for r in window_phases(lanes, batches, waits, bounds))
+        if "setup_ns" in prior:
+            applications.append(dict(trial=trial, api=api, workload=mix.upper(),
+                                     **application_costs(batches, sizes, bounds)))
     for batch, times in writes:
         times["size"] = sizes[batch]
         p = previous.get(batch)
@@ -133,14 +160,14 @@ def inspect(work, api, mix, trial, outliers, windows):
 
 
 def main(out):
-    rows, outliers, windows = [], [], []
+    rows, outliers, windows, applications = [], [], [], []
     with (out / "summary.csv").open() as stream:
         for row in csv.DictReader(stream):
             if row["build"] != "trace":
                 continue
             trial, api, mix = row["trial"], row["api"], row["workload"]
             path = out / f"{trial}-trace-{api}-{mix.lower()}"
-            for result in inspect(path, api, mix.lower(), trial, outliers, windows):
+            for result in inspect(path, api, mix.lower(), trial, outliers, windows, applications):
                 rows.append([trial, api, mix, *result])
     check(rows, "Missing write traces")
     with (out / "phases.csv").open("w") as stream:
@@ -152,11 +179,13 @@ def main(out):
         writer = csv.DictWriter(stream, fieldnames=list(outliers[0]), lineterminator="\n")
         writer.writeheader()
         writer.writerows(outliers)
-    if windows:
-        with (out / "phase-windows.csv").open("w") as stream:
-            writer = csv.DictWriter(stream, fieldnames=list(windows[0]), lineterminator="\n")
+    for name, records in [("phase-windows", windows), ("application", applications)]:
+        if not records:
+            continue
+        with (out / f"{name}.csv").open("w") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(records[0]), lineterminator="\n")
             writer.writeheader()
-            writer.writerows(windows)
+            writer.writerows(records)
 
 
 if __name__ == "__main__":

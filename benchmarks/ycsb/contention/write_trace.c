@@ -12,6 +12,10 @@ enum { limit = 500000, events = 17 };
 struct request {
     long batch;
     uint64_t enter, exit, stamps[events];
+#ifdef TRACE_APPLICATION
+    uint64_t last, setup, change, snapshot, index, row, header;
+    unsigned writes, next;
+#endif
 };
 static struct request *rows;
 static _Atomic long count;
@@ -46,8 +50,39 @@ void m0_member(long request) {
     if (current) rows[request].batch = current;
 }
 
+#ifdef TRACE_APPLICATION
+/* Changes repeat for each logical transaction. Setup and header writes
+ * happen once per physical batch. Only the leader owns these counters. */
+static void application(struct request *r, unsigned step) {
+    uint64_t t = now();
+    if (r->next != step && !(step == 5 && !r->next && r->writes)) abort();
+    switch (step) {
+        case 0: /* enter changes */
+            if (!r->writes++) r->setup = t - r->stamps[1];
+            break;
+        case 1: r->change += t - r->last; break;
+        case 2: r->snapshot += t - r->last; break;
+        case 3: r->index += t - r->last; break;
+        case 4: r->row += t - r->last; break;
+        case 5: break; /* enter persist-header! */
+        case 6: r->header = t - r->last; break;
+        default: abort();
+    }
+    r->last = t;
+    r->next = step == 4 ? 0 : step + 1;
+}
+#endif
+
 void m0_mark(int event) {
     if (!current) return;
+#ifdef TRACE_APPLICATION
+    if (event >= events) {
+        application(rows + current, event - events);
+        return;
+    }
+    if (event == 2 && rows[current].next != 7) abort();
+#endif
+    if (event < 0 || event >= events) abort();
     uint64_t *stamp = &rows[current].stamps[event];
     /* A retry or a fallback with multiple commits would mix intervals. */
     if (*stamp) abort();
@@ -64,13 +99,23 @@ void m0_save(void) {
     FILE *out = path ? fopen(path, "wx") : NULL;
     if (!out || !origin) abort();
     fputs("request,batch,origin,enter,exit,lead,apply0,apply1,encode0,encode1,append0,append1,"
-          "wal0,wal1,commit0,pages0,sync0,meta0,meta1,commit1,publish0,publish1\n", out);
+          "wal0,wal1,commit0,pages0,sync0,meta0,meta1,commit1,publish0,publish1", out);
+#ifdef TRACE_APPLICATION
+    fputs(",writes,setup_ns,change_ns,snapshot_ns,index_ns,row_ns,header_ns", out);
+#endif
+    fputc('\n', out);
     for (long i = 1; i <= count; ++i) {
         const struct request *r = rows + i;
         fprintf(out, "%ld,%ld,%ld,%llu,%llu", i, r->batch, origin,
                 (unsigned long long)r->enter, (unsigned long long)r->exit);
         for (int j = 0; j < events; ++j)
             fprintf(out, ",%llu", (unsigned long long)rows[r->batch].stamps[j]);
+#ifdef TRACE_APPLICATION
+        fprintf(out, ",%u,%llu,%llu,%llu,%llu,%llu,%llu", r->writes,
+                (unsigned long long)r->setup, (unsigned long long)r->change,
+                (unsigned long long)r->snapshot, (unsigned long long)r->index,
+                (unsigned long long)r->row, (unsigned long long)r->header);
+#endif
         fputc('\n', out);
     }
     if (ferror(out) || fclose(out)) abort();

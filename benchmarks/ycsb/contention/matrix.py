@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run matched M0 processes serially. See ../m0.md for the build layout."""
+"""Run matched YCSB processes serially. See ../m0.md for the build layout."""
 import argparse
 import csv
 import hashlib
@@ -29,10 +29,15 @@ def cases(phase, builds):
         pairs = ["datalog-a", "kv-a", "datalog-b", "kv-b"]
         if phase == "mixed":
             pairs = ["kv-c", "kv-e", *pairs]
+        if phase == "application":
+            pairs = ["datalog-a", "datalog-b"]
         if phase == "stalls":
             # Both mixes crossed a two-worker deadline by over one second.
             pairs = ["kv-a", "datalog-b"]
+        # A trace holds one process-wide buffer for a single replay.
         widths = {"writes": [8], "stalls": [2]}.get(phase, [2, 4, 8])
+        if phase == "application" and builds == ["trace"]:
+            widths = [8]
         for i, pair in enumerate(pairs):
             for build in (builds if i % 2 == 0 else reversed(builds)):
                 yield build, pair, None, widths
@@ -147,7 +152,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("output")
-    parser.add_argument("phase", choices=["points", "mixed", "writes", "stalls", "profiles", "recovery"])
+    parser.add_argument("phase", choices=["points", "mixed", "writes", "stalls", "profiles", "recovery",
+                                          "application"])
     parser.add_argument("builds", nargs="+")
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--window-ms", type=int, default=3000)

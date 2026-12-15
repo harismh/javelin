@@ -271,6 +271,16 @@
              (= (:remote-history h) (:remote-history cached)))
       cached (open-snapshot txn h (:storage store) (:store-id store)))))
 
+(defn- write-current
+  "Use the published root when the active write transaction directly follows
+   its committed native ID. A missing or older publication requires a header
+   read, including after an external commit."
+  [store txn]
+  (let [{:keys [id snapshot]} @(:published store)]
+    (if (and (some? id) (= id (dec (lmdb/snapshot-id txn))))
+      snapshot
+      (read-current store txn))))
+
 (defn- refresh! [conn {:keys [published handle] :as store}]
   ;; Capture the root with the read transaction. A newer local publication
   ;; can win while we materialize an external commit. Never roll it back.
@@ -514,7 +524,7 @@
         after (if (:transactional-base before)
                 (delta/record! txn before after updates)
                 (assoc after :ave-overflow
-                  (reduce (partial index/persist! txn (:schema after)) (:ave-overflow before {}) updates)))
+                  (index/persist-all! txn (:schema after) (:ave-overflow before {}) updates)))
         after (cond-> after
                 (:sparse-base before) (update :fact-counts sparse/counts updates)
                 (:remote-history before)
@@ -551,7 +561,7 @@
         (when @writing (throw (ex-info "Use the transaction-bound connection for writes" {})))
         (let [[value after id] (wal/transact-growing handle
                                   (fn [txn]
-                                    (let [before (read-current store txn)
+                                    (let [before (write-current store txn)
                                           [value after] (f txn before)]
                                       [value after (when (not= (:revision before) (:revision after))
                                                      (lmdb/snapshot-id txn))])))]
@@ -642,7 +652,7 @@
       (let [batch (when (and (seq @members) (not @writing))
                     (wal/transact-growing handle
                       (fn [txn]
-                        (let [before (read-current store txn)]
+                        (let [before (write-current store txn)]
                           (when (batchable-snapshot? before)
                             (apply-batch! txn before requests))))))]
         (if-let [[after id outcomes] batch]
@@ -686,7 +696,7 @@
                   (wal/transact handle
                     (fn [txn]
                       (let [closed (atom false) aborted (atom false)
-                            before (read-current store txn)
+                            before (write-current store txn)
                             tx (atom before
                                  :meta {::store store ::closed closed
                                         ::writer {:txn txn :aborted aborted :owner? (owner-check)}})]

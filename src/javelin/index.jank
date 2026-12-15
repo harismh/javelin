@@ -68,16 +68,27 @@
   (when (get-in schema [attr :db/noindex])
     (throw (ex-info "Cannot probe unindexed attribute without an entity" {:attribute attr}))))
 
-(defn persist!
-  "Maintain complete AVE entries and count unencodable values for fallback scans."
-  [txn schema overflow {:keys [e a v added]}]
+(defn- persist-entry! [txn schema overflow {:keys [e a v added]} prefix]
   (if (get-in schema [a :db/noindex]) overflow
     (let [value (value-key (get-in schema [a :db/valueType]) v)
-          key (when value (str (attr-key a) value (int64/ordered-key e)))]
+          key (when value (str (prefix a) value (int64/ordered-key e)))]
       (if (and key (<= (count key) (nth txn 2)))
         (do (lmdb/store! txn key (when added (edn/encode [e a v]))) overflow)
         (let [n (+ (get overflow a 0) (if added 1 -1))]
           (if (pos? n) (assoc overflow a n) (dissoc overflow a)))))))
+
+(defn persist-all!
+  "Maintain AVE entries and count unencodable values for fallback scans.
+   Encode each indexed attribute prefix at most once per transaction."
+  [txn schema overflow datoms]
+  (let [prefixes (volatile! {})
+        prefix (fn [a]
+                 (or (get @prefixes a)
+                     (let [encoded (attr-key a)]
+                       (vswap! prefixes assoc a encoded)
+                       encoded)))]
+    (reduce (fn [counts datom] (persist-entry! txn schema counts datom prefix))
+            overflow datoms)))
 
 (defn add [ave e a v]
   (update-in ave [a v] (fnil conj #{}) e))

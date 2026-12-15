@@ -16,7 +16,14 @@ patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace.patch"
 layout=m0
 if [ -f "$work/trace/src/javelin/wal_log.jank" ]; then layout=m2; fi
 patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace-$layout.patch"
-"${CC:-cc}" -O2 -fPIC -pthread -dynamiclib "$lib/mdb.c" "$lib/midl.c" "$here/write_trace.c" \
+case "${2:-}" in
+  --application)
+    patch -s -l -F 0 -d "$work" -p1 < "$here/write-trace-apply.patch"
+    set -- -DTRACE_APPLICATION ;;
+  "") set -- ;;
+  *) echo "Expected --application or no second argument" >&2; exit 2 ;;
+esac
+"${CC:-cc}" "$@" -O2 -fPIC -pthread -dynamiclib "$lib/mdb.c" "$lib/midl.c" "$here/write_trace.c" \
   -o "$lib/libdlmdb.dylib"
 DLMDB_INCLUDE_DIR="$lib" DLMDB_LIBRARY="$lib/libdlmdb.dylib" JAVELIN_YCSB_BENCH="$work/trace-drivers" \
   "$root/script/build-jank-benchmark" steady "$work/trace/src" "$work/bin-trace"
