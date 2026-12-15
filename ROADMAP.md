@@ -57,7 +57,9 @@ comparisons for milestone reviews or reproducible regressions.
 M4 compiles [grouped counts across blocks](README.md#grouped-counts-across-blocks),
 chooses an access path for each incoming leaf and handles
 [multivalued attributes](README.md#counting-multivalued-attributes).
-Next, bound group memory and spill oversized partitions.
+The [analytics pilot](benchmarks/analytics/README.md) exercises grouped
+spilling, ordered limits, reference cycles and generated paged minima.
+Next, compile more of the arithmetic and filters used by analytical queries.
 
 ## M0 Measure contention
 
@@ -183,10 +185,17 @@ cover projection, `:with`, distinct counts and incoming multivalued references.
 [Transaction tests](test/jank/many_transactions.jank) compare with a row
 store through edits, compaction, reopen and checkpoint restore.
 
-Next, bound the memory used by group keys and distinct bindings. Spill
-oversized partitions and check duplicates across partitions. Vary the
-4,096-row execution batch independently of storage layout. Extend
-compilation to top-k queries and cyclic joins.
+[Spill tests](test/jank/group_spill.jank) force multiple runs for groups
+and distinct bindings. [Top-k tests](test/jank/top_k.jank) check heap
+size and duplicate elimination. [Reference cycles](test/jank/cyclic.jank)
+intersect neighbors in one revision. [Generated minima](test/jank/paged_minimum.jank)
+scan overlapping page intervals across gaps larger than 32 bits.
+
+Next, compile filtered sums and comparisons between columns. TPC-H Q6
+needs arithmetic over filtered rows. Q4 needs an existence check with a
+comparison of two dates on each line item. Compare the resulting plans
+with the current [pilot](benchmarks/analytics/README.md), vary the
+4,096-row batch independently of storage layout and test skewed graphs.
 
 Check results against the general evaluator or independent reference
 answers. Track compilation time, reuse, execution time and peak footprint

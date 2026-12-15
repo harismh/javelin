@@ -1,6 +1,31 @@
 (ns javelin.query.grouped
   "Reduce weighted root contributions into groups within one column snapshot."
-  (:require [javelin.columns :as columns]))
+  (:require [javelin.columns :as columns]
+            [javelin.query.spill :as spill]))
+
+(def ^:dynamic *observe-spill*
+  "Optional synchronous callback receiving completed spill statistics."
+  nil)
+
+(defn- reduce-stage [stage produce! rf init]
+  (let [{:keys [result stats]} (spill/aggregate {} produce! rf init)]
+    (when *observe-spill* (*observe-spill* (assoc stats :stage stage)))
+    result))
+
+(defn reduce-groups
+  "Reduce exact weighted group contributions as [acc key count]."
+  [produce! rf init]
+  (reduce-stage :groups produce! rf init))
+
+(defn reduce-basis
+  "Deduplicate projected basis keys globally, then count each once in its
+   group. Both stages can spill independently."
+  [produce! basis->group rf init]
+  (reduce-groups
+    (fn [group!]
+      (reduce-stage :basis produce!
+        (fn [_ basis _] (group! (basis->group basis) 1) nil) nil))
+    rf init))
 
 (defn- group-key [fields pool eid]
   (loop [at 0 key (transient [])]
@@ -12,25 +37,27 @@
           (recur (inc at) (conj! key value)))))))
 
 (defn aggregate
-  "Return a map of group-value vectors to exact counts. :db/id denotes the
-   root entity. Call produce! synchronously with an emitter taking a root
-   ID and a nonnegative integer weight. Missing fields and zero weights
-   do not contribute. :distinct-root counts each matched root once."
-  [{:keys [columns pool] :as db} attrs mode produce!]
-  (when-not (and (seq attrs) (#{:multiplicity :distinct-root} mode))
-    (throw (ex-info "Invalid grouped count specification" {:attributes attrs :mode mode})))
-  (let [fields (mapv #(if (= % :db/id) :db/id (get columns %)) attrs)
-        counts (volatile! (transient {}))
-        distinct? (= mode :distinct-root)
-        seen (when distinct? (volatile! (transient #{})))]
-    (letfn [(emit! [eid weight]
-              (when-not (and (integer? eid) (<= 0 eid 9223372036854775807)
-                             (integer? weight) (not (neg? weight)))
-                (throw (ex-info "Invalid grouped count contribution" {:eid eid :weight weight})))
-              (when (and (pos? weight) (or (not distinct?) (not (contains? @seen eid))))
-                (when-let [key (group-key fields pool eid)]
-                  (when distinct? (vswap! seen conj! eid))
-                  (vreset! counts (assoc! @counts key (+' (get @counts key 0)
-                                                          (if distinct? 1 weight)))))))]
-      (columns/with-read db #(produce! emit!))
-      (persistent! @counts))))
+  "Reduce group-value vectors and exact counts. The four-argument form
+   returns a map. :db/id denotes the root entity. Missing fields and zero
+   weights do not contribute. :distinct-root counts each matched root once."
+  ([db attrs mode produce!]
+   (persistent! (aggregate db attrs mode produce!
+                  (fn [out key n] (assoc! out key n)) (transient {}))))
+  ([{:keys [columns pool] :as db} attrs mode produce! rf init]
+   (when-not (and (seq attrs) (#{:multiplicity :distinct-root} mode))
+     (throw (ex-info "Invalid grouped count specification" {:attributes attrs :mode mode})))
+   (let [fields (mapv #(if (= % :db/id) :db/id (get columns %)) attrs)
+         distinct? (= mode :distinct-root)
+         produce-groups!
+         (fn [add!]
+           (letfn [(emit! [eid weight]
+                     (when-not (and (integer? eid) (<= 0 eid 9223372036854775807)
+                                    (integer? weight) (not (neg? weight)))
+                       (throw (ex-info "Invalid grouped count contribution" {:eid eid :weight weight})))
+                     (when (pos? weight)
+                       (when-let [key (group-key fields pool eid)]
+                         (if distinct? (add! [key eid] 1) (add! key weight)))))]
+             (columns/with-read db #(produce! emit!))))]
+     (if distinct?
+       (reduce-basis produce-groups! first rf init)
+       (reduce-groups produce-groups! rf init)))))

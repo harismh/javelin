@@ -5,6 +5,7 @@
             [javelin.query :as query]
             [javelin.query.branch :as branch]
             [javelin.query.count-tree :as count-tree]
+            [javelin.query.cyclic :as cyclic]
             [javelin.query.expression :as expr]
             [javelin.query.group-count :as group-count]
             [javelin.query.hybrid :as hybrid]
@@ -131,7 +132,8 @@
         (let [report (projection/describe indexed)]
           {:access-path-selected? true
            :preferred-access-plan report :selected-plan-alternative report}))
-      (if-let [[status result] (group-count/dispatch mode count? form inputs binder source)]
+      (if-let [[status result] (or (cyclic/dispatch mode count? form inputs)
+                                   (group-count/dispatch mode count? form inputs binder source))]
         (if (= status :result) result (generic-query mode count? form inputs source result))
         (if-let [plan (hybrid/plan database form inputs source)]
           (hybrid/run mode count? database plan

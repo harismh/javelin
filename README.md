@@ -563,8 +563,11 @@ compiles. The filter and minimum can use the same signed integer column
 or two columns on one entity. Dense loops visit every row. Sparse loops
 read packed presence bits and skip missing values. Each loop tests the
 bounds and updates the minimum in one pass. The plan shows the generated
-jank form, and each call supplies its own columns and bounds. Joins and
-additional predicates keep their existing evaluation paths.
+jank form, and each call supplies its own columns and bounds. For
+[paged columns](test/jank/paged_minimum.jank) the compiler runs a loop
+on each overlapping pair of intervals. A gap between widely separated
+entity IDs costs no mask space. The same loops handle a single signed
+integer minimum without a filter.
 
 Following [Gravity's approach](https://pgrust.com/blog/programming-at-light-speed/),
 the [branch experiment](benchmarks/stats-ceb/README.md#compiled-count-branches)
@@ -640,6 +643,34 @@ adjacent offsets without decoding tags. Look for `:strategy :packed-many`
 and `:offset-count? true` under `:selected-plan-alternative` in `d/explain`.
 Unsupported shapes and counts that exceed the execution limits use the
 general evaluator.
+
+### Cyclic joins and top-k results
+
+Which ten people start the most friendship triangles? If each friendship
+is stored in both directions, ordering the three IDs counts each triangle
+once. Keeping `?c` in `:with` preserves separate triangles that share
+their first two people.
+
+```clojure
+[:find ?a (count ?b) :with ?c
+ :where [?a :person/knows ?b]
+        [?b :person/knows ?c]
+        [?c :person/knows ?a]
+        [(< ?a ?b)] [(< ?b ?c)]
+ :order-by [1 :desc 0 :asc] :limit 10]
+```
+
+The [cyclic join](src/javelin/query/cyclic.jank) intersects the outgoing
+neighbors of `?b` with the incoming neighbors of `?a`. Without a reverse
+index it can check the closing edge directly. The planner recognizes
+simple cycles of three to eight typed reference edges.
+
+The [group reducer](src/javelin/query/spill.jank) buffers keys and counts.
+When the buffer fills, it writes a sorted run to a temporary directory and
+merges equal keys across runs. The [top-k operator](src/javelin/query/top_k.jank)
+keeps the best `offset + limit` rows in a heap, so this query sorts just
+ten final rows. See the [analytics checks](benchmarks/analytics/README.md)
+for the query, reference answers and spill measurements.
 
 ### Search
 
@@ -769,11 +800,13 @@ over imported columns. We also run STATS-CEB after
 [YCSB](benchmarks/ycsb/README.md) covers the six embedded KV and Datalog
 workloads. [Time-based runs](benchmarks/ycsb/steady.md) cover A, B, C
 and E. Remote clients and timed runs of D and F remain open.
-The other 11 suites in [Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
-still need jank runners and result checks.
+The [analytics checks](benchmarks/analytics/README.md) cover TPC-H Q4
+and Q6 and LDBC SNB IS1 and IS3. The remaining work from
+[Datalevin at `fc56446e`](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
+includes the following suites.
 
-- **Joins and analytics** — TPC-H and the TPC-DS-derived DSB workload.
-- **Graph queries and rules** — LDBC SNB interactive reads, OpenRuleBench,
+- **Joins and analytics** — the remaining TPC-H queries and the TPC-DS-derived DSB workload.
+- **Graph queries and rules** — the remaining LDBC SNB interactive reads, OpenRuleBench,
   Math Genealogy and DataScript.
 - **Writes and concurrency** — Write and the TPC-C-derived transaction benchmark.
 - **Search and access paths** — iDOC, Wikipedia full-text search and the
@@ -801,8 +834,10 @@ with `:db/noindex true`.
 
 ### Large queries and deployment
 
-Javelin keeps query intermediates in memory. Disk spilling, read replicas
-and automatic failover remain unported. The [server](#loopback-service)
+Typed grouped counts can spill to disk. General evaluation, unbounded
+sorting and returning large relations can still consume memory proportional
+to their inputs or outputs. Read replicas and automatic failover remain
+unported. The [server](#loopback-service)
 currently serves local clients only.
 
 ## What's next
@@ -824,7 +859,7 @@ logical revision of its rows and index entries.
 | [M1 · Storage](ROADMAP.md#m1-make-snapshots-disk-backed) | Preserve each transaction report within a batch and compact sparse edits without copying entire columns. |
 | [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Compare DLMDB copies and external blocks by restoring a fresh store after an interrupted commit or compaction. |
 | [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Extend hybrid queries to document paths and reverse references. Measure search recall, write cost and retained memory. |
-| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Bound memory for [grouped counts](#counting-multivalued-attributes), spill large partitions and compile cyclic joins. |
+| [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Extend compiled aggregation to more analytical queries and measure [cyclic joins and top-k results](#cyclic-joins-and-top-k-results) on larger graphs. |
 | [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Serve complete revisions on replicas and bound how much old data readers can retain. |
 
 See the [roadmap](ROADMAP.md) for validation plans and the

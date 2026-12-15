@@ -1,0 +1,223 @@
+(ns javelin.query.cyclic
+  "Close simple reference cycles by intersecting the last two neighborhoods."
+  (:require [javelin.columns :as columns]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.query.group-count :as group-count]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.postings :as postings]
+            [javelin.store :as store]))
+
+(defn- edge? [db clause]
+  (and (vector? clause) (= 3 (count clause))
+       (let [[a attr b] clause
+             spec (get-in db [:schema attr])]
+         (and (keyword? attr) (expr/variable? a) (expr/variable? b) (not= a b)
+              (= :db.type/ref (:db/valueType spec)) (not (:db/noindex spec))))))
+
+(defn- predicate? [bound clause]
+  (and (vector? clause) (= 1 (count clause)) (seq? (first clause))
+       (let [[op & args] (first clause)]
+         (and (contains? '#{< <= > >= = not=} op) (<= 2 (count args) 3)
+              (every? #(or (integer? %) (contains? bound %)) args)))))
+
+(defn- request [database form inputs count?]
+  (let [{:keys [find where with] :as q} (query/sections form)
+        params (get q :in '[$])]
+    (when (and (<= 3 (count where) 20)
+               (every? #{:find :where :in :order-by :offset :limit :keys :syms :strs :with} (keys q))
+               (= '$ (first params)) (every? expr/variable? (rest params))
+               (= (count params) (count inputs) (count (set params))))
+      (let [edges (filterv #(edge? database %) where)
+            nodes (mapcat (fn [[a _ b]] [a b]) edges)
+            aliases (set nodes)
+            values (zipmap (rest params) (rest inputs))
+            groups (filterv expr/variable? find)
+            aggregate (first (remove expr/variable? find))
+            raw? (and count? (not (contains? q :find)))
+            tests (remove (set edges) where)]
+        (when (and (<= 3 (count edges) 8) (= (count edges) (count aliases))
+                   (every? #(= 2 %) (vals (frequencies nodes)))
+                   (every? #(or (not (contains? values %)) (pos-int? (get values %))) aliases)
+                   (every? #(predicate? (into aliases (keys values)) %) tests)
+                   (every? aliases groups)
+                   (or raw?
+                       (and (seq find) (= (count find) (count groups)) (empty? with))
+                       (and (= (count find) (inc (count groups)))
+                            (seq? aggregate) (= 2 (count aggregate))
+                            (contains? '#{count count-distinct} (first aggregate))
+                            (contains? aliases (second aggregate)) (every? aliases with))))
+          {:query q :values values :groups groups :aggregate aggregate :raw? raw?
+           :edges edges :attrs (set (map second edges)) :aliases aliases
+           :tests (mapv first tests)})))))
+
+(defn- filters-by-step [root steps values tests]
+  ;; Test each comparison as soon as its operands are available. In an
+  ;; ordered triangle a < b < c, reject b <= a before fetching b's edges.
+  (let [slots (zipmap (map #(nth % 2) steps) (range))
+        level (fn [form]
+                (reduce max 0 (keep slots (remove (conj (set (keys values)) root)
+                                                  (expr/variables form)))))
+        filters (group-by level tests)]
+    (mapv (fn [i] (mapv expr/compile-call (get filters i))) (range (count steps)))))
+
+(defn- reverse-step [[a attr b reverse?]]
+  [b attr a (not reverse?)])
+
+(defn- path
+  "Each variable occurs in two edges. Reject disconnected rings."
+  [edges [root attr target :as seed]]
+  (loop [node target pending (disj (set edges) seed) steps [[root attr target false]]]
+    (if (= node root)
+      (when (and (empty? pending) (= (count steps) (count edges))) steps)
+      (when-let [[a attr b :as edge] (first (filter #(or (= node (first %)) (= node (nth % 2))) pending))]
+        (recur (if (= node a) b a) (disj pending edge)
+               (conj steps [node attr (if (= node a) b a) (not= node a)]))))))
+
+(defn- choose-path [db {:keys [edges values attrs]}]
+  (when (every? #(= "r" (get-in db [:columns % :type])) attrs)
+    (let [indexed (into #{} (filter #(postings/available? db %)) attrs)
+          readable? (fn [[_ a _ rev?]] (or (not rev?) (contains? indexed a)))]
+      (first
+        (sort-by :cost
+          (keep (fn [[root a :as seed]]
+                  (when-let [chain (path edges seed)]
+                    (let [steps (pop chain) close (reverse-step (peek chain))]
+                      (when (every? readable? steps)
+                        (let [intersect? (readable? close)]
+                          {:root root :steps steps :close close :intersect? intersect?
+                           :cost [(if (contains? values root) 0 1) (if intersect? 0 1)
+                                  (get-in db [:columns a :count])]})))))
+                edges))))))
+
+(defn- intersect! [left right emit!]
+  (loop [xs (seq left) ys (seq right)]
+    (when (and xs ys)
+      (let [x (first xs) y (first ys)]
+        (cond
+          (< x y) (recur (next xs) ys)
+          (> x y) (recur xs (next ys))
+          :else (do (emit! x) (recur (next xs) (next ys))))))))
+
+(defn- reader [db indexes [_ attr _ reverse?]]
+  (if reverse?
+    (:ids (get indexes attr))
+    (let [col (get-in db [:columns attr])]
+      #(columns/values-at (:pool db) col %))))
+
+(defn- reuse-postings [read-ids sorted?]
+  ;; A vertex can occur in thousands of paths. Keep a bounded set of
+  ;; decoded lists for the final intersection within this execution only.
+  (let [cache (volatile! {}) retained (volatile! 0)]
+    (fn [eid]
+      (or (get @cache eid)
+          (let [ids (or (read-ids eid) [])
+                ids (if sorted? (vec (sort ids)) ids)
+                n (count ids)]
+            (when (and (< (count @cache) 4096) (<= (+ @retained n) 65536))
+              (vswap! cache assoc eid ids)
+              (vswap! retained + n))
+            ids)))))
+
+(defn- roots! [db col bound visit!]
+  (cond
+    bound (visit! bound)
+    (:many? col)
+    (doseq [[lo hi physical] (columns/pieces col)]
+      (columns/reduce-owners physical lo hi (fn [_ id] (visit! id) nil) nil))
+    :else (doseq [[id _ _] (columns/datoms db (:attr col))] (visit! id))))
+
+(defn- traverse!
+  "Use the published VAE set directly or merge two sorted postings.
+   Without reverse postings the closing edge can still be probed forward."
+  [db {:keys [values tests]} {:keys [root steps close intersect?]} indexes emit!]
+  (let [last-step (dec (count steps))
+        filters (filters-by-step root steps values tests)
+        members (when (and (nth close 3) (= :vae (:kind (get indexes (second close)))))
+                  (:vae db))
+        readers (mapv #(reader db indexes %) steps)
+        lookups (if intersect? (update readers last-step reuse-postings (not members)) readers)
+        closing (when intersect? (reader db indexes close))
+        check-col (get-in db [:columns (second close)])]
+    (letfn [(walk! [i bindings neighbors]
+              (let [[src _ dst] (nth steps i)
+                    candidates ((nth lookups i) (get bindings src))
+                    checks (nth filters i)
+                    accept! (fn [id]
+                              (when-let [row (query/bind-value bindings dst id)]
+                                (when (every? #(% row {}) checks)
+                                  (if (= i last-step) (emit! row)
+                                    (walk! (inc i) row neighbors)))))]
+                (cond
+                  (< i last-step) (doseq [id candidates] (accept! id))
+                  members (doseq [id candidates :when (contains? neighbors id)] (accept! id))
+                  intersect? (intersect! candidates neighbors accept!)
+                  :else
+                  (doseq [id candidates]
+                    (when (columns/reduce-values-at (:pool db) check-col id
+                            (fn [_ target] (when (= target (get bindings root)) (reduced true))) nil)
+                      (accept! id))))))]
+      (columns/with-read db
+        (fn []
+          (roots! db (get-in db [:columns (second (first steps))]) (get values root)
+            (fn [id]
+              (let [neighbors (cond
+                                members (get-in members [id (second close)])
+                                closing (sort (closing id)))]
+                (when (or (not closing) (seq neighbors))
+                  (walk! 0 (assoc values root id) neighbors))))))))))
+
+(defn- execute [{:keys [query values aliases aggregate groups raw?] :as request} count? produce!]
+  (cond
+    raw?
+    (let [n (volatile! 0)] (produce! (fn [_] (vswap! n inc'))) @n)
+
+    aggregate
+    (let [[op arg] aggregate
+          basis (vec (concat groups [arg] (when (= op 'count) (:with query))))
+          unique? (= aliases (set basis))]
+      (group-count/finish request count?
+        (fn [rf init]
+          (if unique?
+            (grouped/reduce-groups (fn [add!] (produce! #(add! (mapv % groups) 1))) rf init)
+            (grouped/reduce-basis (fn [add!] (produce! #(add! (mapv % basis) 1)))
+                                   #(subvec % 0 (count groups)) rf init)))))
+
+    :else
+    (let [unique? (= aliases (set groups))]
+      (query/finish-relation query values count? (not (and count? unique?))
+        (fn [rf init]
+          (let [out (volatile! init)]
+            (produce! (fn [row] (vswap! out rf (when-not (and count? unique?) (mapv row groups)))))
+            @out))))))
+
+(defn- run [mode count? db {:keys [query values aggregate] :as request}]
+  (when-let [{:keys [root steps close intersect?] :as plan} (choose-path db request)]
+    (let [reverse-attrs (into #{} (keep (fn [[_ a _ rev?]] (when rev? a)))
+                              (cond-> steps intersect? (conj close)))
+          window (query/describe-window query values)]
+      (if (= :explain mode)
+        (let [report (cond-> {:method :cyclic-join :root root :steps steps :closing-edge close
+                              :strategy (if intersect? :posting-intersection :forward-check)
+                              :reverse-attributes reverse-attrs}
+                       window (assoc :window window))]
+          [:result (if aggregate
+                     (group-count/selected request (assoc report :aggregate aggregate))
+                     {:access-path-selected? true :preferred-access-plan report
+                      :selected-plan-alternative report})])
+        (let [indexes (into {} (map (fn [a] [a (postings/open-index db a)])) reverse-attrs)]
+          (when (every? some? (vals indexes))
+            [:result (execute request count? #(traverse! db request plan indexes %))]))))))
+
+(defn dispatch [mode count? form inputs]
+  (let [database (first inputs)]
+    (when (and (or (:columns database) (:transactional-base database))
+               (or (map? form) (sequential? form))
+               (not (some #(and (seq? %) (contains? '#{min datalevin-bench.core/sql-min} (first %)))
+                          (if (map? form) (:find form) form))))
+      (when-let [request (request database form inputs count?)]
+        (let [run! #(run mode count? % request)]
+          (cond
+            (:columns database) (run! database)
+            (or (:scan database) (neg? (:revision database)) (not (store/connection database))) nil
+            :else (store/with-query-fields database (:attrs request) (constantly nil) run!)))))))

@@ -1,0 +1,205 @@
+(ns javelin.query.spill
+  "External exact aggregation with size-limited buffers and bounded merge fan-in."
+  (:include "bit" "cstdint" "cstdio" "cstdlib" "filesystem" "string")
+  (:require [javelin.columns.io :as io]
+            [javelin.edn :as edn]
+            [javelin.int64 :as int64]))
+
+(def ^:dynamic *options* {})
+
+(cpp/raw "
+namespace javelin_spill {
+int64_t double_bits(double value) { return std::bit_cast<int64_t>(value); }
+double from_bits(int64_t bits) { return std::bit_cast<double>(bits); }
+
+std::string read_line(FILE *file) {
+  char *line = nullptr;
+  size_t capacity = 0;
+  auto n = getline(&line, &capacity, file);
+  try {
+    std::string result = n > 0 ? std::string(line, n) : std::string{};
+    free(line);
+    return result;
+  } catch (...) {
+    free(line);
+    throw;
+  }
+}
+}")
+
+(defn- wire-key [key]
+  (cond
+    (vector? key) [::vector (mapv wire-key key)]
+    (double? key) [::double (long (cpp/javelin_spill.double_bits (cpp/double key)))]
+    (int64/fits? key) (long key)
+    :else key))
+
+(defn- logical-key [key]
+  (if (vector? key)
+    (case (first key)
+      ::vector (mapv logical-key (second key))
+      ::double (cpp/javelin_spill.from_bits (cpp/int64_t (second key))))
+    key))
+
+(defn- key-bytes [key]
+  (cond
+    (vector? key) (reduce (fn [n part] (+ n (key-bytes part))) 64 key)
+    (string? key) (+ 32 (* 6 (count key)))
+    (keyword? key) (+ 32 (* 6 (+ (count (name key)) (count (namespace key)))))
+    (int64/fits? key) 24
+    (integer? key) (+ 32 (* 2 (count (str key))))
+    (or (nil? key) (boolean? key) (double? key)) 24
+    :else (throw (ex-info "Unsupported aggregate group key" {:key key}))))
+
+(defn- weight-bytes [weight]
+  (if (int64/fits? weight) 0 (* 2 (count (str weight)))))
+
+(defn limits
+  "Return validated runtime spill settings without opening a scratch directory."
+  ([] (limits {}))
+  ([opts]
+   (let [{:keys [budget-bytes fan-in] :as settings}
+         (merge {:budget-bytes (* 16 1024 1024) :fan-in 8} *options* opts)]
+     (io/check (and (pos-int? budget-bytes) (int? fan-in) (<= 2 fan-in 64))
+               "Invalid aggregate spill options" {})
+     settings)))
+
+(defn- write-row! [out key count]
+  (let [line (str (edn/encode [key count]) "\n")
+        data (cpp/cast cpp/jtl.immutable_string line)
+        file (cpp/unbox (:* FILE) out)
+        size (.size data)]
+    (io/check (cpp/== size (cpp/fwrite (.data data) 1 size file)) "Cannot write aggregate spill" {})
+    (long size)))
+
+(defn- read-row [in]
+  (let [file (cpp/unbox (:* FILE) in)
+        line (cpp/javelin_spill.read_line file)]
+    (if (.empty line)
+      (do (io/check (and (zero? (cpp/ferror file)) (not (zero? (cpp/feof file))))
+                    "Cannot read aggregate spill" {})
+          nil)
+      (do (io/check (cpp/== (.back line) (cpp/char 10)) "Incomplete aggregate spill record" {})
+          (edn/read-string line)))))
+
+(defn- with-readers [paths f]
+  (letfn [(open [remaining files]
+            (if-let [path (first remaining)]
+              (let [in (io/open-file path "rb")]
+                (try (open (next remaining) (conj files in))
+                     (finally (io/close-file in))))
+              (f files)))]
+    (open paths [])))
+
+(defn- merge-runs [paths step init]
+  (with-readers paths
+    (fn [files]
+      (loop [heads (mapv read-row files) key nil weight (identity 0) acc init]
+        (let [least (reduce-kv
+                      (fn [best i row]
+                        (if (and row (or (nil? best)
+                                        (neg? (compare (first row) (first (nth heads best))))))
+                          i best))
+                      nil heads)]
+          (if (nil? least)
+            (if (some? key) (unreduced (step acc key weight)) acc)
+            (let [[next-key n] (nth heads least)]
+              (if (= key next-key)
+                (recur (assoc heads least (read-row (nth files least))) key (+' weight n) acc)
+                (let [acc (if (some? key) (step acc key weight) acc)]
+                  (if (reduced? acc) @acc
+                    (recur (assoc heads least (read-row (nth files least))) next-key n acc)))))))))))
+
+(defn- drain-memory [rows step init]
+  (reduce (fn [acc [key weight]] (step acc key weight))
+          init (sort-by first rows)))
+
+(defn aggregate
+  "Aggregate synchronous (emit! group-key weight) contributions. The reducer
+   receives each unique key once and can return reduced. The merge sorts
+   spilled keys; the in-memory path makes no order guarantee.
+   :budget-bytes controls buffered records (default 16 MiB), :fan-in bounds
+   simultaneously open merge inputs (default 8), and :directory is an existing
+   scratch parent. Reports bytes written including intermediate merge runs."
+  [opts produce! reduce-result init]
+  (let [{:keys [budget-bytes fan-in directory]} (limits opts)
+        root (volatile! nil)
+        levels (volatile! [])
+        buffered (volatile! (transient {}))
+        used (volatile! 0)
+        stats (volatile! {:runs 0 :bytes-written 0 :merge-runs 0
+                          :peak-buffer-bytes 0 :max-open-runs 0})]
+    (letfn [(new-run! [run!]
+              (when-not @root
+                (let [parent (or directory (.string (cpp/std.filesystem.temp_directory_path)))]
+                  (vreset! root (io/create-staging! (str parent "/javelin-aggregate")))))
+              (let [path (str @root "/" (:runs @stats))
+                    out (io/open-file path "wbx")]
+                (try
+                  (vswap! stats update :bytes-written +' (run! out))
+                  (vswap! stats update :runs inc)
+                  path
+                  (finally (io/close-file out)))))
+            (merge! [paths]
+              (vswap! stats update :merge-runs inc)
+              (vswap! stats update :max-open-runs max (count paths))
+              (let [path (new-run! #(merge-runs paths
+                                      (fn [n key weight] (+' n (write-row! % key weight))) 0))]
+                (doseq [old paths] (io/remove-file! old))
+                path))
+            (remember! [level path]
+              (loop [level level path path]
+                (let [runs (conj (get @levels level []) path)]
+                  (if (= fan-in (count runs))
+                    (do (vswap! levels assoc level [])
+                        (recur (inc level) (merge! runs)))
+                    (vswap! levels assoc level runs)))))
+            (flush! []
+              (when (pos? @used)
+                (let [rows (mapv (fn [[key [weight _]]]
+                                   [(edn/encode (wire-key key)) weight])
+                                 (persistent! @buffered))
+                      path (new-run! #(drain-memory rows
+                                     (fn [n key weight] (+' n (write-row! % key weight))) 0))]
+                  (vreset! buffered (transient {}))
+                  (vreset! used 0)
+                  (remember! 0 path))))
+            (emit! [key weight]
+              (io/check (and (integer? weight) (not (neg? weight)))
+                        "Expected a nonnegative integer contribution" {:weight weight})
+              (when (pos? weight)
+                (let [[old estimate] (get @buffered key)
+                      estimate (or estimate (+ 128 (key-bytes key)))
+                      total (+' (or old 0) weight)
+                      old-bytes (if old (+ estimate (weight-bytes old)) 0)
+                      bytes (+ estimate (weight-bytes total))]
+                  (if (<= (+ (- @used old-bytes) bytes) budget-bytes)
+                    (do (vswap! used + (- bytes old-bytes))
+                        (vswap! buffered assoc! key [total estimate]))
+                    (let [bytes (+ estimate (weight-bytes weight))]
+                      (io/check (<= bytes budget-bytes) "Aggregate record exceeds its byte budget"
+                                {:record-bytes bytes :budget-bytes budget-bytes})
+                      (flush!)
+                      (vreset! used bytes)
+                      (vswap! buffered assoc! key [weight estimate])))
+                  (vswap! stats update :peak-buffer-bytes max @used))))
+            (finish! []
+              (let [step (fn [acc key weight]
+                           (reduce-result acc (logical-key (edn/read-string key)) weight))]
+                (if @root
+                  (do
+                    (flush!)
+                    (loop [runs (vec (mapcat identity @levels))]
+                      (if (> (count runs) fan-in)
+                        (recur (conj (vec (drop fan-in runs)) (merge! (subvec runs 0 fan-in))))
+                        (do (vswap! stats update :max-open-runs max (count runs))
+                            (merge-runs runs step init)))))
+                  (reduce-kv (fn [acc key [count _]] (reduce-result acc key count))
+                             init (persistent! @buffered)))))]
+      (try
+        (produce! emit!)
+        (let [result (finish!)] {:result result :stats @stats})
+        (finally
+          (when @root
+            (cpp/std.filesystem.remove_all
+              (cpp/std.filesystem.path (cpp/cast cpp/std.string @root)))))))))

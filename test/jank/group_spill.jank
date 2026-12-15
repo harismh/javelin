@@ -1,0 +1,77 @@
+(ns group-spill-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.query :as query]
+            [javelin.query.group-plan :as group-plan]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.many-count :as many]
+            [javelin.query.spill :as spill]))
+
+(defn- be [width value]
+  (let [out (cpp/std.string)]
+    (dotimes [i width]
+      (.push_back out (cpp/cast cpp/char
+                        (cpp/int (bit-and 255 (unsigned-bit-shift-right value (* 8 (- width i 1))))))))
+    out))
+
+(defn- encoded [[eid attr value]]
+  (str (be 8 eid) (be 1 attr)
+       (if (string? value)
+         (let [s (cpp/cast cpp/std.string value)] (str (be 4 (.size s)) s))
+         (str (be 8 value)))))
+
+(defn- collect [out key n] (assoc out key n))
+
+(let [dir (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-group-spill"))
+      facts (str dir "/facts") schema (str dir "/schema") target (str dir "/snapshot")
+      rows (mapcat (fn [e] [[e 0 (if (even? e) "blue" "red")]
+                            [e 1 "a"] [e 1 (if (zero? (rem e 3)) "b" "c")]
+                            [e 2 1] [e 2 2]])
+                   (range 1 25))]
+  (try
+    (io/write-text! schema ":item/color s\n:item/tag s+\n:item/extra l+\n")
+    (io/write-text! facts (apply str (map encoded rows)))
+    (columns/import! facts schema target)
+    (let [db (columns/open-db target)]
+      (try
+        (let [huge (*' 9223372036854775807 3)
+              produce! (fn [emit!]
+                         (doseq [eid (range 1 25)] (emit! eid huge))
+                         (doseq [eid (range 24 0 -1)] (emit! eid 7)))
+              unique! (fn [emit!]
+                        (doseq [eid (range 1 25)] (emit! eid 3))
+                        (doseq [eid (range 24 0 -1)] (emit! eid 1)))
+              forms ['[:find ?color (count ?tag)
+                       :where [?p :item/color ?color] [?p :item/tag ?tag] [?p :item/extra ?x]]
+                     '[:find ?color (count ?tag) :with ?p
+                       :where [?p :item/color ?color] [?p :item/tag ?tag] [?p :item/extra ?x]]
+                     '[:find ?color (count-distinct ?tag) :with ?p
+                       :where [?p :item/color ?color] [?p :item/tag ?tag] [?p :item/extra ?x]]
+                     '[:find ?p (count ?tag) :where [?p :item/tag ?tag]]]
+              plans (mapv #(many/plan db (group-plan/request (group-plan/prepare %) [db] identity)) forms)
+              expected (mapv #(many/execute db %) plans)
+              oracle (mapv (fn [form]
+                             (into {} (map (fn [[k n]] [[k] n])) (query/q form (vec (columns/datoms db)))))
+                           forms)
+              stats (atom [])]
+          (assert (= expected oracle))
+          (binding [spill/*options* {:budget-bytes 768 :fan-in 2 :directory dir}
+                    grouped/*observe-spill* #(swap! stats conj %)]
+            (assert (= expected (mapv #(many/execute db %) plans)))
+            (assert (= (nth expected 1)
+                       (many/execute db (nth plans 1) collect {})))
+            (assert (= {["red"] (+' (*' huge 12) 84) ["blue"] (+' (*' huge 12) 84)}
+                       (grouped/aggregate db [:item/color] :multiplicity produce!)))
+            (assert (= {["red"] 12 ["blue"] 12}
+                       (grouped/aggregate db [:item/color] :distinct-root unique!)))
+            (assert (= 1 (grouped/aggregate db [:db/id] :distinct-root unique!
+                           (fn [n _ _] (reduced (inc n))) 0)))
+            (assert (= 1 (many/execute db (last plans) (fn [n _ _] (reduced (inc n))) 0)))
+            (assert (some #(and (= :basis (:stage %)) (pos? (:runs %))) @stats))
+            (assert (every? #(<= (:peak-buffer-bytes %) 768) @stats))
+            (assert (every? #(<= (:max-open-runs %) 2) @stats))))
+        (finally (columns/close-db db))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+
+(println :jank-group-spill-passed)

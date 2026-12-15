@@ -3,7 +3,8 @@
   (:require [clojure.set :as set]
             [javelin.generation :as generation]
             [javelin.index :as index]
-            [javelin.query.expression :as expr]))
+            [javelin.query.expression :as expr]
+            [javelin.query.top-k :as top-k]))
 
 (def register-function! expr/register-function!)
 
@@ -504,8 +505,10 @@
 (def ^:private aggregates
   {'count count
    'count-distinct (comp count set)
-   'sum #(reduce + 0 %)
-   'avg #(/ (double (reduce + 0 %)) (count %))
+   ;; jank can specialize ordinary + on small integers to a 32-bit sum.
+   ;; Promote as needed before division as well as for the final sum.
+   'sum #(reduce +' 0 %)
+   'avg #(/ (double (reduce +' 0 %)) (count %))
    'min #(extremum neg? %)
    'max #(extremum pos? %)
    'distinct set
@@ -670,18 +673,39 @@
         (throw (ex-info "Invalid query window" {:key key :value value :resolved resolved})))
       (if (neg? resolved) -1 resolved))))
 
-(defn- window [query columns inputs]
+(defn- window-plan [query columns inputs]
   (let [items (:order-by query)
         order (ordering columns (if (and (= 1 (count items)) (vector? (first items)))
                                   (first items) items))
         limit (window-value :limit query inputs)
         offset (or (window-value :offset query inputs) 0)]
-    (fn [rows]
-      (let [ordered (if (and order (seq rows)) (sort order rows) rows)]
-        (if (or (pos? offset) (and limit (pos? limit)))
-          (let [remaining (drop offset ordered)]
-            (vec (if (and limit (pos? limit)) (take limit remaining) remaining)))
-          ordered)))))
+    {:order order :limit limit :offset offset
+     :capacity (when (and order limit (pos? limit)) (+' offset limit))}))
+
+(defn describe-window [query inputs]
+  (when (and (:order-by query) (:limit query))
+    (let [[_ columns] (find-shape query)
+          {:keys [capacity limit offset]} (window-plan query columns inputs)]
+      (when capacity {:method :top-k :limit limit :offset offset :capacity capacity}))))
+
+(defn- window-rows [{:keys [order offset limit capacity] :as plan} rows]
+  (if capacity
+    (top-k/select plan false (fn [rf init] (reduce rf init rows)))
+    (let [ordered (if (and order (seq rows)) (sort order rows) rows)]
+      (if (or (pos? offset) (and limit (pos? limit)))
+        (let [remaining (drop offset ordered)]
+          (vec (if (and limit (pos? limit)) (take limit remaining) remaining)))
+        ordered))))
+
+(defn- projected-window [{:keys [query context available] :as prepared} columns]
+  (let [plan (window-plan query columns (:scalars context))]
+    (if (and (:capacity plan) (empty? (:with query)) (empty? (:having query))
+             (every? #(and (expr/variable? %) (contains? available %)) columns))
+      (top-k/select plan true
+        (fn [rf init]
+          (reduce (fn [out bindings] (rf out (mapv bindings columns)))
+                  init (query-rows prepared))))
+      (window-rows plan (project prepared columns)))))
 
 (defn- return-maps [query columns]
   (when-let [[key names] (first (filter (fn [[key _]] (contains? query key))
@@ -691,21 +715,26 @@
     (let [labels (case key :keys (mapv keyword names) :strs (mapv str names) names)]
       (fn [row] (zipmap labels row)))))
 
-(defn finish-groups
-  "Apply the same ordering, pagination and map labels as the evaluator
-   to an already grouped relation. A count measures the resulting groups."
-  [query inputs rows count?]
+(defn finish-relation
+  "Fold a physical relation after projection. Ordered limits consume the
+   producer directly. Counts measure the requested window, before labels."
+  [query inputs count? distinct? fold]
   (let [columns (:find query)
-        result ((window query columns inputs) rows)]
-    (if count? (count result)
-      (if-let [as-map (return-maps query columns)] (mapv as-map result) result))))
+        {:keys [capacity offset limit] :as plan} (window-plan query columns inputs)]
+    (if (and count? (not distinct?))
+      (let [n (max 0 (- (fold (fn [n _] (inc' n)) 0) offset))]
+        (if (and limit (pos? limit)) (min n limit) n))
+      (let [rows (if capacity
+                   (top-k/select plan distinct? fold)
+                   (window-rows plan (persistent! (fold conj! (if distinct? (transient #{}) (transient []))))))]
+        (if count? (count rows)
+          (if-let [as-map (return-maps query columns)] (mapv as-map rows) rows))))))
 
 (defn- execute [{:keys [query context] :as prepared}]
   (let [[shape columns] (find-shape query)
-        select-window (window query columns (:scalars context))
         as-map (return-maps query columns)
         pullers (mapv #(when (pull-form? %) (pull-value % context)) columns)
-        rows (select-window (project prepared columns))
+        rows (projected-window prepared columns)
         rows (if (some some? pullers)
                (mapv (fn [row]
                        (mapv (fn [pull value] (if pull (pull value) value)) pullers row))
@@ -808,7 +837,7 @@
 
       :else
       (let [[shape columns] (find-shape query)
-            rows ((window query columns (:scalars context)) (project prepared columns))]
+            rows (projected-window prepared columns)]
         (if (contains? #{:scalar :tuple} shape)
           (if (seq rows) 1 0)
           (count rows))))))
@@ -830,7 +859,8 @@
   [options form & inputs]
   (when-not (= {} options)
     (throw (ex-info "Unsupported explain options" {:options options})))
-  (let [{:keys [context clauses]} (prepare form inputs)
+  (let [{:keys [context clauses query]} (prepare form inputs)
+        window (describe-window query (:scalars context))
         row (first (:rows context))
         accesses (filterv #(contains? #{:pattern :search} (:kind %)) clauses)
         seed (when (and row (seq accesses))
@@ -851,6 +881,7 @@
                  nil)
         report (when method
                  (cond-> (assoc access :method method :first-clause (:form seed) :clauses (mapv :form clauses))
+                   window (assoc :window window)
                    (= :pattern (:kind seed)) (assoc :estimated-candidates (cost context row seed))))]
     {:access-path-selected? (boolean (and method (not= method :scan)))
      :preferred-access-plan report

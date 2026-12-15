@@ -1,0 +1,46 @@
+(ns javelin.query.top-k
+  "Stable ordered windows. Retain only the best offset + limit tuples.")
+
+;; The worst retained item sits at the root. Encounter order breaks ties
+;; just as a stable sort of this input would.
+(defn- worse? [order [row i] [other j]]
+  (let [c (order row other)]
+    (if (zero? c) (> i j) (pos? c))))
+
+(defn- insert [order heap item]
+  (loop [at (count heap) h (conj heap item)]
+    (let [parent (quot (dec at) 2)]
+      (if (and (pos? at) (worse? order item (nth h parent)))
+        (recur parent (assoc h at (nth h parent)))
+        (assoc h at item)))))
+
+(defn- replace-worst [order heap item]
+  (let [n (count heap)]
+    (loop [at 0 h heap]
+      (let [left (inc (* 2 at))
+            right (inc left)
+            child (if (and (< right n) (worse? order (nth h right) (nth h left)))
+                    right left)]
+        (if (and (< child n) (worse? order (nth h child) item))
+          (recur child (assoc h at (nth h child)))
+          (assoc h at item))))))
+
+(defn select
+  "Fold tuples through a max heap. If projection needs distinctness,
+   remember only the tuples in the heap. Once evicted, a tuple cannot
+   beat the new cutoff, even when it occurs again later in the stream."
+  [{:keys [order capacity offset]} distinct? fold]
+  (let [step (fn [[heap retained serial :as state] row]
+               (let [full? (= capacity (count heap))
+                     worst (ffirst heap)]
+                 (if (or (and full? (not (neg? (order row worst))))
+                         (and distinct? (contains? retained row)))
+                   state
+                   [(if full?
+                      (replace-worst order heap [row serial])
+                      (insert order heap [row serial]))
+                    (when distinct?
+                      (conj (if full? (disj retained worst) retained) row))
+                    (inc serial)])))
+        [heap] (fold step [[] (when distinct? #{}) 0])]
+    (mapv first (drop offset (sort (fn [a b] (worse? order b a)) heap)))))

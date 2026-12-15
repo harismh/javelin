@@ -3,10 +3,10 @@
   (:include "cmath")
   (:require [javelin.columns :as columns]
             [javelin.int64 :as int64]
-            [javelin.query.expression :as expr]))
+            [javelin.query.expression :as expr]
+            [javelin.query.grouped :as grouped]))
 
 (def ^:private max-patterns 12)
-(def ^:private max-basis 1048576)
 (def ^:private max-work 67108864)
 
 (defn- decline! [reason]
@@ -100,15 +100,13 @@
   {:method :grouped-count :strategy :packed-many :root root :driver driver
    :offset-count? offset-count?
    :anchor anchor :patterns patterns :group-fields groups :aggregate aggregate :with with
-   :limits {:basis max-basis :work max-work}})
+   :limits {:work max-work}})
 
-(defn- count-bindings
+(defn- produce-bindings!
   [{:keys [columns pool] :as db}
-   {:keys [driver anchor patterns filters groups aggregate with]}]
+   {:keys [driver anchor patterns filters groups aggregate with]} add!]
   (let [[op arg] aggregate
         tests (mapv expr/compile-call filters)
-        seen (volatile! (transient #{}))
-        counts (volatile! (transient {}))
         work (volatile! 0)
         charge! (fn []
                   (when (> (vswap! work inc) max-work) (decline! :many-work-budget)))
@@ -118,10 +116,7 @@
                         basis (if (= op 'count-distinct)
                                 [key (get bindings arg)]
                                 [key (get bindings arg) (mapv bindings with)])]
-                    (when-not (contains? @seen basis)
-                      (when (>= (count @seen) max-basis) (decline! :many-basis-budget))
-                      (vswap! seen conj! basis)
-                      (vswap! counts assoc! key (inc (get @counts key 0)))))))]
+                    (add! basis 1))))]
     (letfn [(walk! [remaining bindings]
               (if-let [[entity attr term] (first remaining)]
                 (let [eid (get bindings entity)
@@ -150,25 +145,28 @@
                 (columns/reduce-owners physical lo hi
                   (fn [_ eid] (visit! eid) nil) nil))
               (doseq [[eid _ _] (columns/datoms db anchor)]
-                (visit! eid)))))))
-    (persistent! @counts)))
+                (visit! eid)))))))))
 
-(defn- count-offsets [db col]
+(defn- reduce-offsets [db col rf init]
   (columns/with-read db
     (fn []
-      (persistent!
-        (reduce (fn [groups [lo hi physical]]
-                  (columns/reduce-owner-ranges physical lo hi
-                    (fn [out eid start end]
-                      (when (>= (count out) max-basis) (decline! :many-basis-budget))
-                      (assoc! out [eid] (- end start)))
-                    groups))
-                (transient {}) (columns/pieces col))))))
+      (let [result (volatile! init)
+            stopped? (volatile! false)]
+        (doseq [[lo hi physical] (columns/pieces col) :while (not @stopped?)]
+          (columns/reduce-owner-ranges physical lo hi
+            (fn [_ eid start end]
+              (let [next (rf @result [eid] (- end start))]
+                (if (reduced? next)
+                  (do (vreset! result @next) (vreset! stopped? true) (reduced nil))
+                  (do (vreset! result next) nil)))) nil))
+        @result))))
 
 (defn execute
-  "Return group-key vectors mapped to exact counts. Budget exhaustion
-   requests fallback before any partial result reaches the caller."
-  [db {:keys [offset-count? anchor] :as plan}]
-  (if offset-count?
-    (count-offsets db (get-in db [:columns anchor]))
-    (count-bindings db plan)))
+  "Return a count map, or reduce unique [key count] pairs with rf. Work
+   exhaustion requests fallback before any result reaches the reducer."
+  ([db plan]
+   (persistent! (execute db plan (fn [out key n] (assoc! out key n)) (transient {}))))
+  ([db {:keys [offset-count? anchor] :as plan} rf init]
+   (if offset-count?
+     (reduce-offsets db (get-in db [:columns anchor]) rf init)
+     (grouped/reduce-basis #(produce-bindings! db plan %) first rf init))))

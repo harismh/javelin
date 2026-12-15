@@ -2,6 +2,7 @@
   "Full semijoin reduction for acyclic, cardinality-one minimum queries."
   (:require [javelin.int64 :as int64]
             [javelin.columns :as columns]
+            [javelin.query.expression :as expr]
             [javelin.query.minimum :as minimum]
             [javelin.query.masks :as masks]
             [javelin.query.semijoin :as semijoin]
@@ -39,16 +40,22 @@
     (let [[alias output optional] (first minima)
           {:keys [attrs filters]} (get nodes alias)
           [op & args] (first filters)
-          input (first (filter keyword? args))
+          input (if (empty? filters) output (first (filter keyword? args)))
           shared? (= input output)]
-      (when (and (not optional) (= 1 (count filters)) (contains? '#{= < <= > >=} op)
+      (when (and (not optional)
+                 (or (empty? filters)
+                     (and (= 1 (count filters)) (contains? '#{= < <= > >=} op)))
                  (= attrs (conj #{output} input))
-                 (every? #(= "l" (get-in columns [% :type])) attrs))
-        (let [bounds (map (fn [[a b]] (comparison-bounds op a b)) (partition 2 1 args))
+                 (every? #(let [col (get columns %)]
+                            (and (= "l" (:type col)) (not (:many? col)))) attrs))
+        (let [bounds (if (empty? filters) [[int64/minimum int64/maximum]]
+                       (map (fn [[a b]] (comparison-bounds op a b)) (partition 2 1 args)))
+              paged? (some #(:pages (get columns %)) attrs)
               dense? (every? (fn [attr] (let [c (get columns attr)]
                                           (= (:count c) (masks/size c)))) attrs)]
-          {:shape (if dense? (if shared? :dense-self :dense-pair)
-                              (if shared? :sparse-self :sparse-pair))
+          {:shape (if paged? :paged
+                      (if dense? (if shared? :dense-self :dense-pair)
+                          (if shared? :sparse-self :sparse-pair)))
            :filter-attr input :output-attr output
            :low (reduce max (map first bounds)) :high (reduce min (map second bounds))})))))
 
@@ -190,7 +197,9 @@
     (reduce (fn [best [slice physical]]
               (if (masks/nonempty? slice)
                 (let [value (minimum slice (if (:pool physical) physical (assoc physical :pool (:pool col))))]
-                  (if (or (nil? best) (neg? (compare value best))) value best))
+                  (if (and (some? value)
+                           (or (nil? best) (neg? (expr/ordered-compare value best))))
+                    value best))
                 best))
             nil (masks/column-slices mask col))
     (minimum mask col)))
@@ -249,12 +258,12 @@
       (fn []
         (if (some empty-node? nodes)
           (f {:empty? true :minima minima})
-          (let [{:keys [nodes] :as context} (bounded-tree db {:nodes nodes :edges edges})]
-            (when (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes))
-                       (<= (reduce +' 0 (map masks/size (vals nodes))) 536870912))
-              (f (assoc context :minima minima
-                                :kernel (when-not (some :pages (vals (:columns context)))
-                                          (filtered-minimum nodes (:columns context) minima)))))))))))
+          (let [{:keys [nodes columns] :as context} (bounded-tree db {:nodes nodes :edges edges})
+                kernel (filtered-minimum nodes columns minima)]
+            (when (or kernel
+                      (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes))
+                           (<= (reduce +' 0 (map masks/size (vals nodes))) 536870912)))
+              (f (assoc context :minima minima :kernel kernel)))))))))
 
 (defn run
   "Return nil to defer to the general evaluator. A successful empty query returns ()."
@@ -263,7 +272,8 @@
     (fn [{:keys [empty? nodes graph columns minima kernel]}]
       (cond
         empty? (list)
-        kernel (if-some [value (minimum/filtered (first (vals nodes)) columns kernel)]
+        kernel (if-some [value ((if (= :paged (:shape kernel)) minimum/filtered-blocks minimum/filtered)
+                                 (first (vals nodes)) columns kernel)]
                  (list [value]) (list))
         :else (execute db nodes graph columns minima)))))
 
@@ -276,7 +286,10 @@
                             :joins graph :minima minima}
                      kernel (assoc :kernel (assoc kernel :op :filtered-minimum
                                                         :implementation :generated
-                                                        :jank (minimum/generated-form (:shape kernel)))))]
+                                                        :jank (if (= :paged (:shape kernel))
+                                                                (mapv minimum/generated-form
+                                                                      [:dense-self :dense-pair :sparse-self :sparse-pair])
+                                                                (minimum/generated-form (:shape kernel))))))]
         {:access-path-selected? true
          :preferred-access-plan report
          :selected-plan-alternative report}))))

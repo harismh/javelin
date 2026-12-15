@@ -1,0 +1,56 @@
+(ns spill-checks
+  (:include "filesystem")
+  (:require [javelin.columns.io :as io]
+            [javelin.query.spill :as spill]))
+
+(defn producer [rows]
+  #(doseq [[key weight] rows] (% key weight)))
+
+(defn rejects? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(let [path (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/spill-test"))
+      fs-path (cpp/std.filesystem.path (cpp/cast cpp/std.string path))
+      opts {:budget-bytes 1024 :fan-in 3 :directory path}
+      skew ["skew" 0]
+      large 9223372036854775809N
+      rows (vec (concat [[["" nil] 2] [[false :a/b] 5] [[["nested" 1] 1.25] 4]
+                         [[(str "line\n\t" (char 0) "𐀀")] 9] [skew large]
+                         [[0.1] 1] [[0.10000000000000002] 2] [[0.0] 3] [[##Inf] 5]]
+                        (mapcat (fn [i] [[[i "wide"] 2] [skew 1] [[i "wide"] 1]]) (range 90))
+                        (map (fn [i] [[i "wide"] 3]) (reverse (range 90)))
+                        [[[:zero] 0] [[-0.0] 4]]))
+      expected (reduce (fn [m [k w]] (if (pos? w) (update m k (fnil +' 0) w) m)) {} rows)
+      collect (fn [acc k w] (conj acc [k w]))]
+  (try
+    (let [memory (spill/aggregate {} (producer rows) collect [])
+          disk (spill/aggregate opts (producer rows) collect [])
+          stats (:stats disk)]
+      (assert (= expected (into {} (:result disk))))
+      (assert (= (into {} (:result memory)) (into {} (:result disk))))
+      (assert (= (count expected) (count (:result disk))))
+      (assert (zero? (get-in memory [:stats :runs])))
+      (assert (pos? (:runs stats)))
+      (assert (pos? (:merge-runs stats)))
+      (assert (pos? (:bytes-written stats)))
+      (assert (<= 1 (:max-open-runs stats) 3))
+      (assert (<= (:peak-buffer-bytes stats) 1024))
+      (assert (cpp/std.filesystem.is_empty fs-path))
+      (binding [spill/*options* opts]
+        (let [stopped (spill/aggregate {} (producer rows)
+                        (fn [_ k w] (reduced [k w])) nil)]
+          (assert (= (first (:result disk)) (:result stopped)))
+          (assert (pos? (get-in stopped [:stats :runs]))))))
+    (assert (rejects?
+              #(spill/aggregate opts
+                 (fn [emit!] ((producer rows) emit!) (throw (ex-info "cancel" {})))
+                 collect [])))
+    (assert (cpp/std.filesystem.is_empty fs-path))
+    (assert (rejects? #(spill/aggregate opts (producer rows)
+                          (fn [_ _ _] (throw (ex-info "reducer failed" {}))) nil)))
+    (assert (cpp/std.filesystem.is_empty fs-path))
+    (assert (rejects? #(spill/aggregate (assoc opts :budget-bytes 32)
+                       (producer [[["oversized"] 1]]) collect [])))
+    (assert (cpp/std.filesystem.is_empty fs-path))
+    (finally (cpp/std.filesystem.remove_all fs-path))))
+(println :jank-spill-passed)

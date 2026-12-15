@@ -1,0 +1,37 @@
+(ns top-k-checks
+  (:require [javelin.query :as query]
+            [javelin.query.top-k :as top-k]))
+
+;; Exercise eviction, duplicate tuples reappearing below the cutoff,
+;; non-unique sort keys and windows larger than the relation.
+(let [tuples (vec (for [i (range 1500)] [(mod (* i 41) 83) (mod i 7)]))
+      order (fn [[a b] [c d]] (if (= a c) (compare b d) (compare c a)))]
+  (doseq [offset [0 3 57] limit [1 7 64 1600] dedup? [false true]]
+    (let [plan {:order order :offset offset :capacity (+ offset limit)}
+          expected (->> (if dedup? (distinct tuples) tuples)
+                        (sort order) (drop offset) (take limit) vec)
+          fold (fn [step init]
+                 (reduce (fn [state tuple]
+                           (let [[heap retained :as next] (step state tuple)]
+                             (assert (<= (count heap) (:capacity plan)))
+                             (when dedup? (assert (= (count heap) (count retained))))
+                             next)) init tuples))]
+      (assert (= expected (top-k/select plan dedup? fold)))))
+  (assert (= (take 5 tuples)
+             (top-k/select {:order (fn [_ _] 0) :capacity 5 :offset 0} false
+                           #(reduce %1 %2 tuples)))))
+
+(let [db [[1 :name "🌵"] [2 :name "a"] [3 :name "a"] [4 :name "\uE000"]
+          [5 :name "z"] [6 :name "🌵"] [7 :name "b"]]
+      form '[:find ?name :keys name :in $ ?n ?skip
+             :where [?id :name ?name] :order-by [?name] :limit ?n :offset ?skip]
+      ordered '[:find ?name :with ?id :where [?id :name ?name] :order-by [?name] :limit 3]]
+  (assert (= [{:name "z"} {:name "🌵"}] (query/q form db 2 2)))
+  (assert (= 2 (query/count-query form db 2 2)))
+  (assert (empty? (query/q form db 1 10)))
+  (assert (= [["a"] ["a"] ["b"]] (query/q ordered db)))
+  (assert (= {:method :top-k :limit 2 :offset 2 :capacity 4}
+             (get-in (query/explain {} form db 2 2) [:selected-plan-alternative :window])))
+  (assert (= [["\uE000"] ["🌵"]]
+             (query/q '[:find ?name :where [?id :name ?name] :order-by [?name :desc] :limit 2] db))))
+(println :jank-top-k-passed)

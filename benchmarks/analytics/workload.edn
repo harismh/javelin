@@ -1,0 +1,30 @@
+[[:q4 [:find ?priority (count-distinct ?o)
+       :where [?o :order/day ?day] [(>= ?day 19930701)] [(< ?day 19931001)]
+              [?o :order/priority ?priority] [?l :line/order ?o]
+              [?l :line/commit ?commit] [?l :line/receipt ?receipt] [(< ?commit ?receipt)]
+       :order-by [0 :asc]]]
+ [:q6 [:find (sum ?revenue) :with ?l
+       :where [?l :line/ship ?day] [(>= ?day 19940101)] [(< ?day 19950101)]
+              [?l :line/discount ?discount] [(>= ?discount 5)] [(<= ?discount 7)]
+              [?l :line/quantity ?quantity] [(< ?quantity 24)]
+              [?l :line/price ?price] [(* ?price ?discount) ?revenue]]]
+ [:minimum [:find (min ?price)
+            :where [?l :line/price ?price] [?l :line/quantity ?quantity] [(>= ?quantity 30)]]]
+ [:orders [:find ?key (count ?o)
+           :where [?c :customer/id ?key] [?o :order/customer ?c]
+           :order-by [1 :desc 0 :asc] :limit 10]]
+ [:is1 [:find ?first ?last ?birth ?ip ?browser ?city ?gender ?created :in $ ?id
+        :where [?p :person/id ?id] [?p :person/first ?first] [?p :person/last ?last]
+               [?p :person/birthday ?birth] [?p :person/ip ?ip] [?p :person/browser ?browser]
+               [?p :person/city ?city] [?p :person/gender ?gender] [?p :person/created ?created]]]
+ [:is3 [:find ?friend ?first ?last ?since :in $ ?id
+        :where [?p :person/id ?id] [?r :friend/from ?p] [?r :friend/to ?f]
+               [?r :friend/since ?since] [?f :person/id ?friend]
+               [?f :person/first ?first] [?f :person/last ?last]
+        :order-by [3 :desc 0 :asc]]]
+ [:degree [:find ?p (count ?other) :where [?p :person/knows ?other]
+           :order-by [1 :desc 0 :asc] :limit 10]]
+ [:triangles [:find ?a (count ?b) :with ?c
+              :where [?a :person/knows ?b] [?b :person/knows ?c] [?c :person/knows ?a]
+                     [(< ?a ?b)] [(< ?b ?c)]
+              :order-by [1 :desc 0 :asc] :limit 10]]]

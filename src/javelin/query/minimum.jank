@@ -1,7 +1,8 @@
 (ns javelin.query.minimum
   "Minima over typed columns and their active row masks."
   (:include "bit" "cstdint" "cstring" "string")
-  (:require [javelin.int64 :as int64]
+  (:require [javelin.columns :as columns]
+            [javelin.int64 :as int64]
             [javelin.native-string :as native-string]
             [javelin.query.masks :as masks]))
 
@@ -76,6 +77,33 @@
     (throw (ex-info "Invalid signed minimum bounds" {})))
   (when (<= low high)
     ((get kernels shape) domain (get columns filter-attr) (get columns output-attr) low high)))
+
+(defn filtered-blocks
+  "Reduce matching physical intervals without allocating a full-domain mask."
+  [{:keys [lo hi]} cols {:keys [filter-attr output-attr low high]}]
+  (when (<= low high)
+    (let [input (get cols filter-attr)
+          output (get cols output-attr)
+          shared? (= filter-attr output-attr)]
+      (loop [inputs (seq (columns/pieces-between input lo hi))
+             outputs (seq (columns/pieces-between output lo hi))
+             best nil]
+        (if (and inputs outputs)
+          (let [[in-lo in-hi in-col] (first inputs)
+                [out-lo out-hi out-col] (first outputs)
+                start (max lo in-lo out-lo)
+                end (min hi in-hi out-hi)
+                dense? (and (= (:count in-col) (masks/size in-col))
+                            (= (:count out-col) (masks/size out-col)))
+                shape (if shared?
+                        (if dense? :dense-self :sparse-self)
+                        (if dense? :dense-pair :sparse-pair))
+                value (when (<= start end)
+                        ((get kernels shape) {:lo start :hi end} in-col out-col low high))]
+            (recur (if (<= in-hi out-hi) (next inputs) inputs)
+                   (if (<= out-hi in-hi) (next outputs) outputs)
+                   (if (and (some? value) (or (nil? best) (< value best))) value best)))
+          best)))))
 
 (defmacro ^:private byte-at [p i]
   `(cpp/cast cpp/uint32_t (cpp/cast cpp/uint8_t (cpp/aget ~p ~i))))

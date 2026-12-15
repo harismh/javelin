@@ -1,0 +1,57 @@
+(ns analytics-bench
+  (:include "time.h" "cstdio")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.spill :as spill]))
+
+(defn- nanos []
+  (let [ts (cpp/timespec)]
+    (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn- load! [dir path {:keys [facts schema patch]}]
+  (let [cols (str dir "/columns")]
+    (assert (= facts (d/import-columns! (str dir "/facts.bin") (str dir "/schema.tsv") cols)))
+    (d/with-conn [c (d/create-conn path schema)]
+      (d/fill-transactional-columns! c cols facts)
+      (d/transact! c [patch])
+      (d/compact-transactional-columns! c))))
+
+(defn- verify-plan! [id db args query]
+  (let [report (:selected-plan-alternative (apply d/explain {} query db args))]
+    (case id
+      :minimum (assert (= :paged (get-in report [:kernel :shape])) report)
+      :orders (assert (= :grouped-count (:method report)) report)
+      :degree (assert (:offset-count? report) report)
+      :triangles (assert (= :posting-intersection (:strategy report)) report)
+      nil)
+    (when (contains? #{:orders :degree :triangles} id)
+      (assert (= 10 (get-in report [:window :capacity])) report))))
+
+(defn -main [dir workload phase]
+  (let [{:keys [facts answers person] :as meta} (edn/read-string (slurp (str dir "/manifest.edn")))
+        path (str dir "/javelin")
+        stress? (= "spill" phase)]
+    (if (= "load" phase)
+      (load! dir path meta)
+      (d/with-conn [c (d/get-conn path)]
+        (let [db @c]
+          (assert (= (inc facts) (d/count-datoms db nil nil nil)))
+          (doseq [[id query] (edn/read-string (slurp workload))
+                  :when (or (not stress?) (contains? #{:orders :triangles} id))]
+            (let [args (if (#{:is1 :is3} id) [person] [])
+                  events (atom [])]
+              (binding [spill/*options* (if stress? {:budget-bytes 32768 :fan-in 4} {})
+                        grouped/*observe-spill* #(swap! events conj %)]
+                (let [start (nanos)
+                      actual (vec (apply d/q query db args))
+                      elapsed (- (nanos) start)
+                      runs (reduce + 0 (map :runs @events))]
+                  (when-not (= actual (get answers id))
+                    (throw (ex-info "Answer differs from SQLite" {:id id :actual actual})))
+                  (when stress? (assert (pos? runs)))
+                  (verify-plan! id db args query)
+                  (println (str (name id) "," elapsed "," (count actual) "," runs ","
+                                (reduce + 0 (map :bytes-written @events))))
+                  (cpp/fflush cpp/nullptr))))))))))

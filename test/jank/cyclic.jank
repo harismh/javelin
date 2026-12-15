@@ -1,0 +1,81 @@
+(ns cycle-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.spill :as spill]
+            [javelin.query.grouped :as grouped]))
+
+(def root (first *command-line-args*))
+(def path (str root "/db"))
+(def dir (str root "-columns"))
+(def far 4294967373)
+(def schema {:edge {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+             :next {:db/valueType :db.type/ref}})
+(def rows (conj (mapv (fn [i] {:db/id i :next (inc (mod i 3))
+                               :edge [i (inc (mod i 7)) (inc (mod (inc i) 7)) far]})
+                      (range 1 8))
+                {:db/id far :edge [7 6 5 4 3 2 1]}))
+(def ring '[[?a :edge ?b] [?b :edge ?c] [?c :edge ?a]])
+(def all {:find '[?a ?b ?c] :where ring :order-by '[?a ?b ?c]})
+(def top {:find '[?a (count ?b)] :with '[?c] :where ring
+          :in '[$ ?k] :order-by '[1 :desc ?a] :offset 1 :limit '?k :keys '[owner triangles]})
+(def distinct-top (assoc top :find '[?a (count-distinct ?b)]))
+(def mutual {:find '[?a ?c] :in '[$ ?a] :where '[[?a :edge ?b] [?a :edge ?c] [?b :edge ?c]
+                                                  [(< ?a ?b ?c)]]
+             :order-by '[?c :desc ?a] :limit 4})
+(def square (assoc all :where '[[?d :edge ?a] [?b :edge ?c] [?a :edge ?b] [?c :edge ?d]]))
+(def self-cycle (assoc all :where '[[?a :next ?b] [?b :next ?c] [?c :next ?a]]))
+
+(defn- check [db ref strategy]
+  (assert (= strategy (get-in (d/explain {} all db) [:selected-plan-alternative :strategy])))
+  (doseq [[form args] [[all []] [top [5]] [distinct-top [7]] [mutual [1]] [mutual [88]]
+                       [(assoc all :where (conj ring '[(not= ?a ?c)])) []]
+                       [square []] [self-cycle []] [{:find '[(count ?b)] :where ring} []]]]
+    (let [expected (apply d/q form ref args)
+          report (:selected-plan-alternative (apply d/explain {} form db args))
+          prepared (d/prepare-q db form)]
+      (assert (= :cyclic-join (:method report)) [form report])
+      (with-redefs [query/q (fn [& _] (throw (ex-info "Fell back to q" {:form form})))
+                    query/count-query (fn [& _] (throw (ex-info "Fell back to count" {:form form})))]
+        (assert (= expected (apply d/q form db args)) [form args expected])
+        (assert (= expected (prepared db args)) [form args])
+        (assert (= (count expected) (apply d/count-query form db args))))))
+  (assert (= (count (d/q all ref)) (d/count-query {:where ring} db)))
+  (let [stats (atom [])]
+    (binding [spill/*options* {:budget-bytes 768 :fan-in 2 :directory root}
+              grouped/*observe-spill* #(swap! stats conj %)]
+      (assert (= (d/q distinct-top ref 4) (d/q distinct-top db 4)))
+      (let [report (:selected-plan-alternative (d/explain {} distinct-top db 4))]
+        (assert (= 5 (get-in report [:window :capacity])))
+        (assert (= 768 (get-in report [:spill :budget-bytes])))))
+    (assert (= #{:basis :groups} (set (map :stage @stats))))
+    (assert (every? #(and (pos? (:runs %)) (<= (:peak-buffer-bytes %) 768)) @stats)))
+  (let [fallback (assoc all :where (into ring '[[?d :edge ?e] [?e :edge ?f] [?f :edge ?d]]))]
+    (assert (not= :cyclic-join (get-in (d/explain {} fallback db) [:selected-plan-alternative :method])))))
+
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source rows)
+  (let [ref @source n (d/export-columns! ref dir)]
+    (d/with-conn [c (d/create-conn path schema)]
+      (let [bulk (d/open-column-db dir)]
+        (try
+          (check bulk ref :forward-check)
+          (d/prepare-ref-index! bulk)
+          (finally (d/close-db bulk))))
+      (let [indexed (d/open-column-db dir)]
+        (try (check indexed ref :posting-intersection)
+             (finally (d/close-db indexed))))
+      (d/fill-transactional-columns! c dir n)
+      (check @c ref :posting-intersection)
+      (let [edits [[:db/retract 2 :edge far] [:db/add 1 :edge 6] [:db/retract 7 :edge 7]]
+            old @c prepared (d/prepare-q old top)]
+        (d/with-transactional-columns path
+          (fn [open]
+            (d/transact! source edits)
+            (d/transact! c edits)
+            (check @c @source :posting-intersection)
+            (assert (= (d/q top @source 2) (prepared [2])))
+            (assert (= (d/q top ref 7) (prepared old [7])))
+            (d/compact-transactional-columns! c)
+            (check open ref :forward-check)))
+        (d/with-transactional-columns path #(check % @source :forward-check))))))
+(println :jank-cyclic-passed)

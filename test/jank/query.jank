@@ -123,4 +123,8 @@
   (assert (= {:name #{"Bo"}}
              (query/q '[:find (pull $names ?e ?spec) . :in ?spec $names
                         :where [$names ?e :name "Bo"]] [:name] source))))
+(let [totals '[:find (sum ?n) (avg ?n) :with ?i :where [?i :value ?n]]]
+  (assert (= [[6000000000 2000000000.0]]
+             (query/q totals [[1 :value 2000000000] [2 :value 2000000000] [3 :value 2000000000]])))
+  (assert (= [[3.75 1.875]] (query/q totals [[1 :value 1.25] [2 :value 2.5]]))))
 (println "JANK-QUERY-PASSED")

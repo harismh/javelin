@@ -61,8 +61,8 @@ state, existence checks, search indexes and execution limits. Planning
 failures carry `:typed-fallback-reason`. At runtime, exceeding 1,048,576
 live parent entries, 1,048,576 candidate IDs or 67,108,864 scanned
 positions discards partial results and retries in the general evaluator.
-These limits cover the join reducer. The final groups, search hits and
-general evaluator can still grow with the data. Spilling is open work.
+These limits cover the join reducer. Search hits, results and the general
+evaluator can still grow with the data.
 
 ## Choosing probes or scans
 
@@ -109,9 +109,50 @@ subtract adjacent offsets to count values. This shortcut excludes doubles.
 Other eligible counts visit the bindings and deduplicate across pages.
 For `count`, retain the group key, counted value and `:with` variables.
 For `count-distinct`, retain just the group key and counted value.
-Stop at 1,048,576 retained bindings or offset groups, or 67,108,864
-visits to entities and values. If the next entry exceeds a limit, discard
-the partial counts and retry with the general evaluator.
+If the packed operator visits more than 67,108,864 entities and values,
+it discards partial counts and retries in the general evaluator. Direct
+offset counts skip the distinct table and emit one count per owner.
+
+## Group memory and ordered limits
+
+The [external reducer](../../src/javelin/query/spill.jank) combines equal
+keys in memory, then flushes sorted runs to a private scratch directory.
+It merges runs in batches, adding integer weights exactly. A distinct
+count first combines its full projected bindings across runs. Only then
+does each unique binding contribute one to its group. The two stages can
+spill independently. Reducer completion, early termination and exceptions
+all release the scratch directory.
+
+The default budget is 16 MiB of estimated records **per stage** with up
+to eight merge inputs. Each input also holds one pending record. Sort
+scratch, runtime allocations, join state and the returned relation cost
+additional memory. A single record larger than its budget raises an
+error. Tests force [multi-pass merges](../../test/jank/spill.jank) and
+check [distinct counts across runs](../../test/jank/group_spill.jank).
+
+For a positive ordered limit, a [max heap](../../src/javelin/query/top_k.jank)
+retains the first `offset + limit` tuples according to the query comparator.
+Encounter order breaks ties. A plain variable projection tracks duplicates
+only among retained tuples. An evicted tuple cannot beat the new cutoff.
+Expressions, `:with` and `:having` retain their projection semantics before
+windowing. Typed groups enter the heap as their counts become final.
+
+## Reference cycles
+
+The [cycle planner](../../src/javelin/query/cyclic.jank) recognizes a single
+ring of three to eight reference patterns with optional ID comparisons.
+It prefers a bound start, then an available closing intersection, then
+the smaller starting column. It evaluates each comparison when its
+operands become available. The final step intersects two neighbor lists
+or tests membership in the snapshot's VAE set. When the closing reverse
+index is missing the operator can probe a forward edge. It never assumes
+that a reference is symmetric.
+
+Up to 4,096 decoded neighborhoods totaling at most 65,536 IDs can be
+reused during one traversal. Live adjacency lists, including a large hub,
+are separate from the aggregate budget. [Cycle tests](../../test/jank/cyclic.jank)
+cover incoming and outgoing edges, projection, optional reverse files,
+prepared queries, retained snapshots and compaction.
 
 ## Execution across blocks
 

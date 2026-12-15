@@ -44,7 +44,7 @@ def main():
         for name in ["transaction", "index_build", "generation", "query", "query_planner", "projection",
                      "semijoin", "branch", "count_kernel", "count_tree",
                      "grouped", "block_counts", "postings", "probe_leaf", "many_columns", "many_count",
-                     "mask_simd", "minimum", "csv",
+                     "spill", "group_spill", "top_k", "mask_simd", "minimum", "paged_minimum", "csv",
                      "wal", "lmdb_readers", "writer_batch", "search", "fulltext_index",
                      "vector_index", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")
@@ -61,6 +61,7 @@ def main():
         jank("test/jank/group_count.jank", tmp / "group-count")
         jank("test/jank/group_access.jank", tmp / "group-access")
         jank("test/jank/many_transactions.jank", tmp / "many-transactions")
+        jank("test/jank/cyclic.jank", tmp / "cyclic")
         jank("test/jank/kv_batch.jank", tmp / "kv-batch")
         jank("test/jank/snapshot_concurrency.jank", tmp / "snapshots")
         jank("test/jank/column_overlay.jank", tmp / "overlay")

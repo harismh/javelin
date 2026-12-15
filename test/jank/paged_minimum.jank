@@ -1,0 +1,35 @@
+(ns paged-minimum-checks
+  (:require [javelin.columns.overlay :as overlay]
+            [javelin.query.minimum :as minimum]
+            [javelin.query.reduce-tree :as tree]))
+
+(let [far 4294967395
+      base {:columns {} :attribute-order [] :count 0 :state (atom [true 0]) :mappings (atom [])}
+      header {:schema {:candidate {:db/valueType :db.type/long}
+                       :title {:db/valueType :db.type/string}
+                       :rank {:db/valueType :db.type/long}}}
+      patches {:candidate {2 {:old-count 0 :values #{3}}
+                            16 {:old-count 0 :values #{5}}
+                            far {:old-count 0 :values #{4}}}
+               :title {2 {:old-count 0 :values #{"\uE000"}}
+                       16 {:old-count 0 :values #{"𐀀"}}}
+               :rank {2 {:old-count 0 :values #{8}}
+                      4 {:old-count 0 :values #{-99}}
+                      29 {:old-count 0 :values #{-11}}
+                      far {:old-count 0 :values #{7}}}}
+      filtered '[:find (min ?rank) :where [?e :rank ?rank] [?e :candidate ?score] [(>= ?score 3)]]
+      plain '[:find (min ?rank) :where [?e :rank ?rank]]]
+  (binding [overlay/*block-size* 8]
+    (overlay/with-patches base header patches
+      (fn [db]
+        (let [db (assoc db :cardinality-one? true)]
+          (assert (= 7 (minimum/filtered-blocks {:lo 1 :hi far} (:columns db)
+                           {:filter-attr :candidate :output-attr :rank :low 3 :high 9})))
+          (assert (= '([7]) (tree/run filtered db)))
+          (assert (= '([-99]) (tree/run plain db)))
+          ;; UTF-16 compares the surrogate pair before the private-use code
+          ;; point, even though the two strings come from different pools.
+          (assert (= [["𐀀"]] (tree/run '[:find (min ?t) :where [?e :title ?t]] db)))
+          (assert (= :paged (get-in (tree/explain filtered db)
+                                   [:selected-plan-alternative :kernel :shape]))))))))
+(println :jank-paged-minimum-passed)
