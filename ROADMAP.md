@@ -302,26 +302,30 @@ unexplained.
 
 ## M7 Replicate during column compaction
 
-Between compactions the [replica](src/javelin/store.jank) can update
-the rows and indexes affected by a transfer from an imported store.
-A different base or schema still requires a full refresh. The
-[regression test](test/jank/replica_columns.jank) holds the old column
-pages and ordinary snapshot across both paths.
+In the [first mixed workload](benchmarks/replication/mixed.md), M6
+fell over 6,200 acknowledged writes behind in 12 seconds. Updating
+only the rows and indexes affected between compactions let M7 finish
+six one-minute runs within one batch at 1,024 scheduled writes/s.
+Each compaction still triggered a rebuild.
 
-In the [mixed workload](benchmarks/replication/mixed.md) a reader checks
-analytics and full-text search while a writer updates 2,048 entities
-and compacts after every 1,024 writes. The M6 replica fell over 6,200
-acknowledged writes behind in 12 seconds. M7 ended three one-minute
-runs within one batch at 1,024 scheduled writes/s. The largest backlog
-was 143 writes. The primary queue peaked at 216 requests.
+The [replica](src/javelin/store.jank) now tracks changed entities
+across recognized compactions. A compaction alone advances the revision
+without changing any rows. The [regression test](test/jank/replica_columns.jank)
+holds the old column pages and ordinary snapshot while the replica
+applies edits on both sides of a compaction.
 
-At [8,192 rows](benchmarks/replication/mixed.md#scaling-to-8192-rows)
-all three trials also finished within a batch. The peak backlog rose
-to 307 writes. Next, time each reader query and separate page replay
-from index rebuilding during compaction. Measure retained native pages
-as the oldest reader falls further behind.
+In [two more one-minute runs](benchmarks/replication/refresh.md) on
+8,192 rows, all 3,840 syncs refreshed incrementally. The five-query
+reader check took 24.9–26.5 ms at p99. The backlog peaked at 75
+acknowledged writes. A sum on the current snapshot still accounted for
+83–84% of reader time, excluding the pause between checks.
 
-[ADR-0020 · Refresh replicas between column compactions](doc/adr/0020-replica-columns.md)
+Next, measure how many native pages the oldest reader keeps alive as
+compactions accumulate. Compare a long-lived column view with an ordinary
+immutable snapshot and check how quickly the store reuses space after
+the reader releases the view.
+
+[ADR-0020 · Refresh replicas across column compactions](doc/adr/0020-replica-columns.md)
 
 ## How to evaluate a change
 

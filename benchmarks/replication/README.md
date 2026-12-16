@@ -2,10 +2,13 @@
 
 ## Replication during compaction
 
-At 1,024 scheduled writes/s on 2,048 and 8,192 imported rows, M7 ended
-each of six one-minute runs at most one batch behind. A reader checked
-old and current snapshots throughout. The [mixed workload](mixed.md)
-shows which transfers avoided a rebuild and what compaction still costs.
+The [follow-up comparison](refresh.md) tracks changes across compactions
+and times five reader queries separately. On 8,192 imported rows the
+replica refreshed all 120 compactions incrementally across two one-minute
+runs at 1,024 scheduled writes/s. The [original M7 build](mixed.md)
+rebuilt the snapshot on every compaction.
+
+![Replica sync and reader latency at 2,048 and 8,192 rows](results/refresh/latency.svg)
 
 ## Independent stores
 

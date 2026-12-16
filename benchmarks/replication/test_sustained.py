@@ -3,7 +3,7 @@ import unittest
 from argparse import Namespace
 
 from coordination import PHASES, breakdown, replay
-from mixed import check_mixed
+from mixed import check_mixed, check_refresh, query_times
 from sustained import measure
 
 
@@ -57,29 +57,56 @@ class Accounting(unittest.TestCase):
 
     def test_compactions_are_physical_commits_but_not_user_writes(self):
         self.args.every, self.args.rate = 4, 4
-        data = ({"mode": "mixed"}, self.writes, self.batches, 0)
+        data = ({"mode": "previous"}, self.writes, self.batches, 0)
         for batch in self.batches:
             if batch["through"] % 4:
-                batch.update(refresh="incremental", commits=2)
+                batch.update(refresh="incremental", changed_rows=2, commits=2)
             else:
-                batch.update(refresh="full", scanned=3, commits=3)
+                batch.update(refresh="full", changed_rows=-1, scanned=3, commits=3)
                 batch["start_ns"] += 30_000_000
         events = {"compact": [(4, 901_000_000, 925_000_000, 1),
                               (8, 2_401_000_000, 2_425_000_000, 2)],
-                  "read": [(1, 100, 0), (700_000_000, 710_000_000, 2)]}
-        stats, windows, boundaries = check_mixed(self.args, data, events)
+                  "read": [(1, 100, 0, 1, 2, 3, 4, 5),
+                           (700_000_000, 710_000_000, 2, 2, 1, 5, 4, 3)]}
+        stats, windows, boundaries, times = check_mixed(self.args, data, events)
+        self.assertEqual(10_000_099, sum(t["total_ns"] for t in times))
+        self.assertEqual(8, next(t["total_ns"] for t in times if t["query"] == "current_total"))
         self.assertEqual(10, stats["primary_commit_reads"])
         self.assertEqual(2, stats["full_refreshes"])
         self.assertEqual(8, windows[-1]["served"])
         self.assertEqual(800_000_000, boundaries[0]["lag_ns"])
         self.assertEqual(24_000_000, boundaries[1]["compact_ns"])
-        events["read"].append((800_000_000, 810_000_000, 4))
+        data[0]["mode"] = "mixed"
+        with self.assertRaisesRegex(ValueError, "expected refresh"):
+            check_mixed(self.args, data, events)
+        for batch in self.batches[1::2]:
+            batch.update(refresh="incremental", changed_rows=3)
+        self.assertEqual(0, check_mixed(self.args, data, events)[0]["full_refreshes"])
+        # The fourth write is acknowledged, but its transfer has yet to start.
+        events["read"].append((910_000_000, 920_000_000, 4, 1, 2, 3, 4, 5))
+        with self.assertRaisesRegex(ValueError, "observation"):
+            check_mixed(self.args, data, events)
+        events["read"].pop()
+        events["read"].append((1_800_000_000, 1_900_000_000, 2, 1, 2, 3, 4, 5))
         with self.assertRaisesRegex(ValueError, "observation"):
             check_mixed(self.args, data, events)
         events["read"].pop()
         events["compact"][0] = (4, 901_000_000, 950_000_000, 1)
         with self.assertRaisesRegex(ValueError, "boundary"):
             check_mixed(self.args, data, events)
+
+    def test_compaction_counts_distinct_entities_after_wraparound(self):
+        args = Namespace(rows=7, every=8, batch=2)
+        batch = dict(through=8, refresh="incremental", changed_rows=2)
+        check_refresh(args, "mixed", batch)  # Rows 7 and 1, plus the term on 1.
+        batch["through"] = 24
+        with self.assertRaisesRegex(ValueError, "expected refresh"):
+            check_refresh(args, "mixed", batch)  # Rows 2 and 3, plus the term on 1.
+
+    def test_reject_missing_or_overlapping_query_times(self):
+        for sample in [(0, 5, 0, 2, 2), (0, 5, 0, 1, 1, 1, 1, 2), (0, 5, 0, -1, 1, 1, 1, 1)]:
+            with self.assertRaisesRegex(ValueError, "timings"):
+                query_times({}, [sample])
 
     def test_idle_source_starts_after_writes(self):
         with self.assertRaisesRegex(ValueError, "primary was idle"):

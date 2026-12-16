@@ -551,13 +551,15 @@ Lag starts at acknowledgement. The primary still had as many as 5,075
 scheduled writes awaiting acknowledgement in one run.
 
 For [imported columns](doc/adr/0020-replica-columns.md), the replica
-updates just the changed rows and indexes between compactions. In a
-[mixed workload](benchmarks/replication/mixed.md) with 2,048 and 8,192 rows,
-a reader checked analytics and search on old and current snapshots
-while the primary compacted every 1,024 writes. At 1,024 scheduled
-writes/s the replica ended all six one-minute trials within **32
-acknowledged writes** of the primary. Each compaction still required
-a full refresh.
+tracks changed entities even when compaction folds edits into new pages.
+It can reuse unchanged rows and indexes. If it cannot verify which rows
+changed, it rebuilds the snapshot before publishing.
+
+In [two one-minute trials](benchmarks/replication/refresh.md) with 8,192
+rows and 1,024 scheduled writes/s, the replica handled **120 compactions
+without a full rebuild**. A reader checked sums and full-text search on
+old and current snapshots. The five queries together took **24.9–26.5 ms
+at p99**, including snapshot acquisition and result checks.
 
 ### Loopback service
 

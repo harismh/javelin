@@ -316,16 +316,19 @@ require a new scan from the retained origin. Trimming the replica's
 own journal leaves its primary offsets valid.
 
 The sync receipt reports how the replica refreshed its immutable view.
-Ordinary row edits use `:refresh :incremental`. This includes edits to
-[imported columns](../../doc/adr/0020-replica-columns.md) while the base
-and schema stay the same. The replica reads the final replacement for
-each touched entity. The `:changed-rows` count excludes rows that returned
-to their previous value within the batch. An empty sync or a proven
-duplicate reports `:refresh :unchanged`.
-Reopening builds a complete view. Schema changes, column imports or
-compaction, sparse stores, remote history and batches touching more
-than 32,768 distinct entity IDs take the full rebuild path. A sync that
-does this reports `:refresh :full` and omits the row count.
+Ordinary edits and [recognized column compactions](../../doc/adr/0020-replica-columns.md)
+use `:refresh :incremental`. The replica checks each touched entity's
+final replacement, looking in the new base if compaction folded it into
+a page. The `:changed-rows` count excludes rows that returned to their
+previous value. A transfer containing only a compaction can advance the
+revision with zero changed rows. An empty sync or a proven duplicate
+reports `:refresh :unchanged`.
+
+Reopening builds a complete view. Schema changes, column imports, unknown
+page changes, sparse stores and remote history require a full rebuild.
+So does a transfer touching more than 32,768 distinct entity IDs or a
+single compaction with more than 32,768 mutations. In these cases the
+sync reports `:refresh :full` and omits the row count.
 
 `d/replica-db` returns a snapshot at or beyond the requested revision or
 immediately throws with `:op :replica-lag`, `:revision` and `:min-revision`

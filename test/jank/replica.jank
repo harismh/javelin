@@ -197,7 +197,8 @@
                           (when (= stage :after-replica-apply)
                             (check true (identical? old (d/db reader)))
                             (check :replica-busy (rejected #(facts target)))))]
-                (check [4 :full] ((juxt :revision :refresh) (d/sync-replica! reader writer))))
+                (check [4 :incremental 2]
+                       ((juxt :revision :refresh :changed-rows) (d/sync-replica! reader writer))))
               (let [current @reader
                     receipt (d/trim-replica! reader)]
                 (check 4 (:through receipt))

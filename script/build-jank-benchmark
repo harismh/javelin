@@ -17,7 +17,7 @@ case "${1:-}" in
   revisions) module=revision-bench; bench="$root/benchmarks/ycsb" ;;
   checkpoints) module=checkpoint-bench; bench="$root/benchmarks/recovery" ;;
   replication) module=replication-bench; bench=${JAVELIN_REPLICATION_BENCH:-"$root/benchmarks/replication"} ;;
-  mixed) module=mixed-bench; bench="$root/benchmarks/replication" ;;
+  mixed) module=mixed-bench; bench=${JAVELIN_REPLICATION_BENCH:-"$root/benchmarks/replication"} ;;
   replication-base) module=replication-base; bench="$root/benchmarks/replication" ;;
   column-backup) module=column-backup-bench; bench="$root/benchmarks/recovery" ;;
   recovery) module=recovery-driver; bench="$root/test/jank" ;;

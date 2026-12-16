@@ -107,23 +107,37 @@
       (swap! scopes dec))
     (lmdb/close-env handle)))
 
-(defn- with-column-lease [{:keys [handle scopes] :as lease} accept f mode]
+(defn- check-column-lease [txn {:keys [handle scopes replica-id]} mode]
+  (cond
+    ;; Queries have an immutable fallback. A caller explicitly requesting
+    ;; the live native view must retry once publication catches up.
+    (and replica-id (not= replica-id (lmdb/snapshot-id txn)))
+    (if (= mode :view)
+      (throw (ex-info "The replica is publishing a new column snapshot" {:op :replica-busy}))
+      :snapshot-not-current)
+
+    ;; A failed replay can race a query between admitting the lease and
+    ;; pinning the native transaction. Keep serving its immutable value.
+    (and replica-id (not= mode :view))
+    (let [{:keys [closed? failure]} @(get-in handle [:journal :state])]
+      (when (or closed? failure) :snapshot-not-current))
+
+    ;; A standalone read-only environment cannot replay a journal.
+    (wal/journaled? txn)
+    (if-let [state (when scopes (get-in handle [:journal :state]))]
+      (wal/check-open! state)
+      (throw (ex-info "Open the journaled connection before borrowing columns" {})))))
+
+(defn- with-column-lease [{:keys [handle] :as lease} accept f mode]
   (let [active (atom true)
         owner? (owner-check)]
     (try
       (lmdb/transact handle false
         (fn [txn]
-          (when (and (:replica-id lease) (not= (:replica-id lease) (lmdb/snapshot-id txn)))
-            (throw (ex-info "The replica is publishing a new column snapshot" {:op :replica-busy})))
-          ;; A standalone read-only environment cannot replay a journal.
-          ;; Borrow through the recovered connection's handle instead.
-          (when (wal/journaled? txn)
-            (if-let [state (when scopes (get-in handle [:journal :state]))]
-              (wal/check-open! state)
-              (throw (ex-info "Open the journaled connection before borrowing columns" {}))))
-          (let [h (header txn)]
-            (if-let [reject (accept txn h)]
-              [:fallback reject]
+          (let [reject (check-column-lease txn lease mode)
+                h (when-not reject (header txn))]
+            (if-let [reason (or reject (accept txn h))]
+              [:fallback reason]
               (cond
                 (set? mode)
                 (or (transactional/with-fields txn h (:entities lease) mode
@@ -289,37 +303,64 @@
               (if (and added (unique? a)) (assoc out [a v] e) out))
             cleared updates)))
 
-(defn- replica-row-changes [txn h rows row-ids]
-  (reduce
-    (fn [[rows updates changed :as state] eid]
-      (let [old (get rows eid)
-            key (str "e/" eid)
-            raw (lmdb/lookup txn key)
-            new (when raw (not-empty (stored-attrs h eid key raw)))]
-        (cond
-          ;; A missing overlay exposes the base row. Only an explicit
-          ;; empty replacement is a tombstone on an imported store.
-          (and (nil? raw) (:transactional-base h)) (reduced nil)
-          (= old new) state
-          :else [(if new (assoc rows eid new) (dissoc rows eid))
-                 (-> updates
-                     (row-difference eid old new false)
-                     (row-difference eid new old true))
-                 (inc changed)])))
-    [rows (transient []) 0] row-ids))
+(defn- apply-replica-row [[rows updates changed :as state] eid new]
+  (let [old (get rows eid)]
+    (if (= old new) state
+      [(if new (assoc rows eid new) (dissoc rows eid))
+       (-> updates
+           (row-difference eid old new false)
+           (row-difference eid new old true))
+       (inc changed)])))
 
-(defn- incremental-replica [txn h prior receipt]
-  ;; The base, layout and schema must match exactly. Only the manifest of
-  ;; derived cells can advance independently of the replacement rows.
-  (let [before (:snapshot prior)
-        row-ids (:row-ids receipt)
-        fixed #(dissoc % :high-id :revision :ave-overflow :column-delta)]
-    (when (and (set? row-ids) (= (:position prior) (:change-base receipt))
+(defn- replica-row-changes [txn h rows row-ids compacted?]
+  ;; Complete replacements (including explicit empty tombstones) take
+  ;; precedence over the base. Only compaction can fold a touched row
+  ;; into the base. Collect just those IDs for one projected read.
+  (let [base (:transactional-base h)
+        folded (when compacted? (volatile! []))
+        changes (reduce
+                  (fn [state eid]
+                    (let [key (str "e/" eid)
+                          raw (lmdb/lookup txn key)]
+                      (cond
+                        raw (apply-replica-row state eid (not-empty (stored-attrs h eid key raw)))
+                        (nil? base) (apply-replica-row state eid nil)
+                        folded (do (vswap! folded conj eid) state)
+                        :else (reduced nil))))
+                  [rows (transient []) 0] row-ids)]
+    (if (and folded (seq @folded))
+      (let [values (transactional/entities-at txn base @folded)]
+        (reduce (fn [state eid] (apply-replica-row state eid (not-empty (get values eid))))
+                changes @folded))
+      changes)))
+
+(defn- replica-compatible? [before h first-compaction last-compaction]
+  (let [fixed #(dissoc % :high-id :revision :ave-overflow :column-delta)
+        previous (fixed (stored-header before))
+        current (fixed h)]
+    (if-not last-compaction
+      (= previous current)
+      (let [old-base (:transactional-base previous)
+            new-base (:transactional-base current)
+            layout #(dissoc % :revision :facts :attributes :paged)]
+        (and old-base new-base
+             (< (:revision before) first-compaction)
+             (<= first-compaction last-compaction (:revision h))
+             (= last-compaction (:revision new-base))
+             (= (layout old-base) (layout new-base))
+             (= (dissoc previous :transactional-base)
+                (dissoc current :transactional-base)))))))
+
+(defn- incremental-replica
+  [txn h prior {:keys [row-ids change-base first-compaction last-compaction]}]
+  (let [before (:snapshot prior)]
+    (when (and (set? row-ids) (= (:position prior) change-base)
                (map? (:entities before)) (map? (:ave before)) (index/vae-current? before)
                (not (or (:sparse-base h) (:remote-history h)))
                (or (nil? (:column-delta h)) (and (:transactional-base h) (delta/current h)))
-               (= (fixed h) (fixed (stored-header before))))
-      (when-let [[entities updates changed] (replica-row-changes txn h (:entities before) row-ids)]
+               (replica-compatible? before h first-compaction last-compaction))
+      (when-let [[entities updates changed]
+                 (replica-row-changes txn h (:entities before) row-ids (some? last-compaction))]
         (let [updates (persistent! updates)
               schema (:schema h)
               data (assoc h :entities entities
@@ -740,8 +781,13 @@
                   (fn []
                     (when-not (or (closed? conn) (writer conn))
                       (let [{:keys [handle scopes published writing path]} (group conn)
-                            published (:snapshot @published)]
-                        (when (and path (not @writing)
+                            root @published
+                            published (:snapshot root)
+                            replica-id (when (:replica? handle) (:id root))]
+                        ;; The transfer owns the writer before it even copies
+                        ;; the segment. A matching native read can still use
+                        ;; this publication until the first replay commit.
+                        (when (and path (or replica-id (not @writing))
                                    (not (and (:replica? handle) (:failure @(get-in handle [:journal :state]))))
                                    (= (:revision database) (:revision published))
                                    (= (:schema database) (:schema published))
@@ -752,7 +798,8 @@
                           ;; A grouped query may probe while holding this read.
                           ;; Take the indexes from the checked publication, never
                           ;; from another connection dereference or the caller.
-                          {:handle handle :scopes scopes :entities (:entities published)
+                          {:handle handle :scopes scopes :replica-id replica-id
+                           :entities (:entities published)
                            :indexes (when (set? mode)
                                       (select-keys published [:ave :vae :vae-revision]))}))))))]
     (if lease

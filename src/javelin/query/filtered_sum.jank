@@ -178,6 +178,45 @@ inline bool small_overflow(int64_t a, int64_t b, int64_t result) {
               (nil? total) []
               :else [[total]])))))))
 
+(defn- execute-rows
+  "Reduce an immutable imported snapshot when its native pages are unavailable.
+   The :with entity makes each matching row contribute exactly once."
+  [entities {:keys [attributes filters operands arithmetic]}]
+  (let [[left right] operands
+        checks (mapv #(vector % (get filters %)) attributes)
+        ;; Use the same functions as expression evaluation, including
+        ;; jank's integer narrowing. Only the sum uses promoting addition.
+        calculate (case arithmetic + + - - * *)
+        step (fn [total _ row]
+               (loop [pending (seq checks)]
+                 (if-let [[attr bounds] (first pending)]
+                   (let [values (get row attr)]
+                     (cond
+                       (nil? values) total
+                       (not (and (set? values) (= 1 (count values))
+                                 (int64/fits? (first values)))) (reduced :unsupported)
+                       (and bounds (not (<= (first bounds) (first values) (second bounds)))) total
+                       :else (recur (next pending))))
+                   (+' (or total 0) (calculate (first (get row left)) (first (get row right)))))))
+        sum (reduce-kv step nil entities)]
+    (cond
+      (= :unsupported sum) nil
+      (nil? sum) []
+      :else [[sum]])))
+
+(defn- explain-plan [plan kernel overflow]
+  (let [report (assoc plan :method :compiled-filtered-sum :basis :root-entity
+                           :kernel kernel :overflow-fallback overflow)]
+    [:result {:access-path-selected? true
+              :preferred-access-plan report :selected-plan-alternative report}]))
+
+(defn- row-result [mode count? db plan]
+  (when-let [entities (:entities db)]
+    (if (= mode :explain)
+      (explain-plan plan :immutable-row-arithmetic :query-operator-semantics)
+      (when-some [rows (execute-rows entities plan)]
+        [:result (if count? (count rows) rows)]))))
+
 (defn dispatch [mode count? form inputs]
   (when (and (= 1 (count inputs))
              (or (:columns (first inputs)) (:transactional-base (first inputs))))
@@ -189,19 +228,16 @@ inline bool small_overflow(int64_t a, int64_t b, int64_t result) {
                                          (and (= "l" (:type col)) (not (:many? col)))))
                                      (:attributes plan))
                          (if (= mode :explain)
-                           (let [report (assoc plan :method :compiled-filtered-sum
-                                                    :kernel :masked-long-arithmetic
-                                                    :overflow-fallback :general-arithmetic
-                                                    :basis :root-entity)]
-                             [:result {:access-path-selected? true
-                                       :preferred-access-plan report
-                                       :selected-plan-alternative report}])
+                           (explain-plan plan :masked-long-arithmetic :general-arithmetic)
                            (when-let [rows (execute view plan)]
                              [:result (if count? (count rows) rows)]))))]
         (cond
           (and (:columns database) (:state database)) (use-view database)
           (and (:transactional-base database) (not (:scan database))
                (every? #(and (= :db.type/long (get-in database [:schema % :db/valueType]))
+                             (not= :db.cardinality/many
+                                   (get-in database [:schema % :db/cardinality]))
                              (not (get-in database [:schema % :db/noindex])))
                        (:attributes plan)))
-          (store/with-query-fields database (:attributes plan) (constantly nil) use-view))))))
+          (store/with-query-fields database (:attributes plan)
+            (fn [_] (row-result mode count? database plan)) use-view))))))

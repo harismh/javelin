@@ -1,5 +1,8 @@
 # Replication during column compaction
 
+This is the original M6–M7 comparison. The [follow-up](refresh.md)
+measures incremental refresh across compaction and times each reader query.
+
 **With 2,048 and 8,192 imported rows, the replica finished each
 one-minute trial within a batch of the primary.** We scheduled 1,024
 writes/s and compacted every 1,024 writes. Quadrupling the row count
@@ -9,9 +12,9 @@ also paused, with up to 223 requests waiting for acknowledgement.
 The change is in [snapshot refresh](../../doc/adr/0020-replica-columns.md).
 M6 rebuilt the entire replica view after every transfer from a store
 with imported columns. M7 reads complete replacements for the touched
-entities and updates the affected indexes. A transfer containing a
-compaction still rebuilds the view. Each reader can keep using the
-revision it acquired.
+entities and updates the affected indexes. At `7be9121f` a transfer
+containing a compaction still rebuilt the view. Each reader could keep
+using the revision it acquired.
 
 ## Paired comparison
 
@@ -142,7 +145,8 @@ covers a different workload.
 
 The runs used an Apple M4 Pro with 24 GiB of memory, macOS 27.0.1,
 jank 0.1-alpha at `-O 3` and the same uninstrumented DLMDB library
-with synchronous commits. M6 is `a4527d4e`. The [SHA-256 digests](results/mixed/hashes.json)
+with synchronous commits. M6 is `a4527d4e` and M7 is `7be9121f`.
+The [SHA-256 digests](results/mixed/hashes.json)
 cover both source trees, binaries, drivers and library using the
 [M6 convention](coordination.md#how-we-measured). Run serially from
 the repository root on an idle host.
@@ -150,11 +154,13 @@ the repository root on an idle host.
 ```sh
 script/build-jank-dlmdb
 work=$(mktemp -d)
-mkdir "$work/m6"
+mkdir "$work/m6" "$work/m7"
 git archive a4527d4e src | tar -xf - -C "$work/m6"
-script/build-jank-benchmark mixed "$work/m6/src" "$work/m6/bin"
-script/build-jank-benchmark mixed src "$work/m7/bin"
-runner=benchmarks/replication/mixed.py
+git archive 7be9121f src benchmarks/replication | tar -xf - -C "$work/m7"
+bench="$work/m7/benchmarks/replication"
+JAVELIN_REPLICATION_BENCH="$bench" script/build-jank-benchmark mixed "$work/m6/src" "$work/m6/bin"
+JAVELIN_REPLICATION_BENCH="$bench" script/build-jank-benchmark mixed "$work/m7/src" "$work/m7/bin"
+runner="$bench/mixed.py"
 binary="$work/m7/bin/mixed-bench"
 python3 "$runner" "$binary" "$work/paired" --previous "$work/m6/bin/mixed-bench" \
   --rows 2048 --rate 1024 --seconds 12 --every 1024 --batch 32 --rounds 2

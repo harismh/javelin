@@ -2,12 +2,15 @@
   (:require [javelin.columns.delta :as delta]
             [javelin.columns.transactional :as transactional]
             [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
             [javelin.wal :as wal]))
 
 (def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
              :score {:db/valueType :db.type/long}
              :unit {:db/valueType :db.type/long}
              :parent {:db/valueType :db.type/ref}
+             :tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
              :note {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}})
 (def total '[:find (sum ?v) :with ?e :where
              [?e :score ?s] [?e :unit ?u] [(* ?s ?u) ?v]])
@@ -29,16 +32,20 @@
     (assert (= [:incremental n] [(:refresh result) (:changed-rows result)]))
     (check-same @primary @replica)))
 
+(defn- available-fields [db]
+  (store/with-query-fields db #{:score :unit} identity
+    (fn [view] [:columns (:revision view)])))
+
 (let [root (first *command-line-args*)
       path (str root "/primary") columns (str root "/columns")
       checkpoint (str root "/base") target (str root "/replica")]
   (d/with-conn [seed (d/create-conn nil schema)]
-    (d/transact! seed [{:db/id 1 :code "a" :unit 1 :score 11 :note "amber"}
+    (d/transact! seed [{:db/id 1 :code "a" :unit 1 :score 11 :note "amber" :tag ["red" "blue"]}
                        {:db/id 2 :code "b" :unit 1 :score 22 :parent 1}
                        {:db/id 3 :code "c" :unit 1 :score 33}])
     (d/export-columns! @seed columns))
   (d/with-conn [primary (d/create-conn path schema {:wal? true})]
-    (d/fill-transactional-columns! primary columns 11)
+    (d/fill-transactional-columns! primary columns 13)
     (d/checkpoint! primary checkpoint)
     (d/bootstrap-replica! checkpoint target)
     (let [original
@@ -48,7 +55,20 @@
               (d/with-transactional-columns target
                 (fn [pinned]
                   (d/transact! primary [[:db/add 1 :score 15] [:db/add 2 :parent 3]])
-                  (incremental! r primary 2)
+                  ;; Owning the sync slot alone does not make the old
+                  ;; publication stale. The first native commit does.
+                  (let [observed (atom [])
+                        hook (fn [event]
+                               (when (#{:before-replica-batch :after-replica-batch} event)
+                                 (swap! observed conj [event (available-fields before)])
+                                 (assert (= [[66]] (d/q total before)))))]
+                    (binding [wal/*replica-hook* hook]
+                      (incremental! r primary 2))
+                    (assert (= [[:before-replica-batch [:columns (:revision before)]]
+                                [:after-replica-batch :snapshot-not-current]]
+                               @observed)))
+                  (assert (= :snapshot-not-current (available-fields before)))
+                  (assert (= [:columns (:revision @r)] (available-fields @r)))
                   (assert (delta/current @r))
                   (assert (identical? (get-in before [:entities 3]) (get-in @r [:entities 3])))
                   ;; Returning one cell to its base removes its binary delta key.
@@ -67,23 +87,44 @@
                     (assert (nil? (d/entity @r [:code "c"])))
                     ;; One transfer crosses a physical base change, with
                     ;; edits on both sides. Only its final revision may serve.
-                    (d/transact! primary [[:db/add 1 :score 40]])
+                    (d/transact! primary [[:db/add 1 :score 40] [:db/retract 1 :tag "red"]
+                                          [:db/add 1 :tag "green"]])
+                    (d/compact-transactional-columns! primary)
+                    (d/transact! primary [[:db/add 1 :score 39]])
                     (d/compact-transactional-columns! primary)
                     (d/transact! primary [[:db/add 2 :score 50]])
                     (let [served @r
-                          result (binding [wal/*replica-hook*
-                                           (fn [event]
-                                             (when (= :after-replica-batch event)
-                                               (assert (identical? served @r))
-                                               (assert (= [[37]] (d/q total served)))))]
-                                   (d/sync-replica! r primary))]
-                      (assert (= :full (:refresh result))))
-                    (check-same @primary @r)
-                    (assert (= [[90]] (d/q total @r)))
+                          hook (fn [event]
+                                 (when (= :after-replica-batch event)
+                                   (assert (identical? served @r))
+                                   (assert (= [[37]] (d/q total served)))))]
+                      (binding [wal/*replica-hook* hook]
+                        (incremental! r primary 2)))
+                    (assert (= [[89]] (d/q total @r)))
+                    (assert (= #{"blue" "green"} (get-in @r [:entities 1 :tag])))
+                    (assert (= #{"red" "blue"} (get-in old [:entities 1 :tag])))
                     (assert (= [[70]] (d/q total old)))
                     (d/transact! primary [[:db/add 1 :score 60]])
                     (incremental! r primary 1)
                     (assert (= [[110]] (d/q total @r)))
+                    (let [rows (:entities @r) ave (:ave @r)]
+                      (d/compact-transactional-columns! primary)
+                      (incremental! r primary 0)
+                      (assert (identical? rows (:entities @r)))
+                      (assert (identical? ave (:ave @r))))
+                    ;; A tombstone that was never published on this replica
+                    ;; may be removed from the overlay by the compaction.
+                    (let [served @r]
+                      (d/transact! primary [[:db/retractEntity 2]])
+                      (d/compact-transactional-columns! primary)
+                      (incremental! r primary 1)
+                      (assert (nil? (d/entity @r [:code "b"])))
+                      (assert (= [[60]] (d/q total @r)))
+                      (assert (= [[110]] (d/q total served))))
+                    (wal/transact-growing (store/checkpoint-handle primary)
+                      #(lmdb/store! % "unknown-mutation" "ignored by materialization"))
+                    (assert (= :full (:refresh (d/sync-replica! r primary))))
+                    (check-same @primary @r)
                     (assert (= [[66]] (d/q total pinned) (d/q total before))))))
               before))]
       (d/with-conn [reopened (d/open-replica target)]
@@ -114,9 +155,23 @@
             (assert (= [:incremental 1] [(:refresh receipt) (:changed-rows receipt)])))
           (assert (identical? (get-in before [:entities 1]) (get-in @reader [:entities 1])))
           (assert (= [[33]] (d/q total before)))
-          (assert (= [[55]] (d/q total @reader)))))
+          (assert (= [[55]] (d/q total @reader)))
+          ;; A durable suffix can fail before the first native write. Even
+          ;; with a matching native ID, borrow no pages until recovery.
+          (d/transact-columns! writer [[:db/add 1 :score 12]])
+          (d/compact-columns-lazy! writer)
+          (let [stop (fn [stage]
+                       (when (= :before-replica-batch stage)
+                         (throw (ex-info "stop before replay" {:op :stop}))))
+                error (binding [wal/*replica-hook* stop]
+                        (try (d/sync-replica! reader writer) nil
+                             (catch cpp/jank.runtime.object_ref e (:op (ex-data e)))))]
+            (assert (= :stop error))
+            (assert (:recovery-required? (d/replica-status reader)))
+            (assert (= :snapshot-not-current (available-fields @reader)))
+            (assert (= [[55]] (d/q total @reader))))))
       (finally (d/close-column-writer! writer))))
   (d/with-conn [reader (d/open-replica target)]
-    (assert (= [[55]] (d/q total @reader)))))
+    (assert (= [[56]] (d/q total @reader)))))
 
 (println :replica-columns-passed)

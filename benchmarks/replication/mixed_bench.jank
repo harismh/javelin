@@ -43,20 +43,33 @@
   ;; The most recent min(count, rows) scores are consecutive, in any lap.
   (let [span (min count rows)
         expected (quot (*' span (- (inc (*' 2 count)) span)) 2)
-        epoch (quot count every)]
-    (w/check! (= [[expected]] (d/q total db)) "Wrong analytical total for revision")
-    (w/check! (and (= #{[1]} (d/q search db (word epoch)))
-                   (empty? (d/q search db (word (inc epoch)))))
-              "Search and analytical snapshots differ")))
+        epoch (quot count every)
+        present (word epoch)
+        absent (word (inc epoch))
+        a (w/nanos)
+        sum (d/q total db)
+        b (w/nanos)
+        hit (d/q search db present)
+        c (w/nanos)
+        miss (d/q search db absent)
+        d (w/nanos)]
+    (w/check! (= [[expected]] sum) "Wrong analytical total for revision")
+    (w/check! (and (= #{[1]} hit) (empty? miss)) "Search and analytical snapshots differ")
+    [(- b a) (- c b) (- d c)]))
 
 (defn- observe! [pinned initial reader rows every]
   (let [start (w/nanos)
         current @reader
-        count (user-count (- (:revision current) (:revision initial)) every)]
-    (w/check! (= [[0]] (d/q total pinned)) "Pinned column pages changed")
-    (w/check! (= #{[1]} (d/q search initial "amber")) "Pinned search results changed")
-    (check-read! current rows count every)
-    [start (w/nanos) count]))
+        count (user-count (- (:revision current) (:revision initial)) every)
+        a (w/nanos)
+        sum (d/q total pinned)
+        b (w/nanos)
+        hit (d/q search initial "amber")
+        c (w/nanos)]
+    (w/check! (= [[0]] sum) "Pinned column pages changed")
+    (w/check! (= #{[1]} hit) "Pinned search results changed")
+    (let [[total-ns hit-ns miss-ns] (check-read! current rows count every)]
+      [start (w/nanos) count (- b a) (- c b) total-ns hit-ns miss-ns])))
 
 (defn- transfer! [reader primary target start initial batch every through]
   (let [compact? (zero? (mod through every))
@@ -107,7 +120,7 @@
                               (persistent! out)
                               (do (cpp/usleep 20000) (recur out)))))
                   steps @follower]
-              (w/check! (= n (last (observe! pinned initial reader rows every))) "Reader behind")
+              (w/check! (= n (nth (observe! pinned initial reader rows every) 2)) "Reader behind")
               (doseq [sample reads] (apply w/emit! "read" sample))
               (doseq [step steps] (apply w/emit! "batch" step))
               (doseq [event @compacted] (apply w/emit! "compact" event))

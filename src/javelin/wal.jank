@@ -304,13 +304,10 @@
                   :received-lsn (:applied-lsn position)
                   :durable-lsn (:applied-lsn position)))
 
-(defn- replay-row-ids [ids mutations]
-  ;; Keep only identities, never a borrowed frame or decoded row payload.
-  ;; AVE entries and fixed-width cells are derived from the same complete
-  ;; e/ replacements. A page swap, prefix deletion or unknown operation
-  ;; abandons the change set for the entire transfer.
-  (when (and ids (some (fn [[op db k]] (and (= op :put) (nil? db) (= "javelin/header" k)))
-                       mutations))
+(defn- edit-row-ids [ids mutations]
+  ;; AVE entries and fixed-width cells are derived from complete row records.
+  (when (some (fn [[op db k]] (and (= op :put) (nil? db) (= "javelin/header" k)))
+              mutations)
     (reduce
       (fn [ids [op db k]]
         (cond
@@ -327,7 +324,65 @@
           :else (reduced nil)))
       ids mutations)))
 
-(defn- apply-replay-batch! [handle state batch row-ids]
+(def ^:private compaction-clears
+  [[:delete-prefix nil "e/" nil]
+   [:delete-prefix nil "column-history/" nil]
+   [:delete-prefix nil delta/key-prefix nil]])
+
+(defn- page-keys [{:keys [prefix many?]}]
+  (map #(str prefix %) (if many? [".v" ".e" ".o" ".pool"] [".v" ".b" ".pool"])))
+
+(defn- compaction-pages? [mutations revision paged]
+  (let [generation (str "column-page/" revision "/")
+        pages (mapcat (comp vals :pages) (vals paged))
+        puts (into #{} (mapcat page-keys)
+                   (filter #(and (string? (:prefix %)) (str/starts-with? (:prefix %) generation))
+                           pages))
+        retired (into #{} (keep (fn [[op _ k]] (when (= :del op) k))) mutations)
+        live-retired (some (fn [page] (some retired (page-keys page))) pages)]
+    (and (not live-retired)
+         (loop [remaining puts, changes (seq mutations)]
+           (if-let [[op db k value] (first changes)]
+             (and (nil? db) (string? k)
+                  (if (= op :mapping)
+                    (and (contains? remaining k) (recur (disj remaining k) (next changes)))
+                    (let [[_ older] (re-matches #"column-page/([0-9]+)/[0-9]+[.](?:v|b|e|o|pool)" k)
+                          old (when older (parse-long older))]
+                      (and (= :del op) (nil? value) (nat-int? old) (< old revision)
+                           (recur remaining (next changes))))))
+             (empty? remaining))))))
+
+(defn- compaction-revision [mutations]
+  ;; The compactor is the only writer of this physical shape. It writes
+  ;; replacement page blobs, retires old blobs, clears overlays, then
+  ;; publishes a matching base generation in the same native commit.
+  (let [n (count mutations)]
+    (when (<= 4 n 32768)
+      (let [[op db k raw] (peek mutations)
+            pages-end (- n 4)]
+        (when (and (= :put op) (nil? db) (= "javelin/header" k) (string? raw)
+                   (= compaction-clears (subvec mutations pages-end (dec n))))
+          (try
+            (let [{:keys [revision transactional-base column-delta]} (edn/read-string raw)]
+              (when (and (pos-int? revision) (= revision (:revision transactional-base))
+                         (nil? column-delta) (map? (:paged transactional-base))
+                         (compaction-pages? (subvec mutations 0 pages-end)
+                                            revision (:paged transactional-base)))
+                revision))
+            (catch cpp/jank.runtime.object_ref _ nil)))))))
+
+(defn- replay-changes [change mutations]
+  ;; Only owned bounded evidence escapes replay. Reject the whole hint on
+  ;; unfamiliar writes, even if a later frame happens to restore the header.
+  (when change
+    (if-let [ids (edit-row-ids (:row-ids change) mutations)]
+      (assoc change :row-ids ids)
+      (when-let [revision (compaction-revision mutations)]
+        (when (> revision (:last-compaction change 0))
+          (assoc change :first-compaction (:first-compaction change revision)
+                        :last-compaction revision))))))
+
+(defn- apply-replay-batch! [handle state batch changes]
   (when (seq batch)
     (let [last-commit (peek batch)]
       (replica-event! :before-replica-batch)
@@ -337,23 +392,23 @@
             (replay! txn mutations))
           ;; All mutations in this native transaction become visible together.
           (mark! txn (:lsn last-commit) (:chain last-commit))))
-      (vreset! row-ids
-        (reduce (fn [ids {:keys [mutations]}] (replay-row-ids ids mutations))
-                @row-ids batch))
+      (vreset! changes
+        (reduce (fn [hint {:keys [mutations]}] (replay-changes hint mutations))
+                @changes batch))
       (swap! state assoc :committed (:lsn last-commit) :chain (:chain last-commit))
       (replica-event! :after-replica-batch)
       ;; Retain the older hook name for crash harnesses. Its boundary is now
       ;; one bounded atomic batch rather than one logical journal commit.
       (replica-event! :after-replica-apply))))
 
-(defn- replay-suffix! [handle mapping base offset state row-ids]
+(defn- replay-suffix! [handle mapping base offset state changes]
   (let [batch (volatile! [])
         batch-bytes (volatile! 0)
         prior-end (volatile! offset)]
     (letfn [(flush! []
               (when (seq @batch)
                 (let [ready @batch]
-                  (apply-replay-batch! handle state ready row-ids)
+                  (apply-replay-batch! handle state ready changes)
                   (vreset! batch [])
                   (vreset! batch-bytes 0))))]
       (let [result
@@ -419,7 +474,7 @@
                          ;; Overlapping segments must prove the local marker
                          ;; against their earlier origin before append.
                          (:offset (log/scan! mapping base nil)))
-                row-ids (volatile! #{})]
+                changes (volatile! {:row-ids #{}})]
             ;; The staged segment was checked in full and meets our applied
             ;; marker. Persist complete unseen frames before any native replay.
             (try
@@ -429,13 +484,13 @@
               (file/flush! fd)
               (swap! state assoc :durable last-lsn)
               (replica-event! :after-replica-sync)
-              (let [replayed (replay-suffix! handle mapping base offset state row-ids)]
+              (let [replayed (replay-suffix! handle mapping base offset state changes)]
                 (io/check (and (not (:torn? replayed))
                                (= (:last-lsn replayed) last-lsn)
                                (= (:chain replayed) chain))
                           "Replayed journal suffix disagrees with its verified endpoint" {}))
-              (cond-> (replica-receipt endpoint :applied)
-                (some? @row-ids) (assoc :change-base base :row-ids @row-ids))
+              (merge (replica-receipt endpoint :applied)
+                     (when-let [hint @changes] (assoc hint :change-base base)))
               (catch cpp/jank.runtime.object_ref failure
                 (swap! state assoc :failure failure)
                 (throw failure))

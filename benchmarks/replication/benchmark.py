@@ -63,26 +63,27 @@ def collect(args, label, run, order, rate=None, profiles=None, mixed=None):
             if (through != (len(batches) + 1) * args.batch or size <= 0 or end < start
                     or (batches and start < batches[-1]["published_ns"])):
                 raise ValueError("Invalid sync boundary")
-            compact = mixed is not None and through % args.every == 0
-            if label == "full" or compact or (mixed is not None and label == "previous"):
-                if refresh != "full":
+            # Mixed runs check the exact refresh and net row count after
+            # matching the compaction commits to the writer's schedule.
+            if mixed is None:
+                if label == "full" and refresh != "full":
                     raise ValueError("Expected a full snapshot rebuild")
-            elif refresh != "incremental" or int(changed) != args.batch:
-                raise ValueError(f"Unexpected refresh path {refresh}, {changed} rows")
+                if label != "full" and (refresh != "incremental" or int(changed) != args.batch):
+                    raise ValueError(f"Unexpected refresh path {refresh}, {changed} rows")
             trimming = label == "trim" and through % (4 * args.batch) == 0
             if (trimming and not (0 < after < before and trim > 0)) or (
                     not trimming and (before != after or trim != 0)):
                 raise ValueError("Unexpected WAL retention result")
             batches.append(dict(**key, through=through, start_ns=start, published_ns=end,
                                 body_bytes=size, wal_before=before, wal_after=after,
-                                trim_ns=trim, refresh=refresh, changed_rows=changed))
+                                trim_ns=trim, refresh=refresh, changed_rows=int(changed)))
             if rate:
                 captured, scanned = map(int, values[9:])
                 if not through <= captured <= args.writes:
                     raise ValueError("Capture outside measured history")
                 batches[-1].update(captured=captured, scanned=scanned)
                 if mixed is not None:
-                    batches[-1].update(commits=args.batch + int(compact))
+                    batches[-1].update(commits=args.batch + int(through % args.every == 0))
         else:
             raise ValueError(f"Unexpected benchmark event {event}")
     if len(writes) != args.writes or len(batches) != (args.writes // args.batch if following else 0):

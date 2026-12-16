@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="428" viewBox="0 0 1080 428" role="img" aria-labelledby="title desc">
+<title id="title">Replica sync and reader latency</title>
+<desc id="desc">At 8,192 rows, the median sync crossing a compaction fell from 174.9 to 10.9 milliseconds. The 99th percentile for a reader check fell from 397.7 to 25.7 milliseconds. Each bar shows the midpoint of two trials.</desc>
+<rect width="1080" height="428" rx="15" fill="#fbfcfd"/>
+<g font-family="system-ui,-apple-system,sans-serif" style="font-variant-numeric:tabular-nums">
+<text x="28" y="42" text-anchor="start" font-size="26" fill="#162f44" font-weight="680">Replica sync and reader latency</text>
+<text x="28" y="73" text-anchor="start" font-size="17" fill="#466175" font-weight="400">1,024 scheduled writes/s   ·   Compaction every 1,024 writes   ·   Midpoint of two trials per build at each size</text>
+<rect x="739" y="26" width="22.00" height="16" fill="#a34c22" rx="3"/>
+<text x="770" y="40" text-anchor="start" font-size="17" fill="#162f44" font-weight="580">M7 baseline</text>
+<rect x="907" y="26" width="22.00" height="16" fill="#00766c" rx="3"/>
+<text x="938" y="40" text-anchor="start" font-size="17" fill="#162f44" font-weight="580">New build</text>
+<rect x="28" y="95" width="1024.00" height="1" fill="#d6e0e9" rx="0"/>
+<text x="28" y="185" text-anchor="start" font-size="18" fill="#162f44" font-weight="620">2,048 rows</text>
+<text x="28" y="211" text-anchor="start" font-size="16" fill="#466175" font-weight="400">12 seconds</text>
+<text x="28" y="290" text-anchor="start" font-size="18" fill="#162f44" font-weight="620">8,192 rows</text>
+<text x="28" y="316" text-anchor="start" font-size="16" fill="#466175" font-weight="400">60 seconds</text>
+<text x="171" y="132" text-anchor="start" font-size="19" fill="#162f44" font-weight="620">Sync with compaction · p50</text>
+<rect x="171" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="171" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">0</text>
+<rect x="253" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="253" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">50</text>
+<rect x="335" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="335" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">100</text>
+<rect x="417" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="417" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">150</text>
+<rect x="499" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="499" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">200</text>
+<rect x="171" y="160" width="41.99" height="26" fill="#a34c22" rx="3"/>
+<text x="221.99" y="179" text-anchor="start" font-size="16" fill="#a34c22" font-weight="650">25.6 ms</text>
+<rect x="171" y="197" width="16.46" height="26" fill="#00766c" rx="3"/>
+<text x="196.459" y="216" text-anchor="start" font-size="16" fill="#00766c" font-weight="650">10.0 ms</text>
+<rect x="171" y="265" width="286.88" height="26" fill="#a34c22" rx="3"/>
+<text x="466.875" y="284" text-anchor="start" font-size="16" fill="#a34c22" font-weight="650">174.9 ms</text>
+<rect x="171" y="302" width="17.82" height="26" fill="#00766c" rx="3"/>
+<text x="197.822" y="321" text-anchor="start" font-size="16" fill="#00766c" font-weight="650">10.9 ms</text>
+<text x="625" y="132" text-anchor="start" font-size="19" fill="#162f44" font-weight="620">Five-query reader check · p99</text>
+<rect x="625" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="625" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">0</text>
+<rect x="707" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="707" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">100</text>
+<rect x="789" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="789" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">200</text>
+<rect x="871" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="871" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">300</text>
+<rect x="953" y="150" width="1.00" height="197" fill="#d6e0e9" rx="0"/>
+<text x="953" y="370" text-anchor="middle" font-size="15" fill="#466175" font-weight="450">400</text>
+<rect x="625" y="160" width="68.40" height="26" fill="#a34c22" rx="3"/>
+<text x="702.401" y="179" text-anchor="start" font-size="16" fill="#a34c22" font-weight="650">83.4 ms</text>
+<rect x="625" y="197" width="11.50" height="26" fill="#00766c" rx="3"/>
+<text x="645.505" y="216" text-anchor="start" font-size="16" fill="#00766c" font-weight="650">14.0 ms</text>
+<rect x="625" y="265" width="326.08" height="26" fill="#a34c22" rx="3"/>
+<text x="960.078" y="284" text-anchor="start" font-size="16" fill="#a34c22" font-weight="650">397.7 ms</text>
+<rect x="625" y="302" width="21.09" height="26" fill="#00766c" rx="3"/>
+<text x="655.09" y="321" text-anchor="start" font-size="16" fill="#00766c" font-weight="650">25.7 ms</text>
+<text x="28" y="405" text-anchor="start" font-size="15" fill="#466175" font-weight="400">Both panels start at zero. The scales differ. Lower times are better.</text>
+</g>
+</svg>

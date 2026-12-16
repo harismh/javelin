@@ -50,12 +50,30 @@
         (d/with-conn [conn (d/create-conn (str root "/db") schema)]
           (d/fill-transactional-columns! conn path 23)
           (check @conn q6 [[1000]])
-          (let [eid 4294967313]
+          (let [before @conn
+                eid 4294967313]
             (d/transact! conn (mapv (fn [{:keys [e a v]}] [:db/add e a v])
-                                   (rows eid 19940101 6 23 75)))
+                                    (rows eid 19940101 6 23 75)))
             (check @conn q6 [[1450]])
             (assert (= :compiled-filtered-sum
-                       (:method (:preferred-access-plan (d/explain {} q6 @conn)))))))
+                       (:method (:preferred-access-plan (d/explain {} q6 @conn)))))
+            (d/transact! conn [[:db/add 7 :price 50000] [:db/add 7 :discount 50000]])
+            (let [after @conn]
+              ;; Move the native revision past both snapshots. The missing
+              ;; price on entity 6 skips that row. Entity 7 exercises jank's
+              ;; narrowing arithmetic independently of the promoted sum.
+              (d/transact! conn [[:db/add 1 :price 200]])
+              (check @conn q6 [[1950]])
+              (doseq [[db answer] [[before 1000] [after 1450]]]
+                (check db q6 [[answer]])
+                (assert (= 1 (d/count-query q6 db)))
+                (assert (= :immutable-row-arithmetic
+                           (get-in (d/explain {} q6 db) [:preferred-access-plan :kernel])))
+                (let [empty-query (conj q6 '[(< ?quantity -100)])]
+                  (check db empty-query [])
+                  (assert (zero? (d/count-query empty-query db)))))
+              (check before sum-form [[2400]])
+              (check after sum-form [[-1794964446]]))))
         (finally (cpp/std.filesystem.remove_all
                    (cpp/std.filesystem.path (cpp/cast cpp/std.string root))))))))
 

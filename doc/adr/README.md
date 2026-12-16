@@ -35,7 +35,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M4 | [0017 · Compile more operators to jank](0017-compiled-operators.md) | 0008–0010, 0014, 0016 |
 | M5 | [0018 · Replicate and serve snapshots](0018-replicas-and-transport.md) | 0012, 0014, 0015 |
 | M6 | [0019 · Coordinate independent stores](0019-independent-stores.md) | 0006, 0007, 0013, 0018 |
-| M7 | [0020 · Refresh replicas between column compactions](0020-replica-columns.md) | 0005, 0006, 0016, 0018, 0019 |
+| M7 | [0020 · Refresh replicas across column compactions](0020-replica-columns.md) | 0005, 0006, 0016, 0018, 0019 |
 
 ## Reviewing a proposal
 
