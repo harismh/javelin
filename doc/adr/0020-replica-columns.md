@@ -76,5 +76,14 @@ compare retained values with the general evaluator.
 
 The [follow-up workload](../../benchmarks/replication/refresh.md)
 measures publication delays and times the five reader queries separately.
-A long-lived native reader can still hold old pages. The cost of page
-retention and the steady-state space budget remain open.
+In the [native page experiment](../../benchmarks/replication/retention.md),
+an ordinary snapshot held for 61,440 writes blocked no page reuse.
+A column view spanning the same 60 compactions held back 24,984 pages.
+The oldest native transaction determines which free pages the next
+writer can reuse. Returning from the callback advanced that boundary
+without changing the length of the data file.
+
+Keep an ordinary snapshot when separate calls must share a revision.
+Renewing a column view between scans can reduce storage growth when a
+newer revision is acceptable. The replica still needs headroom for a
+long individual scan. A per-store retention budget remains open.

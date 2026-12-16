@@ -1,0 +1,133 @@
+(ns retention-pages
+  "Read page inventory from the existing benchmark environment, between writes."
+  (:include "cstdio" "cstring" "dlmdb.h")
+  (:require [javelin.lmdb :as lmdb]))
+
+;; DLMDB exposes the reader table as text. Reset/idle MDB_NOTLS slots have
+;; '-' in the transaction column and do not participate in mdb_find_oldest.
+(cpp/raw "
+namespace retention_pages {
+struct readers { unsigned active{}; unsigned long long oldest{}; };
+inline int collect_reader(const char *line, void *context) {
+  auto *result = static_cast<readers *>(context);
+  int pid = 0;
+  unsigned long long txn, thread;
+  if (std::sscanf(line, \"%d %llx %llu\", &pid, &thread, &txn) == 3 && pid > 0) {
+    if (!result->active || txn < result->oldest) result->oldest = txn;
+    ++result->active;
+  }
+  return 0;
+}
+inline int list_readers(MDB_env *env, readers *out) {
+  return mdb_reader_list(env, collect_reader, out);
+}
+inline size_t word_size() { return sizeof(mdb_size_t); }
+inline mdb_size_t mdb_word(const void *buf, size_t offset) {
+  mdb_size_t word;
+  std::memcpy(&word, static_cast<const char *>(buf) + offset * sizeof word, sizeof word);
+  return word;
+}
+}")
+
+(defn- tree-pages [{:keys [branch-pages leaf-pages overflow-pages]}]
+  (+ branch-pages leaf-pages overflow-pages))
+
+(defn- save-page-ids! [data pages high-water retained? free-ids retained-ids]
+  (let [ptr (cpp/unbox (:* char) data)]
+    (loop [i (identity 1), free-ids free-ids, retained-ids retained-ids]
+      (if (> i pages)
+        [free-ids retained-ids]
+        (let [id (long (cpp/retention_pages.mdb_word ptr (cpp/size_t i)))]
+          (when-not (<= 2 id (dec high-water))
+            (throw (ex-info "Invalid free page ID" {:page id :high-water high-water})))
+          (recur (inc i) (conj! free-ids id)
+                 (if retained? (conj! retained-ids id) retained-ids)))))))
+
+(defn- read-freelist [txn reuse-before last-txn high-water ids?]
+  ;; mdb_stat -f opens FREE_DBI (0). The key is an mdb_size_t transaction ID,
+  ;; and the first mdb_size_t value counts page numbers in the native ID list.
+  (let [native (cpp/unbox (:* MDB_txn) (first txn))
+        cursor (#cpp (:* MDB_cursor))
+        k (cpp/MDB_val)
+        v (cpp/MDB_val)
+        word-size (long (cpp/retention_pages.word_size))]
+    (lmdb/check :free-cursor (cpp/mdb_cursor_open native 0 (cpp/& cursor)))
+    (try
+      (loop [eligible (identity 0), retained (identity 0), recent (identity 0)
+             free-ids (when ids? (transient #{})), retained-ids (when ids? (transient #{}))]
+        (let [rc (cpp/mdb_cursor_get cursor (cpp/& k) (cpp/& v) cpp/MDB_NEXT)]
+          (if (= rc cpp/MDB_NOTFOUND)
+            [eligible retained recent
+             (when ids? (persistent! free-ids)) (when ids? (persistent! retained-ids))]
+            (do
+              (lmdb/check :free-next rc)
+              (when-not (and (= word-size (.-mv_size k)) (<= word-size (.-mv_size v)))
+                (throw (ex-info "Invalid DLMDB freelist entry width" {})))
+              (let [freed-at (long (cpp/retention_pages.mdb_word (.-mv_data k) (cpp/size_t 0)))
+                    data (.-mv_data v)
+                    pages (long (cpp/retention_pages.mdb_word data (cpp/size_t 0)))
+                    capacity (dec (quot (long (.-mv_size v)) word-size))]
+                (when-not (and (<= 0 pages capacity) (<= 1 freed-at last-txn))
+                  (throw (ex-info "Invalid DLMDB freelist entry" {:txn freed-at :pages pages})))
+                ;; The allocator fetches records strictly below mdb_find_oldest,
+                ;; capped at the last committed transaction.
+                (let [eligible? (< freed-at reuse-before)
+                      retained? (and (not eligible?) (< freed-at last-txn))
+                      [next-free next-retained]
+                      (when ids?
+                        (save-page-ids! (cpp/box (cpp/unsafe-cast (:* char) data))
+                                        pages high-water retained? free-ids retained-ids))]
+                  (recur (if eligible? (+ eligible pages) eligible)
+                         (if retained? (+ retained pages) retained)
+                         (if (< freed-at last-txn) recent (+ recent pages))
+                         next-free next-retained)))))))
+      (finally (cpp/mdb_cursor_close cursor)))))
+
+(defn sample
+  "Return the page inventory for a quiescent, persistent main-DB-only handle.
+   Call outside a read transaction with no writer or reader starting or ending.
+   Active readers are sampled before opening the short inventory transaction.
+   The high-water count includes the two metadata pages. Free inventory is
+   split at the allocator's exclusive reader watermark and at the latest
+   transaction ID, so normal one-commit delay is separate from reader pins.
+   Eligible pages are candidates for reuse, subject to allocator decisions.
+   The optional flag copies all free and reader-retained page IDs."
+  ([handle] (sample handle false))
+  ([handle ids?]
+   (lmdb/locked handle
+     (fn []
+       (when (or @(:writing handle)
+                 (pos? (bit-and (lmdb/env-flags handle) (bit-or cpp/MDB_NOLOCK cpp/MDB_INMEMORY))))
+         (throw (ex-info "Retention sampling requires an idle, persistent locking environment" {})))
+       (let [env (cpp/unbox (:* MDB_env) (:env handle))
+             info (cpp/MDB_envinfo)
+             readers (cpp/retention_pages.readers)]
+         (lmdb/check :reader-list (cpp/retention_pages.list_readers env (cpp/& readers)))
+         (lmdb/check :env-info (cpp/mdb_env_info env (cpp/& info)))
+         (let [last-txn (long (.-me_last_txnid info))
+               active (long (.-active readers))
+               oldest (if (zero? active) -1 (long (.-oldest readers)))
+               reuse-before (if (zero? active) last-txn (min last-txn oldest))
+               high-water (inc (long (.-me_last_pgno info)))]
+           (lmdb/transact handle false
+             (fn [txn]
+               (when-not (= last-txn (lmdb/snapshot-id txn))
+                 (throw (ex-info "Database advanced during retention sampling" {})))
+               (let [main (lmdb/stats txn)
+                     main-pages (tree-pages main)
+                     free-db-pages (tree-pages (lmdb/stats (assoc txn 1 0)))
+                     [eligible retained recent free-ids retained-ids]
+                     (read-freelist txn reuse-before last-txn high-water ids?)
+                     free (+ eligible retained recent)]
+                 (when-not (and (= high-water (+ 2 main-pages free-db-pages free))
+                                (or (not ids?) (and (= free (count free-ids))
+                                                    (= retained (count retained-ids)))))
+                   (throw (ex-info "Retention page inventory does not balance"
+                                   {:high-water high-water :main main-pages
+                                    :free-db free-db-pages :free free})))
+                 (cond-> {:page-size (:psize main) :last-txn last-txn
+                          :high-water-pages high-water :main-pages main-pages :free-db-pages free-db-pages
+                          :free-pages free :eligible-free-pages eligible :recent-free-pages recent
+                          :reader-retained-pages retained :active-readers active
+                          :oldest-reader-txn oldest :reuse-before-txn reuse-before}
+                   ids? (assoc :free-ids free-ids :retained-ids retained-ids)))))))))))

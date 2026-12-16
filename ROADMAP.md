@@ -320,10 +320,16 @@ reader check took 24.9–26.5 ms at p99. The backlog peaked at 75
 acknowledged writes. A sum on the current snapshot still accounted for
 83–84% of reader time, excluding the pause between checks.
 
-Next, measure how many native pages the oldest reader keeps alive as
-compactions accumulate. Compare a long-lived column view with an ordinary
-immutable snapshot and check how quickly the store reuses space after
-the reader releases the view.
+In the [page retention experiment](benchmarks/replication/retention.md),
+one native view spanned 61,440 writes and 60 compactions. It blocked
+reuse of 390.4 MiB. An ordinary snapshot at the same revision blocked
+no native pages. The first commit after release reused six of the
+previously blocked pages. The next 61,440 writes fit in the existing file.
+
+Next, expose the oldest active column read and remaining map capacity
+per store. Test overlapping readers under a small map limit. Measure
+whether a warning gives callers time to finish the oldest read before
+the next transfer needs to grow the mapping.
 
 [ADR-0020 · Refresh replicas across column compactions](doc/adr/0020-replica-columns.md)
 

@@ -36,6 +36,12 @@
   (store/with-query-fields db #{:score :unit} identity
     (fn [view] [:columns (:revision view)])))
 
+(defn- lifetime-state [conn]
+  (store/with-replica-writer conn
+    (fn [handle _]
+      (let [scopes (:scopes (::store/store (meta conn)))]
+        [@scopes @(:borrowed-readers handle) @(:readers handle)]))))
+
 (let [root (first *command-line-args*)
       path (str root "/primary") columns (str root "/columns")
       checkpoint (str root "/base") target (str root "/replica")]
@@ -51,9 +57,11 @@
     (let [original
           (d/with-conn [r (d/open-replica target)]
             (let [before @r]
+              (assert (= [0 0 0] (lifetime-state r)))
               (check-same @primary before)
               (d/with-transactional-columns target
                 (fn [pinned]
+                  (assert (= [1 1 1] (lifetime-state r)))
                   (d/transact! primary [[:db/add 1 :score 15] [:db/add 2 :parent 3]])
                   ;; Owning the sync slot alone does not make the old
                   ;; publication stale. The first native commit does.
@@ -125,7 +133,23 @@
                       #(lmdb/store! % "unknown-mutation" "ignored by materialization"))
                     (assert (= :full (:refresh (d/sync-replica! r primary))))
                     (check-same @primary @r)
+                    (assert (= [1 1 1] (lifetime-state r)))
+                    ;; A second view sees the latest pages. Unwinding it must
+                    ;; leave the older transaction and its result intact.
+                    (let [error (try
+                                  (d/with-transactional-columns target
+                                    (fn [current]
+                                      (assert (= [2 2 2] (lifetime-state r)))
+                                      (assert (= [[60]] (d/q total current)))
+                                      (throw (ex-info "scope exit" {:op :scope-exit}))))
+                                  nil
+                                  (catch cpp/jank.runtime.object_ref e (:op (ex-data e))))]
+                      (assert (= :scope-exit error)))
+                    (assert (= [1 1 1] (lifetime-state r)))
                     (assert (= [[66]] (d/q total pinned) (d/q total before))))))
+              (assert (= [0 0 0] (lifetime-state r)))
+              (assert (= [:columns (:revision @r)] (available-fields @r)))
+              (assert (= [0 0 0] (lifetime-state r)))
               before))]
       (d/with-conn [reopened (d/open-replica target)]
         (check-same @primary @reopened)

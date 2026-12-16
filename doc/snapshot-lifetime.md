@@ -37,7 +37,10 @@ other revisions.
 
 The [report comparison](../benchmarks/ycsb/revisions.md) measures
 reclamation with a prepared query alive. The [column experiment](../benchmarks/stats-ceb/pages.md)
-uses DLMDB-backed pages and scoped reads. [Checkpoints](adr/0015-checkpoints-and-recovery.md)
+uses DLMDB-backed pages and scoped reads. The [replica experiment](../benchmarks/replication/retention.md)
+counts the native pages that a scoped reader prevents DLMDB from reusing
+and checks which page IDs return to use after release.
+[Checkpoints](adr/0015-checkpoints-and-recovery.md)
 include the current committed column generation. Combining these storage
 modes and recovering historical revisions after a restart remain open.
 

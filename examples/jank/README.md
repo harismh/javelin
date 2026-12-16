@@ -183,6 +183,12 @@ results on the calling thread inside its callback. The
 [IMDb JOB benchmark](../../benchmarks/JOB-bench/results/2026-12-12-jank-simd/README.md)
 reads an unchanged base, so it borrows every column directly.
 
+On a store receiving writes, the oldest native read limits
+[page reuse](../../benchmarks/replication/retention.md). Finish the
+callback before waiting for another request. For a stable revision across
+calls, retain an ordinary `(d/db conn)` value. Opening another column
+view can give you a newer revision.
+
 For single-valued integer and reference edits, the reader can apply a complete
 per-cell delta directly. Other changes require comparing saved entity
 records with the imported columns. The reader borrows untouched ranges

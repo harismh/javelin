@@ -139,18 +139,20 @@ control](coordination.md) covers primary writes alone.
 
 Run from the repository root on an idle machine. The harness alternates
 which build runs first. Each process creates fresh databases. The CSV
-files label `7be9121f` as `previous` and the new build as `mixed`.
+files label `7be9121f` as `previous` and `c0c6b3aa` as `mixed`.
 [Build fingerprints](results/refresh/hashes.json) use the
 [M6 digest convention](coordination.md#how-we-measured).
 
 ```sh
 script/build-jank-dlmdb
 work=$(mktemp -d)
-mkdir "$work/previous"
+mkdir "$work/previous" "$work/current"
 git archive 7be9121f src | tar -xf - -C "$work/previous"
+git archive c0c6b3aa src benchmarks/replication | tar -xf - -C "$work/current"
+export JAVELIN_REPLICATION_BENCH="$work/current/benchmarks/replication"
 script/build-jank-benchmark mixed "$work/previous/src" "$work/previous/bin"
-script/build-jank-benchmark mixed src "$work/current/bin"
-runner=benchmarks/replication/mixed.py
+script/build-jank-benchmark mixed "$work/current/src" "$work/current/bin"
+runner="$JAVELIN_REPLICATION_BENCH/mixed.py"
 binary="$work/current/bin/mixed-bench"
 baseline="$work/previous/bin/mixed-bench"
 python3 "$runner" "$binary" "$work/small" --previous "$baseline" \

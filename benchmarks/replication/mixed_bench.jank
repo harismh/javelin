@@ -15,7 +15,7 @@
 
 (defn- word [epoch] (if (even? epoch) "amber" "violet"))
 
-(defn- seed! [primary path rows]
+(defn seed! [primary path rows]
   (d/with-conn [seed (d/create-conn nil schema)]
     (doseq [ids (partition-all 128 (range 1 (inc rows)))]
       (d/transact-ack! seed
@@ -27,7 +27,7 @@
   (dotimes [i 256] (d/transact-ack! primary [[:db/add 1 :row/score (- i 255)]]))
   (d/compact-transactional-columns! primary))
 
-(defn- requests [rows n every]
+(defn requests [rows n every]
   ;; Change the searchable term in the last user transaction of each epoch.
   (mapv (fn [i forms]
           (if (zero? (mod i every))
@@ -39,10 +39,13 @@
   ;; Compaction advances the revision and LSN without adding a user write.
   (- physical (quot physical (inc every))))
 
-(defn- check-read! [db rows count every]
+(defn expected-total [rows count]
   ;; The most recent min(count, rows) scores are consecutive, in any lap.
-  (let [span (min count rows)
-        expected (quot (*' span (- (inc (*' 2 count)) span)) 2)
+  (let [span (min count rows)]
+    (quot (*' span (- (inc (*' 2 count)) span)) 2)))
+
+(defn check-read! [db rows count every]
+  (let [expected (expected-total rows count)
         epoch (quot count every)
         present (word epoch)
         absent (word (inc epoch))

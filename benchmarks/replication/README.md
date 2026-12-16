@@ -1,5 +1,14 @@
 # Local replica lag and primary writes
 
+## Long-lived readers
+
+In the [native page experiment](retention.md), a column view held for
+61,440 writes blocked reuse of **390.4 MiB**. A view renewed once per
+compaction blocked **5.5 MiB** at the last boundary. An ordinary snapshot
+held for the entire run blocked **zero native pages**.
+
+![Releasing the oldest column view lets the replica reuse pages](results/retention/reuse.svg)
+
 ## Replication during compaction
 
 The [follow-up comparison](refresh.md) tracks changes across compactions

@@ -287,6 +287,12 @@ column view across all passes reduced median peak footprint from **276 MB
 to 64.5 MB**. The experimental [disk-backed row store](doc/snapshot-lifetime.md)
 lets ordinary snapshots share row files while keeping indexes in memory.
 
+On a replica receiving writes, a long column read also has a storage
+cost. In the [page retention experiment](benchmarks/replication/retention.md),
+one column view held across 60 compactions blocked reuse of **390.4 MiB**
+of DLMDB pages. An ordinary snapshot at the same revision blocked **none**.
+Use an ordinary snapshot when you need to keep a revision between queries.
+
 ### Incoming references
 
 The fact `[4 :actor/film 1]` says that credit 4 belongs to film 1.

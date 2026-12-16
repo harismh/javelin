@@ -1,0 +1,123 @@
+(ns retention-bench
+  "Measure native page reuse at matched transaction boundaries on three replicas."
+  (:include "filesystem")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [mixed-bench :as mixed]
+            [replication-driver :as driver]
+            [retention-pages :as pages]
+            [writes :as w]))
+
+(def fields
+  [:page-size :last-txn :high-water-pages :main-pages :free-db-pages
+   :free-pages :eligible-free-pages :recent-free-pages :reader-retained-pages
+   :active-readers :oldest-reader-txn :reuse-before-txn])
+
+(defn- observe! [readers phase through cycle prior]
+  ;; Reserve each replica between transfers. No writes or queries race the
+  ;; probe. Copy page IDs only at the last pin and the first subsequent commit.
+  (let [ids? (or (= phase :first-commit) (= phase :before-release))]
+    (mapv
+      (fn [[kind path reader] retired]
+        (let [sample (store/with-replica-writer reader (fn [h _] (pages/sample h ids?)))
+              size (long (cpp/std.filesystem.file_size
+                           (cpp/std.filesystem.path (cpp/cast cpp/std.string (str path "/data.mdb")))))
+              reused (if (= phase :first-commit)
+                       (count (remove (:free-ids sample) retired))
+                       0)]
+          (apply w/emit! "pages" (name kind) (name phase) through cycle
+                 (:revision @reader) size (driver/wal-size path) reused (map sample fields))
+          (:retained-ids sample)))
+      readers (or prior (repeat (count readers) nil)))))
+
+(defn- pull! [{:keys [primary readers]} commits changed]
+  (let [revision (:revision @primary)]
+    (doseq [[_ _ reader] readers]
+      (let [receipt (d/sync-replica! reader primary {:max-commits commits})]
+        (w/check! (and (:caught-up? receipt)
+                       (= revision (:revision @reader) (:served-lsn receipt)
+                          (:applied-lsn receipt) (:durable-lsn receipt))
+                       (= commits (:scanned-commits receipt))
+                       (= :incremental (:refresh receipt))
+                       (= changed (:changed-rows receipt)))
+                  "Unexpected replay or publication boundary")))))
+
+(defn- check-view! [view rows through]
+  (w/check! (= [[(mixed/expected-total rows through)]] (d/q mixed/total view))
+            "Retained reader changed revision"))
+
+(defn- cycle! [{:keys [primary readers rows every forms] :as trial} cycle last? recycled]
+  (let [through (* every cycle)
+        first-write (- through every)]
+    ;; As in the mixed workload, a normal transfer carries 32 writes in
+    ;; two native commits. Split only the first batch after release to
+    ;; inspect reuse immediately after exactly one native commit.
+    (loop [start first-write]
+      (when (< start through)
+        (let [n (if (and recycled (< start (+ first-write 32))) 16 32)
+              end (+ start n)
+              extra? (and (= end through) (>= (mod (dec end) rows) n))]
+          (doseq [tx (subvec forms start end)] (d/transact-ack! primary tx))
+          (pull! trial n (if extra? (inc n) n))
+          (when (and recycled (= start first-write))
+            (observe! readers :first-commit end (dec cycle) recycled))
+          (recur end))))
+    (observe! readers :updates through (dec cycle) nil)
+    ;; Isolate the maintenance commit. All row replacements are already
+    ;; published, so the transfer must advance with zero changed rows.
+    (w/check! (pos? (:pages (d/compact-transactional-columns! primary))) "Expected new pages")
+    (pull! trial 1 0)
+    (doseq [[_ _ reader] readers]
+      (mixed/check-read! @reader rows through every))
+    (observe! readers (if last? :before-release :compact) through cycle nil)))
+
+(defn- measure! [{:keys [readers rows every hold after] :as trial}]
+  (let [[[_ _ ordinary] [_ short-path _] [_ held-path _]] readers
+        initial @ordinary
+        _ (observe! readers :start 0 0 nil)
+        retired
+        (d/with-transactional-columns held-path
+          (fn [held]
+            (loop [cycle 1]
+              (let [ids (d/with-transactional-columns short-path
+                          (fn [renewed]
+                            (let [result (cycle! trial cycle (= cycle hold) nil)]
+                              (check-view! renewed rows (* every (dec cycle)))
+                              result)))]
+                (check-view! held rows 0)
+                (check-view! initial rows 0)
+                (if (= cycle hold) ids (recur (inc cycle)))))))]
+    (observe! readers :release (* every hold) hold nil)
+    (dotimes [i after]
+      (cycle! trial (+ hold i 1) false (when (zero? i) retired)))
+    (check-view! initial rows 0)
+    (doseq [[_ _ reader] readers]
+      (driver/check-reader! (:primary trial) reader))))
+
+(defn -main [root rows every hold after]
+  (let [rows (parse-long rows) every (parse-long every)
+        hold (parse-long hold) after (parse-long after)
+        n (* (+ hold after) every)
+        base (str root "/base")
+        paths (mapv #(str root "/" %) ["snapshot" "renewed" "held"])
+        [a b c] paths]
+    (w/check! (and (<= 64 every rows) (zero? (mod rows 32)) (zero? (mod every 32))
+                   (pos-int? hold) (pos-int? after)) "Expected whole batches and both phases")
+    (d/with-conn [primary (d/create-conn (str root "/primary") mixed/schema
+                                        {:wal? true :kv-opts {:mapsize 1024}})]
+      (mixed/seed! primary (str root "/columns") rows)
+      (d/checkpoint! primary base)
+      (d/rotate-journal! primary base)
+      (doseq [path paths] (d/bootstrap-replica! base path))
+      (d/with-conn [ordinary (d/open-replica a)]
+        (d/with-conn [renewed (d/open-replica b)]
+          (d/with-conn [held (d/open-replica c)]
+            (measure! {:readers [[:snapshot a ordinary] [:renewed b renewed] [:held c held]]
+                       :rows rows :every every :hold hold :after after :primary primary
+                       :forms (mixed/requests rows n every)}))))
+      (doseq [path paths]
+        (d/with-conn [reader (d/open-replica path)]
+          (driver/check-reader! primary reader)
+          (mixed/check-read! @reader rows n every)))
+      (w/verify! primary rows n)
+      (w/emit! "verified" rows every hold after n))))

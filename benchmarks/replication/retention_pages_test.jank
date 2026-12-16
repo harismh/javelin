@@ -1,0 +1,34 @@
+(ns retention-pages-test
+  (:include "dlmdb.h")
+  (:require [javelin.lmdb :as lmdb] [retention-pages :as pages]))
+(let [handle (lmdb/open (first *command-line-args*) (* 8 1048576) cpp/MDB_NOTLS 0)
+      value (apply str (repeat 4096 "hello"))
+      write! (fn [i] (lmdb/transact handle true #(lmdb/store! % "big" (str i value))))
+      entered (promise) release (promise)]
+  (try
+    (write! 0)
+    (assert (= 0 (:reader-retained-pages (pages/sample handle))))
+    (let [reader (future (lmdb/transact handle false
+                           (fn [txn] (deliver entered (lmdb/snapshot-id txn))
+                                     @release
+                                     (assert (= (str 0 value) (lmdb/lookup txn "big"))))))]
+      (try
+        (let [oldest @entered]
+          (doseq [i (range 1 4)] (write! i))
+          (let [pinned (pages/sample handle true)]
+            (assert (= 1 (:active-readers pinned)))
+            (assert (= oldest (:oldest-reader-txn pinned) (:reuse-before-txn pinned)))
+            (assert (= (:reader-retained-pages pinned) (count (:retained-ids pinned))))
+            (assert (pos? (:reader-retained-pages pinned)))
+            (deliver release true)
+            @reader
+            (let [unpinned (pages/sample handle true)]
+              (assert (= 0 (:reader-retained-pages unpinned) (:active-readers unpinned)))
+              (assert (= (:free-ids pinned) (:free-ids unpinned)))
+              (write! 4)
+              (let [after (pages/sample handle true)]
+                (assert (some #(not (contains? (:free-ids after) %)) (:retained-ids pinned))))
+              (assert (= (:last-txn unpinned) (:reuse-before-txn unpinned))))))
+        (finally (deliver release true) @reader)))
+    (finally (lmdb/close-env handle))))
+(println :retention-pages-passed)
