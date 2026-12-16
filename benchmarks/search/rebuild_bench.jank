@@ -1,0 +1,23 @@
+(ns rebuild-bench
+  (:require [javelin.core :as d]
+            [javelin.search.generation :as generation]
+            [rebuild-workload :as workload]))
+
+(defn- rebuild! [conn]
+  ;; Measure from the end of encoding through publication, including
+  ;; any wait for a writer. No clock reads are added to the store.
+  (let [prepare generation/prepare-vector
+        boundary (volatile! nil)]
+    (with-redefs [generation/prepare-vector
+                  (fn [db attr index]
+                    (let [prepared (prepare db attr index)]
+                      (vreset! boundary (workload/nanos))
+                      prepared))]
+      (workload/check! (= :published (:status (d/rebuild-vector-index! conn :embedding)))
+                       "Failed to publish the replacement graph"))
+    (workload/check! (some? @boundary) "Missing publication boundary")
+    @boundary))
+
+(defn -main [path rows order mode]
+  (workload/run-trials path rows order
+    (case mode "deferred" rebuild! "default" nil)))

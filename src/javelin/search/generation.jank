@@ -20,15 +20,22 @@
     [bytes (long (cpp/crc32 0 (cpp/unsafe-cast (:* (:const Bytef)) (.data s))
                             (cpp/cast cpp/uInt bytes)))]))
 
-(defn- encode! [txn db attr {:keys [operator index]}]
+(defn- encode [db attr operator index]
   (let [id (str (random-uuid))
         blob (case operator
                fulltext (text/freeze index)
                vec-neighbors (vectors/freeze index))
         stamp (fingerprint blob)]
-    (lmdb/store! txn (blob-key id) blob)
-    {:id id :attr attr :spec (get-in db [:schema attr])
-     :base (:revision db) :stamp stamp :edits 0}))
+    {:blob blob
+     :descriptor {:id id :attr attr :spec (get-in db [:schema attr])
+                  :base (:revision db) :stamp stamp :edits 0}}))
+
+(defn- install! [txn {:keys [blob descriptor]}]
+  (lmdb/store! txn (blob-key (:id descriptor)) blob)
+  descriptor)
+
+(defn- encode! [txn db attr {:keys [operator index]}]
+  (install! txn (encode db attr operator index)))
 
 (defn discard! [txn db]
   ;; Changing stored options or admitting a new column group invalidates
@@ -59,7 +66,7 @@
   (lmdb/store! txn (blob-key id) nil)
   (lmdb/delete-prefix! txn (edits-prefix id)))
 
-(defn- mark! [txn descriptor updates]
+(defn- mark-ids! [txn descriptor ids]
   (let [base (edits-prefix (:id descriptor))
         n (reduce
             (fn [n eid]
@@ -67,8 +74,34 @@
                 (if (lmdb/lookup txn k) n
                   (do (lmdb/store! txn k (str (second (fingerprint k))))
                       (inc n)))))
-            (:edits descriptor) (into #{} (map :e) updates))]
+            (:edits descriptor) ids)]
     (assoc descriptor :edits n)))
+
+(defn prepare-vector
+  "Encode a replacement base for a saved vector generation without a writer.
+   The descriptor records the source revision, before any rebased edits."
+  [db attr replacement]
+  (when-let [saved (get-in db [:search-generation :entries attr])]
+    (when (seq (:delta replacement))
+      (throw (ex-info "Expected a compact vector generation" {:attr attr})))
+    (assoc (encode db attr 'vec-neighbors replacement) :replaces (:id saved))))
+
+(defn publish-vector!
+  "Install the prepared base and mark the rebased index's exact delta.
+   The caller guards graph and saved generation identity and publishes the
+   resulting header and in-memory index with this transaction."
+  [txn db attr rebased prepared]
+  (let [saved (get-in db [:search-generation :entries attr])]
+    (if (and saved prepared)
+      (do
+        (when-not (= (:id saved) (:replaces prepared))
+          (throw (ex-info "Saved vector generation changed" {:op :search-generation :attr attr})))
+        (let [descriptor (mark-ids! txn (install! txn prepared) (keys (:delta rebased)))]
+          (retire! txn (:id saved))
+          (-> db
+              (assoc-in [:search-generation :entries attr] descriptor)
+              (assoc-in [:search-generation :through] (:revision db)))))
+      db)))
 
 (defn advance! [txn before after updates]
   (let [manifest (:search-generation before)
@@ -88,7 +121,7 @@
                 (do (retire! txn (:id descriptor))
                     (assoc out attr (encode! txn after attr entry)))
                 (get edits attr)
-                (assoc out attr (mark! txn descriptor (get edits attr)))
+                (assoc out attr (mark-ids! txn descriptor (into #{} (map :e) (get edits attr))))
                 :else out)))
           entries entries)]
     (if (seq changed)

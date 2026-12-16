@@ -85,9 +85,11 @@ index, it scans the requested snapshot. `d/explain` reports the reason.
   and breaks ties by ID. With `:approximate? true`, traversal can use
   replaced or deleted nodes for navigation but excludes them from results.
   Recent vectors compete by exact distance. If too few candidates survive,
-  the search retries exactly. Graph rebuilds run synchronously when the
+  the search retries exactly. By default, a graph rebuild runs when the
   edit map exceeds the larger of 64 entries and a quarter of the graph,
   and when compacting a disk row snapshot with pending vector changes.
+  [Deferred rebuilds](0023-vector-rebuilds.md) leave the exact delta
+  in place until the caller publishes a replacement.
 
 The [hybrid planner](../../src/javelin/query/hybrid.jank) intersects
 independent ranked relations on a shared entity ID. Each search applies

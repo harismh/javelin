@@ -144,6 +144,56 @@ options or importing a new column group clears the saved indexes.
 See the [design](../../doc/adr/0022-persistent-search-indexes.md) and
 [reopen timings](../../benchmarks/search/README.md) for the tradeoffs.
 
+### Rebuilding vector graphs
+
+By default, a transaction rebuilds a graph when the number of pending
+vector changes exceeds the larger of 64 and one quarter of the graph's
+node count. A large update can hold the writer for the whole build.
+Set `:rebuild :deferred` on a local connection to control when that work
+runs. The option applies to all vector attributes in the store.
+
+```clojure
+(def nearest
+  '[:find ?e :where [(vec-neighbors $ :v [0 0] {:top 1}) [[?e _ _]]]])
+
+(d/with-conn [c (d/create-conn "vectors" {:v {:db/valueType :db.type/vec}}
+                  {:wal? true :vector-opts {:dimensions 2 :rebuild :deferred}})]
+  (d/transact! c (mapv (fn [id] {:db/id id :v [id 0]}) (range 1 81)))
+  (when (get-in (d/explain {} nearest @c)
+                [:selected-plan-alternative :rebuild-needed?])
+    (d/rebuild-vector-index! c :v))
+  (d/persist-search-indexes! c)
+  (d/transact! c [[:db/add 2 :v [0 0]]])
+  (let [job (future (d/rebuild-vector-index! c :v))]
+    (d/transact! c [[:db/retractEntity 1]])
+    @job
+    (d/q nearest @c)))
+;; => #{[2]}
+```
+
+The first rebuild turns the loaded vectors into a graph before saving
+it. The later rebuild runs on the future's thread. Keep the connection
+open until it finishes. You can rebuild at any delta size. Inspect
+`:delta-count` and `:rebuild-needed?` in the query plan to schedule
+work. Deferred mode has no automatic worker. Until you run one, the
+delta can grow to include every vector. Even approximate queries score
+all live entries in that delta.
+
+The result includes `:attribute`, `:source-revision`, `:revision` and
+a `:status` describing what happened.
+
+| Status | Meaning |
+| --- | --- |
+| `:published` | A replacement graph now serves the current rows. `:delta-count` counts changes it still needs to check exactly. |
+| `:unchanged` | There were no pending changes when the call started. |
+| `:stale` | Another rebuild or save replaced the base first. Inspect the latest plan before retrying. |
+
+The call runs outside a transaction and requires an ordinary writable
+connection. It changes no facts. If the attribute already has a saved
+base, publishing a replacement also updates that base in DLMDB. See
+[the benchmark](../../benchmarks/search/rebuild.md) for write pauses,
+total time and journal growth.
+
 ## Loopback service
 
 The [server](../../src/javelin/server.jank) binds to `127.0.0.1` and

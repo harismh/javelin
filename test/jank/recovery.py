@@ -99,6 +99,11 @@ def exercise(binary, tmp):
     restart(saved / "live", 1, action="check-saved")
     run(saved, "rows-edit", "after-flush", stop=True)
     restart(saved / "live", 2, action="check-saved")
+    # Replacing only the graph commits another frame at the same revision.
+    for event in ("after-flush", "after-commit"):
+        replacement = clone(saved, f"rebuilt-{event}")
+        run(replacement, "rows-rebuild", event, stop=True)
+        restart(replacement / "live", 2, action="check-rebuilt")
     run(rows, "copy")
     exercise_commit(rows, "rows-edit", 1, 2, action="check-rows")
     run(rows, "export")

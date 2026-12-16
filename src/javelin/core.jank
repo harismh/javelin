@@ -127,6 +127,16 @@
     (throw (ex-info "Search persistence requires a local store" {})))
   (store/persist-search-indexes! conn))
 
+(defn rebuild-vector-index!
+  "Build a replacement graph on the calling thread outside the writer.
+   Carry concurrent edits into its exact delta. Returns :status :published,
+   :unchanged for an empty delta or :stale if another base won publication.
+   With :vector-opts {:rebuild :deferred}, the caller schedules this work."
+  [conn attr]
+  (when (remote/handle? conn)
+    (throw (ex-info "Vector rebuilds require a local store" {})))
+  (store/rebuild-vector-index! conn attr))
+
 (defn- checkpoint-handle [db]
   (when (remote/handle? db)
     (throw (ex-info "Checkpoints require a local store" {})))

@@ -130,7 +130,10 @@
                (case op
                  fulltext {:method :fulltext :strategy :inverted-index
                            :documents (:doc-count index)}
-                 vec-neighbors (assoc (vectors/describe index options) :method :vector)))))))
+                 vec-neighbors (assoc (vectors/describe index options)
+                                 :method :vector
+                                 :rebuild (get-in db [:opts :vector-opts :rebuild] :synchronous)
+                                 :rebuild-needed? (vectors/rebuild-needed? index))))))))
 
 (defn relation [database operator attr spec options]
   (case operator

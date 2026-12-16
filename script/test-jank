@@ -48,7 +48,7 @@ def main():
                      "filtered_sum", "group_exists", "aggregate", "row_source",
                      "fused_aggregate", "fused_rows", "snapshot_sharing", "csv",
                      "wal", "lmdb_readers", "writer_batch", "search", "fulltext_index",
-                     "vector_index", "vector_generation", "wire", "remote_client"]:
+                     "vector_index", "vector_generation", "vector_rebase", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")
         jank("test/jank/kv.jank", tmp / "kv")
         jank("test/jank/kv_codec.jank", tmp / "kv-codec")
@@ -61,6 +61,9 @@ def main():
         jank("test/jank/search_snapshot.jank", tmp / "search-snapshot")
         (tmp / "search-persistence").mkdir()
         jank("test/jank/search_persistence.jank", tmp / "search-persistence")
+        for name in ("vector_publication", "vector_rebuild"):
+            (tmp / name).mkdir()
+            jank(f"test/jank/{name}.jank", tmp / name)
         jank("test/jank/search_hybrid.jank", tmp / "search-hybrid")
         jank("test/jank/group_count.jank", tmp / "group-count")
         jank("test/jank/group_access.jank", tmp / "group-access")

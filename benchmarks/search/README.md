@@ -5,7 +5,8 @@ for vectors and 19.5× for both together**. We divided the default open
 time by the saved open time in each round and took the median of those
 four ratios.
 The clearest use case is reopening an existing vector collection.
-The expensive part of maintaining it still falls on the writer.
+The expensive part of maintaining it still falls on the writer in
+this build. [M10](rebuild.md) measures a deferred alternative.
 
 ## Fresh process results
 

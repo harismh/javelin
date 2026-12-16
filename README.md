@@ -484,6 +484,13 @@ Vector search defaults to exact squared Euclidean distance over float32
 components. With `:approximate? true`, Javelin searches an HNSW graph and
 checks recent edits exactly. The graph search can miss a neighbor.
 
+By default, a large vector update rebuilds the graph before the write
+returns. With [deferred rebuilds](examples/jank/README.md#rebuilding-vector-graphs),
+the write commits the edits and you schedule `d/rebuild-vector-index!`.
+Queries see those edits immediately. In a [two-writer test](benchmarks/search/rebuild.md#a-second-writer-on-the-same-store),
+the slowest competing write fell from 1.48 s to 2.60 ms at the median
+across four runs. Building the graph still took about 1.5 s.
+
 ### Hybrid queries
 
 Which of the two nearest films have “night” in the title? Bind the same
@@ -592,7 +599,7 @@ Credentials travel in clear text. Use it only on a trusted local machine.
 
 | Area | Current limits |
 | --- | --- |
-| [Secondary indexes](doc/adr/0022-persistent-search-indexes.md) | Saving indexes is manual. A graph rebuild still blocks its writer. Phrase positions, automatic embeddings and a durable queue for index updates are missing. |
+| [Secondary indexes](doc/adr/0022-persistent-search-indexes.md) | Saving indexes and scheduling deferred graph rebuilds are manual. Phrase positions, automatic embeddings and a durable queue for index updates are missing. |
 | Documents | `idoc-match` scans documents. There is no persistent index of nested paths and values. |
 | Large queries | Grouped counts can spill to disk. General joins, unbounded sorting and large returned relations can still exhaust memory. |
 | Deployment | Replication is local and caller-driven. Network replication, promotion and automatic failover remain open. |

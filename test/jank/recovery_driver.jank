@@ -47,20 +47,27 @@
         (check (not (some #(= 1 (last %)) (index/vae-facts (:vae simulated) nil nil nil))))
         (check (= expected (set (index/vae-facts (:vae db) nil nil nil))))))))
 
-(defn- check-rows! [dir revision saved?]
+(defn- check-rows! [dir revision saves]
   (doseq [storage [:memory :disk]]
     (d/with-conn [c (d/get-conn dir row-schema {:snapshot-storage storage})]
       (let [db @c
             note (if (= revision 1) "old" "new")]
         (check (= revision (:revision db)))
-        (check (= (if saved? (inc revision) revision)
+        (check (= (+ revision saves)
                   (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c)))))
+        (when (= 2 saves)
+          (let [index (get-in db [:search-indexes :embedding :index])
+                descriptor (get-in db [:search-generation :entries :embedding])]
+            (check (= revision (:base descriptor)))
+            (check (zero? (:edits descriptor)))
+            (check (empty? (:delta index)))
+            (check (= 2 (count (:values index))))))
         (check (= note (:note (d/entity db [:code "a"]))))
         (check (= #{[1 note] [2 "same"]} (d/q '[:find ?e ?v :where [?e :code _] [?e :note ?v]] db)))
         (check (= 6 (count (d/datoms db :eav))))
         (check (= 4 (count (d/datoms db :ave))))
         (doseq [attr [:note :embedding]]
-          (check (= saved? (= :generation (get-in db [:search-indexes attr :origin]))))
+          (check (= (pos? saves) (= :generation (get-in db [:search-indexes attr :origin]))))
           (check (= revision (get-in db [:search-indexes attr :revision])))
           (check (some? (get-in db [:search-indexes attr :index]))))
         (check (= #{[1]} (d/q '[:find ?e :in $ ?text :where [(fulltext $ :note ?text) [[?e _ _]]]]
@@ -224,6 +231,7 @@
                                      (catch :default _ true)))
           "batch" (update-batch! c)
           "rows-save" (d/persist-search-indexes! c)
+          "rows-rebuild" (check (= :published (:status (d/rebuild-vector-index! c :embedding))))
           "rows-edit" (d/transact-ack! c [[:db/add [:code "a"] :note "new"]
                                           [:db/add 1 :embedding [2 2]]])
           "compact" (d/compact-transactional-columns! c)
@@ -256,8 +264,9 @@
       "pressure-init" (pressure/init! root)
       ("pressure-live" "pressure-sealed") (pressure/exercise! root action arg)
       "check-pressure" (pressure/check-recovered! root (parse-long arg))
-      "check-rows" (check-rows! root (parse-long arg) false)
-      "check-saved" (check-rows! root (parse-long arg) true)
+      "check-rows" (check-rows! root (parse-long arg) 0)
+      "check-saved" (check-rows! root (parse-long arg) 1)
+      "check-rebuilt" (check-rows! root (parse-long arg) 2)
       "check-bounded" (check-bounded! root (parse-long arg))
       "reject" (check (try (exercise! root arg archive) false (catch :default _ true)))
       (binding [wal/*commit-hook* stop

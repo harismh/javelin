@@ -1,0 +1,106 @@
+(ns vector-publication
+  (:require [javelin.core :as d]
+            [javelin.search.generation :as generation]
+            [javelin.search.vector-index :as vectors]))
+
+(def root (first *command-line-args*))
+(def schema {:embedding {:db/valueType :db.type/vec}
+             :body {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}})
+(def opts {:wal? true :vector-opts {:dimensions 2 :rebuild :deferred}})
+(def query '[:find ?e ?v ?dist
+             :where [(vec-neighbors $ :embedding [0 0] {:top 5 :display :refs+dists})
+                     [[?e _ ?v ?dist]]]
+             :order-by [?dist ?e]])
+(defn answers [db] (d/q query db))
+(defn descriptor [db attr] (get-in db [:search-generation :entries attr]))
+(defn index [db] (get-in db [:search-indexes :embedding :index]))
+(defn no-build [& _] (throw (ex-info "Unexpected synchronous vector graph rebuild" {})))
+
+(let [path (str root "/primary")
+      base (str root "/checkpoint")
+      target (str root "/follower")]
+  (d/with-conn [primary (d/create-conn path schema opts)]
+    (d/transact! primary [{:db/id 1 :embedding [1 0] :body "blue"}
+                          {:db/id 2 :embedding [2 0] :body "amber"}
+                          {:db/id 3 :embedding [3 0]}])
+    (assert (= :published (:status (d/rebuild-vector-index! primary :embedding))))
+    (d/persist-search-indexes! primary)
+    (let [saved (descriptor @primary :embedding)]
+      ;; Exceed the automatic threshold while retaining the saved base.
+      (with-redefs [vectors/compact no-build]
+        (d/transact! primary (mapv (fn [e] [:db/add e :embedding [e 0]]) (range 10 77))))
+      (assert (= (:id saved) (:id (descriptor @primary :embedding))))
+      (assert (= 67 (:edits (descriptor @primary :embedding))
+                    (count (:delta (index @primary))))
+              (pr-str [(:edits (descriptor @primary :embedding))
+                       (count (:delta (index @primary)))])))
+    (d/checkpoint! primary base)
+    (d/bootstrap-replica! base target))
+
+  ;; Recover above the automatic threshold with graph rebuilds forbidden.
+  (let [primary (with-redefs [vectors/compact no-build vectors/build no-build]
+                  (d/create-conn path nil {}))]
+    (d/with-conn [primary primary]
+      (let [reader (with-redefs [vectors/compact no-build vectors/build no-build]
+                     (d/open-replica target))]
+        (d/with-conn [reader reader]
+          (let [old @primary
+                old-reader @reader
+                prepare generation/prepare-vector
+                result
+                (with-redefs [generation/prepare-vector
+                              (fn [db attr replacement]
+                                (let [prepared (prepare db attr replacement)]
+                                  (d/transact! primary [[:db/add 1 :embedding [7 0]]
+                                                        [:db/retract 2 :embedding [2 0]]
+                                                        [:db/add 4 :embedding [0 0]]])
+                                  prepared))]
+                  (d/rebuild-vector-index! primary :embedding))
+                current @primary
+                next (descriptor current :embedding)]
+            (assert (= :generation (get-in old [:search-indexes :embedding :origin])))
+            (assert (= 67 (count (:delta (index old))) (count (:delta (index old-reader)))))
+            (assert (= (answers old) (answers old-reader)))
+            (assert (= :published (:status result)))
+            (assert (= (:revision old) (:base next)))
+            (assert (= (:revision current) (get-in current [:search-generation :through])))
+            (assert (not= (:id next) (:id (descriptor old :embedding))))
+            (assert (= (descriptor old :body) (descriptor current :body)))
+            (assert (= 3 (:edits next)))
+            (assert (= {1 [7.0 0.0] 2 nil 4 [0.0 0.0]} (:delta (index current)))
+                    (pr-str (:delta (index current))))
+            (assert (= (answers (dissoc current :search-indexes)) (answers current)))
+            (assert (not= (answers old) (answers current)))
+            (with-redefs [vectors/compact no-build vectors/build no-build]
+              (assert (:caught-up? (d/sync-replica! reader primary))))
+            (assert (= (answers current) (answers @reader)))
+            (assert (= next (descriptor @reader :embedding)))
+            (assert (= (index current) (index @reader)))
+            (assert (= (answers old) (answers old-reader))))
+
+          ;; Saving again during preparation changes only the descriptor,
+          ;; without changing the vector graph being used by the writer.
+          (let [prepare generation/prepare-vector
+                saved (atom nil)
+                old-id (:id (descriptor @primary :embedding))
+                result
+                (with-redefs [generation/prepare-vector
+                              (fn [db attr replacement]
+                                (let [prepared (prepare db attr replacement)]
+                                  (d/persist-search-indexes! primary)
+                                  (reset! saved (descriptor @primary :embedding))
+                                  prepared))]
+                  (d/rebuild-vector-index! primary :embedding))]
+            (assert (= :stale (:status result)))
+            (assert (not= old-id (:id @saved)))
+            (assert (= @saved (descriptor @primary :embedding))))))))
+
+  (with-redefs [vectors/compact no-build vectors/build no-build]
+    (d/with-conn [primary (d/create-conn path nil {})]
+      (d/with-conn [reader (d/open-replica target)]
+        (assert (= :generation (get-in @primary [:search-indexes :embedding :origin])
+                               (get-in @reader [:search-indexes :embedding :origin])))
+        (assert (= (answers @primary) (answers @reader)))
+        (assert (= {1 [7.0 0.0] 2 nil 4 [0.0 0.0]} (:delta (index @primary)) (:delta (index @reader))))))))
+
+(println :vector-publication-passed)

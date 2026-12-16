@@ -77,12 +77,14 @@ some of the row data on disk. Reopening still loads rows and decodes
 the indexes into memory. The number of distinct changed text documents
 can grow to the size of the corpus between saves.
 
-Graph construction still runs synchronously when the delta exceeds the
+By default, graph construction runs synchronously when the delta exceeds the
 larger of 64 entries and a quarter of the graph. A committed rebuild
 also encodes and journals the replacement. Compacting a disk row snapshot
 can separately rebuild its in-memory graph. Call the save operation to
 retain that layout. Approximate matches can change across graph builds.
 Exact queries must continue to agree with a scan.
+[M10](0023-vector-rebuilds.md) adds a deferred mode that builds and
+encodes the next graph outside the writer.
 
 The [integration tests](../../test/jank/search_persistence.jank) cover
 rollback, graph replacement, retained snapshots, both row representations,

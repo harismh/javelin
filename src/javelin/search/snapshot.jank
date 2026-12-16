@@ -61,8 +61,8 @@
         {} indexes))))
 
 (defn compact
-  "The logical facts stay unchanged. Fold vector deltas into the new
-   graph without mutating a graph held by an earlier reader."
+  "Advance the index revision with the rows. Leave deferred graphs
+   and their deltas intact for independent publication."
   [before after]
   (if-let [indexes (:search-indexes before)]
     (assoc after :search-indexes
@@ -70,7 +70,8 @@
         (fn [out a {:keys [operator revision index] :as entry}]
           (if (= revision (:revision before))
             (assoc out a (cond-> (assoc entry :revision (:revision after))
-                           (and (= operator 'vec-neighbors) index)
+                           (and (= operator 'vec-neighbors) index
+                                (not= :deferred (get-in before [:opts :vector-opts :rebuild])))
                            (assoc :index (vectors/compact index))))
             out))
         {} indexes))

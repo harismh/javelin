@@ -1,0 +1,63 @@
+(ns vector-rebase-checks
+  (:require [javelin.search.vector-index :as vi]))
+
+(def attr :embedding)
+(def db {:schema {attr {:db/valueType :db.type/vec}}
+         :opts {:vector-opts {:dimensions 2 :rebuild :deferred}}
+         :entities {0 {attr #{[0 0]}}
+                    1 {attr #{[1 1]}}
+                    2 {attr #{[2 2]}}
+                    3 {attr #{[3 3]}}}})
+(def initial (vi/build db attr))
+(defn- put [e v] {:e e :a attr :v v :added true})
+(defn- delete [e] {:e e :a attr :added false})
+(defn- update-index [idx updates] (vi/apply-updates idx db attr updates))
+(defn- hits [idx approximate?]
+  (vi/hits idx [0 0] {:top 200 :approximate? approximate? :ef-search 64}))
+
+(def additions (mapv (fn [i] (put (+ 100 i) [i (- i)])) (range 70)))
+(def source (update-index initial (concat [(delete 1) (put 2 [20 20])] additions)))
+(assert (vi/rebuild-needed? source))
+(assert (identical? (:graph initial) (:graph source)))
+(assert (not (vi/rebuild-needed? initial)))
+
+;; Default mode still compacts synchronously at the same threshold.
+(doseq [opts [{:dimensions 2} {:dimensions 2 :rebuild :synchronous}]]
+  (let [automatic (vi/apply-updates initial (assoc-in db [:opts :vector-opts] opts)
+                                    attr additions)]
+    (assert (zero? (:delta-count (vi/describe automatic {}))))
+    (assert (not (identical? (:graph initial) (:graph automatic))))))
+
+;; Edits made while the replacement is being built include restoring a
+;; deleted base value, reverting a replacement, and deleting a new document.
+(let [entered (promise) go (promise)
+      worker (future (deliver entered true) @go (vi/compact source))]
+  (try
+    @entered
+    (let [current (update-index source [(put 1 [1 1]) (put 2 [2 2])
+                                         (delete 100) (put 101 [8 9])
+                                         (delete 3) (put 999 [0 0])])]
+      (deliver go true)
+      (let [replacement @worker
+            rebased (vi/rebase source replacement current)
+            restored (vi/thaw (vi/freeze rebased) attr 2)]
+        (assert (some? rebased))
+        (assert (identical? (:graph replacement) (:graph rebased)))
+        (assert (= (hits current false) (hits rebased false) (hits restored false)))
+        (assert (= (hits rebased true) (hits restored true)))
+        (assert (= (hits current false) (hits (vi/compact rebased) false)))
+        (assert (= {1 [1 1] 2 [2 2] 3 nil 100 nil 101 [8 9] 999 [0 0]}
+                   (:delta rebased)))
+        (assert (nil? (vi/rebase source replacement (vi/compact current))))
+        (assert (nil? (vi/rebase source (assoc replacement :attr :other) current)))
+        (assert (nil? (vi/rebase source source current)))
+        (assert (= 4 (:documents (vi/describe initial {}))))
+        (assert (= 73 (:documents (vi/describe source {}))))))
+    (finally (deliver go true) @worker)))
+
+(let [replacement (vi/compact source)]
+  (assert (identical? replacement (vi/rebase source replacement source)))
+  (assert (nil? (vi/rebase nil replacement source)))
+  (assert (nil? (update-index source [(put 100 [1])]))))
+
+(println :jank-vector-rebase-passed)

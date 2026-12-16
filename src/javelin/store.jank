@@ -13,6 +13,7 @@
             [javelin.row-index :as row-index]
             [javelin.search.generation :as search-generation]
             [javelin.search.snapshot :as search]
+            [javelin.search.vector-index :as vectors]
             [javelin.sparse :as sparse]
             [javelin.wal :as wal]
             [javelin.writer :as async-writer]
@@ -321,7 +322,8 @@
                    (boolean? (:inmemory? kv false))
                    (or (nil? (:vector-opts opts))
                        (let [v (:vector-opts opts)]
-                         (and (map? v) (every? #{:dimensions :metric-type} (keys v))
+                         (and (map? v) (every? #{:dimensions :metric-type :rebuild} (keys v))
+                              (#{:synchronous :deferred} (:rebuild v :synchronous))
                               (= :euclidean (:metric-type v :euclidean)) (pos-int? (:dimensions v 128)))))
                    (or (nil? (:flags kv)) (and (set? (:flags kv))
                                               (every? #{:notls :nordahead :inmemory} (:flags kv))))
@@ -786,8 +788,12 @@
               (when (identical? source (:row-root (db conn)))
                 (check-retirement! limit cost)
                 (let [{:keys [snapshot id]} @published]
+                  ;; A graph can be published without replacing the row root.
+                  ;; Keep that newer index if it won the race with this copy.
                   (publish! store (cond-> (assoc snapshot :row-root candidate :ordered-ave ordered)
-                                    indexes (assoc :search-indexes indexes)) id)
+                                    (and indexes (identical? (:search-indexes database)
+                                                             (:search-indexes snapshot)))
+                                    (assoc :search-indexes indexes)) id)
                   (vreset! installed true)))))
           (finally (when-not @installed (generation/retire! candidate source))))
         (if @installed
@@ -959,6 +965,36 @@
       (let [[receipt after] (search-generation/save! txn before)]
         (write-header! txn after)
         [receipt after]))))
+
+(defn rebuild-vector-index! [conn attr]
+  (writable (live conn))
+  (when (or (writer conn) (lmdb/lifecycle-owner?))
+    (throw (ex-info "Rebuild a vector index outside a transaction" {:attr attr})))
+  (let [source (db conn)
+        index (search/current source 'vec-neighbors attr)
+        receipt {:attribute attr :source-revision (:revision source)}]
+    (when-not index
+      (throw (ex-info "Expected an indexed vector attribute" {:attr attr})))
+    (if (empty? (:delta index))
+      (assoc receipt :status :unchanged :revision (:revision source) :delta-count 0)
+      ;; Build and encode using only owned, immutable data. No native read
+      ;; transaction, writer or lifecycle lock survives the snapshot lookup.
+      (let [replacement (vectors/compact index)
+            prepared (search-generation/prepare-vector source attr replacement)]
+        (write! conn
+          (fn [txn current]
+            (let [result (assoc receipt :revision (:revision current))
+                  saved (get-in current [:search-generation :entries attr :id])
+                  latest (search/current current 'vec-neighbors attr)]
+              ;; An explicit save changes the durable base without changing
+              ;; either the Datalog revision or the in-memory graph.
+              (if-let [rebased (when (= saved (:replaces prepared))
+                                 (vectors/rebase index replacement latest))]
+                (let [next-db (assoc-in current [:search-indexes attr :index] rebased)
+                      after (search-generation/publish-vector! txn next-db attr rebased prepared)]
+                  (when prepared (write-header! txn after))
+                  [(assoc result :status :published :delta-count (count (:delta rebased))) after])
+                [(assoc result :status :stale) current]))))))))
 
 (defn- history-eligible? [h]
   (and (not (:remote-history h)) (not (:transactional-base h)) (not (:sparse-base h))

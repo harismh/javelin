@@ -1,0 +1,143 @@
+(ns vector-rebuild-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.generation :as rows]
+            [javelin.lmdb :as lmdb]
+            [javelin.search.vector-index :as vectors]))
+
+(def root (first *command-line-args*))
+(def schema {:v {:db/valueType :db.type/vec :db/noindex true}
+             :tag {:db/valueType :db.type/long}})
+(def options {:vector-opts {:dimensions 2 :rebuild :deferred}})
+(def facts (mapv (fn [e] {:db/id e :v [e 0]}) (range 1 81)))
+(def changes (mapv (fn [e] [:db/add e :v [e 1]]) (range 1 66)))
+(def query '[:find ?e ?v ?dist :in $ ?opts
+             :where [(vec-neighbors $ :v [0 0] ?opts) [[?e _ ?v ?dist]]]
+             :order-by [?dist ?e]])
+(def exact {:display :refs+dists :top 5})
+(defn answer [db] (d/q query db exact))
+(defn explain [db] (:selected-plan-alternative (d/explain {} query db exact)))
+(defn graph [db] (get-in db [:search-indexes :v :index :graph]))
+(defn lsn [c] (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c))))
+(defn rejected [f] (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+(defn await! [result]
+  (loop [n 2000]
+    (if (realized? result) @result
+      (do (assert (pos? n) "Vector builder or competing writer blocked")
+          (cpp/usleep 5000)
+          (recur (dec n))))))
+
+(defn race!
+  "Hold the first builder after capturing its source. A real writer on
+   another thread must complete before we allow that builder to proceed."
+  [conn concurrent]
+  (let [compact vectors/compact entered (promise) resume (promise)
+        claimed (atom false)]
+    (with-redefs [vectors/compact
+                  (fn [index]
+                    (when (compare-and-set! claimed false true)
+                      (deliver entered (not (lmdb/lifecycle-owner?)))
+                      (await! resume))
+                    (compact index))]
+      (let [builder (future (d/rebuild-vector-index! conn :v))]
+        (try
+          (assert (await! entered))
+          (await! (future (concurrent)))
+          (finally (deliver resume true)))
+        (await! builder)))))
+
+(defn race-row-copy! [c]
+  ;; Both publications keep the same revision. The row copy must retain
+  ;; the graph that was installed after it captured its source.
+  (let [copy rows/compact entered (promise) resume (promise)
+        start (lsn c) revision (:revision @c)]
+    (with-redefs [rows/compact (fn [source]
+                                 (deliver entered true)
+                                 (await! resume)
+                                 (copy source))]
+      (let [worker (future (d/compact-rows! c))
+            winner (try
+                     (await! entered)
+                     (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+                     (graph @c)
+                     (finally (deliver resume true)))]
+        (await! worker)
+        (assert (= revision (:revision @c)))
+        (assert (= (inc start) (lsn c)))
+        (assert (identical? winner (graph @c)))
+        (assert (zero? (:delta-count (explain @c))))))))
+
+(doseq [storage [:memory :disk]]
+  (let [path (str root "/" (name storage))
+        opts (assoc options :snapshot-storage storage :wal? true)]
+    (d/with-conn [c (d/create-conn path schema opts)]
+      (assert (= :unchanged (:status (d/rebuild-vector-index! c :v))))
+      (assert (rejected #(d/rebuild-vector-index! c :tag)))
+      (d/transact! c facts)
+      (assert (:rebuild-needed? (explain @c)))
+      (assert (= :deferred (:rebuild (explain @c))))
+      (d/with-transaction [tx c]
+        (assert (rejected #(d/rebuild-vector-index! tx :v)))
+        (assert (rejected #(d/rebuild-vector-index! c :v))))
+      ;; Unsaved publication changes neither the journal nor the rows.
+      (let [start (lsn c) old @c result (d/rebuild-vector-index! c :v)]
+        (assert (= :published (:status result)))
+        (assert (= start (lsn c)))
+        (assert (= (answer old) (answer @c)))
+        (assert (not (:rebuild-needed? (explain @c)))))
+      (d/transact! c changes)
+      (when (= storage :disk)
+        (with-redefs [vectors/compact (fn [_] (throw (ex-info "Unexpected graph rebuild" {})))]
+          (d/compact-rows! c)))
+      (assert (:rebuild-needed? (explain @c)))
+      (let [old @c start (lsn c) before (answer old)
+            result (race! c
+                     #(d/transact! c [[:db/retractEntity 1] [:db/add 2 :v [2 0]]
+                                      [:db/add 81 :v [0 0]] [:db/add 3 :tag 123]]))
+            current @c]
+        (assert (= :published (:status result)))
+        (assert (= (:source-revision result) (:revision old)))
+        (assert (= (inc (:revision old)) (:revision result) (:revision current)))
+        (assert (= (inc start) (lsn c)))
+        (assert (= 3 (:delta-count result) (:delta-count (explain current))))
+        (assert (= before (answer old)))
+        (assert (= 123 (:tag (d/entity current 3))))
+        (assert (= (answer (dissoc current :search-indexes)) (answer current)))
+        (assert (= 81 (ffirst (d/q query current (assoc exact :approximate? true))))))
+      ;; The second builder wins at the same revision without a saved
+      ;; descriptor. Only graph identity can detect the obsolete candidate.
+      (let [winner (atom nil) start (lsn c)
+            result (race! c
+                     (fn []
+                       (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+                       (reset! winner (graph @c))))]
+        (assert (= :stale (:status result)))
+        (assert (identical? @winner (graph @c)))
+        (assert (= start (lsn c))))
+      ;; A failed publication rolls back its new base and old markers.
+      (d/persist-search-indexes! c)
+      (d/transact! c [[:db/add 7 :v [0 0]]])
+      (let [old @c start (lsn c) write-value lmdb/store!]
+        (with-redefs [lmdb/store!
+                      (fn [txn k v]
+                        (if (= k "javelin/header")
+                          (throw (ex-info "Abort before publication" {}))
+                          (write-value txn k v)))]
+          (assert (rejected #(d/rebuild-vector-index! c :v))))
+        (assert (= start (lsn c)))
+        (assert (identical? (graph old) (graph @c)))
+        (assert (= (:search-generation old) (:search-generation @c)))))
+    (d/with-conn [c (d/create-conn path nil {:snapshot-storage storage})]
+      (assert (= :generation (:index-origin (explain @c))))
+      (assert (= 1 (:delta-count (explain @c))))
+      (when (= storage :disk) (race-row-copy! c))
+      (assert (= (answer @c) (answer (dissoc @c :search-indexes)))))))
+
+(let [c (d/create-conn nil schema options)]
+  (d/transact! c [[:db/add 1 :v [1 0]]])
+  (let [old @c]
+    (assert (rejected #(race! c (fn [] (d/close c)))))
+    (assert (d/closed? c))
+    (assert (= 1 (ffirst (answer old))))))
+(assert (rejected #(d/create-conn nil schema {:vector-opts {:rebuild :unknown}})))
+(println :vector-rebuild-passed)

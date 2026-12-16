@@ -186,9 +186,45 @@ int level(uint64_t id) {
     (if (empty? (:delta index)) index
       (make-index (:attr index) (:dimensions index) (live-vectors index)))))
 
+(defn rebuild-needed?
+  "Whether the exact overlay has crossed the automatic graph rebuild threshold."
+  [index]
+  (boolean
+    (and index
+         (> (count (:delta index)) (max 64 (quot (count (:values index)) 4))))))
+
+(defn rebase
+  "Install (compact source) beneath current's intervening edits. Returns nil
+   if current no longer shares source's graph. The caller supplies the
+   compacted source; no base rows or graph links are traversed here."
+  [source replacement current]
+  (when (and (map? source) (map? replacement) (map? current)
+             (map? (:graph source))
+             (identical? (:graph source) (:graph current))
+             (identical? (:values source) (:values current))
+             (= (:attr source) (:attr replacement) (:attr current))
+             (= (:dimensions source) (:dimensions replacement) (:dimensions current))
+             (map? (:delta replacement)) (empty? (:delta replacement)))
+    (if (identical? (:delta source) (:delta current))
+      replacement
+      (let [before (:delta source)
+          after (:delta current)
+          current-values (:values current)
+          replacement-values (:values replacement)
+          add-change
+          (fn [out eid]
+            (let [value (if (contains? after eid) (get after eid) (get current-values eid))]
+              (if (= value (get replacement-values eid)) out (assoc! out eid value))))
+          delta (persistent!
+                  (reduce-kv
+                    (fn [out eid _] (if (contains? before eid) out (add-change out eid)))
+                    (reduce-kv (fn [out eid _] (add-change out eid)) (transient {}) before)
+                    after))]
+        (if (empty? delta) replacement (assoc replacement :delta delta))))))
+
 (defn apply-updates
-  "Apply normalized datoms in order. The graph is shared until compaction."
-  [index _db-after attr updates]
+  "Apply normalized datoms in order. Deferred mode leaves rebuilding to the caller."
+  [index db-after attr updates]
   (when index
     (let [{:keys [dimensions]} index
           base (:values index)
@@ -207,7 +243,8 @@ int level(uint64_t id) {
       (when (some? delta)
         (let [next (if (identical? delta (:delta index)) index (assoc index :delta delta))]
           ;; Bound overlay growth relative to the immutable generation.
-          (if (> (count delta) (max 64 (quot (count base) 4)))
+          (if (and (not= :deferred (get-in db-after [:opts :vector-opts :rebuild]))
+                   (rebuild-needed? next))
             (compact next)
             next))))))
 

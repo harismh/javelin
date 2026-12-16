@@ -71,6 +71,7 @@ can sustain concurrent writes and replay without a growing queue.
 M7 adds [column compaction and retained readers](#m7-replicate-during-column-compaction)
 to the same schedule. M8 tests [replica replay on small maps](#m8-pause-replica-replay-under-map-pressure).
 M9 measures [saving and reopening Datalog search indexes](#m9-persist-datalog-search-indexes).
+M10 moves [vector graph construction outside the writer](#m10-rebuild-vector-graphs-outside-the-writer).
 
 ## M0 Measure contention
 
@@ -376,13 +377,26 @@ open time for 1,024 vectors fell from 1.61 s to 16.5 ms. With
 opened that store in 116 ms. Saving increased Javelin's on-disk
 size by 51–77% across the three fixtures.
 
-Next, build a replacement graph from an immutable snapshot outside
-the writer. Before publishing, verify the source generation and carry
-forward intervening edits. Test concurrent deletions and a second
-replacement. Measure how long writes pause and how much journal data
-a replacement adds.
-
 [ADR-0022 · Persist Datalog search indexes](doc/adr/0022-persistent-search-indexes.md)
+
+## M10 Rebuild vector graphs outside the writer
+
+**M10 complete. Keep scheduling explicit.** With
+[deferred rebuilds](examples/jank/README.md#rebuilding-vector-graphs),
+the writer commits vector changes before graph construction. A separate call builds
+and encodes a graph from an immutable snapshot. Publication checks the
+graph and saved base identities, then carries forward intervening edits.
+The [race tests](test/jank/vector_rebuild.jank) cover deletion, reversion,
+a second builder, row compaction and close.
+
+In [four rounds](benchmarks/search/rebuild.md), the median slowest
+competing write fell from 1,481.50 ms to 2.60 ms. The graph still
+took about 1.5 seconds to maintain. The two commits added 15.3% more
+journal bytes than synchronous replacement. Next, measure how fast
+pending edits accumulate during sustained vector writes and how they
+affect query latency and recall while the old graph is in use.
+
+[ADR-0023 · Rebuild vector graphs outside the writer](doc/adr/0023-vector-rebuilds.md)
 
 ## How to evaluate a change
 

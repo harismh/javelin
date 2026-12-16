@@ -1,0 +1,5 @@
+(ns rebuild-base
+  (:require [rebuild-workload :as workload]))
+
+(defn -main [path rows order]
+  (workload/run-trials path rows order nil))
