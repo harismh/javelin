@@ -109,6 +109,15 @@
   (if (remote/datalog? conn) (and (not (remote/tx? conn)) (not (closed? conn)))
       (store/conn? conn)))
 
+(defn storage-stats
+  "Inspect the local DLMDB mapping and active column readers for a connection,
+   replica, column writer or KV store. Remaining bytes describe the unused
+   tail of the map. Reusable pages below the high-water mark are separate."
+  [db]
+  (when (remote/handle? db)
+    (throw (ex-info "Storage diagnostics require a local store" {})))
+  (store/storage-stats db))
+
 (defn- checkpoint-handle [db]
   (when (remote/handle? db)
     (throw (ex-info "Checkpoints require a local store" {})))
@@ -162,7 +171,9 @@
 
 (defn sync-replica!
   "Pull at most :max-commits (128) and :max-bytes (64 MiB of whole commits)
-   from a local primary. :caught-up? refers to the captured primary position."
+   from a local primary. :caught-up? refers to the captured primary position.
+   With :min-map-headroom-bytes, reject new work before journal append when
+   borrowed columns block resizing and the unused map tail is below the limit."
   ([conn primary] (sync-replica! conn primary {}))
   ([conn primary options] (replica/sync! conn (checkpoint-handle primary) options)))
 

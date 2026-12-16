@@ -1,7 +1,7 @@
 (ns javelin.store
   "One native environment per directory. Each handle dereferences to its last
    published immutable snapshot. A fresh db call also observes external writers."
-  (:include "pthread.h" "filesystem" "dlmdb.h")
+  (:include "pthread.h" "filesystem" "dlmdb.h" "time.h")
   (:require [javelin.columns.compact :as compact]
             [javelin.columns.delta :as delta]
             [javelin.columns.transactional :as transactional]
@@ -77,6 +77,45 @@
 (defn- registered-store [path]
   (or (get @stores path) (get @column-writers path)))
 
+(defn- monotonic-ms []
+  (let [clock (cpp/timespec)]
+    (when-not (zero? (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& clock)))
+      (throw (ex-info "Cannot read the monotonic clock" {:op :clock})))
+    (+' (*' 1000 (long (.-tv_sec clock))) (quot (long (.-tv_nsec clock)) 1000000))))
+
+(defn- track-column-reader! [handle txn revision]
+  ;; Equal keys may represent several simultaneous leases. Only scalar IDs
+  ;; and a monotonic timestamp are retained, never the transaction or view.
+  (let [key [(lmdb/snapshot-id txn) revision (monotonic-ms)]]
+    (swap! (:column-readers handle) update key (fnil inc 0))
+    key))
+
+(defn- untrack-column-reader! [handle key]
+  (swap! (:column-readers handle)
+    (fn [readers]
+      (let [n (get readers key)]
+        (if (= n 1) (dissoc readers key) (assoc readers key (dec n)))))))
+
+(defn column-reader-stats
+  "Stats for active column leases on this handle. The oldest transaction is
+   the smallest native snapshot ID, with the earliest start breaking ties."
+  [handle]
+  (let [[n oldest]
+        (reduce-kv
+          (fn [[n oldest] [txn _ started :as key] amount]
+            [(+ n amount)
+             (if (or (nil? oldest) (< txn (first oldest))
+                     (and (= txn (first oldest)) (< started (nth oldest 2))))
+               key oldest)])
+          [0 nil] (if-let [readers (:column-readers handle)] @readers {}))]
+    {:active-column-readers n
+     :oldest-column-txn (when oldest (nth oldest 0))
+     :oldest-column-revision (when oldest (nth oldest 1))
+     :oldest-column-age-ms (when oldest (max 0 (-' (monotonic-ms) (nth oldest 2))))}))
+
+(defn- column-tracked [handle]
+  (assoc handle :column-readers (atom {})))
+
 (defn- acquire-columns [dir]
   (let [path (existing-directory dir)]
     (loop []
@@ -84,7 +123,8 @@
                       (lmdb/locked
                         (fn []
                           (or (registered-store path)
-                              {:handle (lmdb/open path 0 (bit-or cpp/MDB_RDONLY cpp/MDB_NOTLS cpp/MDB_NORDAHEAD) 0)}))))
+                              {:handle (column-tracked
+                                         (lmdb/open path 0 (bit-or cpp/MDB_RDONLY cpp/MDB_NOTLS cpp/MDB_NORDAHEAD) 0))}))))
             {:keys [handle scopes ready? published]} entry]
         (if-not scopes entry
           (or (lmdb/locked handle
@@ -130,6 +170,7 @@
 
 (defn- with-column-lease [{:keys [handle] :as lease} accept f mode]
   (let [active (atom true)
+        ticket (volatile! nil)
         owner? (owner-check)]
     (try
       (lmdb/transact handle false
@@ -138,28 +179,31 @@
                 h (when-not reject (header txn))]
             (if-let [reason (or reject (accept txn h))]
               [:fallback reason]
-              (cond
-                (set? mode)
-                (or (transactional/with-fields txn h (:entities lease) mode
-                      (fn [raw]
-                        [:result (f (with-meta (merge h raw (:indexes lease))
-                                      {::scope active ::column-owner? owner?}))]))
-                    [:fallback :sparse-column-overlay])
-                (= :probes mode)
-                [:result (transactional/with-probes txn h (:entities lease)
-                           (fn [probe]
-                             (f (fn [eid attr]
-                                  (when-not (and @active (owner?))
-                                    (throw (ex-info "Column probe outside its reader scope" {})))
-                                  (probe eid attr)))))]
-                :else
-                (or (transactional/with-snapshot txn h
-                      (fn [raw]
-                        [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))])
-                      (= :typed mode))
-                    [:fallback :sparse-column-overlay]))))))
+              (do
+                (vreset! ticket (track-column-reader! handle txn (:revision h)))
+                (cond
+                  (set? mode)
+                  (or (transactional/with-fields txn h (:entities lease) mode
+                        (fn [raw]
+                          [:result (f (with-meta (merge h raw (:indexes lease))
+                                        {::scope active ::column-owner? owner?}))]))
+                      [:fallback :sparse-column-overlay])
+                  (= :probes mode)
+                  [:result (transactional/with-probes txn h (:entities lease)
+                             (fn [probe]
+                               (f (fn [eid attr]
+                                    (when-not (and @active (owner?))
+                                      (throw (ex-info "Column probe outside its reader scope" {})))
+                                    (probe eid attr)))))]
+                  :else
+                  (or (transactional/with-snapshot txn h
+                        (fn [raw]
+                          [:result (f (with-meta (merge h raw) {::scope active ::column-owner? owner?}))])
+                        (= :typed mode))
+                      [:fallback :sparse-column-overlay])))))))
       (finally
         (reset! active false)
+        (when-some [key @ticket] (untrack-column-reader! handle key))
         (release-columns! lease)))))
 
 (defn with-transactional-columns [dir f]
@@ -394,7 +438,7 @@
         bytes (if existing? 0 (long (cpp/* (cpp/int64_t (:mapsize kv 256)) 1048576)))
         flags (if path (if (contains? (:flags kv #{:nordahead}) :nordahead) 0xa00000 0x200000)
                   0x4200000)
-        handle (cond-> (lmdb/open path bytes flags 0) replica? (assoc :replica? true))
+        handle (cond-> (column-tracked (lmdb/open path bytes flags 0)) replica? (assoc :replica? true))
         ready (volatile! false)]
     (try
       (let [published (atom {:id nil :snapshot nil})
@@ -1101,7 +1145,7 @@
       (fn []
         (when (or (contains? @stores path) (contains? @column-writers path))
           (throw (ex-info "Close the existing connection or column writer first" {:path path})))
-        (let [raw (lmdb/open path 0 cpp/MDB_NOTLS 0)
+        (let [raw (column-tracked (lmdb/open path 0 cpp/MDB_NOTLS 0))
               ready? (volatile! false)]
           (try
             (let [handle (wal/attach raw opts initialize!)
@@ -1327,3 +1371,20 @@
 
 (defn ave-range [database attr low high]
   (reduce-ave database attr low high conj []))
+
+(defn storage-stats [db]
+  ;; Recheck the logical owner under the environment guard. Another
+  ;; connection may keep the same physical handle alive after this one closes.
+  (let [kv? (and (map? db) (:env db) (:closed db))
+        column-writer? (and (map? db) (identical? db (get @column-writers (:path db))))
+        handle (cond kv? (:env db) column-writer? (:handle db) :else (:handle (live db)))]
+    (lmdb/locked handle
+      (fn []
+        (cond
+          kv? (when @(:closed db) (throw (ex-info "KV environment is closed" {})))
+          column-writer? (when-not (and (identical? db (get @column-writers (:path db)))
+                                       @(:ready? db))
+                           (throw (ex-info "Column writer is closed" {})))
+          :else (live db))
+        (merge (lmdb/map-capacity handle) (column-reader-stats handle)
+               {:borrowed-readers @(:borrowed-readers handle)})))))

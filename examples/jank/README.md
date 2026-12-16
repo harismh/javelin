@@ -213,6 +213,27 @@ admit a temporary snapshot from datoms. For a journaled import use the
 ordinary connection. Keep it open throughout `d/with-transactional-columns`
 so the reader can use the recovered database.
 
+### Storage diagnostics
+
+Call `(d/storage-stats conn)` on a local connection, replica, column
+writer or KV store. A sample describes that open environment.
+
+| Field | Meaning |
+| --- | --- |
+| `:map-bytes`, `:page-size` | Current mapping size and native page size, in bytes |
+| `:last-txn` | Latest committed DLMDB transaction ID |
+| `:high-water-pages`, `:high-water-bytes` | Committed address range, including free pages |
+| `:remaining-pages`, `:remaining-bytes` | Unused tail available before the allocator's end boundary |
+| `:borrowed-readers` | Local column scopes that prevent a remap, including entry and exit |
+| `:active-column-readers` | Active column reads, including internal query leases |
+| `:oldest-column-txn`, `:oldest-column-revision` | Oldest tracked native transaction and its logical revision |
+| `:oldest-column-age-ms` | Elapsed milliseconds for that read, measured with a monotonic clock |
+
+The three oldest-reader fields are `nil` when idle. These counts exclude
+ordinary retained snapshots and readers in other processes. DLMDB may
+reuse pages below the high-water mark. The tail alone cannot predict
+how many more writes will fit.
+
 ### Checkpoints and recovery
 
 Use a local journaled Datalog connection, column writer or KV handle.
@@ -305,6 +326,29 @@ the exception data includes `:op :journal-budget` and `:required-bytes`.
 Retry with enough space for that commit. The receipt's `:caught-up?`
 refers to the primary position captured for that call. A primary can
 commit again before the call returns.
+
+On a small map, you can ask the replica to pause while column readers
+prevent resizing. For example, this call checks for 2 MiB of unused
+space before appending new commits.
+
+```clojure
+(d/sync-replica! reader primary
+  {:max-commits 32 :min-map-headroom-bytes (* 2 1024 1024)})
+```
+
+The same option works with `d/apply-replica-segment!`. It accepts a
+nonnegative integer and defaults to zero. With a borrowed view and
+less than the requested space, the call
+throws with `:op :replica-map-pressure` in `ex-data`. The journal,
+watermarks and published snapshot stay unchanged. Finish the callbacks
+and retry on the same connection. A newer reader can still prevent
+resizing after the oldest one finishes. With no borrowed views, the
+replica can reuse pages or grow its map. Empty transfers and verified
+duplicates can always pass this check.
+
+This [check](../../benchmarks/replication/pressure.md) reserves no space.
+A large commit or a reader starting during replay can still lead to
+`MDB_MAP_FULL`. In that case inspect `:recovery-required?` below.
 
 The replica verifies and syncs all unseen frames before applying them.
 One native transaction covers up to 16 journal commits or 8 MiB of

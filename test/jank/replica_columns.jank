@@ -1,4 +1,5 @@
 (ns replica-column-checks
+  (:include "unistd.h")
   (:require [javelin.columns.delta :as delta]
             [javelin.columns.transactional :as transactional]
             [javelin.core :as d]
@@ -42,6 +43,46 @@
       (let [scopes (:scopes (::store/store (meta conn)))]
         [@scopes @(:borrowed-readers handle) @(:readers handle)]))))
 
+(defn- await! [value]
+  (loop [attempts 1000]
+    (if (realized? value) @value
+      (do (assert (pos? attempts) "Timed out waiting for reader")
+          (cpp/usleep 10000)
+          (recur (dec attempts))))))
+
+(defn- check-reader-stats [conn n revision]
+  (let [{:keys [active-column-readers oldest-column-txn oldest-column-revision
+                oldest-column-age-ms] :as stats} (d/storage-stats conn)]
+    (assert (= n active-column-readers) stats)
+    (if (zero? n)
+      (assert (every? nil? [oldest-column-txn oldest-column-revision oldest-column-age-ms]) stats)
+      (do (assert (and (integer? oldest-column-txn) (<= 0 oldest-column-txn)) stats)
+          (assert (= revision oldest-column-revision) stats)
+          (assert (and (integer? oldest-column-age-ms) (<= 0 oldest-column-age-ms)) stats)))
+    stats))
+
+(defn- overlap-readers! [reader target before]
+  (let [entered (promise) release (promise)
+        worker (future
+                 (d/with-transactional-columns target
+                   (fn [view]
+                     (deliver entered (:revision view))
+                     (await! release)
+                     (d/q total view))))]
+    (try
+      (assert (= (:revision @reader) (await! entered)))
+      (check-reader-stats reader 2 (:revision before))
+      (store/with-query-fields @reader #{:score :unit}
+        (fn [reason] (throw (ex-info "Current query lease unavailable" {:reason reason})))
+        (fn [_] (check-reader-stats reader 3 (:revision before))))
+      (check-reader-stats reader 2 (:revision before))
+      ;; Both native readers remain pinned across the sleep.
+      (cpp/usleep 20000)
+      (assert (>= (:oldest-column-age-ms (check-reader-stats reader 2 (:revision before))) 10))
+      (finally (deliver release true) (await! worker)))
+    (assert (= [[70]] @worker))
+    (check-reader-stats reader 1 (:revision before))))
+
 (let [root (first *command-line-args*)
       path (str root "/primary") columns (str root "/columns")
       checkpoint (str root "/base") target (str root "/replica")]
@@ -58,10 +99,16 @@
           (d/with-conn [r (d/open-replica target)]
             (let [before @r]
               (assert (= [0 0 0] (lifetime-state r)))
+              (check-reader-stats r 0 nil)
               (check-same @primary before)
               (d/with-transactional-columns target
                 (fn [pinned]
                   (assert (= [1 1 1] (lifetime-state r)))
+                  (check-reader-stats r 1 (:revision before))
+                  (let [blocked? (try (d/close r) false
+                                      (catch cpp/jank.runtime.object_ref _ true))]
+                    (assert blocked?)
+                    (assert (d/conn? r)))
                   (d/transact! primary [[:db/add 1 :score 15] [:db/add 2 :parent 3]])
                   ;; Owning the sync slot alone does not make the old
                   ;; publication stale. The first native commit does.
@@ -77,6 +124,15 @@
                                @observed)))
                   (assert (= :snapshot-not-current (available-fields before)))
                   (assert (= [:columns (:revision @r)] (available-fields @r)))
+                  (overlap-readers! r target before)
+                  (let [error (try
+                                (store/with-query-fields @r #{:score :unit}
+                                  (fn [reason] (throw (ex-info "Unexpected fallback" {:reason reason})))
+                                  (fn [_] (throw (ex-info "query exit" {:op :query-exit}))))
+                                nil
+                                (catch cpp/jank.runtime.object_ref e (:op (ex-data e))))]
+                    (assert (= :query-exit error))
+                    (check-reader-stats r 1 (:revision before)))
                   (assert (delta/current @r))
                   (assert (identical? (get-in before [:entities 3]) (get-in @r [:entities 3])))
                   ;; Returning one cell to its base removes its binary delta key.
@@ -140,15 +196,19 @@
                                   (d/with-transactional-columns target
                                     (fn [current]
                                       (assert (= [2 2 2] (lifetime-state r)))
+                                      (check-reader-stats r 2 (:revision before))
                                       (assert (= [[60]] (d/q total current)))
                                       (throw (ex-info "scope exit" {:op :scope-exit}))))
                                   nil
                                   (catch cpp/jank.runtime.object_ref e (:op (ex-data e))))]
                       (assert (= :scope-exit error)))
                     (assert (= [1 1 1] (lifetime-state r)))
+                    (check-reader-stats r 1 (:revision before))
                     (assert (= [[66]] (d/q total pinned) (d/q total before))))))
               (assert (= [0 0 0] (lifetime-state r)))
+              (check-reader-stats r 0 nil)
               (assert (= [:columns (:revision @r)] (available-fields @r)))
+              (check-reader-stats r 0 nil)
               (assert (= [0 0 0] (lifetime-state r)))
               before))]
       (d/with-conn [reopened (d/open-replica target)]

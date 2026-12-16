@@ -476,6 +476,29 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         (check :env-info (cpp/mdb_env_info (cpp/unbox (:* MDB_env) env) (cpp/& info)))
         (.-me_mapsize info)))))
 
+(defn map-capacity
+  "Report committed high-water and appendable pages in this handle's mapping.
+   Remaining capacity counts only the tail. Eligible free pages may provide
+   additional capacity, subject to reader pins and the requested page span."
+  [{:keys [env] :as handle}]
+  (locked handle
+    (fn []
+      (check-open handle)
+      (let [native (cpp/unbox (:* MDB_env) env)
+            info (cpp/MDB_envinfo)
+            stat (cpp/MDB_stat)]
+        (check :env-info (cpp/mdb_env_info native (cpp/& info)))
+        (check :env-stat (cpp/mdb_env_stat native (cpp/& stat)))
+        (let [page-size (long (.-ms_psize stat))
+              map-bytes (long (.-me_mapsize info))
+              high-water (inc' (long (.-me_last_pgno info)))
+              ;; mdb_page_alloc rejects next-page + count >= me_maxpg.
+              remaining (max 0 (-' (quot map-bytes page-size) high-water 1))]
+          {:page-size page-size :map-bytes map-bytes
+           :last-txn (long (.-me_last_txnid info))
+           :high-water-pages high-water :high-water-bytes (*' high-water page-size)
+           :remaining-pages remaining :remaining-bytes (*' remaining page-size)})))))
+
 (defn env-flags [{:keys [env] :as handle}]
   (locked handle
     (fn []

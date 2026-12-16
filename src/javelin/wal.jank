@@ -442,7 +442,22 @@
     (try (f state base)
          (finally (swap! state dissoc :replaying?)))))
 
-(defn- apply-verified! [handle mapping max-bytes]
+(defn- check-map-headroom! [handle minimum]
+  ;; This is an admission check, not a reservation. A borrowed view can
+  ;; prevent remapping even before its callback starts. Once the last pin
+  ;; leaves, let DLMDB reuse free pages or grow the map normally.
+  (when (pos? minimum)
+    (lmdb/locked handle
+      (fn []
+        (let [borrowed @(:borrowed-readers handle)]
+          (when (pos? borrowed)
+            (let [capacity (lmdb/map-capacity handle)]
+              (io/check (>= (:remaining-bytes capacity) minimum)
+                        "Release borrowed column views before retrying replica transfer"
+                        (assoc capacity :op :replica-map-pressure :borrowed-readers borrowed
+                                        :min-map-headroom-bytes minimum)))))))))
+
+(defn- apply-verified! [handle mapping max-bytes minimum]
   (with-replay handle
     (fn [state base]
       (let [fd (:fd @state)
@@ -475,6 +490,8 @@
                          ;; against their earlier origin before append.
                          (:offset (log/scan! mapping base nil)))
                 changes (volatile! {:row-ids #{}})]
+            ;; Reject only unseen work, outside the recovery-required region.
+            (check-map-headroom! handle minimum)
             ;; The staged segment was checked in full and meets our applied
             ;; marker. Persist complete unseen frames before any native replay.
             (try
@@ -503,9 +520,11 @@
   "Apply a local sealed suffix to a follower. The body defaults to 64 MiB.
    Copy bounded input into private staging before verifying and appending it."
   ([handle path] (apply-segment! handle path {}))
-  ([handle path {:keys [max-bytes] :or {max-bytes (* 64 1024 1024)} :as opts}]
+  ([handle path {:keys [max-bytes min-map-headroom-bytes]
+                 :or {max-bytes (* 64 1024 1024) min-map-headroom-bytes 0} :as opts}]
    (io/check (and (string? path) (seq path) (not (str/includes? path (str (char 0))))
-                  (pos-int? max-bytes) (every? #{:max-bytes} (keys opts)))
+                  (map? opts) (pos-int? max-bytes) (nat-int? min-map-headroom-bytes)
+                  (every? #{:max-bytes :min-map-headroom-bytes} (keys opts)))
              "Invalid follower journal transfer arguments" {})
    (lmdb/locked handle #(replica-state! handle))
    (let [root (io/create-staging! (str (:path handle) "/replica-input"))
@@ -520,6 +539,6 @@
                          {:op :journal-budget :bytes size :max-bytes max-bytes})
                (disk/with-output staged #(disk/transfer! fd path % buffer size))))))
        (let [mapping (io/read-map staged)]
-         (try (apply-verified! handle mapping max-bytes)
+         (try (apply-verified! handle mapping max-bytes min-map-headroom-bytes)
               (finally (io/unmap! mapping))))
        (finally (disk/remove-tree! root))))))

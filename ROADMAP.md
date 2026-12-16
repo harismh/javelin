@@ -69,7 +69,7 @@ M5 serves [immutable replicas](#m5-replicate-and-serve-snapshots) from
 verified journal segments. M6 tests whether [independent stores](#m6-coordinate-independent-stores)
 can sustain concurrent writes and replay without a growing queue.
 M7 adds [column compaction and retained readers](#m7-replicate-during-column-compaction)
-to the same schedule.
+to the same schedule. M8 tests [replica replay on small maps](#m8-pause-replica-replay-under-map-pressure).
 
 ## M0 Measure contention
 
@@ -326,12 +326,28 @@ reuse of 390.4 MiB. An ordinary snapshot at the same revision blocked
 no native pages. The first commit after release reused six of the
 previously blocked pages. The next 61,440 writes fit in the existing file.
 
-Next, expose the oldest active column read and remaining map capacity
-per store. Test overlapping readers under a small map limit. Measure
-whether a warning gives callers time to finish the oldest read before
-the next transfer needs to grow the mapping.
-
 [ADR-0020 · Refresh replicas across column compactions](doc/adr/0020-replica-columns.md)
+
+## M8 Pause replica replay under map pressure
+
+How much warning does a caller get before a replica needs to grow its
+mapping? `d/storage-stats` reports the oldest local column reader and
+the unused tail of the map. A caller can set `:min-map-headroom-bytes`
+to pause before journal append while readers prevent resizing.
+
+In the [small-map experiment](benchmarks/replication/pressure.md), two
+column reads overlapped on 8, 16 and 32 MiB replicas. When the unused
+tail first fell below 25%, the unguarded replicas had 11, 23 and 39
+successful transfers left. After the oldest reader finished, the newer
+one still prevented resizing. Once both finished, all three guarded
+replicas caught up on their original connections.
+
+Next, test a large compaction that consumes the remaining space in a
+single transfer. Measure how often the check pauses unnecessarily when
+free pages below the high-water mark can satisfy the next allocation.
+Keep the threshold opt-in while those two cases remain open.
+
+[ADR-0021 · Pause replica replay under map pressure](doc/adr/0021-replica-map-pressure.md)
 
 ## How to evaluate a change
 

@@ -212,6 +212,25 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
           (finally (lmdb/close-env reopened))))
       (finally (lmdb/close-env handle)))))
 
+(defn- map-capacity! [path]
+  (let [seed (lmdb/open path 1048576 cpp/MDB_NOTLS 0)
+        initial (try (lmdb/map-capacity seed) (finally (lmdb/close-env seed)))
+        page (:page-size initial)
+        bytes (+ (* 3 page) 7)
+        handle (lmdb/open path bytes cpp/MDB_NOTLS 0)]
+    (try
+      (let [capacity (lmdb/map-capacity handle)]
+        (assert (= bytes (:map-bytes capacity) (lmdb/map-size handle)))
+        (assert (= 2 (:high-water-pages capacity)))
+        (assert (= (* 2 page) (:high-water-bytes capacity)))
+        (assert (= 0 (:remaining-pages capacity) (:remaining-bytes capacity)))
+        (assert (= cpp/MDB_MAP_FULL
+                   (:code (outcome #(lmdb/transact handle true
+                                      (fn [txn] (lmdb/store! txn "k" "v")))))))
+        (assert (= capacity (lmdb/map-capacity handle))))
+      (finally (lmdb/close-env handle)))
+    (assert (map? (outcome #(lmdb/map-capacity handle))))))
+
 (defn- resize-with-reader! [path]
   (let [handle (lmdb/open path 1048576 cpp/MDB_NOTLS 0)
         entered (promise)
@@ -248,12 +267,19 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
                                     (fn [txn] (lmdb/store! txn "size" big)))))]
             (let [result (await! growth)]
               (assert (= cpp/MDB_MAP_FULL (:code result)) (pr-str result)))
-            (assert (= 1048576 (lmdb/map-size handle))))
+            (assert (= 1048576 (:map-bytes (lmdb/map-capacity handle)) (lmdb/map-size handle))))
           (finally (deliver resume true)))
         (assert (= ["old" nil] (await! reader))))
       (lmdb/transact-growing handle #(lmdb/store! % "size" big))
       (assert (zero? (reserved-reader-slots handle)))
-      (assert (< 1048576 (lmdb/map-size handle)))
+      (let [{:keys [page-size map-bytes last-txn high-water-pages high-water-bytes
+                    remaining-pages remaining-bytes]} (lmdb/map-capacity handle)]
+        (assert (= map-bytes (lmdb/map-size handle)))
+        (assert (< 1048576 map-bytes))
+        (assert (= last-txn (lmdb/committed-id handle)))
+        (assert (= high-water-bytes (* page-size high-water-pages)))
+        (assert (= remaining-bytes (* page-size remaining-pages)))
+        (assert (= remaining-pages (- (quot map-bytes page-size) high-water-pages 1))))
       (assert (= 2097152 (lmdb/transact handle false #(:size (lmdb/borrowed % "size")))))
       (finally (lmdb/close-env handle)))))
 
@@ -462,6 +488,7 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
             (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-readers"))]
   (try
     (transaction-boxes!)
+    (map-capacity! (str dir "/capacity"))
     (resize-with-reader! (str dir "/resize"))
     (committed-id-pins! (str dir "/probe"))
     (fast-probe-under-lock!)

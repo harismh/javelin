@@ -1,0 +1,95 @@
+(ns replica-pressure-checks
+  (:include "filesystem")
+  (:require [javelin.core :as d]
+            [javelin.wal :as wal]))
+
+(defn rejected [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e (or (ex-data e) {}))))
+
+(defn journal-size [dir]
+  (long (cpp/std.filesystem.file_size
+          (cpp/std.filesystem.path (cpp/cast cpp/std.string (str dir "/javelin.wal"))))))
+
+(defn check-pause! [reader path primary segment]
+  (let [before @reader status (d/replica-status reader) size (journal-size path)
+        stats (d/storage-stats reader) remaining (:remaining-bytes stats)
+        options {:min-map-headroom-bytes (inc remaining)}
+        events (atom [])]
+    (assert (pos? remaining))
+    (assert (= 1 (:active-column-readers stats) (:borrowed-readers stats)))
+    (assert (= (:revision before) (:oldest-column-revision stats)))
+    (binding [wal/*replica-hook* #(swap! events conj %)]
+      (doseq [pull [#(d/sync-replica! reader primary %)
+                    #(d/apply-replica-segment! reader segment %)]]
+        (doseq [bad [-1 nil "1"]]
+          (assert (some? (rejected #(pull {:min-map-headroom-bytes bad})))))
+        (assert (= :journal-budget (:op (rejected #(pull (assoc options :max-bytes 1))))))
+        (let [err (rejected #(pull options))]
+          (assert (= :replica-map-pressure (:op err)) err)
+          (assert (= (inc remaining) (:min-map-headroom-bytes err)))
+          (assert (= remaining (:remaining-bytes err)))
+          (assert (= 1 (:borrowed-readers err))))
+        (assert (identical? before @reader))
+        (assert (= status (d/replica-status reader)))
+        (assert (= size (journal-size path)))))
+    (assert (empty? @events))
+    options))
+
+(let [root (first *command-line-args*) schema {:score {:db/valueType :db.type/long}}
+      columns (str root "/columns") path (str root "/primary")
+      checkpoint (str root "/base") segment (str root "/suffix")]
+  (d/with-conn [seed (d/create-conn nil schema)]
+    (d/transact! seed [{:db/id 1 :score 1}])
+    (d/export-columns! @seed columns))
+  (d/with-conn [primary (d/create-conn path schema {:wal? true :kv-opts {:mapsize 2}})]
+    (d/fill-transactional-columns! primary columns 1)
+    (d/checkpoint! primary checkpoint)
+    (d/transact! primary [[:db/add 1 :score 2]])
+    (d/compact-transactional-columns! primary)
+    (d/export-journal! primary checkpoint segment)
+    (doseq [mode [:live :sealed :equal]]
+      (let [target (str root "/" (name mode))]
+        (d/bootstrap-replica! checkpoint target)
+        (d/with-conn [reader (d/open-replica target)]
+          (let [before @reader
+                options (d/with-transactional-columns target
+                          (fn [_]
+                            (let [opts (check-pause! reader target primary segment)]
+                              ;; Equality is allowed while a reader remains pinned.
+                              (when (= mode :equal)
+                                (d/sync-replica! reader primary (update opts :min-map-headroom-bytes dec)))
+                              opts)))]
+            (assert (nil? (:oldest-column-txn (d/storage-stats reader))))
+            (case mode
+              :live (d/sync-replica! reader primary options)
+              :sealed (d/apply-replica-segment! reader segment options)
+              :equal nil)
+            (assert (= 1 (:score (d/entity before 1))))
+            (assert (= 2 (:score (d/entity @reader 1))))
+            ;; Duplicate segments and empty syncs never need new space.
+            (d/with-transactional-columns target
+              (fn [_]
+                (assert (= :already-applied (:status (d/apply-replica-segment! reader segment options))))
+                (assert (:caught-up? (d/sync-replica! reader primary options)))))))
+        (d/with-conn [reader (d/open-replica target)]
+          (assert (= (:entities @primary) (:entities @reader)))))))
+  (let [kv (d/open-kv (str root "/kv"))]
+    (try (assert (pos? (:remaining-bytes (d/storage-stats kv))))
+         (finally (d/close-kv kv)))
+    (assert (some? (rejected #(d/storage-stats kv)))))
+  (let [lazy-path (str root "/lazy")
+        _ (d/fill-columns-lazy! lazy-path schema columns 1)
+        writer (d/open-column-writer lazy-path)]
+    (try (assert (zero? (:active-column-readers (d/storage-stats writer))))
+         (finally (d/close-column-writer! writer)))
+    (assert (some? (rejected #(d/storage-stats writer)))))
+  (let [db (str root "/shared")]
+    (d/with-conn [first-owner (d/create-conn db schema)]
+      (let [other (d/create-conn db schema)]
+        (assert (= (d/storage-stats first-owner) (d/storage-stats other)))
+        (d/close other)
+        (assert (some? (rejected #(d/storage-stats other))))
+        (assert (pos? (:page-size (d/storage-stats first-owner))))))))
+
+(println :replica-pressure-passed)

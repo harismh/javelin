@@ -2,6 +2,11 @@
 
 ## Long-lived readers
 
+In the [small-map experiment](pressure.md), two overlapping column
+readers prevented resizing. A check before journal append gave callers
+**11 to 39 transfers** of warning on 8–32 MiB maps. After both readers
+finished, the guarded replicas resumed without reopening.
+
 In the [native page experiment](retention.md), a column view held for
 61,440 writes blocked reuse of **390.4 MiB**. A view renewed once per
 compaction blocked **5.5 MiB** at the last boundary. An ordinary snapshot

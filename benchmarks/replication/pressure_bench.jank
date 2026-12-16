@@ -1,0 +1,130 @@
+(ns pressure-bench
+  "Replay one journal twice with overlapping readers and a small native map."
+  (:include "dlmdb.h" "unistd.h")
+  (:require [javelin.core :as d]
+            [mixed-bench :as mixed]
+            [replication-driver :as driver]
+            [writes :as w]))
+
+(def rows 8192)
+(def writes 8192)
+(def every 1024)
+(def batch 32)
+(def overlap 512)
+
+(defn- position [start n] (+ start n (quot n every)))
+
+(defn- pull! [{:keys [primary reader start minimum]} n]
+  (let [commits (- (position start (+ n batch)) (position start n))
+        receipt (d/sync-replica! reader primary {:max-commits commits :min-map-headroom-bytes minimum})]
+    (w/check! (= (position start (+ n batch)) (:served-lsn receipt)) "Wrong transfer boundary")
+    (w/check! (= (= writes (+ n batch)) (:caught-up? receipt)) "Wrong catch-up flag")))
+
+(defn- attempt! [{:keys [reader mode path start] :as trial} n]
+  (let [stats (d/storage-stats reader)
+        before @reader status (d/replica-status reader) size (driver/wal-size path)
+        time (w/nanos)
+        result (try (pull! trial n) :ok
+                    (catch cpp/jank.runtime.object_ref err
+                      (let [{:keys [code op]} (ex-data err)]
+                        (cond
+                          (and (= mode :control) (= code cpp/MDB_MAP_FULL)) :full
+                          (and (= mode :guarded) (= op :replica-map-pressure)) :paused
+                          :else (throw err)))))
+        after (d/replica-status reader)]
+    (when-not (= result :ok)
+      (w/check! (identical? before @reader) "Failed transfer published a snapshot")
+      (if (= result :paused)
+        (w/check! (and (= status after) (= size (driver/wal-size path))) "Pause changed journal or status")
+        (w/check! (and (:recovery-required? after) (= (position start n) (:served-lsn after))
+                       (= (position start (+ n batch)) (:received-lsn after) (:durable-lsn after))
+                       (> (driver/wal-size path) size)) "Expected durable, unapplied work")))
+    (w/emit! "attempt" (name mode) n (name result) time (:map-bytes stats) (:page-size stats)
+             (:remaining-bytes stats) (:last-txn stats) (:active-column-readers stats)
+             (:oldest-column-txn stats) (:oldest-column-revision stats) (:oldest-column-age-ms stats)
+             (:durable-lsn after) (:applied-lsn after) (:served-lsn after))
+    result))
+
+(defn- pin! [path entered release]
+  (d/with-transactional-columns path
+    (fn [old]
+      (deliver entered (:revision old))
+      @release
+      (w/check! (= [[0]] (d/q mixed/total old)) "Old reader changed"))))
+
+(defn- until-pressure! [{:keys [reader path mode start] :as trial}]
+  (let [entered (promise) release (promise)
+        worker (future (pin! path entered release))]
+    (try
+      (loop [left 10000]
+        (when-not (realized? entered)
+          (w/check! (and (pos? left) (not (realized? worker))) "Old reader did not enter")
+          (cpp/usleep 1000)
+          (recur (dec left))))
+      (w/check! (= start @entered) "Old reader did not start")
+      (doseq [n (range 0 overlap batch)]
+        (w/check! (= :ok (attempt! trial n)) "Pressure before second reader"))
+      (d/with-transactional-columns path
+        (fn [newer]
+          (let [at (loop [n overlap]
+                     (w/check! (< n writes) "No pressure within the trial")
+                     (if (= :ok (attempt! trial n)) (recur (+ n batch)) n))]
+            (deliver release true)
+            @worker
+            (let [stats (d/storage-stats reader)]
+              (w/check! (and (= 1 (:active-column-readers stats))
+                             (= (:oldest-column-revision stats) (:revision newer) (position start overlap)))
+                        "Oldest reader did not advance"))
+            (w/check! (= [[(mixed/expected-total rows overlap)]] (d/q mixed/total newer))
+                      "Second reader changed")
+            ;; Releasing just the oldest view still leaves a remap hazard.
+            (when (= mode :guarded)
+              (w/check! (= :paused (attempt! trial at)) "Resumed with a second pin"))
+            at)))
+      (finally (when-not (realized? release) (deliver release true)) @worker))))
+
+(defn- finish! [{:keys [primary reader start mode] :as trial} from]
+  (let [stats (d/storage-stats reader)]
+    (w/check! (= 0 (:active-column-readers stats) (:borrowed-readers stats)) "Leaked column view"))
+  (w/check! (= (position start from) (:served-lsn (d/replica-status reader))) "Wrong resume marker")
+  (mixed/check-read! @reader rows from every)
+  (doseq [n (range from writes batch)]
+    (pull! trial n)
+    (when (zero? (mod (+ n batch) every))
+      (mixed/check-read! @reader rows (+ n batch) every)))
+  (driver/check-reader! primary reader)
+  (w/emit! "finished" (name mode) from (:map-bytes (d/storage-stats reader)) (:revision @reader)))
+
+(defn- trial! [{:keys [primary path mode map-bytes] :as trial}]
+  (let [[at initial]
+        (d/with-conn [reader (d/open-replica path)]
+          (w/check! (= map-bytes (:map-bytes (d/storage-stats reader))) "Unexpected initial map size")
+          (let [initial @reader trial (assoc trial :reader reader) at (until-pressure! trial)]
+            (when (= mode :guarded) (finish! trial at))
+            [at initial]))]
+    (when (= mode :control)
+      ;; Reopening applies the already durable suffix before fetching more.
+      (d/with-conn [reader (d/open-replica path)]
+        (finish! (assoc trial :reader reader) (+ at batch))))
+    (mixed/check-read! initial rows 0 every)
+    (d/with-conn [reader (d/open-replica path)]
+      (driver/check-reader! primary reader)
+      (mixed/check-read! @reader rows writes every))))
+
+(defn -main [root mib]
+  (let [mib (parse-long mib) size (* mib 1048576) base (str root "/base")]
+    (d/with-conn [primary (d/create-conn (str root "/primary") mixed/schema
+                                        {:wal? true :kv-opts {:mapsize mib}})]
+      (mixed/seed! primary (str root "/columns") rows)
+      (let [start (:applied-lsn (d/checkpoint! primary base))]
+        (d/rotate-journal! primary base)
+        (doseq [epoch (partition every (mixed/requests rows writes every))]
+          (doseq [forms epoch] (d/transact-ack! primary forms))
+          (d/compact-transactional-columns! primary))
+        (w/verify! primary rows writes)
+        (doseq [mode [:control :guarded]]
+          (let [path (str root "/" (name mode))]
+            (d/bootstrap-replica! base path)
+            (trial! {:primary primary :mode mode :path path :start start :map-bytes size
+                     :minimum (if (= mode :guarded) (quot size 4) 0)})))
+        (w/emit! "verified" mib start writes every batch overlap)))))

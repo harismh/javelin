@@ -7,7 +7,8 @@
             [javelin.wal-segment :as segment]))
 
 (defn apply-segment!
-  "Advance a replica from a sealed export. Limit the body with :max-bytes."
+  "Advance a replica from a sealed export. Limit the body with :max-bytes.
+   :min-map-headroom-bytes has the same meaning as for a live transfer."
   ([conn path] (apply-segment! conn path {}))
   ([conn path options]
    (store/advance-replica! conn #(wal/apply-segment! % path options))))
@@ -18,7 +19,10 @@
   [conn primary options]
   (when-not (map? options)
     (throw (ex-info "Expected replica transfer limits" {:options options})))
-  (let [limits (merge {:max-commits 128 :max-bytes (* 64 1024 1024)} options)]
+  (let [minimum (:min-map-headroom-bytes options 0)
+        _ (io/check (nat-int? minimum) "Invalid minimum map headroom" {:options options})
+        limits (merge {:max-commits 128 :max-bytes (* 64 1024 1024)}
+                      (dissoc options :min-map-headroom-bytes))]
     (store/advance-replica! conn
       (fn [handle]
         (let [base (wal/replica-position handle)
@@ -28,6 +32,7 @@
             (let [capture (segment/export-replica! primary handle base path limits)
                   receipt (if (= (:through capture) (:applied-lsn base))
                             (assoc base :status :already-applied)
-                            (wal/apply-segment! handle path (select-keys limits [:max-bytes])))]
+                            (wal/apply-segment! handle path {:max-bytes (:max-bytes limits)
+                                                            :min-map-headroom-bytes minimum}))]
               (merge receipt (select-keys capture [:captured-lsn :caught-up? :bytes :scanned-commits])))
             (finally (disk/remove-tree! dir))))))))
