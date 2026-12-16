@@ -13,7 +13,19 @@
 ;; host. Measure START to END on the query clock. The collector calls this
 ;; hook while holding its lock, so it must never allocate jank objects.
 (cpp/raw "
+#ifdef __APPLE__
+#include <libproc.h>
+#include <unistd.h>
+#endif
 namespace javelin_bench_gc {
+inline int64_t footprint() {
+#ifdef __APPLE__
+  rusage_info_v2 info{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&info) == 0)
+    return info.ri_phys_footprint;
+#endif
+  return -1;
+}
 inline std::atomic<int64_t> total{};
 inline int64_t start{};
 inline GC_on_collection_event_proc previous{};
@@ -42,9 +54,12 @@ inline int64_t elapsed() { return total.load(std::memory_order_relaxed); }
   (assert (= (inc facts) (d/count-datoms db nil nil nil)))
   (let [entries (edn/read-string (slurp workload))
         forms (into {} entries)
-        compare? (#{"fusion" "unfused"} phase)]
-    (doseq [round (range 4)
-            [id spec] (concat (drop round entries) (take round entries))]
+        steady? (= "steady" phase)
+        compare? (or steady? (#{"fusion" "unfused"} phase))
+        last-gc (volatile! (long (cpp/javelin_bench_gc.elapsed)))]
+    (doseq [round (range (if steady? 21 4))
+            :let [start-at (mod round (count entries))]
+            [id spec] (concat (drop start-at entries) (take start-at entries))]
       (let [form (if (keyword? spec) (forms spec) spec)
             args (get inputs id [])
             gc-start (when compare? (long (cpp/javelin_bench_gc.elapsed)))
@@ -64,31 +79,70 @@ inline int64_t elapsed() { return total.load(std::memory_order_relaxed); }
         (when (and compare?
                    (not (and (= :compiled-aggregate (:method plan))
                              (= :typed-row-source (get-in plan [:source :method]))
-                             (= (when (= phase "fusion") :fused-batch) (:kernel plan)))))
+                             (= (when-not (= phase "unfused") :fused-batch) (:kernel plan)))))
           (throw (ex-info "Unexpected aggregation plan" {:id id :plan plan})))
         (println (str round "," (name id) "," ns "," (count actual) ","
                       (name (:method plan)) "," (or (some-> plan :source :method name) "") ","
                       bytes "," collections
-                      (when compare? (str "," (name (or (:kernel plan) :row)) "," gc-ns))))
+                      (when compare? (str "," (name (or (:kernel plan) :row)) "," gc-ns))
+                      (when steady? (str "," (-' gc-start @last-gc)))))
+        (when steady? (vreset! last-gc (+' gc-start gc-ns)))
         (cpp/fflush cpp/nullptr)))))
 
 (defn- reject-fallback [& _]
   (throw (ex-info "Execution fell back during the fusion measurement" {})))
 
+;; Diagnostic processes only. A second full collection measures the cost of
+;; revisiting the retained objects after reclaiming construction garbage.
+(defn- sample! [stage allocated]
+  (cpp/GC_gcollect)
+  (let [start (bench/nanos)
+        _ (cpp/GC_gcollect)
+        elapsed (- (bench/nanos) start)]
+    (println (str stage "," (long (cpp/GC_get_memory_use)) ","
+                  (long (cpp/GC_get_heap_size)) "," (long (cpp/javelin_bench_gc.footprint))
+                  "," elapsed "," allocated))
+    (cpp/fflush cpp/nullptr)))
+
+(defn- inspect! [path {:keys [facts inputs answers]} workload phase]
+  (let [entries (edn/read-string (slurp workload))
+        forms (into {} entries)
+        inspect (fn [db]
+                  (sample! "open" 0)
+                  (let [before (long (cpp/GC_get_total_bytes))]
+                    (assert (= (inc facts) (d/count-datoms db nil nil nil)))
+                    (sample! "counted" (-' (long (cpp/GC_get_total_bytes)) before)))
+                  (with-redefs [aggregate/execute reject-fallback query/q reject-fallback]
+                    (doseq [[id spec] entries]
+                      (let [form (if (keyword? spec) (forms spec) spec)]
+                        (assert (= (answers id) (vec (apply d/q form db (get inputs id [])))) id))))
+                  (sample! "queried" 0)
+                  ;; Keep the snapshot reachable throughout the samples.
+                  (assert (seq (:schema db))))]
+    (sample! "before" 0)
+    (if (= "heap-columns" phase)
+      (d/with-transactional-columns path inspect)
+      (d/with-conn [c (d/get-conn path)] (inspect @c)))
+    (sample! "closed" 0)))
+
+(defn- run-phase! [db meta workload phase]
+  (let [run #(measure! db meta workload phase)]
+    (case phase
+      ("fusion" "unfused" "steady")
+      (do (cpp/javelin_bench_gc.install)
+          (try
+            (if (= phase "unfused")
+              (with-redefs [fusion/plan (constantly nil) query/q reject-fallback] (run))
+              (with-redefs [aggregate/execute reject-fallback query/q reject-fallback] (run)))
+            (finally (cpp/javelin_bench_gc.restore))))
+      "composition" (with-redefs [fusion/plan (constantly nil)] (run))
+      "without" (with-redefs [pipeline/dispatch (constantly nil)] (run)))))
+
 (defn -main [dir workload phase]
   (let [meta (edn/read-string (slurp (str dir "/manifest.edn")))
         path (str dir "/javelin")]
-    (if (= "load" phase)
-      (bench/load! dir path meta)
-      (d/with-conn [c (d/get-conn path)]
-        (let [run #(measure! @c meta workload phase)]
-          (case phase
-            ("fusion" "unfused")
-            (do (cpp/javelin_bench_gc.install)
-                (try
-                  (if (= phase "fusion")
-                    (with-redefs [aggregate/execute reject-fallback query/q reject-fallback] (run))
-                    (with-redefs [fusion/plan (constantly nil) query/q reject-fallback] (run)))
-                  (finally (cpp/javelin_bench_gc.restore))))
-            "composition" (with-redefs [fusion/plan (constantly nil)] (run))
-            "without" (with-redefs [pipeline/dispatch (constantly nil)] (run))))))))
+    (case phase
+      "load" (bench/load! dir path meta)
+      ("heap" "heap-columns") (inspect! path meta workload phase)
+      "steady-columns" (d/with-transactional-columns path #(run-phase! % meta workload "steady"))
+      (d/with-conn [c (d/get-conn path)] (run-phase! @c meta workload phase)))))

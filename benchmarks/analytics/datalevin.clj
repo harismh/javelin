@@ -34,10 +34,12 @@
 (defn passes [workload phase]
   (let [queries (edn/read-string (slurp workload))]
     (case phase
-      "composition" (let [forms (into {} queries)]
-                      (for [round (range 4)
-                            [id spec] (concat (drop round queries) (take round queries))]
-                        [id (if (keyword? spec) (forms spec) spec)]))
+      ("composition" "steady")
+      (let [forms (into {} queries)]
+        (for [round (range (if (= "steady" phase) 21 4))
+              :let [at (mod round (count queries))]
+              [id spec] (concat (drop at queries) (take at queries))]
+          [id (if (keyword? spec) (forms spec) spec)]))
       "traversal" (repeat 5 (first (filter #(= :triangles (first %)) queries)))
       "orders-repeat" (repeat 5 (first (filter #(= :q4 (first %)) queries)))
       queries)))

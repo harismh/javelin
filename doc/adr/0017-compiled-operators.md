@@ -217,6 +217,15 @@ uses open addressing and compares strings by content. The aggregate
 budget covers the table, its occupied bucket list and the arithmetic
 workspace. The scan buffer and returned relation are separate.
 
+For a bounded ordering on integer keys, counts and sums, the reducer
+ranks occupied buckets before building result rows. It resolves the same
+output columns and tie breakers as the [row window](../../src/javelin/query.jank).
+Each heap entry is an index into the first-seen list. The reducer charges
+the ordering descriptors and up to 8,192 indices to the aggregate
+budget. Only the rows after the offset and within the limit need boxing.
+Text or average sort keys and larger windows use the existing row window.
+[Window tests](../../test/jank/fused_aggregate.jank) compare both paths.
+
 If a calculation needs wider arithmetic or the group table exceeds its
 load limit, the reducer discards the entire attempt. The row path restarts
 on the same revision and can spill groups or promote integers. Other

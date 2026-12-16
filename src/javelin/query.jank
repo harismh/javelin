@@ -640,26 +640,33 @@
                                  i))
                              columns)))))
 
-(defn- ordering [columns items]
-  (when (seq items)
-    (let [keys (loop [pending (seq items) keys []]
-                 (if (seq pending)
-                   (let [[key direction] pending
-                         explicit? (contains? #{:asc :desc} direction)
-                         index (column-index columns key)]
-                     (when (nil? index)
-                       (throw (ex-info "Unknown :order-by column" {:column key})))
-                     (recur (if explicit? (nnext pending) (next pending))
-                            (conj keys [index (= direction :desc)])))
-                   keys))]
-      (fn [left right]
-        (loop [keys (seq keys)]
-          (if-let [[idx descending?] (first keys)]
-            (let [order (expr/ordered-compare (nth left idx) (nth right idx))]
-              (if (zero? order)
-                (recur (next keys))
-                (if descending? (- order) order)))
-            0))))))
+(defn window-order
+  "Resolve :order-by to [output-index descending?] pairs for row and typed windows."
+  ([query] (window-order query (second (find-shape query))))
+  ([query columns]
+   (let [items (:order-by query)
+         items (if (and (= 1 (count items)) (vector? (first items))) (first items) items)]
+     (loop [pending (seq items) keys []]
+       (if (seq pending)
+         (let [[key direction] pending
+               explicit? (contains? #{:asc :desc} direction)
+               index (column-index columns key)]
+           (when (nil? index)
+             (throw (ex-info "Unknown :order-by column" {:column key})))
+           (recur (if explicit? (nnext pending) (next pending))
+                  (conj keys [index (= direction :desc)])))
+         keys)))))
+
+(defn- ordering [keys]
+  (when (seq keys)
+    (fn [left right]
+      (loop [keys (seq keys)]
+        (if-let [[idx descending?] (first keys)]
+          (let [order (expr/ordered-compare (nth left idx) (nth right idx))]
+            (if (zero? order)
+              (recur (next keys))
+              (if descending? (- order) order)))
+          0)))))
 
 (defn- window-value [key query inputs]
   (let [raw (get query key)
@@ -674,9 +681,7 @@
       (if (neg? resolved) -1 resolved))))
 
 (defn- window-plan [query columns inputs]
-  (let [items (:order-by query)
-        order (ordering columns (if (and (= 1 (count items)) (vector? (first items)))
-                                  (first items) items))
+  (let [order (ordering (window-order query columns))
         limit (window-value :limit query inputs)
         offset (or (window-value :offset query inputs) 0)]
     {:order order :limit limit :offset offset

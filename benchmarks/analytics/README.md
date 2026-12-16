@@ -15,7 +15,9 @@ The sample cannot establish performance across either suite.
 The [composition experiment](composition.md) used the engine at
 `5203daff` to compare Q1, Q3 and multihop graph queries with and
 without composition. The [operator fusion comparison](fusion.md) reruns
-those queries and the eight cases below against Datalevin.
+those queries and the eight cases below against Datalevin. The
+[longer comparison](heap.md) measures repeated query time, collection
+latency and memory retained by the open snapshot.
 
 ## Results on December 16, 2026
 

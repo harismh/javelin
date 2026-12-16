@@ -596,8 +596,9 @@ A query can filter readings, follow references from sensor to site,
 scale each reading and rank regions by their totals. The
 [planner](src/javelin/query/pipeline.jank) connects a typed row source
 to the arithmetic and grouping steps. Several aggregates share one
-traversal. Each completed group can enter the same top-k heap used for
-counts.
+traversal. For a small ordered window on integer keys, counts or sums,
+the reducer ranks groups in the aggregate table and builds result rows
+only for the requested page.
 
 Which rows should count twice? For scalar references, the reading ID
 determines the joined values. Traversing a multivalued reference adds
@@ -610,8 +611,9 @@ The scan fills a reusable buffer of up to 4,096 rows. The reducer
 updates group totals directly from that buffer. If a value overflows
 or the group table fills, Javelin discards the partial totals and
 restarts the query on the same snapshot with the spillable reducer.
-See the [worked tests](test/jank/pipeline.jank) and the
-[operator fusion results](benchmarks/analytics/fusion.md).
+See the [worked tests](test/jank/pipeline.jank), the
+[operator fusion results](benchmarks/analytics/fusion.md) and the
+[longer comparison with Datalevin](benchmarks/analytics/heap.md).
 
 ### Grouped counts across blocks
 

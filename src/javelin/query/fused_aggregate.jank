@@ -1,6 +1,6 @@
 (ns javelin.query.fused-aggregate
   "Consume typed row batches without boxing intermediate rows."
-  (:include "cstdint" "cstdlib" "cstring" "functional" "string_view")
+  (:include "algorithm" "cstdint" "cstdlib" "cstring" "functional" "string_view")
   (:require [javelin.int64 :as int64]
             [javelin.native-string :as bytes]
             [javelin.query :as query]
@@ -26,6 +26,34 @@ bool equal(int64_t a, int64_t b, bool string) {
 }
 bool add(int64_t a, int64_t b, int64_t *out) { return __builtin_add_overflow(a, b, out); }
 bool narrow(int64_t value) { return INT32_MIN <= value && value <= INT32_MAX; }
+// Heap items are positions in the first-seen list. Compare signed values
+// directly so even the extreme integers sort without subtraction overflow.
+inline void numeric_topk(int64_t const *table, int64_t const *used, int64_t width,
+                         int64_t const *order, int64_t keys, int64_t size,
+                         int64_t capacity, int64_t *heap) {
+  auto better = [=](int64_t a, int64_t b) {
+    auto left = table + used[a] * width, right = table + used[b] * width;
+    for (int64_t k = 0; k < keys; ++k) {
+      auto slot = order[2 * k];
+      if (left[slot] != right[slot])
+        return order[2 * k + 1] ? left[slot] > right[slot] : left[slot] < right[slot];
+    }
+    return a < b;
+  };
+  auto count = std::min(size, capacity);
+  if (!count) return;
+  for (int64_t i = 0; i < count; ++i) heap[i] = i;
+  std::make_heap(heap, heap + count, better);
+  for (int64_t i = count; i < size; ++i) {
+    if (better(i, heap[0])) {
+      std::pop_heap(heap, heap + count, better);
+      heap[count - 1] = i;
+      std::push_heap(heap, heap + count, better);
+    }
+  }
+  std::sort_heap(heap, heap + count, better);
+  for (int64_t i = 0; i < count; ++i) heap[i] = used[heap[i]];
+}
 bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
   bool overflow;
   switch (op % 3) {
@@ -65,6 +93,27 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
     {:slots (zipmap variables (range)) :types types :size (count variables)
      :instructions [] :constants {}}
     bindings))
+
+(defn- numeric-window [{:keys [sink groups results]}]
+  ;; The row window handles text, averages and large offsets. Keep at most
+  ;; 64 KiB of bucket indices for an integer window in the aggregate budget.
+  (when-let [window (query/describe-window (:query sink) {})]
+    (when (<= (:capacity window) 8192)
+      (let [order (query/window-order (:query sink))
+            slots (mapv
+                    (fn [[index descending?]]
+                      (let [[kind j] (nth (:output sink) index)
+                            slot (if (= kind :group)
+                                   (when (zero? (second (nth groups j))) (inc j))
+                                   (let [{:keys [op sum-index]} (nth results j)]
+                                     (case op
+                                       count 0
+                                       sum (+ 1 (count groups) sum-index)
+                                       nil)))]
+                        (when (some? slot) [slot (if descending? 1 0)])))
+                    order)]
+        (when (every? some? slots)
+          (assoc window :order slots))))))
 
 (defn plan
   "Compile a unique-basis arithmetic aggregate over typed batches."
@@ -211,8 +260,22 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
       (bytes/owned (cpp/javelin_fused.text value) (cpp/javelin_fused.length value)))
     value))
 
-(defn- finish [plan count? table used size entry-width]
+(defn- finish [plan count? table used size entry-width window scratch]
   (let [{:keys [sink groups results]} plan
+        query (if window (dissoc (:query sink) :order-by :offset :limit) (:query sink))
+        buckets (if window
+                  (let [order (:order window)
+                        spec (cpp/unbox (:* int64_t) scratch)
+                        heap (cpp/+ spec (cpp/int64_t (* 2 (count order))))]
+                    (doseq [[i [slot descending]] (map-indexed vector order)]
+                      (set-slot! scratch (* 2 i) slot)
+                      (set-slot! scratch (inc (* 2 i)) descending))
+                    (cpp/javelin_fused.numeric_topk
+                      (cpp/unbox (:* int64_t) table) (cpp/unbox (:* int64_t) used)
+                      (cpp/int64_t entry-width) spec (cpp/int64_t (count order))
+                      (cpp/int64_t size) (cpp/int64_t (:capacity window)) heap)
+                    (cpp/box heap))
+                  used)
         offset (inc (count groups))
         readers (mapv (fn [[kind j]]
                         (if (= kind :group)
@@ -225,13 +288,14 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
                               avg (fn [base n]
                                     (/ (double (get-slot table (+ base offset sum-index))) n))))))
                       (:output sink))]
-    (query/finish-relation (:query sink) {} count? false
+    (query/finish-relation query {} count? false
       (fn [rf init]
         (reduce (fn [out i]
-                  (let [base (*' (get-slot used i) entry-width)
+                  (let [base (*' (get-slot buckets i) entry-width)
                         n (get-slot table base)]
                     (rf out (mapv #(% base n) readers))))
-                init (range size))))))
+                init (if window (range (:offset window) (min size (:capacity window)))
+                         (range size)))))))
 
 (defn execute
   "Consume native row-major buffers. A retry leaves any partial result private."
@@ -239,14 +303,16 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
   (let [{:keys [size instructions constants]} program
         entry-width (+ 1 (count groups) (count sums))
         meta (vec (concat instructions (mapcat identity groups) sums))
-        fixed-bytes (* 8 (+ 1 size (count meta)))
+        window (numeric-window plan)
+        rank-slots (if window (+ (:capacity window) (* 2 (count (:order window)))) 0)
+        fixed-bytes (* 8 (+ 1 size (count meta) rank-slots))
         available (- (:budget-bytes (spill/limits)) fixed-bytes)
         cap (capacity available (* 8 (inc entry-width)))
         cap (if (empty? groups) (min cap 1) cap)]
     (when (pos? cap)
       ;; Each table entry stores the row count, group keys and shared sums.
-      ;; The final cap slots list occupied buckets in first-seen order.
-      (with-scratch (+' 1 size (count meta) (*' cap (inc entry-width)))
+      ;; The occupied bucket list is followed by the optional ranking scratch.
+      (with-scratch (+' 1 size (count meta) rank-slots (*' cap (inc entry-width)))
         (fn [memory]
           (let [p (cpp/unbox (:* int64_t) memory)
                 row (cpp/box (cpp/+ p 1))
@@ -267,4 +333,6 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
                                          (accept-batch! buffer n context))
                             (throw (ex-info "Fused aggregate requires a retry"
                                             {:javelin.query.fusion/retry true}))))))
-            (finish plan count? table used (get-slot memory 0) entry-width)))))))
+            (finish plan count? table used (get-slot memory 0) entry-width window
+                    (when window
+                      (cpp/box (cpp/+ (cpp/unbox (:* int64_t) used) (cpp/int64_t cap)))))))))))

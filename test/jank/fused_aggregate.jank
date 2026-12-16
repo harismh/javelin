@@ -2,7 +2,8 @@
   (:include "cstdint" "cstdlib")
   (:require [javelin.query.aggregate :as aggregate]
             [javelin.query.fused-aggregate :as fused]
-            [javelin.query.spill :as spill]))
+            [javelin.query.spill :as spill]
+            [javelin.query.top-k :as top-k]))
 
 (cpp/raw "
 int64_t fused_fixture(int which) {
@@ -29,6 +30,15 @@ int64_t fused_fixture(int which) {
 (defn check-retry [plan rows]
   (assert (try (nil? (fused/execute plan false (produces rows)))
                (catch cpp/jank.runtime.object_ref e (:javelin.query.fusion/retry (ex-data e))))))
+
+(defn check-window [source form rows]
+  (let [sink (aggregate/plan form [] source)
+        fast (fused/plan source sink)
+        produce (fn [accept!] (doseq [row rows] (accept! row)))]
+    (assert fast)
+    (doseq [count? [false true]]
+      (assert (= (aggregate/execute sink count? produce)
+                 (fused/execute fast count? (produces rows 4096)))))))
 
 (let [source '{:variables [?e ?tag ?key ?x ?y]
                :types {?e "r" ?tag "s" ?key "l" ?x "l" ?y "l"} :basis #{?e}}
@@ -69,10 +79,23 @@ int64_t fused_fixture(int which) {
       sink (aggregate/plan '{:find [?key (sum ?v) (count ?id)]
                              :order-by [1 :desc] :offset 9 :limit 7} [] source)
       plan (fused/plan source sink)
-      rows (mapv (fn [i] [i (+ 4294967296 (mod i 6000)) (mod i 11)])
-                 (reverse (range 12000)))
+      rows (into [[12001 -7 9] [12002 -7 9]]
+                 (map (fn [i] [i (+ 4294967296 (mod i 6000)) (mod i 11)])
+                      (reverse (range 12000))))
       expected (aggregate/execute sink false #(doseq [row rows] (% row)))]
   (assert (= 7 (count expected)))
-  (assert (= expected (fused/execute plan false (produces rows 4096))))
-  (assert (= 7 (fused/execute plan true (produces rows 4096)))))
+  (with-redefs [top-k/select (fn [& _] (throw (ex-info "Boxed every group" {})))]
+    (assert (= expected (fused/execute plan false (produces rows 4096))))
+    (assert (= 7 (fused/execute plan true (produces rows 4096)))))
+  (let [tests ['{:find [?key (sum ?v)] :with [?id] :order-by [1 :desc ?key :asc] :offset 2 :limit 5}
+               '{:find [(sum ?v) ?key] :with [?id] :order-by [0 :desc] :offset 1 :limit 4}
+               '{:find [?key (count ?id)] :with [?id] :order-by [1 :desc] :offset 3 :limit 6}
+               '{:find [?key (sum ?v)] :with [?id] :order-by [?v :desc] :offset 0 :limit 5}
+               '{:find [?key (avg ?v)] :with [?id] :order-by [1 :desc] :offset 0 :limit 5}
+               '{:find [?key (sum ?v)] :with [?id] :order-by [1 :desc] :offset 6100 :limit 3}]]
+    (doseq [form tests]
+      (check-window source form rows)))
+  (check-window source
+    '{:find [(sum ?v) ?key] :with [?id] :keys [total key] :order-by [[?v :asc]] :limit 2}
+    [[1 0 9223372036854775807] [2 -5 -9223372036854775808] [3 4 0]]))
 (println :jank-fused-aggregate-passed)

@@ -17,6 +17,22 @@
 (def label (str "東京" (char 0) "🍣"))
 (defn score [db] (d/q '[:find ?n . :where [11 :team/score ?n]] db))
 
+;; Counting AVE memberships must include every owner and every distinct
+;; value. Retractions only affect counts on the new snapshot.
+(d/with-conn [conn (d/create-conn nil (dissoc schema :person/hidden))]
+  (d/transact! conn [{:db/id 1 :person/tags [:red :blue] :person/active false}
+                     {:db/id 2 :person/tags [:red] :person/active true}])
+  (let [db @conn
+        after (d/db-with db [[:db/retract 1 :person/tags :red]])]
+    (assert (= 4 (d/count-datoms after nil nil nil)))
+    (assert (= 1 (d/count-datoms after nil :person/tags :red)))
+    (assert (= 5 (d/count-datoms db nil nil nil)))
+    (assert (= 3 (d/count-datoms db nil :person/tags nil)))
+    (assert (= 2 (d/count-datoms db nil :person/tags :red)))
+    (assert (= 1 (d/count-datoms db nil :person/active false)))
+    (assert (zero? (d/count-datoms db nil :person/name nil)))
+    (assert (zero? (d/count-datoms db nil :person/tags :green)))))
+
 ;; Unknown stores and unsupported versions must fail without an implicit upgrade.
 (doseq [[dir key value] [["foreign" "datalevin/jolt/header" "{:datalevin.jolt/format 2}"]
                          ["future" store/header-key "{:javelin/format 99 :schema {} :revision 0 :high-id 0}"]]]
@@ -67,6 +83,8 @@
         (reset! old snapshot)
         (assert (= {:by :test} (:tx-meta report)))
         (assert (= 0 (d/count-datoms before nil nil nil)))
+        (assert (= 8 (d/count-datoms snapshot nil nil nil)))
+        (assert (fails? #(d/count-datoms snapshot nil :person/hidden nil)))
         (assert (= e (d/entid @second [:person/name label])))
         (assert (= #{[e]} (d/q '[:find ?e :where [?e :person/active false]] snapshot)))
         (assert (= 2 (d/count-datoms snapshot e :person/tags nil)))

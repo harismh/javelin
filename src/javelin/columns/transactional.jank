@@ -251,6 +251,15 @@
         attrs (or (get rows eid) (transient {}))]
     (vreset! entities (assoc! rows eid (assoc! attrs attr values)))))
 
+(defn- singleton! [shared value]
+  (if shared
+    (or (get @shared value)
+        (let [values #{value}]
+          (when (< (count @shared) 1024)
+            (vswap! shared assoc! value values))
+          values))
+    #{value}))
+
 (defn entities
   "Return {entity {attribute #{value}}} for the specified groups."
   [txn generation]
@@ -263,12 +272,19 @@
         (columns/with-read db
           (fn []
             (doseq [attr (:attribute-order db)
+                    ;; Preserve floating-point representations such as signed
+                    ;; zero even when numeric equality says they are equal.
+                    :let [shared (when (#{"l" "r" "s" "t"} (get-in db [:columns attr :type]))
+                                   (volatile! (transient {})))]
                     [start end {:keys [lo bitmap pool many?] :as col}]
                     (columns/pieces (get-in db [:columns attr]))]
               (if many?
                 (columns/reduce-owner-ranges col start end
                   (fn [_ eid from to]
-                    (add-values! entities eid attr (columns/packed-set (:pool db) col from to))
+                    (let [values (if (= (inc from) to)
+                                   (singleton! shared (columns/read-cell (or pool (:pool db)) col from))
+                                   (columns/packed-set (:pool db) col from to))]
+                      (add-values! entities eid attr values))
                     nil) nil)
                 (let [first-slot (- start lo)
                       last-slot (- end lo)
@@ -283,7 +299,7 @@
                                   slot (+ (* byte-index 8) bit-index)]
                               (when (<= first-slot slot last-slot)
                                 (let [value (columns/read-cell (or pool (:pool db)) col slot)]
-                                  (add-values! entities (+ lo slot) attr #{value})))
+                                  (add-values! entities (+ lo slot) attr (singleton! shared value))))
                               (recur (bit-and remaining (dec remaining))))))
                         (recur (inc byte-index))))))))))
         (persistent!

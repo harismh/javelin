@@ -494,15 +494,30 @@
   ([operation input] (operation input))
   ([operation view input] (operation view input)))
 
-(defn- local-count-datoms [database e a v]
+(defn- count-postings [total _ postings]
+  (reduce-kv (fn [n _ ids] (+' n (count ids))) total postings))
+
+(defn- local-count-datoms [{:keys [columns attribute-counts ave schema scan] :as database} e a v]
   (checked database)
-  (when (nil? e) (index/check-indexed! (:schema database) a))
-  (if (and (or (:columns database) (:attribute-counts database)) (nil? e) (nil? v))
+  (when (nil? e) (index/check-indexed! schema a))
+  (cond
+    (and (or columns attribute-counts) (nil? e) (nil? v))
     (cond
       (nil? a) (:count database)
-      (:columns database) (get-in database [:columns a :count] 0)
-      :else (get (:attribute-counts database) a 0))
-    (count (triples database e a v))))
+      columns (get-in columns [a :count] 0)
+      :else (get attribute-counts a 0))
+
+    ;; Each AVE posting already holds the distinct owners of one value.
+    ;; A scan may overlay the index, and unindexed attributes still count
+    ;; toward the total. Use the same fallback as ordinary fact enumeration.
+    (and (nil? e) ave (not scan) (not columns) (some? a))
+    (if (some? v) (count (get-in ave [a v])) (count-postings 0 a (get ave a {})))
+
+    (and (nil? e) (nil? a) (nil? v) ave (not scan) (not columns)
+         (not-any? :db/noindex (vals schema)))
+    (reduce-kv count-postings 0 ave)
+
+    :else (count (triples database e a v))))
 
 (defn count-datoms [database e a v]
   (if (remote/view? database)

@@ -213,9 +213,16 @@ at a time and fuses arithmetic with accumulator updates. In the
 five-query pass took 48 ms against Datalevin’s 224 ms. Two long garbage
 collections put Javelin behind in cumulative query time.
 
-Next, run longer trials and track the live heap from snapshot open through
-repeated queries. Account separately for managed allocations, native
-buffers and retained indexes. Vary batch size independently of storage
+The [80-pass comparison](benchmarks/analytics/heap.md) traced most of
+the stalls to an untimed fact count that allocated 2.39 GB. Counting
+postings, sharing immutable sets and ranking groups before boxing brought
+total query time to 3.66 s against Datalevin’s 16.04 s. A scoped column
+view took 2.36 s on the same queries.
+
+Next, measure the cost of acquiring a typed view for each query. Compare
+reuse within a revision against a fresh view after writes and compaction.
+Keep ordinary snapshots readable after close. Track native buffers and
+retained indexes separately, then vary batch size independently of storage
 layout. Reserve new queries for a comparison with the engine frozen and
 the same operators disabled in the control.
 

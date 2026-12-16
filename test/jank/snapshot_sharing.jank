@@ -1,0 +1,52 @@
+(ns snapshot-sharing-checks
+  (:include "filesystem")
+  (:require [javelin.columns.ingest :as ingest]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]))
+
+(def schema {:name {:db/valueType :db.type/string}
+             :rank {:db/valueType :db.type/long}
+             :tags {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})
+(defn- row-facts [eid]
+  (into [] (map (fn [[a v]] {:e eid :a a :v v :added true}))
+        (cond-> [[:name "東京"] [:rank (mod eid 2)] [:tags "shared"]]
+          (= eid 3) (conj [:tags "other"]))))
+(defn- verify-sharing [view]
+  (let [rows (:entities view)]
+    (assert (identical? (get-in rows [4 :name]) (get-in rows [192 :name])))
+    (assert (identical? (get-in rows [4 :rank]) (get-in rows [192 :rank])))
+    (assert (identical? (get-in rows [4 :tags]) (get-in rows [192 :tags])))
+    (assert (= #{"shared" "other"} (get-in rows [3 :tags])))
+    (assert (= (set (range 1 385)) (get-in view [:ave :name "東京"])))))
+
+(let [scratch (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path))
+                                       "/javelin-snapshot-sharing"))
+      store (str scratch "/store")
+      columns (str scratch "/columns")
+      facts (into [] (mapcat row-facts) (range 1 385))]
+  (try
+    (ingest/export! schema facts columns)
+    (d/with-conn [conn (d/create-conn store schema)]
+      (d/fill-transactional-columns! conn columns (count facts))
+      (verify-sharing @conn))
+    (d/with-conn [conn (d/create-conn store)]
+      (let [before (d/db conn)]
+        (verify-sharing before)
+        (d/transact! conn [[:db/add 4 :name "changed"] [:db/add 4 :tags "private"]])
+        (let [after (d/db conn)]
+          (assert (= #{"東京"} (get-in before [:entities 4 :name])))
+          (assert (= #{"shared"} (get-in before [:entities 4 :tags])))
+          (assert (= #{"changed"} (get-in after [:entities 4 :name])))
+          (assert (= #{"private" "shared"} (get-in after [:entities 4 :tags])))
+          (assert (identical? (get-in before [:entities 192 :name])
+                              (get-in after [:entities 192 :name])))
+          (assert (= #{4} (get-in after [:ave :name "changed"]))))))
+    (d/with-conn [conn (d/create-conn store)]
+      (let [view @conn]
+        (assert (= #{"changed"} (get-in view [:entities 4 :name])))
+        (assert (identical? (get-in view [:entities 6 :name]) (get-in view [:entities 192 :name])))
+        (assert (identical? (get-in view [:entities 6 :tags]) (get-in view [:entities 192 :tags])))))
+    (finally
+      (cpp/std.filesystem.remove_all
+        (cpp/std.filesystem.path (cpp/cast cpp/std.string scratch))))))
+(println :jank-snapshot-sharing-passed)
