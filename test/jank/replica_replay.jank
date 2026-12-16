@@ -1,0 +1,115 @@
+(ns replica-replay-checks
+  (:include "dlmdb.h")
+  (:require [javelin.checkpoint :as checkpoint]
+            [javelin.checkpoint-file :as disk]
+            [javelin.columns.io :as io]
+            [javelin.lmdb :as lmdb]
+            [javelin.wal :as wal]
+            [javelin.wal-segment :as segment]))
+
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Replica replay check failed" {:expected expected :actual actual}))))
+
+(defn throws? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(defn open! [path replica?]
+  (let [raw (assoc (lmdb/open path 1048576 cpp/MDB_NOTLS 16) :replica? replica?)]
+    (try (wal/attach raw {:wal? true} identity)
+         (catch cpp/jank.runtime.object_ref e (lmdb/close-env raw) (throw e)))))
+
+(defn close! [handle]
+  (try (wal/close! handle) (finally (lmdb/close-env handle))))
+
+(defn write! [handle value]
+  (wal/transact handle #(lmdb/store! % "value" value)))
+
+(defn read-value [handle]
+  (lmdb/transact handle false #(lmdb/lookup % "value")))
+
+(defn endpoint [base receipt]
+  (assoc base :applied-lsn (:through receipt) :chain (:end-chain receipt)))
+
+(let [root (first *command-line-args*)
+      primary (open! (str root "/primary") false)
+      base-dir (str root "/checkpoint")
+      replica-path (str root "/follower")
+      origin (str root "/origin")
+      first-suffix (str root "/first")
+      next-suffix (str root "/next")
+      gap (str root "/gap")
+      all (str root "/all")
+      crash (str root "/crash")
+      corrupt (str root "/corrupt")
+      fork-path (str root "/fork")
+      fork-suffix (str root "/fork-suffix")]
+  (try
+    (write! primary "one")
+    (check true (throws? #(open! (str root "/primary") true)))
+    (let [base (checkpoint/create! primary base-dir)]
+      (segment/export! primary base origin)
+      (checkpoint/restore-export! base-dir origin replica-path)
+      (let [raw (lmdb/open replica-path 0 cpp/MDB_NOTLS 16)]
+        (try
+          (lmdb/transact-growing raw #(lmdb/store! % "javelin/replica" (:store-id base)))
+          (finally (lmdb/close-env raw))))
+      (check true (throws? #(open! replica-path false)))
+      (write! primary "two")
+      (write! primary "three")
+      (write! primary "four")
+      (let [receipt (segment/export! primary base first-suffix {:max-commits 1})
+            to-two (endpoint base receipt)
+            to-three (endpoint base (segment/export! primary to-two next-suffix {:max-commits 1}))]
+        (check 4 (:captured-lsn receipt))
+        (check false (:caught-up? receipt))
+        (check 2 (:applied-lsn to-two))
+        (check 3 (:applied-lsn to-three))
+        (check 2 (:through (segment/export! primary base (str root "/exact-budget")
+                                           {:max-bytes (:bytes receipt)})))
+        (check true (throws? #(segment/export! primary base (str root "/too-small") {:max-bytes 1})))
+        (check false (io/exists? (str root "/too-small")))
+        (segment/export! primary to-three gap)
+        (segment/export! primary base all)
+        (io/write-text! corrupt (str (io/read-text all) "unexpected-tail"))
+        (checkpoint/restore-export! base-dir origin fork-path)
+        (let [fork (open! fork-path false)]
+          (try (write! fork "different")
+               (segment/export! fork base fork-suffix)
+               (finally (close! fork))))
+        (let [follower (open! replica-path true)]
+          (try
+            (check 1 (:applied-lsn (wal/replica-position follower)))
+            (check true (throws? #(write! follower "refused")))
+            (check true (throws? #(wal/apply-segment! follower gap)))
+            (check true (throws? #(wal/apply-segment! follower corrupt)))
+            (check true (throws? #(wal/apply-segment! follower first-suffix {:max-bytes 1})))
+            (check "one" (read-value follower))
+            (binding [wal/*replica-hook*
+                      (fn [stage]
+                        (when (= stage :after-replica-sync)
+                          (check true (throws? #(wal/close! follower)))
+                          (check true (throws? #(wal/apply-segment! follower next-suffix)))
+                          (check true (throws? #(segment/trim-replica! follower base)))))]
+              (check :applied (:status (wal/apply-segment! follower first-suffix))))
+            (check :already-applied (:status (wal/apply-segment! follower first-suffix)))
+            (check 4 (:applied-lsn (wal/apply-segment! follower all)))
+            (check :already-applied (:status (wal/apply-segment! follower next-suffix)))
+            (check true (throws? #(wal/apply-segment! follower fork-suffix)))
+            (check "four" (read-value follower))
+            (let [position (wal/replica-position follower)]
+              (write! primary "five")
+              (segment/export! primary position crash)
+              (binding [wal/*replica-hook* #(when (= :after-replica-sync %)
+                                             (throw (ex-info "Interrupted replay" {})))]
+                (check true (throws? #(wal/apply-segment! follower crash))))
+              (check "four" (read-value follower)))
+            (finally (close! follower))))
+        (let [follower (open! replica-path true)]
+          (try
+            (check "five" (read-value follower))
+            (check 5 (:applied-lsn (wal/replica-position follower)))
+            (check :already-applied (:status (wal/apply-segment! follower crash)))
+            (finally (close! follower))))))
+    (finally (close! primary))))
+(println :jank-replica-replay-passed)

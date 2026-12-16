@@ -1,0 +1,205 @@
+(ns replica-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.checkpoint :as checkpoint]
+            [javelin.columns.io :as io]
+            [javelin.wal :as wal]
+            [javelin.wal-segment :as segment]))
+
+(def root (first *command-line-args*))
+(defn path [leaf] (str root "/" leaf))
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Replica check failed" {:expected expected :actual actual}))))
+(defn rejected [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref error (or (:op (ex-data error)) :rejected))))
+(defn await! [job]
+  (loop [attempts 1000]
+    (cond
+      (realized? job) @job
+      (zero? attempts) (throw (ex-info "Concurrent primary write blocked" {}))
+      :else (do (cpp/usleep 5000) (recur (dec attempts))))))
+
+(def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :score {:db/valueType :db.type/long}
+             :parent {:db/valueType :db.type/ref}
+             :note {:db/valueType :db.type/string :db/noindex true
+                    :db/fulltext true :db.fulltext/autoDomain true}
+             :embedding {:db/valueType :db.type/vec}})
+(def rows [{:db/id 1 :code "a" :score 10 :note "old" :embedding [0 0]}
+           {:db/id 2 :code "b" :score 20 :note "other" :embedding [1 1] :parent 1}])
+(def point '[:find [?score] :in $ ?key :where [?e :code ?key] [?e :score ?score]])
+(defn answers [db]
+  [(:revision db) (d/entity db [:code "a"])
+   (mapv #(vec (d/datoms db %)) [:eav :ave :vae])
+   (d/q point db "a")
+   (d/q '[:find ?e :where [(fulltext $ :note "new") [[?e _ _]]]] db)
+   (d/q '[:find ?e :where [(vec-neighbors $ :embedding [0 0] {:top 1}) [[?e _ _]]]] db)])
+
+(defn score! [c value] (d/transact-ack! c [[:db/add 1 :score value]]))
+(defn progress [status]
+  (mapv status [:revision :received-lsn :durable-lsn :applied-lsn :served-lsn]))
+
+(let [source (path "primary") target (path "reader") base (path "base")
+      suffix (path "suffix") missing (path "missing")]
+  (check true (some? (rejected #(d/open-replica missing))))
+  (check false (io/exists? missing))
+  (d/with-conn [primary (d/create-conn source schema {:wal? true :vector-opts {:dimensions 2}})]
+    (check :replica-role (rejected #(d/replica-status primary)))
+    (check :replica-role (rejected #(d/trim-replica! primary)))
+    (d/transact! primary rows)
+    (let [original (answers @primary)
+          manifest (d/checkpoint! primary base {:format :blocks})]
+      ;; Commit while the verified image is still in staging. Two logical
+      ;; revisions share one WAL record, so a one-commit budget covers both.
+      (binding [checkpoint/*checkpoint-hook*
+                (fn [stage]
+                  (when (= stage :bootstrap-image-copied)
+                    (await! (future
+                              (d/with-transaction [tx primary]
+                                (score! tx 11)
+                                (d/transact! tx [[:db/add 1 :note "new"]
+                                                 [:db/add 1 :embedding [2 2]]
+                                                 [:db/retract 2 :parent 1]]))))))]
+        (check manifest (d/bootstrap-replica! base target)))
+      (let [middle (answers @primary)]
+        (score! primary 12)
+        (d/export-journal! primary base suffix)
+        (d/with-conn [reader (d/open-replica target)]
+          (check true (d/conn? reader))
+          (check (:store-id manifest) (:store-id (d/replica-status reader)))
+          (check [1 1 1 1 1] (progress (d/replica-status reader)))
+          (check original (answers (d/replica-db reader 1)))
+          (check :replica-lag (rejected #(d/replica-db reader 2)))
+          (check true (some? (rejected #(d/replica-db reader -1))))
+          (doseq [write [#(d/get-conn target) #(d/create-conn target) #(d/transact! reader rows)
+                         #(score! reader 100) #(d/transact-async reader rows)
+                         #(d/with-transaction [tx reader] (score! tx 100))
+                         #(d/datalog-kv reader) #(d/checkpoint! reader (path "invalid"))]]
+            (check :replica-read-only (rejected write)))
+          (check true (some? (rejected #(d/open-replica target))))
+          (check :journal-budget (rejected #(d/sync-replica! reader primary {:max-bytes 1})))
+          (check true (some? (rejected #(d/sync-replica! reader primary {:max-commits 0}))))
+          (d/with-conn [foreign (d/create-conn (path "foreign") {} {:wal? true})]
+            (check true (some? (rejected #(d/sync-replica! reader foreign)))))
+          (let [before (d/db reader)
+                query (d/prepare-q before point)]
+            (check [10] (query ["a"]))
+            (d/with-db reader
+              (fn [pinned]
+                (let [result (d/sync-replica! reader primary {:max-commits 1})]
+                  (check [3 2 2 2 2] (progress result))
+                  (check false (:caught-up? result))
+                  (check 3 (:captured-lsn result))
+                  (check middle (answers (d/replica-db reader 3)))
+                  (check original (answers pinned))
+                  (check [10] (query pinned ["a"]))
+                  (check [11] (query ["a"])))))
+            (let [at-capture (answers @primary)]
+              (binding [segment/*export-hook*
+                        (fn [stage]
+                          (when (= stage :before-export)
+                            (check :replica-busy (rejected #(d/sync-replica! reader primary)))
+                            (check :replica-busy (rejected #(d/trim-replica! reader)))
+                            (check true (some? (rejected #(d/close reader))))
+                            (await! (future (score! primary 13)))))]
+                (let [result (d/sync-replica! reader primary)]
+                  (check true (:caught-up? result))
+                  (check 3 (:captured-lsn result))
+                  (check at-capture (answers @reader))
+                  (check :replica-lag (rejected #(d/replica-db reader (:revision @primary)))))))
+            (let [same @reader]
+              (check :already-applied (:status (d/apply-replica-segment! reader suffix)))
+              (check true (identical? same @reader)))
+            (check [5 4 4 4 4] (progress (d/sync-replica! reader primary)))
+            (check (answers @primary) (answers @reader))
+            (check original (answers before))
+            (let [same @reader]
+              (check [0 :unchanged 0] ((juxt :bytes :refresh :changed-rows)
+                                       (d/sync-replica! reader primary)))
+              (check true (identical? same @reader)))
+            ;; Stop after only the first of two native commits. Readers must
+            ;; still see the old view, including through prepared operations.
+            (score! primary 14)
+            (score! primary 15)
+            (binding [wal/*replica-hook*
+                      (fn [stage]
+                        (when (= stage :after-replica-apply)
+                          (throw (ex-info "Interrupted" {:op :interrupted}))))]
+              (check :interrupted (rejected #(d/sync-replica! reader primary))))
+            (check [5 6 6 5 4] (progress (d/replica-status reader)))
+            (check true (:recovery-required? (d/replica-status reader)))
+            (check true (some? (rejected #(d/trim-replica! reader))))
+            (check [13] (query ["a"]))
+            (check [13] (d/q point (d/db reader) "a"))
+            (check :replica-lag (rejected #(d/replica-db reader 6)))))))
+    ;; Role is persisted on disk. A fresh process cannot bypass it by
+    ;; selecting a different API or asking for a different schema.
+    (doseq [open [#(d/get-conn target) #(d/open-kv target) #(d/open-column-writer target)]]
+      (check :replica-role (rejected open)))
+    (d/with-conn [reader (d/open-replica target)]
+      (check [7 6 6 6 6] (progress (d/replica-status reader)))
+      (check (answers @primary) (answers @reader))
+      (score! primary 16)
+      (let [new-base (path "new-base") export (path "late-export")]
+        (d/checkpoint! primary new-base)
+        (d/export-journal! primary base export)
+        (d/rotate-journal! primary new-base)
+        (check :journal-gap (rejected #(d/sync-replica! reader primary)))
+        (check [15] (d/q point @reader "a"))
+        (check :applied (:status (d/apply-replica-segment! reader export)))
+        (score! primary 17)
+        ;; Cross-store writes can finish between replayed native commits.
+        ;; Neither the prior reader nor this capture can see the next write.
+        (binding [wal/*replica-hook*
+                  (fn [stage]
+                    (when (= stage :after-replica-apply)
+                      (await! (future (score! primary 18)))
+                      (check [16] (d/q point (d/db reader) "a"))))]
+          (check true (:caught-up? (d/sync-replica! reader primary))))
+        (check [17] (d/q point @reader "a"))
+        (check [18] (d/q point @primary "a"))
+        (check true (:caught-up? (d/sync-replica! reader primary)))
+        (check (answers @primary) (answers @reader)))))
+  (check :replica-role (rejected #(d/open-replica source))))
+
+;; A bounded column writer can be the primary. Keep a native reader of the
+;; old column pages alive across a delta, compaction and a subsequent edit.
+(let [source (path "writer") target (path "columns-reader") base (path "columns-base")
+      columns (path "columns") spec (select-keys schema [:score :parent])
+      facts (fn [dir] (d/with-transactional-columns dir #(vec (d/datoms % :eav))))]
+  (d/with-conn [seed (d/create-conn nil spec)]
+    (d/transact! seed [{:db/id 1 :score 10} {:db/id 2 :score 20 :parent 1}])
+    (d/export-columns! @seed columns))
+  (d/fill-columns-lazy! source spec columns 3 {:wal? true})
+  (let [writer (d/open-column-writer source)]
+    (try
+      (d/checkpoint! writer base)
+      (d/bootstrap-replica! base target)
+      (d/with-conn [reader (d/open-replica target)]
+        (let [old @reader]
+          (d/with-transactional-columns target
+            (fn [pinned]
+              (d/transact-columns! writer [[:db/add 1 :score 11]])
+              (d/compact-columns-lazy! writer)
+              (d/transact-columns! writer [[:db/retract 2 :parent 1]])
+              (binding [wal/*replica-hook*
+                        (fn [stage]
+                          (when (= stage :after-replica-apply)
+                            (check true (identical? old (d/db reader)))
+                            (check :replica-busy (rejected #(facts target)))))]
+                (check [4 :full] ((juxt :revision :refresh) (d/sync-replica! reader writer))))
+              (let [current @reader
+                    receipt (d/trim-replica! reader)]
+                (check 4 (:through receipt))
+                (check true (< (:after-bytes receipt) (:before-bytes receipt)))
+                (check true (identical? current (d/db reader))))
+              (check (d/datoms old :eav) (d/datoms pinned :eav))
+              (check 10 (:score (d/entity pinned 1)))
+              (check 11 (:score (d/entity @reader 1)))))
+          (check (facts source) (facts target))
+          (check (facts source) (d/datoms @reader :eav))))
+      (finally (d/close-column-writer! writer)))))
+
+(println :replica-passed)

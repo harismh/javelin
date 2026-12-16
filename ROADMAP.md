@@ -235,18 +235,32 @@ DSB and LDBC SNB cases. Expand rule and graph coverage as operators land.
 
 ## M5 Replicate and serve snapshots
 
-Restore a verified checkpoint, then follow the journal on a read-only
-replica. Transfer and verify all referenced blocks before exposing a
-revision. Let clients request a minimum revision. Budget retired data
-across sessions as well as limiting individual cursors. Keep the default
-service on loopback while designing authenticated, encrypted transport
-and bounded streaming results.
+The [local replica](examples/jank/README.md#local-read-replicas) follows a
+journaled Datalog primary in caller-driven batches. Bootstrap verifies a
+copy or a sequence of blocks before publishing a read-only store. Readers
+can require a minimum revision. The [integration test](test/jank/replica.jank)
+compares results across writes and keeps a prior snapshot pinned during
+replay. [Process-exit tests](test/jank/recovery.py) interrupt bootstrap,
+transfer and application of grouped writes and column compaction.
 
-Exercise interrupted transfers, duplicate records, missing records,
-slow clients and reconnects during writes. Compare the primary and
-replica at the same revision. Measure replication lag and remote YCSB
-latency alongside the embedded baseline. Automatic failover needs a
-separate design for write ownership.
+In a [512-write burst](benchmarks/replication/README.md), incremental
+refresh and per-commit locking reduced p99 replica lag from 2.31 s to
+177 ms and primary write p99 from 7.72 ms to 0.79 ms. Explicit local
+journal trimming every 128 writes cut peak retained bytes by 75%.
+The same tests show a tradeoff between time spent waiting for the
+primary and time spent waiting for the replica.
+
+Next, measure backlog during a sustained write stream. Export still
+scans the primary's retained journal on each poll. Locate a verified
+resume point without rescanning that prefix, then test it across
+rotation, interruption and stale replica positions. Track each
+consumer's required history before automating retirement on the primary.
+
+Then budget retired data across sessions, limit cursor lifetimes and
+test slow clients and reconnects during compaction. Keep the service on
+loopback while designing authenticated, encrypted transport and bounded
+streaming results. Compare remote YCSB latency with the embedded baseline.
+Automatic failover needs a separate design for write ownership.
 
 [ADR-0018 · Replication and remote access](doc/adr/0018-replicas-and-transport.md)
 

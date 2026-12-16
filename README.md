@@ -822,6 +822,32 @@ cover concurrent writes, process exits and damaged inputs. Earlier
 development journals lack the new store identity and checksum chain.
 This build cannot reopen those journals.
 
+### Local read replicas
+
+A [read-only replica](examples/jank/README.md#local-read-replicas) starts
+from a verified Datalog checkpoint. The primary can keep writing during
+bootstrap. Call `d/sync-replica!` to pull a batch of whole journal commits
+from a local primary, or `d/apply-replica-segment!` to replay a sealed
+export. The replica verifies the store identity and checksum chain and
+syncs new records to its own journal before replay.
+
+For ordinary row edits, the replica reads the final values of the
+touched rows and applies their net changes to the existing immutable
+indexes. Imports, compaction and schema changes rebuild the snapshot.
+`d/trim-replica!` can reclaim the local journal through the last
+published commit while older readers keep their snapshots.
+
+Readers keep the previous immutable snapshot until all the rows, columns
+and search indexes for the new revision are ready. Use `d/db` for the
+latest published view or `(d/replica-db reader minimum-revision)` to get
+an explicit lag error when the replica is behind. The caller schedules
+each sync. Reopening recovers durable commits after an interruption.
+
+In a [512-write burst](benchmarks/replication/README.md), incremental
+refresh and a shorter lock around each native commit cut p99 replica
+lag from **2.31 s to 177 ms**. Primary write p99 fell from **7.72 ms
+to 0.79 ms**. The primary alone measured 0.48 ms.
+
 ### Loopback service
 
 The [server](src/javelin/server.jank) listens on `127.0.0.1`. A
@@ -882,9 +908,9 @@ with `:db/noindex true`.
 
 Typed grouped counts can spill to disk. General evaluation, unbounded
 sorting and returning large relations can still consume memory proportional
-to their inputs or outputs. Read replicas and automatic failover remain
-unported. The [server](#loopback-service)
-currently serves local clients only.
+to their inputs or outputs. [Replication](#local-read-replicas) is local
+and caller-driven. Network replication, promotion and automatic failover
+remain open. The [server](#loopback-service) serves local clients only.
 
 ## What's next
 
@@ -906,7 +932,7 @@ logical revision of its rows and index entries.
 | [M2 · Recovery](ROADMAP.md#m2-make-checkpoints-recoverable) | Compare DLMDB copies and external blocks by restoring a fresh store after an interrupted commit or compaction. |
 | [M3 · Indexes](ROADMAP.md#m3-maintain-transactional-indexes) | Extend hybrid queries to document paths and reverse references. Measure search recall, write cost and retained memory. |
 | [M4 · Compilation](ROADMAP.md#m4-compile-more-datalog-to-jank) | Extend compiled aggregation to more analytical queries and measure [cyclic joins and top-k results](#cyclic-joins-and-top-k-results) on larger graphs. |
-| [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Serve complete revisions on replicas and bound how much old data readers can retain. |
+| [M5 · Replication](ROADMAP.md#m5-replicate-and-serve-snapshots) | Keep up with sustained writes, bound journal scans and limit the old data retained by readers. |
 
 See the [roadmap](ROADMAP.md) for validation plans and the
 [architecture decision records](doc/adr/README.md) for accepted decisions

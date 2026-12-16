@@ -1,0 +1,69 @@
+(ns replica-incremental-checks
+  (:require [javelin.core :as d]))
+
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Incremental replica check failed" {:expected expected :actual actual}))))
+
+(def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :score {:db/valueType :db.type/long}
+             :parent {:db/valueType :db.type/ref}
+             :note {:db/valueType :db.type/string
+                    :db/fulltext true :db.fulltext/autoDomain true}})
+
+(defn facts [db]
+  (mapv #(vec (d/datoms db %)) [:eav :ave :vae]))
+
+(defn matches [db]
+  (d/q '[:find ?e :where [(fulltext $ :note "needle") [[?e _ _]]]] db))
+
+(let [root (first *command-line-args*)
+      target (str root "/reader")
+      base (str root "/base")
+      suffix (str root "/suffix")]
+  (d/with-conn [primary (d/create-conn (str root "/primary") schema {:wal? true})]
+    (d/transact! primary [{:db/id 1 :code "key" :note "old" :score 11}
+                          {:db/id 2 :score 22 :parent 1}
+                          {:db/id 3 :score 33}
+                          {:db/id 4 :score 44}])
+    (d/checkpoint! primary base)
+    (d/bootstrap-replica! base target)
+    (d/with-conn [reader (d/open-replica target)]
+      (let [before @reader
+            original (facts before)]
+        (d/transact! primary [[:db/retract 1 :code "key"]
+                              [:db/add 1 :note "needle"]
+                              [:db/retract 2 :parent 1]
+                              [:db/add 2 :parent 3]
+                              [:db/add 4 :score 45]])
+        (d/transact! primary [[:db/add 2 :code "key"]
+                              [:db/add 4 :score 44]])
+        (d/export-journal! primary base suffix)
+        (let [result (d/apply-replica-segment! reader suffix)
+              after @reader]
+          (check [:incremental 2] [(:refresh result) (:changed-rows result)])
+          (check (facts @primary) (facts after))
+          (check 22 (:score (d/entity after [:code "key"])))
+          (check 11 (:score (d/entity before [:code "key"])))
+          (check original (facts before))
+          (check #{[1]} (matches after))
+          (check #{} (matches before))
+          (doseq [eid [3 4]]
+            (check true (identical? (get-in before [:entities eid])
+                                    (get-in after [:entities eid]))))
+          (let [duplicate (d/apply-replica-segment! reader suffix)]
+            (check [:unchanged 0] [(:refresh duplicate) (:changed-rows duplicate)])
+            (check true (identical? after @reader))))
+        (d/transact! primary [[:db/retractEntity 1]])
+        (let [result (d/sync-replica! reader primary)]
+          (check [:incremental 1] [(:refresh result) (:changed-rows result)])
+          (check (facts @primary) (facts @reader))
+          (check #{} (matches @reader)))
+        (d/transact! primary [[:db/add 2 :new-attribute "new schema"]])
+        (let [result (d/sync-replica! reader primary)]
+          (check [:full nil] [(:refresh result) (:changed-rows result)])
+          (check (facts @primary) (facts @reader)))))
+    (d/with-conn [reader (d/open-replica target)]
+      (check (facts @primary) (facts @reader)))))
+
+(println :replica-incremental-passed)

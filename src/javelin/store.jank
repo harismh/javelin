@@ -51,11 +51,14 @@
   (lmdb/with-read-only path
     (fn [txn] (and (some? (header txn)) (not (wal/journaled? txn))))))
 
+(defn- stored-header [data]
+  (dissoc data :entities :ave :vae :vae-revision :identity-index
+         :row-root :ordered-ave :search-indexes))
+
 (defn- write-header! [txn data]
   ;; All writers persist the same header. Rebuild immutable indexes from
   ;; the recovered rows, never from a separately journaled in-memory map.
-  (let [h (dissoc data :entities :ave :vae :vae-revision :identity-index
-                  :row-root :ordered-ave :search-indexes)]
+  (let [h (stored-header data)]
     (lmdb/store! txn header-key (edn/encode h))
     h))
 
@@ -63,22 +66,26 @@
   (let [owner (cpp/pthread_self)]
     (fn [] (not (zero? (cpp/pthread_equal owner (cpp/pthread_self)))))))
 
-(defn- acquire-columns [dir]
+(defn- existing-directory [dir]
   (when-not (and (string? dir) (seq dir))
     (throw (ex-info "Expected an on-disk database directory" {})))
   (let [file (cpp/std.filesystem.path (cpp/cast cpp/std.string (str dir "/data.mdb")))]
     (when-not (cpp/std.filesystem.is_regular_file file)
       (throw (ex-info "Missing DLMDB database" {:dir dir}))))
-  (let [path (lmdb/directory! dir)]
+  (lmdb/directory! dir))
+
+(defn- acquire-columns [dir]
+  (let [path (existing-directory dir)]
     (lmdb/locked
      (fn []
-       (if-let [{:keys [handle scopes ready?]} (or (get @stores path) (get @column-writers path))]
+       (if-let [{:keys [handle scopes ready? published]} (or (get @stores path) (get @column-writers path))]
          (do
            (when (and ready? (not @ready?))
              (throw (ex-info "The column writer is still initializing" {:path path})))
            (swap! scopes inc)
            (swap! (:borrowed-readers handle) inc)
-           {:handle handle :scopes scopes})
+           {:handle handle :scopes scopes
+            :replica-id (when (:replica? handle) (:id @published))})
          {:handle (lmdb/open path 0 (bit-or cpp/MDB_RDONLY cpp/MDB_NOTLS cpp/MDB_NORDAHEAD) 0)})))))
 
 (defn- release-columns! [{:keys [handle scopes]}]
@@ -95,6 +102,8 @@
     (try
       (lmdb/transact handle false
         (fn [txn]
+          (when (and (:replica-id lease) (not= (:replica-id lease) (lmdb/snapshot-id txn)))
+            (throw (ex-info "The replica is publishing a new column snapshot" {:op :replica-busy})))
           ;; A standalone read-only environment cannot replay a journal.
           ;; Borrow through the recovered connection's handle instead.
           (when (wal/journaled? txn)
@@ -134,16 +143,19 @@
       (fn [_ _] nil)
       f :view)))
 
+(defn- stored-attrs [h id key raw]
+  (let [record (edn/read-string raw)
+        attrs (if (or (:sparse-base h) (and (:remote-history h) (vector? record)))
+                (sparse/unpack record (:revision h)) record)]
+    (when-not (and (nat-int? id) (map? attrs) (every? set? (vals attrs)))
+      (throw (ex-info "Malformed entity record" {:key key})))
+    attrs))
+
 (defn- reduce-stored [txn h step init]
   (lmdb/reduce-entries txn "e/" "e/~"
-    (fn [out key value]
-      (let [id (parse-long (subs key 2))
-            record (edn/read-string value)
-            attrs (if (or (:sparse-base h) (and (:remote-history h) (vector? record)))
-                    (sparse/unpack record (:revision h)) record)]
-        (when-not (and (nat-int? id) (map? attrs) (every? set? (vals attrs)))
-          (throw (ex-info "Malformed entity record" {:key key})))
-        (step out id attrs)))
+    (fn [out key raw]
+      (let [id (parse-long (subs key 2))]
+        (step out id (stored-attrs h id key raw))))
     init))
 
 (defn- materialize [txn h]
@@ -245,7 +257,74 @@
                    (integer? (:mapsize kv 256)) (<= 1 (:mapsize kv 256) 8796093022207))
       (throw (ex-info "Unsupported embedded database options" {:opts opts})))))
 
-(defn- new-store [path schema opts storage]
+(defn- row-difference [updates eid before after added]
+  (reduce-kv
+    (fn [updates attr values]
+      (let [other (get after attr)]
+        (reduce (fn [out value]
+                  (if (contains? other value) out
+                    (conj! out {:e eid :a attr :v value :added added})))
+                updates values)))
+    updates (or before {})))
+
+(defn- move-identities [schema identities updates]
+  ;; A key may change owners in the transfer. Remove old owners before
+  ;; adding any new ones, independently of the order of touched entities.
+  (let [unique? #(some? (get-in schema [% :db/unique]))
+        cleared (reduce (fn [out {:keys [a v added]}]
+                          (if (and (not added) (unique? a)) (dissoc out [a v]) out))
+                        identities updates)]
+    (reduce (fn [out {:keys [e a v added]}]
+              (if (and added (unique? a)) (assoc out [a v] e) out))
+            cleared updates)))
+
+(defn- incremental-replica [txn h prior receipt]
+  (let [before (:snapshot prior)
+        row-ids (:row-ids receipt)
+        fixed #(dissoc % :high-id :revision :ave-overflow)]
+    (when (and (set? row-ids) (= (:position prior) (:change-base receipt))
+               (map? (:entities before)) (map? (:ave before)) (index/vae-current? before)
+               (not (or (:transactional-base h) (:sparse-base h) (:remote-history h)))
+               (= (fixed h) (fixed (stored-header before))))
+      (let [[entities updates changed]
+            (reduce (fn [[rows updates changed :as state] eid]
+                      (let [old (get rows eid)
+                            key (str "e/" eid)
+                            raw (lmdb/lookup txn key)
+                            new (when raw (not-empty (stored-attrs h eid key raw)))]
+                        (if (= old new) state
+                          [(if new (assoc rows eid new) (dissoc rows eid))
+                           (-> updates
+                               (row-difference eid old new false)
+                               (row-difference eid new old true))
+                           (inc changed)])))
+                    [(:entities before) (transient []) 0] row-ids)
+            updates (persistent! updates)
+            schema (:schema h)
+            data (assoc h :entities entities
+                          :ave (index/apply-changes (:ave before) schema updates)
+                          :vae (index/apply-vae (:vae before) schema updates)
+                          :vae-revision (:revision h)
+                          :identity-index (move-identities schema (:identity-index before) updates))]
+        {:snapshot (if (:search-indexes before) (search/advance before data updates) data)
+         :refresh :incremental :changed-rows changed}))))
+
+(defn- replica-root
+  ;; Recovery and replay serialize on the replica's single owner. Capture
+  ;; every index, the header and the commit position before serving any of it.
+  ([handle] (replica-root handle nil nil))
+  ([handle prior receipt]
+   (let [position (wal/replica-position handle)]
+     (lmdb/transact handle false
+       (fn [txn]
+         (let [h (header txn)]
+           (when-not (current-format? h)
+             (throw (ex-info "Replica requires a current Datalog database" {:op :replica-format})))
+           (assoc (or (incremental-replica txn h prior receipt)
+                      {:snapshot (materialize txn h) :refresh :full})
+                  :id (lmdb/snapshot-id txn) :position position)))))))
+
+(defn- new-store [path schema opts storage replica?]
   (let [kv (:kv-opts opts {})
         existing? (and path (not (contains? kv :mapsize))
                        (cpp/std.filesystem.exists (cpp/std.filesystem.path
@@ -253,7 +332,7 @@
         bytes (if existing? 0 (long (cpp/* (cpp/int64_t (:mapsize kv 256)) 1048576)))
         flags (if path (if (contains? (:flags kv #{:nordahead}) :nordahead) 0xa00000 0x200000)
                   0x4200000)
-        handle (lmdb/open path bytes flags 0)
+        handle (cond-> (lmdb/open path bytes flags 0) replica? (assoc :replica? true))
         ready (volatile! false)]
     (try
       (let [published (atom {:id nil :snapshot nil})
@@ -261,14 +340,16 @@
             active (wal/attach handle opts
                      (fn [h]
                        (reset! published
-                         (wal/transact-growing h
-                           (fn [txn]
-                             {:id nil :snapshot (open-snapshot txn (initialize! txn schema opts)
-                                                              storage store-id)})))))
+                         (if replica?
+                           (replica-root h)
+                           (wal/transact-growing h
+                             (fn [txn]
+                               {:id nil :snapshot (open-snapshot txn (initialize! txn schema opts)
+                                                                storage store-id)}))))))
             store {:path path :handle active :members (atom []) :published published :storage storage
                    :store-id store-id
                    :scopes (atom 0) :writing (atom false)
-                   :batch (when (get-in active [:journal :opts :wal?])
+                   :batch (when (and (not replica?) (get-in active [:journal :opts :wal?]))
                             (async-writer/batch-queue))}]
         (when path (swap! stores assoc path store))
         (vreset! ready true)
@@ -297,6 +378,11 @@
       (throw (ex-info "Write connection belongs to another thread" {}))))
   (group conn))
 
+(defn- writable [store]
+  (when (:replica? (:handle store))
+    (throw (ex-info "Replica connections are read-only" {:op :replica-read-only})))
+  store)
+
 (defn checkpoint-handle
   "Return the live store's native handle for a guarded physical copy."
   [conn]
@@ -305,7 +391,7 @@
     (do
       (when (writer conn)
         (throw (ex-info "Checkpoint requires an ordinary connection or column writer" {})))
-      (:handle (live conn)))))
+      (:handle (writable (live conn))))))
 
 (defn- publish! [store data id]
   ;; Writers and refreshes serialize here, but a committed-ID probe can
@@ -362,7 +448,9 @@
     (when (or (nil? closed) @closed) (throw (ex-info "Connection is closed" {})))
     (when (and w (not ((:owner? w))))
       (throw (ex-info "Write connection belongs to another thread" {})))
-    (if w
+    ;; Native commits may be ahead of a replica's complete, published root.
+    ;; Only the replay owner can refresh this kind of connection.
+    (if (or w (::replica? m))
       @conn
       (loop []
         ;; The probe need not hold the lifecycle lock. Validate the same
@@ -374,6 +462,14 @@
           (or (when (and (= id (:id root)) (identical? root @(:published store))) view)
               (refresh! conn store)
               (recur)))))))
+
+(defn- add-connection [store current]
+  (let [conn (atom nil :meta {::store store ::closed (atom false) ::tail (atom nil)
+                              ::replica? (:replica? (:handle store))
+                              ::projection-cache (atom nil)})]
+    (reset! conn (view conn current))
+    (swap! (:members store) conj conn)
+    conn))
 
 (defn connect [dir schema opts reuse?]
   (when (some? schema) (tx/check-schema schema))
@@ -389,7 +485,7 @@
       (fn []
         (when (and path (contains? @column-writers path))
           (throw (ex-info "A column writer owns this database directory" {:path path})))
-        (let [store (or (get @stores path) (new-store path schema opts (or storage :memory)))
+        (let [store (writable (or (get @stores path) (new-store path schema opts (or storage :memory) false)))
               existing (first @(:members store))
               current (if existing (db existing) (:snapshot @(:published store)))]
           (validate-schema! schema current)
@@ -400,15 +496,84 @@
                          (not= (:kv-opts opts {})
                                (select-keys (get-in current [:opts :kv-opts]) (keys (:kv-opts opts))))))
             (throw (ex-info "Cannot change options on an open database" {:opts opts})))
-          (if (and reuse? existing) existing
-            (let [conn (atom nil :meta {::store store ::closed (atom false) ::tail (atom nil)
-                                        ::projection-cache (atom nil)})]
-              (reset! conn (view conn current))
-              (swap! (:members store) conj conn)
-              conn)))))))
+          (if (and reuse? existing) existing (add-connection store current)))))))
+
+(defn open-replica [dir]
+  (let [path (existing-directory dir)]
+    (lmdb/locked
+      (fn []
+        (when (or (contains? @stores path) (contains? @column-writers path))
+          (throw (ex-info "Database already open" {:path path})))
+        (let [store (new-store path nil {} :memory true)]
+          (add-connection store (:snapshot @(:published store))))))))
+
+(defn- replica [conn]
+  (let [store (live conn)]
+    (when-not (:replica? (:handle store))
+      (throw (ex-info "Expected a replica connection" {:op :replica-role})))
+    store))
+
+(defn replica-db [conn minimum]
+  (when-not (nat-int? minimum)
+    (throw (ex-info "Expected a nonnegative minimum revision" {:min-revision minimum})))
+  (replica conn)
+  (let [database (db conn)]
+    (when (< (:revision database) minimum)
+      (throw (ex-info "Replica has not reached the requested revision"
+                      {:op :replica-lag :min-revision minimum :revision (:revision database)})))
+    database))
+
+(defn replica-status [conn]
+  (lmdb/locked
+    (fn []
+      (let [{:keys [handle published]} (replica conn)
+            {:keys [snapshot position]} @published
+            {:keys [appended durable committed failure]} @(get-in handle [:journal :state])]
+        {:store-id (:store-id position) :revision (:revision snapshot)
+         :received-lsn appended :durable-lsn durable :applied-lsn committed
+         :served-lsn (:applied-lsn position) :recovery-required? (some? failure)}))))
+
+(defn with-replica-writer
+  "Reserve the sole replica writer for a scoped operation."
+  [conn f]
+  (let [{:keys [handle writing published]}
+        (lmdb/locked
+          (fn []
+            (let [store (replica conn)]
+              (when-not (compare-and-set! (:writing store) false true)
+                (throw (ex-info "Replica transfer already in progress" {:op :replica-busy})))
+              store)))]
+    (try
+      (f handle (:position @published))
+      (finally (reset! writing false)))))
+
+(defn advance-replica!
+  "Reserve the sole replay owner across transfer, replay and publication.
+   A failed transfer leaves readers on the prior immutable root."
+  [conn transfer!]
+  (with-replica-writer conn
+    (fn [handle served]
+      (let [published (:published (replica conn))
+            prior @published
+            receipt (transfer! handle)
+            refresh
+            (if (= (:applied-lsn receipt) (:applied-lsn served))
+              {:refresh :unchanged :changed-rows 0}
+              (let [{:keys [position snapshot] :as next-root} (replica-root handle prior receipt)]
+                (when-not (and (= position (select-keys receipt (keys position)))
+                               (> (:applied-lsn position) (:applied-lsn served))
+                               (>= (:revision snapshot) (get-in prior [:snapshot :revision])))
+                  (throw (ex-info "Unexpected replica replay position" {:op :replica-marker})))
+                (lmdb/locked
+                  (fn []
+                    (reset! published next-root)
+                    (reset! conn (view conn snapshot))))
+                (select-keys next-root [:refresh :changed-rows])))]
+        (merge (replica-status conn)
+               (select-keys receipt [:status :captured-lsn :caught-up? :bytes]) refresh)))))
 
 (defn datalog-kv [conn]
-  (let [{:keys [handle]} (live conn)]
+  (let [{:keys [handle]} (writable (live conn))]
     {:environment-view? true :env handle :dbis (atom {}) :closed (::closed (meta conn))}))
 
 (defn- close-or-pending [conn]
@@ -442,7 +607,7 @@
   (when (writer conn) (throw (ex-info "Cannot queue work from a write scope" {})))
   (lmdb/locked
     (fn []
-      (when @(:writing (live conn))
+      (when @(:writing (writable (live conn)))
         (throw (ex-info "Cannot queue work from a write scope" {})))
       (async-writer/enqueue! (::tail (meta conn)) write callback))))
 
@@ -535,6 +700,7 @@
                       (let [{:keys [handle scopes published writing path]} (group conn)
                             published (:snapshot @published)]
                         (when (and path (not @writing)
+                                   (not (and (:replica? handle) (:failure @(get-in handle [:journal :state]))))
                                    (= (:revision database) (:revision published))
                                    (= (:schema database) (:schema published))
                                    (identical? (:entities database) (:entities published))
@@ -1005,7 +1171,7 @@
    Returns [database value]."
   [conn f]
   (let [{:keys [handle published] :as store} (live conn)]
-    (if (writer conn)
+    (if (or (writer conn) (:replica? handle))
       (let [database @conn] [database (f database nil)])
       (lmdb/read-transaction handle
         (fn [] (live conn) [@published @conn])

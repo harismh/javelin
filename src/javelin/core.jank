@@ -15,6 +15,7 @@
             [javelin.query.group-plan :as group-plan]
             [javelin.query.planner :as planner]
             [javelin.remote-client :as remote]
+            [javelin.replica :as replica]
             [javelin.search :as search-engine]
             [javelin.store :as store]
             [javelin.idoc :as idoc]
@@ -152,6 +153,24 @@
    an independent database at a new path."
   [directory journal-path target]
   (checkpoint/restore-export! directory journal-path target))
+
+(def bootstrap-replica! checkpoint/bootstrap-replica!)
+(def open-replica store/open-replica)
+(def replica-status store/replica-status)
+(def replica-db store/replica-db)
+(def apply-replica-segment! replica/apply-segment!)
+
+(defn sync-replica!
+  "Pull at most :max-commits (128) and :max-bytes (64 MiB of whole commits)
+   from a local primary. :caught-up? refers to the captured primary position."
+  ([conn primary] (sync-replica! conn primary {}))
+  ([conn primary options] (replica/sync! conn (checkpoint-handle primary) options)))
+
+(defn trim-replica!
+  "Retire the replica's local journal through its fully published durable
+   position. Keeps the current snapshot and the primary's history intact."
+  [conn]
+  (store/with-replica-writer conn segment/trim-replica!))
 
 (defn db [conn]
   (if (remote/datalog? conn) (remote/db conn) (store/db conn)))

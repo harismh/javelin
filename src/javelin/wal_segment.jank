@@ -14,6 +14,7 @@
 
 (def ^:dynamic *export-hook* nil)
 (def ^:dynamic *retire-hook* nil)
+(def ^:dynamic *replica-trim-hook* nil)
 
 (cpp/raw "
 namespace javelin_archive {
@@ -78,17 +79,31 @@ bool directory_path(int dir, const char *path) {
   (lmdb/locked
     (fn []
       (let [{:keys [path state store-id]} (:journal handle)]
-        (io/check (and state (= id store-id) (not @(:writing handle)))
+        (io/check (and state (= id store-id) (not (:replica? handle)) (not @(:writing handle)))
                   "Expected the checkpoint's journaled store outside a write transaction" {})
         (wal/check-open! state)
         [@state (io/read-map-fd (:fd @state) path)]))))
 
-(defn- write-segment! [fd mapping base state]
+(defn- bounded-end [mapping base offset end {:keys [max-bytes max-commits]}]
+  (loop [at offset lsn (:applied-lsn base) chain (:chain base) commits (identity 0)]
+    (if (or (= at end) (= commits max-commits))
+      {:end at :last-lsn lsn :chain chain}
+      (let [commit (log/read-commit mapping at (:store-id base) lsn chain)
+            needed (- (:end commit) offset)]
+        (if (and max-bytes (> needed max-bytes))
+          (do (io/check (pos? commits) "Next journal commit exceeds the byte limit"
+                        {:op :journal-budget :required-bytes needed :lsn (:lsn commit)})
+              {:end at :last-lsn lsn :chain chain})
+          (recur (:end commit) (:lsn commit) (:chain commit) (inc' commits)))))))
+
+(defn- write-segment! [fd mapping base state opts]
   (let [{:keys [offset end last-lsn chain torn?]} (log/scan! mapping base nil)
+        _ (io/check (and (not torn?) (= last-lsn (:committed state)) (= chain (:chain state)))
+                    "Journal does not reach the committed position" {})
+        {:keys [end last-lsn chain]} (if (seq opts) (bounded-end mapping base offset end opts)
+                                      {:end end :last-lsn last-lsn :chain chain})
         metadata {:base (:applied-lsn base) :chain (:chain base)
                   :through last-lsn :end-chain chain :bytes (- end offset)}]
-    (io/check (and (not torn?) (= last-lsn (:committed state)) (= chain (:chain state)))
-              "Journal does not reach the committed position" {})
     (frame/with-encoded 0 [[:segment nil (:store-id base) (edn/encode metadata)]]
       #(file/append-bytes! fd %1 %2))
     (loop [at offset]
@@ -96,34 +111,42 @@ bool directory_path(int dir, const char *path) {
         (let [n (min frame/chunk-size (- end at))]
           (file/append-bytes! fd (frame/slice (:ptr mapping) at) n)
           (recur (+ at n)))))
-    metadata))
+    (cond-> metadata
+      (seq opts) (assoc :captured-lsn (:committed state)
+                        :caught-up? (= last-lsn (:committed state))))))
 
-(defn export! [handle base target]
-  (io/check (and (string? target) (seq target) (not (str/includes? target (str (char 0))))
-                 (not (io/exists? target))) "Expected a new local journal path" {})
-  (let [parent (.parent_path (cpp/std.filesystem.path (cpp/cast cpp/std.string target)))
-        root (if (.empty parent) "." (.string parent))
-        staging (io/create-staging! target)
-        path (str staging "/" wal/filename)]
-    (try
-      (let [[state mapping] (capture handle (:store-id base))
-            metadata (try (disk/with-output path #(write-segment! % mapping base state))
-                          (finally (io/unmap! mapping)))]
-        ;; Re-read the staged export before making it visible.
-        (let [copy (io/read-map path)]
-          (try
-            (let [verified (log/scan! copy (assoc base :sealed? true) nil)]
-              (io/check (and (not (:torn? verified))
-                             (= (:last-lsn verified) (:through metadata))
-                             (= (:chain verified) (:end-chain metadata)))
-                        "Journal export failed verification" {}))
-            (finally (io/unmap! copy))))
-        (when *export-hook* (*export-hook* :before-export))
-        (io/publish! path target)
-        (disk/sync! root true)
-        (when *export-hook* (*export-hook* :after-export))
-        metadata)
-      (finally (disk/remove-tree! staging)))))
+(defn export!
+  "Seal a committed journal suffix, optionally limiting its body bytes or commits."
+  ([handle base target] (export! handle base target {}))
+  ([handle base target opts]
+   (io/check (and (map? opts) (every? #{:max-bytes :max-commits} (keys opts))
+                  (every? pos-int? (vals opts)))
+             "Invalid journal export limits" {:options opts})
+   (io/check (and (string? target) (seq target) (not (str/includes? target (str (char 0))))
+                  (not (io/exists? target))) "Expected a new local journal path" {})
+   (let [parent (.parent_path (cpp/std.filesystem.path (cpp/cast cpp/std.string target)))
+         root (if (.empty parent) "." (.string parent))
+         staging (io/create-staging! target)
+         path (str staging "/" wal/filename)]
+     (try
+       (let [[state mapping] (capture handle (:store-id base))
+             metadata (try (disk/with-output path #(write-segment! % mapping base state opts))
+                           (finally (io/unmap! mapping)))]
+         ;; Re-read the staged export before making it visible.
+         (let [copy (io/read-map path)]
+           (try
+             (let [verified (log/scan! copy (assoc base :sealed? true) nil)]
+               (io/check (and (not (:torn? verified))
+                              (= (:last-lsn verified) (:through metadata))
+                              (= (:chain verified) (:end-chain metadata)))
+                         "Journal export failed verification" {}))
+             (finally (io/unmap! copy))))
+         (when *export-hook* (*export-hook* :before-export))
+         (io/publish! path target)
+         (disk/sync! root true)
+         (when *export-hook* (*export-hook* :after-export))
+         metadata)
+       (finally (disk/remove-tree! staging))))))
 
 (defn rotate!
   "Install a verified suffix while retaining the old inode under a unique
@@ -312,3 +335,111 @@ bool directory_path(int dir, const char *path) {
               (retire-present! handle directory segment archive root root-fd name archive-fd store-id)
               (finally (file/close! archive-fd))))))
       (finally (file/close! root-fd)))))
+
+(defn- signal-replica-trim! [phase]
+  (when *replica-trim-hook* (*replica-trim-hook* phase)))
+
+(defn- replica-boundary! [handle boundary]
+  (let [{:keys [store-id state]} (:journal handle)
+        position (wal/replica-position handle)]
+    (io/check (and (:replica? handle) state (= store-id (:store-id boundary))
+                   (= #{:store-id :applied-lsn :chain} (set (keys boundary)))
+                   (= boundary position))
+              "Replica trim requires its exact current durable and served boundary"
+              {:op :replica-boundary :expected position :received boundary})
+    (let [{:keys [committed appended durable fd] :as live} @state]
+      (io/check (and (= committed appended durable)
+                     (= committed (:applied-lsn position))
+                     (= (:chain live) (:chain position)))
+                "Replica journal is not settled at the requested boundary"
+                {:op :replica-boundary})
+      (assoc position :fd fd :path (get-in handle [:journal :path])
+                      :state state :root (:path handle)))))
+
+(defn- verify-replica-base! [path position]
+  (let [mapping (io/read-map path)]
+    (try
+      (let [verified (log/verify-segment! mapping (:store-id position))]
+        (io/check (and (= (:last-lsn verified) (:applied-lsn position))
+                       (= (:chain verified) (:chain position))
+                       (= (:end verified) (:size mapping)))
+                  "Staged replica base journal failed verification" {})
+        (:size mapping))
+      (finally (io/unmap! mapping)))))
+
+(defn trim-replica!
+  "Replace only a local follower's WAL with a verified base-only segment.
+   The caller supplies the exact boundary it has confirmed served."
+  [handle boundary]
+  (let [root (:path handle)
+        {path :path} (replica-boundary! handle boundary)
+        _ (io/check (and (string? root) (= path (str root "/" wal/filename)))
+                    "Replica trim requires its canonical local journal path" {})
+        root-mark (disk/file-mark root true)
+        staging (io/create-staging! path)
+        staged-log (str staging "/" wal/filename)]
+    (try
+      (lmdb/locked
+        (fn []
+          (let [{:keys [fd state] :as position} (replica-boundary! handle boundary)
+                _ (io/check (and root-mark
+                                 (= (take 2 root-mark) (take 2 (disk/file-mark root true))))
+                            "Replica directory changed during trim" {})
+                _ (lmdb/sync-env! handle 1)
+                old-mark (disk/file-mark path false)
+                before-bytes (file/size fd)
+                old-stamp (cpp/javelin_archive.snapshot fd)
+                existing (io/read-map-fd fd path)]
+            (try
+              (let [scanned (scan-mapping! existing path boundary)]
+                (io/check (and (= (:last-lsn scanned) (:applied-lsn boundary))
+                               (= (:chain scanned) (:chain boundary))
+                               (= (:end scanned) (:size existing))
+                               (= before-bytes (:size existing))
+                               old-mark)
+                          "Replica WAL does not end exactly at the served boundary" {})
+                (checkpoint/write-replica-base! staged-log boundary)
+                (disk/sync! staging true)
+                (let [staged-mark (disk/file-mark staged-log false)
+                      after-bytes (verify-replica-base! staged-log boundary)
+                      _ (io/check (and staged-mark (= staged-mark (disk/file-mark staged-log false)))
+                                  "Staged replica WAL changed during verification" {})
+                      _ (signal-replica-trim! :replica-trim-staged)
+                      fresh (file/acquire! staging staged-log)
+                      fresh-stamp (cpp/javelin_archive.snapshot fresh)
+                      installed? (volatile! false)
+                      switched? (volatile! false)]
+                  (try
+                    (signal-replica-trim! :before-replica-trim-replace)
+                    (io/check (and (= old-mark (disk/file-mark path false))
+                                   (= after-bytes (file/size fresh))
+                                   (.-valid old-stamp) (.-valid fresh-stamp)
+                                   (cpp/javelin_archive.file_path path old-stamp)
+                                   (cpp/javelin_archive.file_path staged-log fresh-stamp)
+                                   (= staged-mark (disk/file-mark staged-log false))
+                                   (= (take 2 root-mark)
+                                      (take 2 (disk/file-mark root true))))
+                              "Replica WAL or staged directory changed during trim" {})
+                    (io/replace-file! staged-log path)
+                    (vreset! installed? true)
+                    (swap! state assoc :fd fresh)
+                    (vreset! switched? true)
+                    (signal-replica-trim! :after-replica-trim-replace)
+                    (disk/sync! root true)
+                    (signal-replica-trim! :after-replica-trim-sync)
+                    {:status :trimmed
+                     :store-id (:store-id boundary)
+                     :through (:applied-lsn boundary)
+                     :chain (:chain boundary)
+                     :before-bytes before-bytes
+                     :after-bytes (file/size fresh)
+                     :reclaimed-bytes (- before-bytes after-bytes)}
+                    (catch cpp/jank.runtime.object_ref failure
+                      (when @installed?
+                        (when-not @switched? (swap! state assoc :fd fresh))
+                        (swap! state assoc :failure failure))
+                      (throw failure))
+                    (finally
+                      (file/close! (if @installed? fd fresh))))))
+              (finally (io/unmap! existing))))))
+      (finally (disk/remove-tree! staging)))))

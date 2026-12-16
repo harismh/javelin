@@ -38,6 +38,46 @@ Keep loopback as the default. Require authenticated, encrypted transport
 and per-store authorization before enabling remote listeners. Decide on
 binary result encoding after measuring framing and serialization costs.
 
+## Local implementation
+
+The [embedded API](../../examples/jank/README.md#local-read-replicas)
+implements the first part of this proposal. A current-format Datalog
+checkpoint contains the columns inside its DLMDB image. Bootstrap
+checks the manifest, image and journal position in staging and publishes
+the directory with a read-only marker. Each replica owns a journal
+starting at that checkpoint. A single caller at a time can advance it
+from a sealed export or a live local primary.
+
+The [replay path](../../src/javelin/wal.jank) verifies the whole segment
+and its overlap with local history before syncing unseen commits. Each
+native transaction applies one commit and its marker together. The
+[store](../../src/javelin/store.jank) publishes one immutable snapshot
+after replay and index construction. Separate applied and served
+positions make a failure during a batch observable. A read that requests
+a newer revision receives an immediate lag error.
+
+For ordinary row changes the [incremental path](../../test/jank/replica_incremental.jank)
+keeps the IDs of touched entities and reads their final values once.
+It applies the net changes to the previous immutable rows and indexes.
+The change set must begin at the exact published marker. Unknown
+operations, a different layout or schema, and more than 32,768 touched
+IDs trigger a full rebuild. Reopening also uses the authoritative store.
+
+A caller can [trim the replica journal](../../test/jank/replica_retention.jank)
+when its received, durable, applied and served positions agree. The
+replica syncs DLMDB, verifies its retained journal and stages a new
+origin containing the applied LSN and chain. Atomic replacement leaves
+the live data file in place. A duplicate ending before the retained
+origin lacks a local proof and returns a gap error. Primary archive
+retirement still requires separate coordination with every consumer.
+
+The [integration checks](../../test/jank/replica.jank) cover grouped
+transactions, prepared queries, search, pinned readers, replay gaps
+and recovery. The [crash harness](../../test/jank/recovery.py) also
+interrupts an import, compaction and local journal retirement.
+Automatic retirement, shared retention budgets, remote cursors and
+authenticated transport remain open. The local replica has no promotion path.
+
 ## Acceptance
 
 Restore into an empty directory while the primary continues writing.

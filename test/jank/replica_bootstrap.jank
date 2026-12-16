@@ -1,0 +1,155 @@
+(ns replica-bootstrap-checks
+  (:include "cstdio" "dlmdb.h")
+  (:require [javelin.checkpoint :as checkpoint]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
+            [javelin.wal :as wal]))
+
+(def root (first *command-line-args*))
+(defn path [leaf] (str root "/" leaf))
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Replica bootstrap check failed" {:expected expected :actual actual}))))
+(defn raises? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(defn flip-first-byte! [path]
+  (let [handle (io/open-file path "r+b")
+        fd (cpp/unbox (:* FILE) handle)]
+    (try
+      (let [old (cpp/fgetc fd)]
+        (assert (not (neg? old)))
+        (cpp/rewind fd)
+        (assert (not (neg? (cpp/fputc (bit-xor old 1) fd)))))
+      (finally (io/close-file handle)))))
+
+(defn verify-replica! [directory expected]
+  (let [handle (lmdb/open directory 0 cpp/MDB_NOTLS 16)]
+    (try
+      (lmdb/transact handle false
+        (fn [txn]
+          (let [header (edn/read-string (lmdb/lookup txn store/header-key))
+                store-id (lmdb/lookup txn "javelin/wal-id")
+                applied (parse-long (lmdb/lookup txn "javelin/wal-applied"))
+                chain (lmdb/lookup txn "javelin/wal-chain")
+                replica (lmdb/lookup txn "javelin/replica")]
+            (check (:store-id expected) store-id)
+            (check store-id replica)
+            (check (:applied-lsn expected) applied)
+            (check (:chain expected) chain)
+            (check (:revision expected) (:revision header))
+            (check (:schema expected) (:schema header))
+            (check (:high-id expected) (:high-id header))
+            (check (:generation expected)
+                   (get-in header [:transactional-base :revision])))))
+      (finally (lmdb/close-env handle)))
+    (let [handle (lmdb/open directory 0 cpp/MDB_NOTLS 16)]
+      (try
+        (check (:applied-lsn expected)
+               (wal/recover-copy! handle directory (assoc expected :sealed? true)))
+        (finally (lmdb/close-env handle))))))
+
+(def schema {:item/name {:db/valueType :db.type/string}
+             :item/qty {:db/valueType :db.type/long}
+             :item/ref {:db/valueType :db.type/ref}})
+
+(let [primary (path "primary")
+      copy (path "copy-checkpoint")
+      blocks (path "blocks-checkpoint")
+      base-copy (path "replica-copy")
+      base-blocks (path "replica-blocks")]
+  (d/with-conn [conn (d/create-conn primary schema {:wal? true})]
+    (d/transact! conn [{:db/id 1 :item/name "base" :item/qty 4}
+                       {:db/id 2 :item/name "child" :item/qty 9 :item/ref 1}])
+    (checkpoint/create! (store/checkpoint-handle conn) copy)
+    (checkpoint/create! (store/checkpoint-handle conn) blocks {:format :blocks})
+    (let [copy-manifest (checkpoint/metadata copy)
+          blocks-manifest (checkpoint/metadata blocks)]
+      ;; The primary advances while bootstrap uses the immutable earlier base.
+      (d/transact! conn [[:db/add 1 :item/qty 5]
+                         [:db/add 2 :item/ref 1]])
+      (check true (not= (:applied-lsn copy-manifest)
+                        (:last-committed-lsn (wal/watermarks (store/checkpoint-handle conn)))))
+      (let [copied (checkpoint/bootstrap-replica! copy base-copy)
+            blocked (checkpoint/bootstrap-replica! blocks base-blocks)]
+        (check copy-manifest copied)
+        (check blocks-manifest blocked)
+        (verify-replica! base-copy copy-manifest)
+        (verify-replica! base-blocks blocks-manifest)))
+    ;; Every pre-publication interruption leaves no visible target and permits
+    ;; a fresh complete retry from the unchanged checkpoint.
+    (doseq [stage [:bootstrap-verified :bootstrap-image-copied
+                   :bootstrap-marker-written :before-bootstrap-publish]]
+      (let [target (path (str "interrupted-" (name stage)))]
+        (binding [checkpoint/*checkpoint-hook*
+                  (fn [event]
+                    (when (= event stage)
+                      (check false (io/exists? target))
+                      (throw (ex-info "Interrupted bootstrap" {:stage stage}))))]
+          (check true (raises? #(checkpoint/bootstrap-replica! copy target))))
+        (check false (io/exists? target))
+        (let [manifest (checkpoint/bootstrap-replica! copy target)]
+          (verify-replica! target manifest))))
+    ;; A failure after the atomic rename leaves a complete target that can be
+    ;; inspected. A retry refuses to replace it.
+    (let [target (path "published-before-error")]
+      (binding [checkpoint/*checkpoint-hook*
+                #(when (= % :after-bootstrap-publish)
+                   (check true (io/exists? target))
+                   (throw (ex-info "Lost acknowledgement" {})))]
+        (check true (raises? #(checkpoint/bootstrap-replica! copy target))))
+      (verify-replica! target (checkpoint/metadata copy))
+      (check true (raises? #(checkpoint/bootstrap-replica! copy target))))
+    ;; Corrupt transfer input is rejected before a target can appear. Restore
+    ;; the byte and retry successfully.
+    (let [block (str blocks "/block-0.bin")
+          target (path "corrupt-blocks")]
+      (flip-first-byte! block)
+      (try
+        (check true (raises? #(checkpoint/bootstrap-replica! blocks target)))
+        (check false (io/exists? target))
+        (finally (flip-first-byte! block)))
+      (verify-replica! target (checkpoint/bootstrap-replica! blocks target)))
+    ;; An input can disappear between initial verification and transfer.
+    ;; No staging image may become visible if the second pass fails.
+    (let [block (str blocks "/block-0.bin")
+          target (path "missing-block")]
+      (binding [checkpoint/*checkpoint-hook*
+                #(when (= % :bootstrap-verified) (io/remove-file! block))]
+        (check true (raises? #(checkpoint/bootstrap-replica! blocks target))))
+      (check false (io/exists? block))
+      (check false (io/exists? target)))))
+
+(let [directory (path "kv-source")
+      checkpoint-dir (path "kv-checkpoint")
+      target (path "kv-replica")
+      raw (lmdb/open directory (* 2 1024 1024) cpp/MDB_NOTLS 8)
+      handle (wal/attach raw {:wal? true} identity)]
+  (try
+    (wal/transact handle #(lmdb/store! % "value" "kv-only"))
+    (checkpoint/create! handle checkpoint-dir)
+    (check true (raises? #(checkpoint/bootstrap-replica! checkpoint-dir target)))
+    (check false (io/exists? target))
+    (finally
+      (wal/close! handle)
+      (lmdb/close-env raw))))
+
+(let [directory (path "format-one-source")
+      checkpoint-dir (path "format-one-checkpoint")
+      target (path "format-one-replica")]
+  (d/with-conn [conn (d/create-conn directory schema {:wal? true})]
+    (d/transact! conn [{:db/id 1 :item/name "old-format" :item/qty 1}])
+    (let [handle (store/checkpoint-handle conn)]
+      (wal/transact handle
+        (fn [txn]
+          (let [header (edn/read-string (lmdb/lookup txn store/header-key))]
+            (lmdb/store! txn store/header-key
+                         (edn/encode (assoc header :javelin/format 1))))))
+      (checkpoint/create! handle checkpoint-dir)))
+  (check true (raises? #(checkpoint/bootstrap-replica! checkpoint-dir target)))
+  (check false (io/exists? target)))
+
+(println :jank-replica-bootstrap-passed)

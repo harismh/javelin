@@ -1,0 +1,84 @@
+(ns replication-driver
+  "Record primary acknowledgements and replica publication times on one clock."
+  (:include "unistd.h" "filesystem")
+  (:require [javelin.core :as d]
+            [writes :as w]))
+
+(defn- wal-size [target]
+  (long (cpp/std.filesystem.file_size
+          (cpp/std.filesystem.path (cpp/cast cpp/std.string (str target "/javelin.wal"))))))
+
+(defn- follow! [primary reader target start n batch trim!]
+  (let [requests (w/inputs n)
+        initial @reader
+        completed (atom 0)
+        writer (future (w/write-all! primary requests completed))]
+    (try
+      (let [steps
+            (mapv
+              (fn [i]
+                ;; Wait for one whole batch of acknowledged writes. The writer
+                ;; never waits for the follower. A failed writer must unblock us.
+                (let [through (* i batch)]
+                  (while (< @completed through)
+                    (if (realized? writer) @writer (cpp/usleep 50)))
+                  (let [a (w/nanos)
+                        result (d/sync-replica! reader primary {:max-commits batch})
+                        b (w/nanos)
+                        trim-now? (and trim! (zero? (mod i 4)))
+                        retained (wal-size target)
+                        trim-start (w/nanos)
+                        receipt (when trim-now? (trim! reader))
+                        end (if trim-now? (w/nanos) b)]
+                    (w/check! (= (+ start through) (:served-lsn result) (:applied-lsn result)
+                                 (:durable-lsn result) (:revision @reader)) "Wrong batch boundary")
+                    (w/check! (= through (:row/score (d/entity @reader through))) "Stale replica")
+                    (when trim-now?
+                      (w/check! (= retained (:before-bytes receipt)) "Incorrect WAL size")
+                      (w/check! (= (wal-size target) (:after-bytes receipt)) "Incorrect trimmed size"))
+                    [through a b (:bytes result) retained (or (:after-bytes receipt) retained)
+                     (if trim-now? (- end trim-start) 0) (name (:refresh result :full))
+                     (:changed-rows result -1)])))
+              (range 1 (inc (quot n batch))))]
+        (w/check! (= -256 (:row/score (d/entity initial 1))) "Pinned row changed")
+        (doseq [step steps] (apply w/emit! "batch" step))
+        @writer)
+      (finally @writer))))
+
+(defn- check-reader! [primary reader]
+  (let [p @primary r @reader]
+    (w/check! (= (:revision p) (:revision r) (:served-lsn (d/replica-status reader)))
+              "Replica did not catch up")
+    (doseq [key [:entities :ave :vae :identity-index]]
+      (w/check! (= (get p key) (get r key)) "Replica index mismatch"))))
+
+(defn trial [root mode rows writes size trim!]
+  (let [source (str root "/primary") base (str root "/checkpoint")
+        target (str root "/reader") n (parse-long writes) size (parse-long size)
+        rows (parse-long rows)]
+    (w/check! (and (<= 64 rows) (<= 1 n rows) (pos-int? size) (zero? (mod n size))
+                   (or (#{"writer" "follow"} mode) (and (= mode "trim") trim!)))
+              "Expected writer, follow or trim with a whole number of batches")
+    (d/with-conn [primary (w/open-primary source)]
+      (w/seed! primary rows)
+      ;; All native runs begin with the same short primary log. Its previous
+      ;; archive remains intact, outside both the timing and follower size.
+      (let [manifest (d/checkpoint! primary base)
+            start (:applied-lsn manifest)
+            _ (d/rotate-journal! primary base)
+            _ (w/check! (= start (:revision @primary)) "Expected one revision per commit")
+            samples
+            (if (= mode "writer")
+              (w/write-all! primary (w/inputs n) (atom 0))
+              (do
+                (d/bootstrap-replica! base target)
+                (let [samples (d/with-conn [reader (d/open-replica target)]
+                                (let [samples (follow! primary reader target start n size
+                                                       (when (= mode "trim") trim!))]
+                                  (check-reader! primary reader)
+                                  samples))]
+                  (d/with-conn [reopened (d/open-replica target)]
+                    (check-reader! primary reopened))
+                  samples)))]
+        (w/verify! primary rows n)
+        (w/report! samples)))))

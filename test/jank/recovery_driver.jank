@@ -88,10 +88,16 @@
         (check (= (case revision 0 0 1 5 4) (count (d/datoms db :eav))))
         (when observed (check (= observed [(d/datoms db :eav) (d/datoms db :ave)])))))))
 
-(defn- check-store! [dir revision]
-  (d/with-conn [c (d/get-conn dir)]
+(defn- check-store! [dir revision replica?]
+  (d/with-conn [c (if replica? (d/open-replica dir) (d/get-conn dir))]
     (let [db @c
-          lsn (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c)))
+          lsn (if replica?
+                (let [{:keys [received-lsn durable-lsn applied-lsn served-lsn] :as status}
+                      (d/replica-status c)]
+                  (check (= received-lsn durable-lsn applied-lsn served-lsn))
+                  (check (= revision (:revision status)))
+                  served-lsn)
+                (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c))))
           edited? (<= 3 revision)
           expected (if (zero? revision) []
                      (if edited?
@@ -170,6 +176,20 @@
           (ack!)
           (finally (d/close-column-writer! writer))))
       "restore" (d/restore-checkpoint! base journal (str root "/restored"))
+      "bootstrap" (d/bootstrap-replica! base (str root "/replica"))
+      "trim-replica"
+      (d/with-conn [reader (d/open-replica (str root "/replica"))]
+        (let [before @reader
+              receipt (d/trim-replica! reader)]
+          (check (identical? before @reader))
+          (check (= (:through receipt) (:served-lsn (d/replica-status reader))))
+          (ack!)))
+      "follow"
+      (d/with-conn [primary (d/get-conn dir)]
+        (d/with-conn [reader (d/open-replica (str root "/replica"))]
+          (check (:caught-up? (d/sync-replica! reader primary)))
+          (check (= (d/datoms @primary :eav) (d/datoms @reader :eav)))
+          (ack!)))
       (d/with-conn [c (d/get-conn dir)]
         (case action
           "import" (d/fill-transactional-columns! c columns 5)
@@ -191,13 +211,16 @@
   (let [stop (fn [phase] (when (= (name phase) arg) (cpp/_exit 77) nil))]
     (case action
       "check-refs" (check-refs! root (parse-long arg))
-      "check" (check-store! root (parse-long arg))
+      "check" (check-store! root (parse-long arg) false)
+      "check-replica" (check-store! root (parse-long arg) true)
       "check-rows" (check-rows! root (parse-long arg))
       "check-bounded" (check-bounded! root (parse-long arg))
       "reject" (check (try (exercise! root arg archive) false (catch :default _ true)))
       (binding [wal/*commit-hook* stop
+                wal/*replica-hook* stop
                 checkpoint/*checkpoint-hook* stop
                 segment/*export-hook* stop
+                segment/*replica-trim-hook* stop
                 segment/*retire-hook* stop]
         (exercise! root action archive)))
     (println "RECOVERY-OK")))

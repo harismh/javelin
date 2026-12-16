@@ -1,0 +1,33 @@
+(ns javelin.replica
+  "Caller-driven replication between local journaled Datalog stores."
+  (:require [javelin.checkpoint-file :as disk]
+            [javelin.columns.io :as io]
+            [javelin.store :as store]
+            [javelin.wal :as wal]
+            [javelin.wal-segment :as segment]))
+
+(defn apply-segment!
+  "Advance a replica from a sealed export. Limit the body with :max-bytes."
+  ([conn path] (apply-segment! conn path {}))
+  ([conn path options]
+   (store/advance-replica! conn #(wal/apply-segment! % path options))))
+
+(defn sync!
+  "Transfer one bounded batch, using the replica's durable marker as the
+   start. The primary may continue appending after export takes its snapshot."
+  [conn primary options]
+  (when-not (map? options)
+    (throw (ex-info "Expected replica transfer limits" {:options options})))
+  (let [limits (merge {:max-commits 128 :max-bytes (* 64 1024 1024)} options)]
+    (store/advance-replica! conn
+      (fn [handle]
+        (let [base (wal/replica-position handle)
+              dir (io/create-staging! (str (:path handle) "/replica-sync"))
+              path (str dir "/segment")]
+          (try
+            (let [capture (segment/export! primary base path limits)
+                  receipt (if (= (:through capture) (:applied-lsn base))
+                            (assoc base :status :already-applied)
+                            (wal/apply-segment! handle path (select-keys limits [:max-bytes])))]
+              (merge receipt (select-keys capture [:captured-lsn :caught-up? :bytes])))
+            (finally (disk/remove-tree! dir))))))))

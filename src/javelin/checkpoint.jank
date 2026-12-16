@@ -7,7 +7,9 @@
             [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]
             [javelin.store :as store]
-            [javelin.wal :as wal]))
+            [javelin.wal-frame :as frame]
+            [javelin.wal :as wal]
+            [javelin.wal-file :as wal-file]))
 
 (def ^:dynamic *checkpoint-hook* nil)
 (def ^:private manifest-name "manifest.edn")
@@ -21,6 +23,20 @@
 (defn- under [directory name] (str directory "/" name))
 (defn- block-path [directory ordinal] (under directory (str "block-" ordinal ".bin")))
 (defn- data-path [directory] (under directory "data.mdb"))
+
+(defn write-replica-base!
+  "Write the canonical sealed, zero-body WAL origin for a replica position."
+  [path position]
+  (file/with-output path
+    (fn [fd]
+      (frame/with-encoded 0
+        [[:segment nil (:store-id position)
+          (edn/encode {:base (:applied-lsn position)
+                       :chain (:chain position)
+                       :through (:applied-lsn position)
+                       :end-chain (:chain position)
+                       :bytes 0})]]
+        #(wal-file/append-bytes! fd %1 %2)))))
 
 (defn- check-path! [path]
   (io/check (and (string? path) (seq path) (not (str/includes? path (str (char 0)))))
@@ -219,3 +235,50 @@
   "Require the complete, exact extent promised by export-journal!."
   [directory journal-path target]
   (restore-image! directory journal-path target true))
+
+(defn bootstrap-replica!
+  "Verify and atomically publish a local read-only replica base.
+   The target contains data.mdb, a base-only sealed journal and the replica
+   identity marker. It is suitable for replica-aware wal/attach."
+  [directory target]
+  (run! check-path! [directory target])
+  (io/check (not (io/exists? target))
+            "Replica bootstrap destination already exists" {:path target})
+  (let [manifest (verify! directory)
+        staging (io/create-staging! target)]
+    (try
+      (signal! :bootstrap-verified)
+      (file/with-buffer #(transfer-image! directory staging manifest %))
+      (signal! :bootstrap-image-copied)
+      (let [journal (under staging wal/filename)
+            handle (lmdb/open staging 0 cpp/MDB_NOTLS 32766)]
+        (try
+          (write-replica-base! journal manifest)
+          (let [actual (lmdb/transact handle false snapshot-metadata)
+                header (some-> (lmdb/transact handle false
+                                  #(lmdb/lookup % store/header-key)) edn/read-string)]
+            (check-metadata! actual manifest)
+            (io/check (and (store/supported-header? header)
+                           (= store/format-version (:javelin/format header)))
+                      "Replica bootstrap requires the current Datalog format" {})
+            (io/check (nil? (lmdb/transact handle false
+                               #(lmdb/lookup % "javelin/replica")))
+                      "Checkpoint already has a replica marker" {})
+            (io/check (= (:store-id manifest)
+                         (lmdb/transact handle false #(lmdb/lookup % "javelin/wal-id")))
+                      "Checkpoint store identity changed" {})
+            (lmdb/transact-growing handle
+              #(lmdb/store! % "javelin/replica" (:store-id manifest)))
+            (let [position (wal/recover-copy! handle staging
+                                  (assoc manifest :sealed? true))]
+              (io/check (= position (:applied-lsn manifest))
+                        "Replica base journal position mismatch" {})))
+          (lmdb/sync-env! handle 1)
+          (finally (lmdb/close-env handle))))
+      (signal! :bootstrap-marker-written)
+      (io/remove-file! (under staging "lock.mdb"))
+      (file/sync! (data-path staging) false)
+      (file/publish! staging target #(signal! :before-bootstrap-publish))
+      (signal! :after-bootstrap-publish)
+      manifest
+      (finally (file/remove-tree! staging)))))

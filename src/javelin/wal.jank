@@ -1,6 +1,9 @@
 (ns javelin.wal
   "Strict physical redo for local DLMDB stores."
-  (:require [javelin.columns.io :as io]
+  (:include "dlmdb.h")
+  (:require [clojure.string :as str]
+            [javelin.checkpoint-file :as disk]
+            [javelin.columns.io :as io]
             [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]
             [javelin.wal-file :as file]
@@ -11,11 +14,14 @@
 (def ^:private options-key "javelin/wal-options")
 (def ^:private identity-key "javelin/wal-id")
 (def ^:private chain-key "javelin/wal-chain")
+(def ^:private replica-key "javelin/replica")
 (def filename "javelin.wal")
 
 ;; The crash harness can terminate the process at a precise durable boundary.
 (def ^:dynamic *commit-hook* nil)
+(def ^:dynamic *replica-hook* nil)
 (defn- signal! [event] (when *commit-hook* (*commit-hook* event)))
+(defn- replica-event! [event] (when *replica-hook* (*replica-hook* event)))
 
 (defn journaled? [txn] (some? (lmdb/lookup txn options-key)))
 
@@ -91,10 +97,19 @@
       ;; Rotation and retirement must name the same file even when the
       ;; caller opened the store through a directory alias.
       (let [directory (:path handle)
-            stored (lmdb/transact handle false #(some-> (lmdb/lookup % options-key) edn/read-string))
+            [stored replica identity]
+            (lmdb/transact handle false
+              (fn [txn] [(some-> (lmdb/lookup txn options-key) edn/read-string)
+                         (lmdb/lookup txn replica-key) (lmdb/lookup txn identity-key)]))
             opts (select-keys (merge {:wal? false} stored requested) [:wal?])
             path (when directory (str directory "/" filename))
             present? (and path (io/exists? path))]
+        (io/check (if (:replica? handle)
+                    (and (:wal? stored) (string? replica) (seq replica) (= replica identity)
+                         (zero? (bit-and (lmdb/env-flags handle)
+                                         (bit-or cpp/MDB_NOSYNC cpp/MDB_NOMETASYNC cpp/MDB_MAPASYNC))))
+                    (nil? replica))
+                  "Database replica role does not match the requested handle" {:op :replica-role})
         (io/check (and (or (nil? stored) (and (:wal? stored) (:wal? opts))) (boolean? (:wal? opts)))
                   "Cannot disable an established journal" {})
         (io/check (or directory (not (:wal? opts))) "Journaling requires an on-disk database" {})
@@ -166,6 +181,7 @@
     (replay! txn mutations)))
 
 (defn- transact* [handle write f]
+  (io/check (not (:replica? handle)) "A follower cannot originate transactions" {:op :replica-read-only})
   (if-let [{:keys [state store-id] :as journal} (:journal handle)]
     (lmdb/locked
       (fn []
@@ -235,6 +251,7 @@
   (when-let [{:keys [state]} (:journal handle)]
     (lmdb/locked
       (fn []
+        (io/check (not (:replaying? @state)) "Cannot close a journal during replay" {:op :replica-busy})
         (when-not (:closed? @state)
           (swap! state assoc :closed? true)
           (try (lmdb/sync-env! handle 1)
@@ -249,3 +266,144 @@
          :last-appended-lsn appended :last-durable-lsn durable
          :pending-count (- appended durable)})
       {:wal? false})))
+
+(defn- replica-state! [handle]
+  (let [state (get-in handle [:journal :state])]
+    (io/check (and (:replica? handle) state (not @(:closed handle))
+                   (not @(:writing handle)))
+              "Expected a live follower handle" {:op :replica-role})
+    (check-open! state)
+    (io/check (not (:replaying? @state)) "Replica journal is busy" {:op :replica-busy})
+    state))
+
+(defn replica-position
+  "Return the follower's durable DLMDB replay marker."
+  [handle]
+  (lmdb/locked
+    (fn []
+      (let [state (replica-state! handle)
+            position (marker handle)]
+        (io/check (and (= (:applied-lsn position) (:committed @state))
+                       (= (:chain position) (:chain @state)))
+                  "Follower requires history recovery" {:op :replica-marker})
+        position))))
+
+(defn- append-suffix! [fd mapping offset end]
+  (loop [at offset]
+    (when (< at end)
+      (let [n (min frame/chunk-size (- end at))]
+        (file/append-bytes! fd (frame/slice (:ptr mapping) at) n)
+        (recur (+ at n))))))
+
+(defn- replica-receipt [position status]
+  (assoc position :status status
+                  :received-lsn (:applied-lsn position)
+                  :durable-lsn (:applied-lsn position)))
+
+(defn- replay-row-ids [ids mutations]
+  ;; Keep only identities, never a borrowed frame or decoded row payload.
+  ;; A non-row mutation requires a rebuild from the authoritative snapshot.
+  (when (and ids (some (fn [[op db k]] (and (= op :put) (nil? db) (= "javelin/header" k)))
+                       mutations))
+    (reduce
+      (fn [ids [op db k]]
+        (cond
+          (or (some? db) (not (#{:put :del} op)) (not (string? k))) (reduced nil)
+          (= "javelin/header" k) (if (= op :put) ids (reduced nil))
+          (str/starts-with? k "a/") ids
+          (str/starts-with? k "e/")
+          (let [eid (parse-long (subs k 2))]
+            (if (and (nat-int? eid) (= k (str "e/" eid))
+                     (or (< (count ids) 32768) (contains? ids eid)))
+              (conj ids eid)
+              (reduced nil)))
+          :else (reduced nil)))
+      ids mutations)))
+
+(defn- with-replay [handle f]
+  ;; Reserve this descriptor and its commit chain. Only individual native
+  ;; commits need the process-wide lifecycle lock. The primary can keep
+  ;; writing while this store verifies, syncs and decodes its journal.
+  (let [[state base]
+        (lmdb/locked
+          (fn []
+            (let [base (replica-position handle)
+                  state (get-in handle [:journal :state])]
+              (swap! state assoc :replaying? true)
+              [state base])))]
+    (try (f state base)
+         (finally (swap! state dissoc :replaying?)))))
+
+(defn- apply-verified! [handle mapping max-bytes]
+  (with-replay handle
+    (fn [state base]
+      (let [fd (:fd @state)
+            {:keys [last-lsn end offset chain]} (log/verify-segment! mapping (:store-id base))
+            endpoint (assoc base :applied-lsn last-lsn :chain chain)]
+        (io/check (<= (- end offset) max-bytes) "Incoming journal exceeds the byte limit"
+                  {:op :journal-budget :bytes (- end offset) :max-bytes max-bytes})
+        (if (<= last-lsn (:applied-lsn base))
+          ;; Even a fully applied segment must prove its endpoint is on the
+          ;; local chain since bootstrap or the most recent trim.
+          (let [local (io/read-map-fd fd (get-in handle [:journal :path]))]
+            (try
+              (let [result (log/scan! local endpoint nil)]
+                (io/check (and (not (:torn? result)) (= (:last-lsn result) (:applied-lsn base))
+                               (= (:chain result) (:chain base)))
+                          "Duplicate segment is not part of the follower history" {:op :replica-history}))
+              (finally (io/unmap! local)))
+            (replica-receipt base :already-applied))
+          (let [offset (:offset (log/scan! mapping base nil))
+                row-ids (volatile! #{})]
+            ;; The staged segment was checked in full and meets our applied
+            ;; marker. Persist complete unseen frames before any native replay.
+            (try
+              (append-suffix! fd mapping offset end)
+              (swap! state assoc :appended last-lsn)
+              (replica-event! :before-replica-sync)
+              (file/flush! fd)
+              (swap! state assoc :durable last-lsn)
+              (replica-event! :after-replica-sync)
+              (log/scan! mapping base
+                (fn [{:keys [mutations lsn chain]}]
+                  (lmdb/transact-growing handle
+                    (fn [txn]
+                      (replay! txn mutations)
+                      (mark! txn lsn chain)))
+                  (vswap! row-ids replay-row-ids mutations)
+                  (swap! state assoc :committed lsn :chain chain)
+                  (replica-event! :after-replica-apply)))
+              (cond-> (replica-receipt endpoint :applied)
+                (some? @row-ids) (assoc :change-base base :row-ids @row-ids))
+              (catch cpp/jank.runtime.object_ref failure
+                (swap! state assoc :failure failure)
+                (throw failure))
+              (catch :default _
+                (let [failure (ex-info "Native replica replay failed" {})]
+                  (swap! state assoc :failure failure)
+                  (throw failure))))))))))
+
+(defn apply-segment!
+  "Apply a local sealed suffix to a follower. The body defaults to 64 MiB.
+   Copy bounded input into private staging before verifying and appending it."
+  ([handle path] (apply-segment! handle path {}))
+  ([handle path {:keys [max-bytes] :or {max-bytes (* 64 1024 1024)} :as opts}]
+   (io/check (and (string? path) (seq path) (not (str/includes? path (str (char 0))))
+                  (pos-int? max-bytes) (every? #{:max-bytes} (keys opts)))
+             "Invalid follower journal transfer arguments" {})
+   (lmdb/locked #(replica-state! handle))
+   (let [root (io/create-staging! (str (:path handle) "/replica-input"))
+         staged (str root "/sealed")]
+     (try
+       (disk/with-buffer
+         (fn [buffer]
+           (disk/with-input path
+             (fn [fd size]
+               ;; The sealed header is small and is outside the body budget.
+               (io/check (<= 1 size (+' max-bytes 65536)) "Incoming journal exceeds the byte limit"
+                         {:op :journal-budget :bytes size :max-bytes max-bytes})
+               (disk/with-output staged #(disk/transfer! fd path % buffer size))))))
+       (let [mapping (io/read-map staged)]
+         (try (apply-verified! handle mapping max-bytes)
+              (finally (io/unmap! mapping))))
+       (finally (disk/remove-tree! root))))))

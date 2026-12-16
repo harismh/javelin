@@ -260,6 +260,89 @@ chain of commit checksums. Earlier development journals lack these
 fields and cannot be opened by this build. An established journal
 cannot be disabled by reopening with `{:wal? false}`.
 
+### Local read replicas
+
+Start with a local journaled Datalog connection. Give the checkpoint
+and the replica separate, unused paths. Both `:copy` and `:blocks`
+checkpoints work. Bootstrap installs a persistent read-only marker.
+Use `d/open-replica` to reopen that directory, including after a crash.
+
+```clojure
+(d/with-conn [primary (d/create-conn "./scores" {:score {:db/valueType :db.type/long}}
+                                     {:wal? true})]
+  (d/transact! primary [[:db/add 1 :score 10]])
+  (d/checkpoint! primary "./scores-base" {:format :blocks})
+  (d/bootstrap-replica! "./scores-base" "./scores-reader")
+  (d/with-conn [reader (d/open-replica "./scores-reader")]
+    (let [before (d/db reader)
+          report (d/transact! primary [[:db/add 1 :score 11]])
+          required (:revision (:db-after report))]
+      (let [receipt (d/sync-replica! reader primary)]
+        (assert (= :incremental (:refresh receipt)))
+        (assert (= 1 (:changed-rows receipt))))
+      (d/trim-replica! reader)
+      (assert (= 10 (:score (d/entity before 1))))
+      (assert (= 11 (:score (d/entity (d/replica-db reader required) 1))))
+      (println (d/replica-status reader)))))
+```
+
+Call `d/sync-replica!` whenever the reader should advance. A call
+transfers up to 128 whole commits and 64 MiB of journal body by default.
+Pass a third argument such as `{:max-commits 16 :max-bytes 8388608}`
+to change those limits. If the next commit alone exceeds the budget,
+the exception data includes `:op :journal-budget` and `:required-bytes`.
+Retry with enough space for that commit. The receipt's `:caught-up?`
+refers to the primary position captured for that call. A primary can
+commit again before the call returns.
+
+The sync receipt reports how the replica refreshed its immutable view.
+Ordinary row edits use `:refresh :incremental`. The `:changed-rows`
+count excludes rows that returned to their previous value within the
+batch. An empty sync or a proven duplicate reports `:refresh :unchanged`.
+Reopening builds a complete view. Schema changes, column imports or
+compaction, sparse stores, remote history and batches touching more
+than 32,768 distinct entity IDs take the full rebuild path. A sync that
+does this reports `:refresh :full` and omits the row count.
+
+`d/replica-db` returns a snapshot at or beyond the requested revision or
+immediately throws with `:op :replica-lag`, `:revision` and `:min-revision`
+in the exception data. One journal entry can contain several transactions.
+Compare logical revisions for reads and log sequence numbers (LSNs) for
+transfer progress.
+
+| Field in `d/replica-status` | Meaning |
+| --- | --- |
+| `:revision` | Logical revision visible to queries |
+| `:received-lsn` | Last complete commit appended to the local journal |
+| `:durable-lsn` | Last commit covered by a successful journal sync |
+| `:applied-lsn` | Last commit applied to DLMDB with its replay marker |
+| `:served-lsn` | Last commit included in the published snapshot |
+
+If `:recovery-required?` is true, close and reopen the replica to replay
+the durable suffix. If rotation removed required history, sync reports
+`:op :journal-gap`. Apply a trusted, contiguous sealed export with
+`(d/apply-replica-segment! reader "./changes.wal")` or bootstrap a new
+directory from a newer checkpoint.
+
+Call `(d/trim-replica! reader)` to reclaim the local journal through
+the served LSN. It returns `:through`, `:before-bytes`, `:after-bytes`
+and `:reclaimed-bytes`. The operation requires the durable, applied and
+served positions to agree. It keeps the current database and pinned
+views alive and leaves primary journals and backups alone. Schedule it
+between syncs. A concurrent sync or trim reports `:op :replica-busy`.
+
+The new journal retains the chain at the trim boundary. An export ending
+there can still be recognized as a duplicate. An export crossing it can
+advance the reader after its overlap is verified. An older export ending
+before that boundary now produces `:op :journal-gap` because the proof
+of its history has been retired.
+
+The caller controls polling and retries. Use trusted local files.
+Checksums detect damaged input and do not authenticate a sender.
+Transfer limits cover journal bytes and commits. Export still scans
+the primary's retained history. Local trimming is explicit and affects
+only the replica.
+
 ### Editing a large import
 
 When a process only needs to update existing entities, it can avoid

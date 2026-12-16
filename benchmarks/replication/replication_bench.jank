@@ -1,0 +1,6 @@
+(ns replication-bench
+  (:require [javelin.core :as d]
+            [replication-driver :as driver]))
+
+(defn -main [root mode rows writes batch]
+  (driver/trial root mode rows writes batch d/trim-replica!))

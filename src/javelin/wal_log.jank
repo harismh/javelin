@@ -75,7 +75,8 @@
       (io/check (and through (= base applied-lsn) (= chain (:chain segment))
                      (= bytes (- (:size mapping) start)))
                 "Restore requires an intact export for this checkpoint" {}))
-    (io/check (<= base applied-lsn) "Journal starts after the database marker" {})
+    (io/check (<= base applied-lsn) "Journal starts after the database marker"
+              {:op :journal-gap :journal-base base :applied-lsn applied-lsn})
     (loop [position start lsn base prior (:chain segment) offset nil]
       (when (= lsn through)
         (io/check (and (= position (+ start bytes)) (= prior end-chain))
@@ -95,3 +96,10 @@
           (do
             (when (and visit (> (:lsn commit) applied-lsn)) (visit commit))
             (recur (:end commit) (:lsn commit) (:chain commit) offset)))))))
+
+(defn verify-segment!
+  "Verify a sealed transfer from its own origin, including its exact endpoint."
+  [mapping store-id]
+  (let [{:keys [base chain]} (origin mapping store-id)
+        origin {:store-id store-id :applied-lsn base :chain chain}]
+    (assoc (scan! mapping (assoc origin :sealed? true) nil) :origin origin)))

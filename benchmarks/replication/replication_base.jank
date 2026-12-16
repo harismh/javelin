@@ -1,0 +1,6 @@
+(ns replication-base
+  "Run the same workload on builds that predate local journal trimming."
+  (:require [replication-driver :as driver]))
+
+(defn -main [root mode rows writes batch]
+  (driver/trial root mode rows writes batch nil))

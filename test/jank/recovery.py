@@ -140,6 +140,18 @@ def exercise(binary, tmp):
         run(path, fmt, "before-publish", stop=True)
         check(not (path / "base").exists(), "Exposed a partial checkpoint")
         run(path, fmt, "after-publish", stop=True)
+        # A killed bootstrap leaves either no public name or a complete
+        # read-only base. A retry must never replace an existing replica.
+        for phase in ("bootstrap-verified", "bootstrap-image-copied", "bootstrap-marker-written",
+                      "before-bootstrap-publish", "after-bootstrap-publish"):
+            case = clone(path, f"{fmt}-{phase}")
+            run(case, "bootstrap", phase, stop=True)
+            visible = phase == "after-bootstrap-publish"
+            check((case / "replica").exists() == visible, "Wrong bootstrap boundary")
+            if not visible:
+                run(case, "bootstrap")
+            run(case, "reject", "bootstrap")
+            restart(case / "replica", 4, action="check-replica")
         # Retire a real rotation, including one commit after the checkpoint.
         # Every cut must allow both a live reopen and a standalone restore.
         retiring = clone(path, fmt + "-retirement")
@@ -201,6 +213,51 @@ def exercise(binary, tmp):
         run(stream, "reject", "restore")
         check(not (stream / "restored").exists(), "Damaged journal was published")
     log.write_bytes(good)
+    # The source has three physical commits and four logical revisions.
+    # Even a crash after the first apply must recover the full durable suffix.
+    follower = clone(stream, "follower")
+    run(follower, "bootstrap")
+    prefix = (follower / "replica/javelin.wal").read_bytes()
+    for phase in ("before-export", "after-export", "before-replica-sync", "after-replica-sync",
+                  "after-replica-apply", "ack"):
+        case = clone(follower, f"follower-{phase}")
+        run(case, "follow", phase, stop=True)
+        if phase == "before-replica-sync":
+            # Model a short append before fsync, independently of process exit.
+            journal = case / "replica/javelin.wal"
+            appended = journal.read_bytes()
+            check(appended.startswith(prefix) and len(appended) > len(prefix) + 8,
+                  "Expected a newly appended replica suffix")
+            journal.write_bytes(appended[:len(prefix) + 8])
+        untouched = phase in ("before-export", "after-export", "before-replica-sync")
+        restart(case / "replica", 0 if untouched else 4, action="check-replica")
+        run(case, "follow")
+        restart(case / "replica", 4, action="check-replica")
+        run(case, "tail")
+        run(case, "follow")
+        restart(case / "replica", 5, action="check-replica")
+    # Trim only the follower. Across a crash its local journal must be
+    # exactly the old history or exactly the new origin, and either one
+    # must allow a pinned revision to be reopened and extended.
+    run(follower, "follow")
+    original_log = (follower / "replica/javelin.wal").read_bytes()
+    primary_log = (follower / "live/javelin.wal").read_bytes()
+    trimmed = clone(follower, "trimmed")
+    run(trimmed, "trim-replica")
+    new_log = (trimmed / "replica/javelin.wal").read_bytes()
+    check(len(new_log) < len(original_log), "Trim left the entire follower history")
+    for phase in ("replica-trim-staged", "before-replica-trim-replace",
+                  "after-replica-trim-replace", "after-replica-trim-sync", "ack"):
+        case = clone(follower, phase)
+        run(case, "trim-replica", phase, stop=True)
+        expected = original_log if phase.startswith(("replica-trim-staged", "before-")) else new_log
+        check((case / "replica/javelin.wal").read_bytes() == expected, "Partial follower journal")
+        check((case / "live/javelin.wal").read_bytes() == primary_log, "Trim changed the primary")
+        restart(case / "replica", 4, action="check-replica")
+        run(case, "trim-replica")
+        run(case, "tail")
+        run(case, "follow")
+        restart(case / "replica", 5, action="check-replica")
     run(stream, "restore")
     restart(stream / "restored", 4)
     # A restored store is writable and can itself become a recovery source.

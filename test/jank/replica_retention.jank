@@ -1,0 +1,137 @@
+(ns replica-retention-checks
+  (:include "cstdio" "dlmdb.h")
+  (:require [javelin.checkpoint :as checkpoint]
+            [javelin.checkpoint-file :as disk]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
+            [javelin.wal :as wal]
+            [javelin.wal-file :as wal-file]
+            [javelin.wal-log :as log]
+            [javelin.wal-segment :as segment]))
+
+(def root (first *command-line-args*))
+(defn path [leaf] (str root "/" leaf))
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Replica retention check failed" {:expected expected :actual actual}))))
+(defn rejected [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e (ex-data e))))
+(defn open-follower [directory]
+  (wal/attach (assoc (lmdb/open directory 0 cpp/MDB_NOTLS 16) :replica? true)
+              {:wal? true} identity))
+(defn value [handle key]
+  (lmdb/transact handle false
+    #(some-> (lmdb/lookup % key) edn/read-string)))
+
+(def schema {:item/name {:db/valueType :db.type/string}
+             :item/qty {:db/valueType :db.type/long}})
+
+(let [primary-dir (path "primary")
+      follower-dir (path "follower")
+      base-dir (path "base")
+      middle-dir (path "middle")
+      older-segment (path "older.wal")
+      duplicate-segment (path "duplicate.wal")
+      full-segment (path "full.wal")
+      gap-segment (path "gap.wal")]
+  (d/with-conn [primary (d/create-conn primary-dir schema {:wal? true})]
+    (let [primary-handle (store/checkpoint-handle primary)]
+      (checkpoint/create! primary-handle base-dir)
+      (let [base (checkpoint/metadata base-dir)]
+        (checkpoint/bootstrap-replica! base-dir follower-dir)
+        (d/transact! primary [{:db/id 1 :item/name "one" :item/qty 1}])
+        (d/transact! primary [[:db/add 1 :item/qty 2]])
+        (d/transact! primary [[:db/add 1 :item/qty 3]])
+        (d/transact! primary [[:db/add 1 :item/qty 4]])
+        (segment/export! primary-handle base older-segment {:max-commits 1})
+        (segment/export! primary-handle base duplicate-segment {:max-commits 2})
+        (segment/export! primary-handle base full-segment)
+        (checkpoint/create! primary-handle middle-dir)
+        (let [middle (checkpoint/metadata middle-dir)]
+          (d/transact! primary [[:db/add 1 :item/qty 5]])
+          (segment/export! primary-handle middle gap-segment))
+        (let [primary-wal-bytes (wal-file/size (:fd @(get-in primary-handle [:journal :state])))
+              follower (open-follower follower-dir)]
+          (try
+            (check {:store-id (:store-id base) :applied-lsn (:applied-lsn base)
+                    :chain (:chain base)}
+                   (wal/replica-position follower))
+            ;; First apply two commits so the old journal has meaningful history.
+            (check :applied (:status (wal/apply-segment! follower duplicate-segment)))
+            (let [boundary (wal/replica-position follower)
+                  journal (str follower-dir "/" wal/filename)
+                  old-bytes (wal-file/size (:fd @(get-in follower [:journal :state])))]
+              (check :replica-boundary
+                     (:op (rejected #(segment/trim-replica! follower
+                                          (assoc boundary :applied-lsn (dec (:applied-lsn boundary)))))))
+              ;; Swap in an equal-sized file after verification and locking.
+              ;; The descriptor must still name the file about to be published.
+              (let [write! checkpoint/write-replica-base!
+                    staged (volatile! nil)
+                    replaced? (volatile! false)]
+                (with-redefs [checkpoint/write-replica-base!
+                              (fn [file marker] (vreset! staged file) (write! file marker))]
+                  (binding [segment/*replica-trim-hook*
+                            (fn [phase]
+                              (when (= phase :before-replica-trim-replace)
+                                (let [size (nth (disk/file-mark @staged false) 2)
+                                      replacement (str @staged ".replacement")]
+                                  (io/write-text! replacement (apply str (repeat size "x")))
+                                  (io/replace-file! replacement @staged)
+                                  (vreset! replaced? true))))]
+                    (check true (some? (rejected #(segment/trim-replica! follower boundary))))))
+                (check true @replaced?))
+              (check old-bytes (wal-file/size (:fd @(get-in follower [:journal :state]))))
+              (check boundary (wal/replica-position follower))
+              (binding [segment/*replica-trim-hook*
+                        #(when (= % :before-replica-trim-replace)
+                           (throw (ex-info "Interrupted before WAL replacement" {})))]
+                (check true (some? (rejected #(segment/trim-replica! follower boundary)))))
+              (check old-bytes (wal-file/size (:fd @(get-in follower [:journal :state]))))
+              (check boundary (wal/replica-position follower))
+              (let [trimmed (segment/trim-replica! follower boundary)
+                    new-bytes (wal-file/size (:fd @(get-in follower [:journal :state])))]
+                (check :trimmed (:status trimmed))
+                (check (:applied-lsn boundary) (:through trimmed))
+                (check old-bytes (:before-bytes trimmed))
+                (check new-bytes (:after-bytes trimmed))
+                (check (- old-bytes new-bytes) (:reclaimed-bytes trimmed))
+                (check true (> old-bytes new-bytes))
+                (let [mapping (io/read-map journal)]
+                  (try
+                    (let [verified (log/verify-segment! mapping (:store-id boundary))]
+                      (check boundary (:origin verified))
+                      (check (:applied-lsn boundary) (:last-lsn verified))
+                      (check (:chain boundary) (:chain verified)))
+                    (finally (io/unmap! mapping))))
+                ;; A repeat whose endpoint is exactly the retired boundary is provable.
+                (check :already-applied (:status (wal/apply-segment! follower duplicate-segment)))
+                ;; A segment whose endpoint is before the retained base has no local proof.
+                (check :journal-gap (:op (rejected #(wal/apply-segment! follower older-segment))))
+                ;; A newer origin skips the current marker and is a real gap.
+                (check :journal-gap (:op (rejected #(wal/apply-segment! follower gap-segment))))
+                ;; A valid suffix crossing the retired floor is checked at the exact marker.
+                (check :applied (:status (wal/apply-segment! follower full-segment)))
+                (check 4 (:applied-lsn (wal/replica-position follower)))
+                (check {:item/name #{"one"} :item/qty #{4}} (value follower "e/1"))
+                (check (:applied-lsn (wal/replica-position follower))
+                       (:through (segment/trim-replica! follower (wal/replica-position follower))))))
+            (finally
+              (wal/close! follower)
+              (lmdb/close-env follower)))
+          (check primary-wal-bytes
+                 (wal-file/size (:fd @(get-in primary-handle [:journal :state]))))
+          ;; Reopen proves the retained base and DLMDB marker agree durably.
+          (let [reopened (open-follower follower-dir)]
+            (try
+              (check 4 (:applied-lsn (wal/replica-position reopened)))
+              (check {:item/name #{"one"} :item/qty #{4}} (value reopened "e/1"))
+              (finally
+                (wal/close! reopened)
+                (lmdb/close-env reopened)))))))))
+
+(println :replica-retention-passed)

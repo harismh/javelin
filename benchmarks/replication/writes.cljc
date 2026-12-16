@@ -1,0 +1,68 @@
+(ns writes
+  "The same synchronous transactions and post-run checks on both primaries."
+  #?(:jank (:include "time.h"))
+  (:require [clojure.string :as str]
+            #?(:clj [datalevin.core :as d] :jank [javelin.core :as d])
+            #?(:clj [datalevin.kv :as kv])))
+
+(def schema {:row/key {:db/valueType :db.type/long :db/unique :db.unique/identity}
+             :row/score {:db/valueType :db.type/long}
+             :row/parent {:db/valueType :db.type/ref}})
+
+(defn check! [condition message]
+  (when-not condition (throw (ex-info message {}))))
+
+(defn nanos []
+  #?(:clj (System/nanoTime)
+     :jank (let [t (cpp/timespec)]
+             (check! (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& t))) "Clock failure")
+             (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec t)) 1000000000) (.-tv_nsec t))))))
+
+(defn emit! [& fields] (println (str/join "," fields)))
+
+(defn open-primary [path]
+  (d/create-conn path schema
+    (merge {:wal? true :kv-opts {:mapsize 1024}}
+           #?(:clj {:wal-durability-profile :strict :cache-limit 0 :background-sampling? false}
+              :jank {}))))
+
+(defn seed! [conn rows]
+  (doseq [batch (partition-all 128 (range 1 (inc rows)))]
+    (d/transact-ack! conn
+      (mapv (fn [e] {:db/id e :row/key e :row/score 0 :row/parent 1}) batch)))
+  ;; The first measured write replaces the last warm-up value.
+  (dotimes [i 256]
+    (d/transact-ack! conn [[:db/add 1 :row/score (- (inc i))]])))
+
+(defn- parent [e] (+ 2 (mod e 63)))
+
+(defn inputs [n]
+  (mapv (fn [e] [[:db/add e :row/score e] [:db/add e :row/parent (parent e)]])
+        (range 1 (inc n))))
+
+(defn write-all! [conn requests completed]
+  (mapv (fn [i]
+          (let [form (nth requests i)
+                start (nanos)
+                _ (d/transact-ack! conn form)
+                end (nanos)]
+            (reset! completed (inc i))
+            [start end]))
+        (range (count requests))))
+
+(defn verify! [conn rows n]
+  (let [marks (#?(:clj kv/txlog-watermarks :jank d/txlog-watermarks) (d/datalog-kv conn))
+        query '[:find ?key ?score ?parent
+                :where [?e :row/key ?key] [?e :row/score ?score] [?e :row/parent ?parent]]
+        result (set (d/q query @conn))]
+    (check! (and (:wal? marks) (pos? (:last-committed-lsn marks))
+                 (>= (:last-durable-lsn marks) (:last-committed-lsn marks))
+                 #?(:clj (and (:write-path-enabled? marks) (= :strict (:durability-profile marks)))
+                    :jank true)) "Primary WAL is behind")
+    (check! (= rows (count result)) "Unexpected row count")
+    (doseq [i (range 1 (inc rows))]
+      (check! (contains? result (if (<= i n) [i i (parent i)] [i 0 1])) "Incorrect primary row"))))
+
+(defn report! [samples]
+  (doseq [[start end] samples] (emit! "write" start end))
+  (emit! "verified" (count samples)))
