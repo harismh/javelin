@@ -98,10 +98,10 @@ and [windows](results/coordination/timings/windows.csv) include drain.
 
 With the writer alone, native commit still accounted for 76.0% of
 write time. Its p99 was 7.85 ms and its maximum was 3.51 s. The longest
-lock acquisition took 5.9 µs. The next measurement should separate data
-page writes, data sync and metadata writes inside `mdb_txn_commit`.
-These timers locate the long calls without distinguishing filesystem
-latency from time spent off CPU.
+lock acquisition took 5.9 µs. A [separate native probe](native/README.md)
+timed dirty-page writes, data sync and metadata writes on wall and
+thread clocks. It found long waits in data sync and one metadata write.
+Those runs did not reproduce the multi-second pauses here.
 
 ## How we measured
 

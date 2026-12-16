@@ -85,6 +85,8 @@ It applies the net changes to the previous immutable rows and indexes.
 The change set must begin at the exact published marker. Unknown
 operations, a different layout or schema, and more than 32,768 touched
 IDs trigger a full rebuild. Reopening also uses the authoritative store.
+[ADR-0020](0020-replica-columns.md) extends the same rule to complete
+replacement rows on an unchanged transactional column base.
 
 A caller can [trim the replica journal](../../test/jank/replica_retention.jank)
 when its received, durable, applied and served positions agree. The

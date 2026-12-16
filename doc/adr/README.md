@@ -4,7 +4,7 @@
 
 On December 14, 2026, we accepted ADRs 0001–0012 as the record of the
 design implemented in [`cc4dae7a`](https://github.com/harismh/javelin/commit/cc4dae7af7dcf1ccd838836b1e77888cf294e473).
-ADRs 0013–0019 are proposals. Each describes an experiment, the guarantees
+ADRs 0013–0020 are proposals. Each describes an experiment, the guarantees
 it must preserve and the evidence needed to decide whether to adopt it.
 
 ## Current design
@@ -35,6 +35,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M4 | [0017 · Compile more operators to jank](0017-compiled-operators.md) | 0008–0010, 0014, 0016 |
 | M5 | [0018 · Replicate and serve snapshots](0018-replicas-and-transport.md) | 0012, 0014, 0015 |
 | M6 | [0019 · Coordinate independent stores](0019-independent-stores.md) | 0006, 0007, 0013, 0018 |
+| M7 | [0020 · Refresh replicas between column compactions](0020-replica-columns.md) | 0005, 0006, 0016, 0018, 0019 |
 
 ## Reviewing a proposal
 

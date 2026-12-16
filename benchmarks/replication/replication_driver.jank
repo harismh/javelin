@@ -4,7 +4,7 @@
   (:require [javelin.core :as d]
             [writes :as w]))
 
-(defn- wal-size [target]
+(defn wal-size [target]
   (long (cpp/std.filesystem.file_size
           (cpp/std.filesystem.path (cpp/cast cpp/std.string (str target "/javelin.wal"))))))
 
@@ -51,7 +51,7 @@
           samples))
       (finally @writer))))
 
-(defn- check-reader! [primary reader]
+(defn check-reader! [primary reader]
   (let [p @primary r @reader]
     (w/check! (= (:revision p) (:revision r) (:served-lsn (d/replica-status reader)))
               "Replica did not catch up")

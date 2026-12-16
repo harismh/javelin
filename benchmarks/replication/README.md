@@ -1,5 +1,12 @@
 # Local replica lag and primary writes
 
+## Replication during compaction
+
+At 1,024 scheduled writes/s on 2,048 and 8,192 imported rows, M7 ended
+each of six one-minute runs at most one batch behind. A reader checked
+old and current snapshots throughout. The [mixed workload](mixed.md)
+shows which transfers avoided a rebuild and what compaction still costs.
+
 ## Independent stores
 
 At **1,024 scheduled writes/s for one minute**, median p99 replica lag
@@ -7,6 +14,8 @@ fell from **16.52 s to 191 ms** across three rounds. The replica stayed
 within 80 acknowledged commits throughout all three M6 runs. The
 [comparison](coordination.md) separates delays before acknowledgement
 from time spent waiting for the replica.
+The [native commit probe](native/README.md) and [same-volume control](native/control.md)
+measure stalls inside DLMDB with synchronous durability unchanged.
 
 ![Scheduled writes missing from the replica in each paired trial](results/coordination/queues.svg)
 

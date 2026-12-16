@@ -316,9 +316,12 @@ require a new scan from the retained origin. Trimming the replica's
 own journal leaves its primary offsets valid.
 
 The sync receipt reports how the replica refreshed its immutable view.
-Ordinary row edits use `:refresh :incremental`. The `:changed-rows`
-count excludes rows that returned to their previous value within the
-batch. An empty sync or a proven duplicate reports `:refresh :unchanged`.
+Ordinary row edits use `:refresh :incremental`. This includes edits to
+[imported columns](../../doc/adr/0020-replica-columns.md) while the base
+and schema stay the same. The replica reads the final replacement for
+each touched entity. The `:changed-rows` count excludes rows that returned
+to their previous value within the batch. An empty sync or a proven
+duplicate reports `:refresh :unchanged`.
 Reopening builds a complete view. Schema changes, column imports or
 compaction, sparse stores, remote history and batches touching more
 than 32,768 distinct entity IDs take the full rebuild path. A sync that

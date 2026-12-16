@@ -51,7 +51,7 @@
            :jank (cpp/usleep (cpp/uint32_t (min 500000 (inc (quot left 1000))))))
         (recur)))))
 
-(defn write-all! [conn requests completed rate]
+(defn write-scheduled! [conn requests completed rate after-ack]
   ;; Absolute deadlines keep slow calls in the queue. Never reset the clock
   ;; or discard a request when the writer falls behind the offered rate.
   (let [origin (nanos)
@@ -62,11 +62,15 @@
                               start (nanos)
                               _ (d/transact-ack! conn form)
                               end (nanos)]
+                          (when after-ack (after-ack (inc i)))
                           (reset! completed (inc i))
                           [start end]))
                       (range (count requests)))]
     (when rate (emit! "schedule" origin rate))
     samples))
+
+(defn write-all! [conn requests completed rate]
+  (write-scheduled! conn requests completed rate nil))
 
 (defn verify! [conn rows n]
   (let [marks (#?(:clj kv/txlog-watermarks :jank d/txlog-watermarks) (d/datalog-kv conn))

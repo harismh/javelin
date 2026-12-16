@@ -289,36 +289,46 @@
               (if (and added (unique? a)) (assoc out [a v] e) out))
             cleared updates)))
 
+(defn- replica-row-changes [txn h rows row-ids]
+  (reduce
+    (fn [[rows updates changed :as state] eid]
+      (let [old (get rows eid)
+            key (str "e/" eid)
+            raw (lmdb/lookup txn key)
+            new (when raw (not-empty (stored-attrs h eid key raw)))]
+        (cond
+          ;; A missing overlay exposes the base row. Only an explicit
+          ;; empty replacement is a tombstone on an imported store.
+          (and (nil? raw) (:transactional-base h)) (reduced nil)
+          (= old new) state
+          :else [(if new (assoc rows eid new) (dissoc rows eid))
+                 (-> updates
+                     (row-difference eid old new false)
+                     (row-difference eid new old true))
+                 (inc changed)])))
+    [rows (transient []) 0] row-ids))
+
 (defn- incremental-replica [txn h prior receipt]
+  ;; The base, layout and schema must match exactly. Only the manifest of
+  ;; derived cells can advance independently of the replacement rows.
   (let [before (:snapshot prior)
         row-ids (:row-ids receipt)
-        fixed #(dissoc % :high-id :revision :ave-overflow)]
+        fixed #(dissoc % :high-id :revision :ave-overflow :column-delta)]
     (when (and (set? row-ids) (= (:position prior) (:change-base receipt))
                (map? (:entities before)) (map? (:ave before)) (index/vae-current? before)
-               (not (or (:transactional-base h) (:sparse-base h) (:remote-history h)))
+               (not (or (:sparse-base h) (:remote-history h)))
+               (or (nil? (:column-delta h)) (and (:transactional-base h) (delta/current h)))
                (= (fixed h) (fixed (stored-header before))))
-      (let [[entities updates changed]
-            (reduce (fn [[rows updates changed :as state] eid]
-                      (let [old (get rows eid)
-                            key (str "e/" eid)
-                            raw (lmdb/lookup txn key)
-                            new (when raw (not-empty (stored-attrs h eid key raw)))]
-                        (if (= old new) state
-                          [(if new (assoc rows eid new) (dissoc rows eid))
-                           (-> updates
-                               (row-difference eid old new false)
-                               (row-difference eid new old true))
-                           (inc changed)])))
-                    [(:entities before) (transient []) 0] row-ids)
-            updates (persistent! updates)
-            schema (:schema h)
-            data (assoc h :entities entities
-                          :ave (index/apply-changes (:ave before) schema updates)
-                          :vae (index/apply-vae (:vae before) schema updates)
-                          :vae-revision (:revision h)
-                          :identity-index (move-identities schema (:identity-index before) updates))]
-        {:snapshot (if (:search-indexes before) (search/advance before data updates) data)
-         :refresh :incremental :changed-rows changed}))))
+      (when-let [[entities updates changed] (replica-row-changes txn h (:entities before) row-ids)]
+        (let [updates (persistent! updates)
+              schema (:schema h)
+              data (assoc h :entities entities
+                            :ave (index/apply-changes (:ave before) schema updates)
+                            :vae (index/apply-vae (:vae before) schema updates)
+                            :vae-revision (:revision h)
+                            :identity-index (move-identities schema (:identity-index before) updates))]
+          {:snapshot (if (:search-indexes before) (search/advance before data updates) data)
+           :refresh :incremental :changed-rows changed})))))
 
 (defn- replica-root
   ;; Recovery and replay serialize on the replica's single owner. Capture

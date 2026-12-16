@@ -68,6 +68,8 @@ reduces median execution time and allocation on all five cases.
 M5 serves [immutable replicas](#m5-replicate-and-serve-snapshots) from
 verified journal segments. M6 tests whether [independent stores](#m6-coordinate-independent-stores)
 can sustain concurrent writes and replay without a growing queue.
+M7 adds [column compaction and retained readers](#m7-replicate-during-column-compaction)
+to the same schedule.
 
 ## M0 Measure contention
 
@@ -290,13 +292,36 @@ queued up to 5,075 writes with a replica and 5,026 on its own.
 
 In a separate [timing run](benchmarks/replication/coordination.md#where-the-time-went),
 the standalone writer spent 76% of its service time in native commit.
-One commit took 3.51 s. Next, separate page writes, data sync and
-metadata writes inside DLMDB. Measure time off CPU and response time
-from the scheduled deadline with synchronous durability unchanged.
-Repeat during compaction with readers holding older snapshots before
-setting a sustained rate.
+One commit took 3.51 s. [Follow-up traces](benchmarks/replication/native/README.md)
+placed 77–79% of primary native commit time in data-file sync. In two
+[control runs](benchmarks/replication/native/control.md) an independent
+file stalled during a DLMDB flush. The multi-second pause remains
+unexplained.
 
 [ADR-0019 · Coordinate independent stores](doc/adr/0019-independent-stores.md)
+
+## M7 Replicate during column compaction
+
+Between compactions the [replica](src/javelin/store.jank) can update
+the rows and indexes affected by a transfer from an imported store.
+A different base or schema still requires a full refresh. The
+[regression test](test/jank/replica_columns.jank) holds the old column
+pages and ordinary snapshot across both paths.
+
+In the [mixed workload](benchmarks/replication/mixed.md) a reader checks
+analytics and full-text search while a writer updates 2,048 entities
+and compacts after every 1,024 writes. The M6 replica fell over 6,200
+acknowledged writes behind in 12 seconds. M7 ended three one-minute
+runs within one batch at 1,024 scheduled writes/s. The largest backlog
+was 143 writes. The primary queue peaked at 216 requests.
+
+At [8,192 rows](benchmarks/replication/mixed.md#scaling-to-8192-rows)
+all three trials also finished within a batch. The peak backlog rose
+to 307 writes. Next, time each reader query and separate page replay
+from index rebuilding during compaction. Measure retained native pages
+as the oldest reader falls further behind.
+
+[ADR-0020 · Refresh replicas between column compactions](doc/adr/0020-replica-columns.md)
 
 ## How to evaluate a change
 

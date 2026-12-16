@@ -550,6 +550,15 @@ commits** of the primary. Median p99 lag fell from **16.52 s to 191 ms**.
 Lag starts at acknowledgement. The primary still had as many as 5,075
 scheduled writes awaiting acknowledgement in one run.
 
+For [imported columns](doc/adr/0020-replica-columns.md), the replica
+updates just the changed rows and indexes between compactions. In a
+[mixed workload](benchmarks/replication/mixed.md) with 2,048 and 8,192 rows,
+a reader checked analytics and search on old and current snapshots
+while the primary compacted every 1,024 writes. At 1,024 scheduled
+writes/s the replica ended all six one-minute trials within **32
+acknowledged writes** of the primary. Each compaction still required
+a full refresh.
+
 ### Loopback service
 
 The [local server](examples/jank/README.md#loopback-service) exposes Datalog

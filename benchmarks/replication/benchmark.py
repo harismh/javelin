@@ -24,11 +24,13 @@ def command(args, label, root):
     return ([binary.resolve(), root, mode, str(args.rows), str(args.writes), str(args.batch)], HERE)
 
 
-def collect(args, label, run, order, rate=None, profiles=None):
+def collect(args, label, run, order, rate=None, profiles=None, mixed=None):
     with tempfile.TemporaryDirectory(prefix="javelin-follow-") as scratch:
         cmd, cwd = command(args, label, Path(scratch))
         if rate:
             cmd.append(str(rate))
+        if mixed is not None:
+            cmd.append(str(args.every))
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
                               timeout=300 + (args.writes // rate if rate else 0))
         lines = list(csv.reader(proc.stdout.splitlines()))
@@ -44,7 +46,9 @@ def collect(args, label, run, order, rate=None, profiles=None):
             width = 2 if event == "write" else (11 if rate else 9)
             profiles[event].append(tuple(map(int, values[width:])))
             values = values[:width]
-        if event == "schedule":
+        if mixed is not None and event in ("compact", "read"):
+            mixed[event].append(tuple(map(int, values)))
+        elif event == "schedule":
             if origin is not None or rate != int(values[1]):
                 raise ValueError("Unexpected write schedule")
             origin = int(values[0])
@@ -59,7 +63,8 @@ def collect(args, label, run, order, rate=None, profiles=None):
             if (through != (len(batches) + 1) * args.batch or size <= 0 or end < start
                     or (batches and start < batches[-1]["published_ns"])):
                 raise ValueError("Invalid sync boundary")
-            if label == "full":
+            compact = mixed is not None and through % args.every == 0
+            if label == "full" or compact or (mixed is not None and label == "previous"):
                 if refresh != "full":
                     raise ValueError("Expected a full snapshot rebuild")
             elif refresh != "incremental" or int(changed) != args.batch:
@@ -76,6 +81,8 @@ def collect(args, label, run, order, rate=None, profiles=None):
                 if not through <= captured <= args.writes:
                     raise ValueError("Capture outside measured history")
                 batches[-1].update(captured=captured, scanned=scanned)
+                if mixed is not None:
+                    batches[-1].update(commits=args.batch + int(compact))
         else:
             raise ValueError(f"Unexpected benchmark event {event}")
     if len(writes) != args.writes or len(batches) != (args.writes // args.batch if following else 0):

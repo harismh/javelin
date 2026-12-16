@@ -3,6 +3,7 @@ import unittest
 from argparse import Namespace
 
 from coordination import PHASES, breakdown, replay
+from mixed import check_mixed
 from sustained import measure
 
 
@@ -53,6 +54,32 @@ class Accounting(unittest.TestCase):
         self.batches[2]["scanned"] = 3
         with self.assertRaisesRegex(ValueError, "scan count"):
             self.trace()
+
+    def test_compactions_are_physical_commits_but_not_user_writes(self):
+        self.args.every, self.args.rate = 4, 4
+        data = ({"mode": "mixed"}, self.writes, self.batches, 0)
+        for batch in self.batches:
+            if batch["through"] % 4:
+                batch.update(refresh="incremental", commits=2)
+            else:
+                batch.update(refresh="full", scanned=3, commits=3)
+                batch["start_ns"] += 30_000_000
+        events = {"compact": [(4, 901_000_000, 925_000_000, 1),
+                              (8, 2_401_000_000, 2_425_000_000, 2)],
+                  "read": [(1, 100, 0), (700_000_000, 710_000_000, 2)]}
+        stats, windows, boundaries = check_mixed(self.args, data, events)
+        self.assertEqual(10, stats["primary_commit_reads"])
+        self.assertEqual(2, stats["full_refreshes"])
+        self.assertEqual(8, windows[-1]["served"])
+        self.assertEqual(800_000_000, boundaries[0]["lag_ns"])
+        self.assertEqual(24_000_000, boundaries[1]["compact_ns"])
+        events["read"].append((800_000_000, 810_000_000, 4))
+        with self.assertRaisesRegex(ValueError, "observation"):
+            check_mixed(self.args, data, events)
+        events["read"].pop()
+        events["compact"][0] = (4, 901_000_000, 950_000_000, 1)
+        with self.assertRaisesRegex(ValueError, "boundary"):
+            check_mixed(self.args, data, events)
 
     def test_idle_source_starts_after_writes(self):
         with self.assertRaisesRegex(ValueError, "primary was idle"):

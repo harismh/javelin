@@ -30,7 +30,7 @@ def measure(args, key, writes, batches, origin, rate):
         # The new exporter reports its actual seek and batch reads.
         scan = key["mode"] == "scan"
         for b in batches:
-            if b["scanned"] != (-1 if scan else args.batch):
+            if b["scanned"] != (-1 if scan else b.get("commits", args.batch)):
                 raise ValueError(f"Unexpected scan count at {b['through']}: {b['scanned']}")
         work = sum(b["captured"] + args.batch if scan else b["scanned"] for b in batches)
         sync = [b["published_ns"] - b["start_ns"] for b in batches]

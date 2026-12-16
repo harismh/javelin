@@ -1,0 +1,122 @@
+(ns replica-column-checks
+  (:require [javelin.columns.delta :as delta]
+            [javelin.columns.transactional :as transactional]
+            [javelin.core :as d]
+            [javelin.wal :as wal]))
+
+(def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :score {:db/valueType :db.type/long}
+             :unit {:db/valueType :db.type/long}
+             :parent {:db/valueType :db.type/ref}
+             :note {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}})
+(def total '[:find (sum ?v) :with ?e :where
+             [?e :score ?s] [?e :unit ?u] [(* ?s ?u) ?v]])
+(def find-note '[:find ?e :in $ ?word :where [(fulltext $ :note ?word) [[?e _ _]]]])
+
+(defn check-same [expected actual]
+  (doseq [k [:revision :entities :ave :vae :vae-revision :identity-index
+             :transactional-base :column-delta]]
+    (assert (= (get expected k) (get actual k)) [k (:revision actual)]))
+  (assert (= (d/q total expected) (d/q total actual)))
+  (doseq [term ["amber" "violet"]]
+    (assert (= (d/q find-note (dissoc expected :search-indexes) term)
+               (d/q find-note actual term)))))
+
+(defn incremental! [replica primary n]
+  (let [result (with-redefs [transactional/entities
+                             (fn [& _] (throw (ex-info "Unexpected base scan" {})))]
+                 (d/sync-replica! replica primary))]
+    (assert (= [:incremental n] [(:refresh result) (:changed-rows result)]))
+    (check-same @primary @replica)))
+
+(let [root (first *command-line-args*)
+      path (str root "/primary") columns (str root "/columns")
+      checkpoint (str root "/base") target (str root "/replica")]
+  (d/with-conn [seed (d/create-conn nil schema)]
+    (d/transact! seed [{:db/id 1 :code "a" :unit 1 :score 11 :note "amber"}
+                       {:db/id 2 :code "b" :unit 1 :score 22 :parent 1}
+                       {:db/id 3 :code "c" :unit 1 :score 33}])
+    (d/export-columns! @seed columns))
+  (d/with-conn [primary (d/create-conn path schema {:wal? true})]
+    (d/fill-transactional-columns! primary columns 11)
+    (d/checkpoint! primary checkpoint)
+    (d/bootstrap-replica! checkpoint target)
+    (let [original
+          (d/with-conn [r (d/open-replica target)]
+            (let [before @r]
+              (check-same @primary before)
+              (d/with-transactional-columns target
+                (fn [pinned]
+                  (d/transact! primary [[:db/add 1 :score 15] [:db/add 2 :parent 3]])
+                  (incremental! r primary 2)
+                  (assert (delta/current @r))
+                  (assert (identical? (get-in before [:entities 3]) (get-in @r [:entities 3])))
+                  ;; Returning one cell to its base removes its binary delta key.
+                  (d/transact! primary [[:db/add 2 :parent 1] [:db/add 1 :score 20]])
+                  (d/transact! primary [[:db/add 1 :score 15]])
+                  (incremental! r primary 1)
+                  (let [old @r]
+                    ;; A pooled edit invalidates fixed-width patches. Complete
+                    ;; replacement rows still suffice for search and analytics.
+                    (d/transact! primary [[:db/add 1 :note "violet"] [:db/retractEntity 3]])
+                    (incremental! r primary 2)
+                    (assert (nil? (:column-delta @r)))
+                    (assert (= #{[1]} (d/q find-note old "amber")))
+                    (assert (= #{} (d/q find-note @r "amber")))
+                    (assert (= [[37]] (d/q total @r)))
+                    (assert (nil? (d/entity @r [:code "c"])))
+                    ;; One transfer crosses a physical base change, with
+                    ;; edits on both sides. Only its final revision may serve.
+                    (d/transact! primary [[:db/add 1 :score 40]])
+                    (d/compact-transactional-columns! primary)
+                    (d/transact! primary [[:db/add 2 :score 50]])
+                    (let [served @r
+                          result (binding [wal/*replica-hook*
+                                           (fn [event]
+                                             (when (= :after-replica-batch event)
+                                               (assert (identical? served @r))
+                                               (assert (= [[37]] (d/q total served)))))]
+                                   (d/sync-replica! r primary))]
+                      (assert (= :full (:refresh result))))
+                    (check-same @primary @r)
+                    (assert (= [[90]] (d/q total @r)))
+                    (assert (= [[70]] (d/q total old)))
+                    (d/transact! primary [[:db/add 1 :score 60]])
+                    (incremental! r primary 1)
+                    (assert (= [[110]] (d/q total @r)))
+                    (assert (= [[66]] (d/q total pinned) (d/q total before))))))
+              before))]
+      (d/with-conn [reopened (d/open-replica target)]
+        (check-same @primary @reopened)
+        (assert (= [[66]] (d/q total original)))
+        (assert (= #{[1]} (d/q find-note original "amber")))))))
+
+;; The restricted column writer journals the same complete replacements
+;; without building a primary row map. Collapse repeated edits at the replica.
+(let [root (first *command-line-args*)
+      path (str root "/restricted") columns (str root "/restricted-columns")
+      checkpoint (str root "/restricted-base") target (str root "/restricted-replica")
+      spec (select-keys schema [:score :unit :parent])]
+  (d/with-conn [seed (d/create-conn nil spec)]
+    (d/transact! seed [{:db/id 1 :score 11 :unit 1}
+                       {:db/id 2 :score 22 :unit 1 :parent 1}])
+    (d/export-columns! @seed columns))
+  (d/fill-columns-lazy! path spec columns 5 {:wal? true})
+  (let [writer (d/open-column-writer path)]
+    (try
+      (d/checkpoint! writer checkpoint)
+      (d/bootstrap-replica! checkpoint target)
+      (d/with-conn [reader (d/open-replica target)]
+        (let [before @reader]
+          (d/transact-columns! writer [[:db/add 1 :score 30] [:db/add 2 :score 55]])
+          (d/transact-columns! writer [[:db/add 1 :score 11] [:db/add 2 :score 44]])
+          (let [receipt (d/sync-replica! reader writer)]
+            (assert (= [:incremental 1] [(:refresh receipt) (:changed-rows receipt)])))
+          (assert (identical? (get-in before [:entities 1]) (get-in @reader [:entities 1])))
+          (assert (= [[33]] (d/q total before)))
+          (assert (= [[55]] (d/q total @reader)))))
+      (finally (d/close-column-writer! writer))))
+  (d/with-conn [reader (d/open-replica target)]
+    (assert (= [[55]] (d/q total @reader)))))
+
+(println :replica-columns-passed)

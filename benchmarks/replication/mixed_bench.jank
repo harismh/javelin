@@ -1,0 +1,138 @@
+(ns mixed-bench
+  "Offer updates during column compaction, replica sync, analytics and full-text reads."
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [replication-driver :as driver]
+            [writes :as w]))
+
+(def schema (assoc w/schema
+              :row/unit {:db/valueType :db.type/long}
+              :row/note {:db/valueType :db.type/string
+                         :db/fulltext true :db.fulltext/autoDomain true}))
+(def total '[:find (sum ?weighted) :with ?e
+             :where [?e :row/score ?s] [?e :row/unit ?u] [(* ?s ?u) ?weighted]])
+(def search '[:find ?e :in $ ?term :where [(fulltext $ :row/note ?term) [[?e _ _]]]])
+
+(defn- word [epoch] (if (even? epoch) "amber" "violet"))
+
+(defn- seed! [primary path rows]
+  (d/with-conn [seed (d/create-conn nil schema)]
+    (doseq [ids (partition-all 128 (range 1 (inc rows)))]
+      (d/transact-ack! seed
+        (mapv (fn [e]
+                (cond-> {:db/id e :row/key e :row/score 0 :row/unit 1 :row/parent 1}
+                  (= e 1) (assoc :row/note (word 0)))) ids)))
+    (d/export-columns! @seed path))
+  (d/fill-transactional-columns! primary path (inc (* 4 rows)))
+  (dotimes [i 256] (d/transact-ack! primary [[:db/add 1 :row/score (- i 255)]]))
+  (d/compact-transactional-columns! primary))
+
+(defn- requests [rows n every]
+  ;; Change the searchable term in the last user transaction of each epoch.
+  (mapv (fn [i forms]
+          (if (zero? (mod i every))
+            (conj forms [:db/add 1 :row/note (word (quot i every))])
+            forms))
+        (range 1 (inc n)) (w/inputs rows n)))
+
+(defn- user-count [physical every]
+  ;; Compaction advances the revision and LSN without adding a user write.
+  (- physical (quot physical (inc every))))
+
+(defn- check-read! [db rows count every]
+  ;; The most recent min(count, rows) scores are consecutive, in any lap.
+  (let [span (min count rows)
+        expected (quot (*' span (- (inc (*' 2 count)) span)) 2)
+        epoch (quot count every)]
+    (w/check! (= [[expected]] (d/q total db)) "Wrong analytical total for revision")
+    (w/check! (and (= #{[1]} (d/q search db (word epoch)))
+                   (empty? (d/q search db (word (inc epoch)))))
+              "Search and analytical snapshots differ")))
+
+(defn- observe! [pinned initial reader rows every]
+  (let [start (w/nanos)
+        current @reader
+        count (user-count (- (:revision current) (:revision initial)) every)]
+    (w/check! (= [[0]] (d/q total pinned)) "Pinned column pages changed")
+    (w/check! (= #{[1]} (d/q search initial "amber")) "Pinned search results changed")
+    (check-read! current rows count every)
+    [start (w/nanos) count]))
+
+(defn- transfer! [reader primary target start initial batch every through]
+  (let [compact? (zero? (mod through every))
+        commits (if compact? (inc batch) batch)
+        a (w/nanos)
+        receipt (d/sync-replica! reader primary {:max-commits commits})
+        b (w/nanos)
+        physical (+ through (quot through every))
+        retained (driver/wal-size target)]
+    (w/check! (= (+ start physical) (:applied-lsn receipt) (:served-lsn receipt)
+                 (:durable-lsn receipt)) "Replica crossed transfer boundary")
+    (w/check! (= (+ (:revision initial) physical) (:revision @reader)) "Wrong served revision")
+    (w/check! (= commits (:scanned-commits receipt)) "Unexpected primary scan")
+    (w/check! (= through (:row/score (d/entity @reader (inc (mod (dec through) (:high-id initial))))))
+              "Stale score")
+    [through a b (:bytes receipt) retained retained 0 (name (:refresh receipt))
+     (:changed-rows receipt -1) (user-count (- (:captured-lsn receipt) start) every) commits]))
+
+(defn- run-mixed! [primary reader target start rows n batch rate every]
+  (let [forms (requests rows n every)
+        initial @reader
+        completed (atom 0)
+        compacted (volatile! [])
+        compact! (fn [i]
+                   (when (zero? (mod i every))
+                     (let [a (w/nanos)
+                           result (d/compact-transactional-columns! primary)
+                           b (w/nanos)]
+                       (w/check! (pos? (:pages result)) "Compaction did not replace pages")
+                       (vswap! compacted conj [i a b (:pages result)]))))]
+    (d/with-transactional-columns target
+      (fn [pinned]
+        ;; Pin the original native pages on this thread until the very last
+        ;; publication. Exercise the queries before starting the clock.
+        (observe! pinned initial reader rows every)
+        (let [writer (future (w/write-scheduled! primary forms completed rate compact!))
+              follower (future
+                         (mapv (fn [through]
+                                 (while (< @completed through)
+                                   (if (realized? writer) @writer (cpp/usleep 50)))
+                                 (transfer! reader primary target start initial batch every through))
+                               (range batch (inc n) batch)))]
+          (try
+            (let [reads (loop [out (transient [])]
+                          (let [sample (observe! pinned initial reader rows every)
+                                out (conj! out sample)]
+                            (if (realized? follower)
+                              (persistent! out)
+                              (do (cpp/usleep 20000) (recur out)))))
+                  steps @follower]
+              (w/check! (= n (last (observe! pinned initial reader rows every))) "Reader behind")
+              (doseq [sample reads] (apply w/emit! "read" sample))
+              (doseq [step steps] (apply w/emit! "batch" step))
+              (doseq [event @compacted] (apply w/emit! "compact" event))
+              @writer)
+            (finally (try @follower (finally @writer)))))))))
+
+(defn -main [root mode rows n batch rate every]
+  (let [rows (parse-long rows) n (parse-long n) batch (parse-long batch)
+        rate (parse-long rate) every (parse-long every)
+        target (str root "/replica") base (str root "/base")]
+    (w/check! (and (= mode "follow") (<= 64 rows) (<= 1 batch rows) (pos-int? rate)
+                   (<= batch every n) (zero? (mod every batch)) (zero? (mod n every)))
+              "Expected whole epochs of complete batches")
+    (d/with-conn [primary (d/create-conn (str root "/primary") schema
+                                        {:wal? true :kv-opts {:mapsize 1024}})]
+      (seed! primary (str root "/columns") rows)
+      (let [start (:applied-lsn (d/checkpoint! primary base))]
+        (d/rotate-journal! primary base)
+        (d/bootstrap-replica! base target)
+        (let [samples (d/with-conn [reader (d/open-replica target)]
+                        (let [samples (run-mixed! primary reader target start rows n batch rate every)]
+                          (driver/check-reader! primary reader)
+                          samples))]
+          (d/with-conn [reopened (d/open-replica target)]
+            (driver/check-reader! primary reopened)
+            (check-read! @reopened rows n every))
+          (w/verify! primary rows n)
+          (w/report! samples))))))

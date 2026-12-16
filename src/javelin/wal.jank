@@ -3,6 +3,7 @@
   (:include "dlmdb.h")
   (:require [clojure.string :as str]
             [javelin.checkpoint-file :as disk]
+            [javelin.columns.delta :as delta]
             [javelin.columns.io :as io]
             [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]
@@ -305,7 +306,9 @@
 
 (defn- replay-row-ids [ids mutations]
   ;; Keep only identities, never a borrowed frame or decoded row payload.
-  ;; A non-row mutation requires a rebuild from the authoritative snapshot.
+  ;; AVE entries and fixed-width cells are derived from the same complete
+  ;; e/ replacements. A page swap, prefix deletion or unknown operation
+  ;; abandons the change set for the entire transfer.
   (when (and ids (some (fn [[op db k]] (and (= op :put) (nil? db) (= "javelin/header" k)))
                        mutations))
     (reduce
@@ -314,6 +317,7 @@
           (or (some? db) (not (#{:put :del} op)) (not (string? k))) (reduced nil)
           (= "javelin/header" k) (if (= op :put) ids (reduced nil))
           (str/starts-with? k "a/") ids
+          (str/starts-with? k delta/key-prefix) ids
           (str/starts-with? k "e/")
           (let [eid (parse-long (subs k 2))]
             (if (and (nat-int? eid) (= k (str "e/" eid))
