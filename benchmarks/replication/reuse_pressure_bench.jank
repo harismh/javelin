@@ -1,0 +1,151 @@
+(ns reuse-pressure-bench
+  "Compare map admission with replay into reusable pages under short reader leases."
+  (:include "dlmdb.h" "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [mixed-bench :as mixed]
+            [replication-driver :as driver]
+            [retention-pages :as pages]
+            [writes :as w]))
+
+(def rows 8192)
+(def writes 8192)
+(def every 1024)
+(def batch 32)
+
+(defn- position [start n] (+ start n (quot n every)))
+
+(defn- pull! [{:keys [primary reader start]} n minimum]
+  (let [commits (- (position start (+ n batch)) (position start n))
+        receipt (d/sync-replica! reader primary {:max-commits commits
+                                                :min-map-headroom-bytes minimum})]
+    (w/check! (and (= (position start (+ n batch)) (:served-lsn receipt)
+                      (:applied-lsn receipt) (:durable-lsn receipt))
+                   (= commits (:scanned-commits receipt))
+                   (= (= writes (+ n batch)) (:caught-up? receipt)))
+              "Wrong transfer boundary")
+    receipt))
+
+(defn- attempt! [trial mode n minimum]
+  (let [reader (:reader trial)
+        stats (d/storage-stats reader)
+        status (d/replica-status reader)
+        before @reader
+        size (driver/wal-size (:path trial))
+        start (w/nanos)
+        result (try (pull! trial n minimum) :ok
+                    (catch cpp/jank.runtime.object_ref error
+                      (let [{:keys [op code]} (ex-data error)]
+                        (cond (= op :replica-map-pressure) :paused
+                              (= code cpp/MDB_MAP_FULL) :full
+                              :else (throw error)))))
+        elapsed (- (w/nanos) start)]
+    (when (= result :paused)
+      (w/check! (and (identical? before @reader) (= status (d/replica-status reader))
+                     (= size (driver/wal-size (:path trial)))) "Refusal changed the replica"))
+    (w/emit! "step" (name mode) n (name result) elapsed (:remaining-bytes stats)
+             (:last-txn stats) (:active-column-readers stats) (:oldest-column-txn stats)
+             (:oldest-column-revision stats))
+    (when (= result :full) (throw (ex-info "Unexpected map exhaustion" {:write n})))
+    result))
+
+(defn- inventory [reader]
+  (store/with-replica-writer reader (fn [handle _] (pages/sample handle true))))
+
+(defn- report-inventory! [phase n sample vanished]
+  (w/emit! "inventory" (name phase) n (:page-size sample) (:last-txn sample)
+           (:high-water-pages sample) (:eligible-free-pages sample)
+           (:reader-retained-pages sample) (:recent-free-pages sample)
+           (:active-readers sample) (:oldest-reader-txn sample) vanished))
+
+(defn- renewed! [trial n]
+  (d/with-transactional-columns (:path trial)
+    (fn [view]
+      (w/check! (= [[(mixed/expected-total rows n)]] (d/q mixed/total view)) "Wrong renewed view")
+      (w/check! (= :ok (attempt! trial :renewed n (:minimum trial))) "Renewed reader was refused"))))
+
+(defn- hold! [path entered release]
+  (d/with-transactional-columns path
+    (fn [view]
+      (deliver entered (:revision view))
+      @release
+      (w/check! (= [[0]] (d/q mixed/total view)) "Held reader changed"))))
+
+(defn- handoff! [held n]
+  ;; The same new reader stays open for the refused and admitted attempts.
+  (d/with-transactional-columns (:path held)
+    (fn [view]
+      (w/check! (= [[(mixed/expected-total rows n)]] (d/q mixed/total view)) "Wrong handoff view")
+      (let [before (inventory (:reader held))
+            stats (d/storage-stats (:reader held))]
+        (w/check! (and (= 1 (:active-readers before) (:active-column-readers stats))
+                       (= (:oldest-reader-txn before) (:oldest-column-txn stats))
+                       (= (:revision view) (:oldest-column-revision stats))
+                       (pos? (:eligible-free-pages before))) "No eligible pages at handoff")
+        (report-inventory! :before n before 0)
+        (w/check! (= :paused (attempt! held :guard n (:minimum held))) "Expected guarded refusal")
+        (w/check! (= :ok (attempt! held :retry n 0)) "Unguarded retry failed")
+        (w/check! (= [[(mixed/expected-total rows n)]] (d/q mixed/total view))
+                  "Retry changed the borrowed revision")
+        (let [after (inventory (:reader held))
+              vanished (count (remove (:free-ids after) (:free-ids before)))]
+          (w/check! (and (= 1 (:active-readers after))
+                         (= (:oldest-reader-txn before) (:oldest-reader-txn after))
+                         (> (:last-txn after) (:last-txn before))) "Reader changed during retry")
+          (report-inventory! :after n after vanished))))))
+
+(defn- run-pair! [primary root start minimum]
+  (let [held-path (str root "/held") renewed-path (str root "/renewed")
+        held {:primary primary :path held-path :start start :minimum minimum}
+        renewed {:primary primary :path renewed-path :start start :minimum minimum}]
+    (d/with-conn [hr (d/open-replica held-path)]
+      (d/with-conn [rr (d/open-replica renewed-path)]
+        (let [held (assoc held :reader hr) renewed (assoc renewed :reader rr)
+              entered (promise) release (promise)
+              worker (future (hold! held-path entered release))]
+          (try
+            (loop [left 10000]
+              (when-not (realized? entered)
+                (w/check! (and (pos? left) (not (realized? worker))) "Held reader did not enter")
+                (cpp/usleep 1000)
+                (recur (dec left))))
+            (w/check! (= (:revision @hr) @entered) "Wrong initial reader")
+            (let [crossing
+                  (loop [n 0]
+                    (w/check! (< n writes) "No guard crossing")
+                    (if (< (:remaining-bytes (d/storage-stats hr)) minimum) n
+                      (do (w/check! (= :ok (attempt! held :held n minimum)) "Early guard refusal")
+                          (renewed! renewed n)
+                          (recur (+ n batch)))))]
+              (deliver release true)
+              @worker
+              (loop [n crossing]
+                (when (< n writes)
+                  (handoff! held n)
+                  (renewed! renewed n)
+                  (recur (+ n batch)))))
+            (finally (deliver release true) @worker)))
+        (doseq [reader [hr rr]]
+          (driver/check-reader! primary reader)
+          (mixed/check-read! @reader rows writes every)
+          (w/check! (zero? (:active-column-readers (d/storage-stats reader))) "Leaked reader"))))))
+
+(defn -main [root mib]
+  (let [mib (parse-long mib) size (*' mib 1048576) base (str root "/base")]
+    (w/check! (contains? #{8 16 32} mib) "Expected 8, 16 or 32 MiB")
+    (d/with-conn [primary (d/create-conn (str root "/primary") mixed/schema
+                                        {:wal? true :kv-opts {:mapsize mib}})]
+      (mixed/seed! primary (str root "/columns") rows)
+      (let [start (:applied-lsn (d/checkpoint! primary base))]
+        (d/rotate-journal! primary base)
+        (doseq [epoch (partition every (mixed/requests rows writes every))]
+          (doseq [tx epoch] (d/transact-ack! primary tx))
+          (d/compact-transactional-columns! primary))
+        (doseq [name ["held" "renewed"]] (d/bootstrap-replica! base (str root "/" name)))
+        (run-pair! primary root start (quot size 4))
+        (doseq [name ["held" "renewed"]]
+          (d/with-conn [reopened (d/open-replica (str root "/" name))]
+            (driver/check-reader! primary reopened)
+            (mixed/check-read! @reopened rows writes every)))
+        (w/verify! primary rows writes)
+        (w/emit! "verified" mib start writes every batch (quot size 4))))))

@@ -56,7 +56,25 @@ points, the exact threshold, unchanged journal length, duplicate replay
 and same-connection retry. The [paired trials](../../benchmarks/replication/pressure.md)
 compare paused transfers with real map failures on the same journal.
 
-Before selecting a default, measure missed warnings for large individual
-commits and unnecessary pauses with reusable pages. Preserve old
-snapshots, verify recovery after partial native replay and keep the
-disabled path free of map sampling.
+## M8 outcome on December 16, 2026
+
+Keep the default at zero. A threshold can give a caller time to
+finish long reads. It cannot predict whether a transfer will fit.
+
+- In the [reuse trial](../../benchmarks/replication/pressure.md#when-the-check-pauses-too-early),
+  DLMDB reused free pages for all 530 transfers that the guard refused
+  after a long read ended. Each retry kept the same newer view pinned.
+- The [boundary tests](../../test/jank/replica_pressure_limits.jank)
+  exhausted the map with one large compaction and with a reader that
+  entered after admission. Both failures left the old root readable.
+- Four [process exits](../../test/jank/pressure_recovery.jank) covered
+  refusal and partial replay on both transfer paths. A refusal preserved
+  the exact journal prefix. After partial replay, the first reopen
+  finished the durable suffix. Repeating the transfer added no frames.
+- The [disabled checks](../../test/jank/replica_pressure.jank) make the
+  capacity sampler throw if invoked. Both omitted and explicit zero
+  thresholds still applied new commits with a reader present.
+
+Full free-list scans remain in the benchmark. Adding them to every
+transfer would still leave the size of the next allocation and the
+arrival of later readers unresolved.

@@ -293,9 +293,11 @@ one column view held across 60 compactions blocked reuse of **390.4 MiB**
 of DLMDB pages. An ordinary snapshot at the same revision blocked **none**.
 Use an ordinary snapshot when you need to keep a revision between queries.
 For long scans, [`(d/storage-stats replica)`](examples/jank/README.md#storage-diagnostics)
-shows the oldest active column read and how much of the map remains unused. A replica can
+shows the oldest active column read and the unused tail of the map.
+A replica can
 [pause before appending new commits](benchmarks/replication/pressure.md)
-while those reads prevent it from growing the map.
+while those reads prevent resizing. This check is opt-in because
+DLMDB can reuse pages even when little space remains at the end.
 
 ### Incoming references
 

@@ -330,10 +330,10 @@ previously blocked pages. The next 61,440 writes fit in the existing file.
 
 ## M8 Pause replica replay under map pressure
 
-How much warning does a caller get before a replica needs to grow its
-mapping? `d/storage-stats` reports the oldest local column reader and
-the unused tail of the map. A caller can set `:min-map-headroom-bytes`
-to pause before journal append while readers prevent resizing.
+**M8 complete. Keep the check opt-in.** `d/storage-stats` reports the
+oldest local column reader and the unused tail of the map. A caller can
+set `:min-map-headroom-bytes` to pause before journal append while
+readers prevent resizing. The default stays at zero.
 
 In the [small-map experiment](benchmarks/replication/pressure.md), two
 column reads overlapped on 8, 16 and 32 MiB replicas. When the unused
@@ -342,10 +342,16 @@ successful transfers left. After the oldest reader finished, the newer
 one still prevented resizing. Once both finished, all three guarded
 replicas caught up on their original connections.
 
-Next, test a large compaction that consumes the remaining space in a
-single transfer. Measure how often the check pauses unnecessarily when
-free pages below the high-water mark can satisfy the next allocation.
-Keep the threshold opt-in while those two cases remain open.
+The [follow-up trial](benchmarks/replication/pressure.md#when-the-check-pauses-too-early)
+replaced a long read with short ones. The same 25% threshold refused
+530 transfers. All 530 fit under the same readers when retried with
+the check disabled. DLMDB reused pages below the high-water mark.
+
+The check can also [miss a failure](benchmarks/replication/pressure.md#when-the-check-misses-a-failure).
+A single compaction can consume more than the remaining tail, and a
+reader can start after admission. The [crash tests](benchmarks/recovery/README.md#what-survived-a-restart)
+verified that live and sealed transfers recover from the last native
+commit without publishing a partial result or duplicating journal entries.
 
 [ADR-0021 · Pause replica replay under map pressure](doc/adr/0021-replica-map-pressure.md)
 

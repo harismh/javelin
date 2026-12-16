@@ -1,0 +1,102 @@
+(ns pressure-recovery
+  "Crash an actual small-map replica with an overlapping sealed or live suffix."
+  (:include "dlmdb.h" "unistd.h")
+  (:require [javelin.core :as d]))
+
+(def schema
+  {:score {:db/valueType :db.type/long}
+   :note {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+   :payload {:db/valueType :db.type/string :db/noindex true}})
+
+(defn- payload [] (apply str (repeat 1024 (apply str (repeat 1024 "x")))))
+
+(defn init! [root]
+  (let [columns (str root "/columns") base (str root "/base") target (str root "/replica")]
+    (d/with-conn [seed (d/create-conn nil schema)]
+      (d/transact! seed [{:db/id 1 :score 1 :note "amber"}])
+      (d/export-columns! @seed columns))
+    (d/with-conn [primary (d/create-conn (str root "/live") schema {:wal? true :kv-opts {:mapsize 1}})]
+      (d/fill-transactional-columns! primary columns 2)
+      (d/checkpoint! primary base)
+      (d/bootstrap-replica! base target)
+      ;; Serve a real journal prefix. The sealed input overlaps this commit.
+      (d/transact! primary [[:db/add 1 :score 2]])
+      (d/with-conn [reader (d/open-replica target)]
+        (assert (= 2 (:served-lsn (d/sync-replica! reader primary)))))
+      ;; The first native group ends at the compaction. The last commit
+      ;; alone needs more than the follower's entire 1 MiB mapping.
+      (doseq [score (range 3 18)]
+        (d/transact-ack! primary [[:db/add 1 :score score]]))
+      (d/compact-transactional-columns! primary)
+      (d/transact! primary [[:db/add 1 :score 19] [:db/add 1 :note "violet"]
+                            [:db/add 1 :payload (payload)]])
+      (d/export-journal! primary base (str root "/segment")))))
+
+(defn- rejected [f]
+  (try (f) nil (catch cpp/jank.runtime.object_ref e (ex-data e))))
+
+(defn- check-state! [reader expected]
+  (let [{:keys [revision served-lsn applied-lsn durable-lsn received-lsn recovery-required?] :as status}
+        (d/replica-status reader)]
+    (assert (= expected [revision served-lsn applied-lsn durable-lsn received-lsn recovery-required?]) status)))
+
+(defn- check-root! [db revision]
+  (let [row (d/entity db 1)
+        find '[:find ?e :in $ ?word :where [(fulltext $ :note ?word) [[?e _ _]]]]
+        final? (= revision 19)]
+    (assert (= revision (:revision db) (:score row)))
+    (assert (= (when final? (payload)) (:payload row)))
+    (assert (= #{[1]} (d/q find db (if final? "violet" "amber"))))
+    (assert (empty? (d/q find db (if final? "amber" "violet"))))))
+
+(defn check-recovered! [target revision]
+  (d/with-conn [reader (d/open-replica target)]
+    (check-state! reader [revision revision revision revision revision false])
+    (check-root! @reader revision)
+    (assert (zero? (:borrowed-readers (d/storage-stats reader))))))
+
+(defn- stop-pinned! [reader pull view phase]
+  (let [snapshot @reader before (d/replica-status reader)
+        {:keys [map-bytes remaining-bytes last-txn]} (d/storage-stats reader)
+        minimum (quot map-bytes 4)
+        paused? (= phase "paused")
+        _ (assert (< 0 minimum remaining-bytes))
+        error (rejected #(pull (if paused? (inc remaining-bytes) minimum)))]
+    (if paused?
+      (do
+        (assert (= :replica-map-pressure (:op error)) error)
+        (assert (= before (d/replica-status reader)))
+        (assert (= last-txn (:last-txn (d/storage-stats reader)))))
+      (do
+        (assert (= cpp/MDB_MAP_FULL (:code error)) error)
+        (check-state! reader [2 2 18 19 19 true])
+        (assert (= (inc last-txn) (:last-txn (d/storage-stats reader))))
+        ;; A durable suffix cannot be retried or trimmed on this handle.
+        (assert (some? (rejected #(pull 0))))
+        (assert (some? (rejected #(d/trim-replica! reader))))
+        (check-state! reader [2 2 18 19 19 true])))
+    (assert (identical? snapshot @reader))
+    (check-root! snapshot 2)
+    (assert (= 2 (:revision view) (:score (d/entity view 1))))
+    ;; Leave the native reader live. No finally, transaction release or close.
+    (cpp/_exit 77)))
+
+(defn exercise! [root mode phase]
+  (let [target (str root "/replica")]
+    (d/with-conn [primary (d/get-conn (str root "/live"))]
+      (d/with-conn [reader (d/open-replica target)]
+        (let [pull (fn [minimum]
+                     (let [opts {:min-map-headroom-bytes minimum}]
+                       (if (= mode "pressure-live")
+                         (d/sync-replica! reader primary opts)
+                         (d/apply-replica-segment! reader (str root "/segment") opts))))]
+          (case phase
+            ("paused" "full")
+            (d/with-transactional-columns target #(stop-pinned! reader pull % phase))
+            "retry"
+            (do
+              (pull 1048576)
+              (check-state! reader [19 19 19 19 19 false])
+              (check-root! @reader 19)
+              (doseq [k [:entities :ave :vae :identity-index]]
+                (assert (= (get @primary k) (get @reader k)) k)))))))))

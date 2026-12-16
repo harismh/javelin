@@ -1,6 +1,7 @@
 (ns replica-pressure-checks
   (:include "filesystem")
   (:require [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
             [javelin.wal :as wal]))
 
 (defn rejected [f]
@@ -48,6 +49,21 @@
     (d/transact! primary [[:db/add 1 :score 2]])
     (d/compact-transactional-columns! primary)
     (d/export-journal! primary checkpoint segment)
+    ;; Omitted and zero thresholds must skip native sampling even with
+    ;; borrowed columns and a nonempty suffix that needs to be applied.
+    (doseq [mode [:default :zero]]
+      (let [target (str root "/" (name mode))]
+        (d/bootstrap-replica! checkpoint target)
+        (d/with-conn [reader (d/open-replica target)]
+          (d/with-transactional-columns target
+            (fn [old]
+              (with-redefs [lmdb/map-capacity
+                            (fn [_] (throw (ex-info "Disabled guard sampled the map" {})))]
+                (if (= mode :default)
+                  (d/sync-replica! reader primary)
+                  (d/apply-replica-segment! reader segment {:min-map-headroom-bytes 0})))
+              (assert (= 1 (:score (d/entity old 1))))
+              (assert (= 2 (:score (d/entity @reader 1)))))))))
     (doseq [mode [:live :sealed :equal]]
       (let [target (str root "/" (name mode))]
         (d/bootstrap-replica! checkpoint target)

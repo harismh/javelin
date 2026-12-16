@@ -7,6 +7,11 @@ readers prevented resizing. A check before journal append gave callers
 **11 to 39 transfers** of warning on 8–32 MiB maps. After both readers
 finished, the guarded replicas resumed without reopening.
 
+The [reuse trial](pressure.md#when-the-check-pauses-too-early) shows
+why that check stays optional. After a long reader finished, all
+**530 refused transfers** fit when retried with the same short reader
+and the check disabled. DLMDB reused existing pages in every case.
+
 In the [native page experiment](retention.md), a column view held for
 61,440 writes blocked reuse of **390.4 MiB**. A view renewed once per
 compaction blocked **5.5 MiB** at the last boundary. An ordinary snapshot

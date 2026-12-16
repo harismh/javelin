@@ -20,13 +20,14 @@ case "${1:-}" in
   mixed) module=mixed-bench; bench=${JAVELIN_REPLICATION_BENCH:-"$root/benchmarks/replication"} ;;
   retention) module=retention-bench; bench="$root/benchmarks/replication" ;;
   pressure) module=pressure-bench; bench="$root/benchmarks/replication" ;;
+  reuse-pressure) module=reuse-pressure-bench; bench="$root/benchmarks/replication" ;;
   replication-base) module=replication-base; bench="$root/benchmarks/replication" ;;
   column-backup) module=column-backup-bench; bench="$root/benchmarks/recovery" ;;
   recovery) module=recovery-driver; bench="$root/test/jank" ;;
   lookup) module=allocator.lookup-probe; bench="$root/benchmarks/ycsb" ;;
   point-costs) module=allocator.point-costs; bench=${JAVELIN_YCSB_BENCH:-"$root/benchmarks/ycsb"} ;;
   allocator) module=allocator.allocator-probe; bench="$root/benchmarks/ycsb" ;;
-  *) echo "Usage: $0 job|analytics|composition|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|revisions|checkpoints|replication|mixed|retention|pressure|replication-base|column-backup|recovery|lookup|point-costs|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
+  *) echo "Usage: $0 job|analytics|composition|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|revisions|checkpoints|replication|mixed|retention|pressure|reuse-pressure|replication-base|column-backup|recovery|lookup|point-costs|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1

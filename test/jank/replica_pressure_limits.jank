@@ -1,0 +1,169 @@
+(ns replica-pressure-limits
+  (:include "dlmdb.h" "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
+            [javelin.wal :as wal]))
+
+(def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :score {:db/valueType :db.type/long}
+             :parent {:db/valueType :db.type/ref}
+             :note {:db/valueType :db.type/string :db/noindex true}})
+(def answer '[:find ?code ?score :where [?e :code ?code] [?e :score ?score]])
+
+(defn rejected [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e (or (ex-data e) {}))))
+
+(defn await! [job]
+  (loop [left 1000]
+    (if (realized? job) @job
+      (do
+        (assert (pos? left) "Timed out waiting for the late column reader")
+        (cpp/usleep 10000)
+        (recur (dec left))))))
+
+(defn clamp-map! [follower]
+  ;; Use a smaller local map without changing data or persisted capacity.
+  ;; This fresh follower has not acquired any cursor or reusable probe slot.
+  (let [{:keys [page-size high-water-pages borrowed-readers]} (d/storage-stats follower)
+        bytes (*' page-size (+' high-water-pages 5))]
+    (assert (zero? borrowed-readers))
+    (store/with-replica-writer follower
+      (fn [handle _]
+        (lmdb/locked handle
+          (fn []
+            (assert (zero? @(:readers handle)))
+            (assert (every? #(nil? @%) (:probe-slots handle)))
+            (assert (nil? (some-> (:probe handle) deref)))
+            (lmdb/check :test-mapsize
+              (cpp/mdb_env_set_mapsize (cpp/unbox (:* MDB_env) (:env handle)) (cpp/size_t bytes)))))))
+    (let [limited (d/storage-stats follower)]
+      (assert (= bytes (:map-bytes limited)))
+      (assert (= 4 (:remaining-pages limited)))
+      (assert (= (*' 4 page-size) (:remaining-bytes limited)))
+      limited)))
+
+(defn assert-failed! [follower old before through error]
+  (assert (= cpp/MDB_MAP_FULL (:code error)) error)
+  (assert (identical? old (d/db follower)))
+  (assert (= (assoc before :received-lsn through :durable-lsn through :recovery-required? true)
+             (d/replica-status follower)))
+  (assert (= :replica-lag (:op (rejected #(d/replica-db follower (inc (:revision old))))))))
+
+(defn run-transfer! [follower target segment through old minimum mode]
+  (let [before (d/replica-status follower)
+        events (atom [])
+        pin-count (fn [] (:active-column-readers (d/storage-stats follower)))
+        pull #(d/apply-replica-segment! follower segment {:min-map-headroom-bytes minimum})]
+    (case mode
+      :existing
+      (d/with-transactional-columns target
+        (fn [pinned]
+          (assert (= 1 (pin-count)))
+          (let [error (binding [wal/*replica-hook* #(swap! events conj %)] (rejected pull))]
+            (assert-failed! follower old before through error)
+            (assert (= (d/q answer old) (d/q answer pinned))))))
+
+      :late
+      (do
+        ;; With a reader already present the same request pauses before append.
+        (d/with-transactional-columns target
+          (fn [_] (assert (= :replica-map-pressure (:op (rejected pull))))))
+        (assert (= before (d/replica-status follower)))
+        (let [entered (promise)
+              release (promise)
+              worker (atom nil)
+              hook
+              (fn [phase]
+                (swap! events conj phase)
+                ;; This hook runs after admission and append, before fsync
+                ;; or native replay.
+                (when (= phase :before-replica-sync)
+                  (assert (zero? (pin-count)))
+                  (assert (= through (:received-lsn (d/replica-status follower))))
+                  (reset! worker
+                    (future
+                      (try
+                        (d/with-transactional-columns target
+                          (fn [pinned]
+                            (deliver entered :ready)
+                            @release
+                            (d/q answer pinned)))
+                        (catch cpp/jank.runtime.object_ref e
+                          (when-not (realized? entered) (deliver entered :failed))
+                          (throw e)))))
+                  (assert (= :ready (await! entered)))
+                  (assert (= 1 (pin-count)))))]
+          (try
+            (assert (zero? (pin-count)))
+            (let [error (binding [wal/*replica-hook* hook] (rejected pull))]
+              (assert-failed! follower old before through error)
+              (assert (= 1 (pin-count))))
+            (finally
+              (deliver release true)
+              (when-let [job @worker]
+                (assert (= (d/q answer old) (await! job)))))))))
+    (assert (= [:before-replica-sync :after-replica-sync :before-replica-batch] @events))
+    (assert (zero? (pin-count)))
+    (assert (identical? old @follower))
+    (assert (:recovery-required? (d/replica-status follower)))
+    (assert (some? (rejected pull)))))
+
+(let [root (first *command-line-args*)
+      cols (str root "/columns")
+      base (str root "/base")
+      compact-segment (str root "/compact")
+      edited-segment (str root "/compact-and-edit")]
+  (d/with-conn [seed (d/create-conn nil schema)]
+    (d/transact! seed [{:db/id 1 :code "a" :score 10 :note "seed"}
+                       {:db/id 2 :code "b" :score 20 :parent 1}])
+    (d/export-columns! @seed cols))
+  (d/with-conn [primary (d/create-conn (str root "/primary") schema {:wal? true :kv-opts {:mapsize 16}})]
+    (let [page (:page-size (d/storage-stats primary))
+          payload (str (cpp/std.string (cpp/size_t (*' 64 page)) (cpp/char 120)))]
+      (d/fill-transactional-columns! primary cols 6)
+      ;; Compaction must allocate a new pool before clearing this live row.
+      (d/transact! primary [[:db/add 1 :note payload]])
+      (let [checkpoint (d/checkpoint! primary base)
+            compaction (d/compact-transactional-columns! primary)
+            compact-receipt (d/export-journal! primary base compact-segment)
+            compact-view @primary
+            _ (d/transact! primary [[:db/add 2 :score 25] [:db/retract 2 :parent 1]])
+            edited-receipt (d/export-journal! primary base edited-segment)]
+        (assert (= (inc (:applied-lsn checkpoint)) (:through compact-receipt)))
+        (assert (= (inc (:through compact-receipt)) (:through edited-receipt)))
+        (assert (> (get-in compaction [:copy-stats :pool-bytes]) (*' page 64)))
+        (doseq [[mode segment transfer expected]
+                [[:existing compact-segment compact-receipt compact-view]
+                 [:late edited-segment edited-receipt @primary]]]
+          (let [target (str root "/" (name mode))
+                through (:through transfer)]
+            (d/bootstrap-replica! base target)
+            (let [[old limited minimum]
+                  (d/with-conn [follower (d/open-replica target)]
+                    (let [old @follower
+                          limited (clamp-map! follower)
+                          minimum (if (= mode :existing) page (inc (:remaining-bytes limited)))]
+                      (assert (= #{["a" 10] ["b" 20]} (d/q answer old)))
+                      (run-transfer! follower target segment through old minimum mode)
+                      [old limited minimum]))]
+              (d/with-conn [follower (d/open-replica target)]
+                (let [status (d/replica-status follower)]
+                  (assert (= [through through through through false]
+                             ((juxt :received-lsn :durable-lsn :applied-lsn :served-lsn :recovery-required?) status)))
+                  (doseq [key [:revision :entities :ave :vae :identity-index]]
+                    (assert (= (get expected key) (get @follower key)) key))
+                  (assert (= (d/q answer expected) (d/q answer @follower)))
+                  (assert (= (d/entity expected [:code "b"]) (d/entity @follower [:code "b"])))
+                  (d/with-transactional-columns target
+                    (fn [current]
+                      (assert (= (d/q answer expected) (d/q answer current)))
+                      (assert (= payload (:note (d/entity current 1))))))
+                  (assert (= #{["a" 10] ["b" 20]} (d/q answer old)))
+                  (println {:scenario mode :page-bytes page :tail-bytes (:remaining-bytes limited)
+                            :minimum-bytes minimum :local-map-bytes (:map-bytes limited) :wal-body-bytes (:bytes transfer)
+                            :pool-bytes (get-in compaction [:copy-stats :pool-bytes])
+                            :checkpoint-lsn (:applied-lsn checkpoint) :recovered-lsn through}))))))))))
+
+(println :replica-pressure-limits-passed)

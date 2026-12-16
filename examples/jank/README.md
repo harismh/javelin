@@ -337,18 +337,21 @@ space before appending new commits.
 ```
 
 The same option works with `d/apply-replica-segment!`. It accepts a
-nonnegative integer and defaults to zero. With a borrowed view and
-less than the requested space, the call
-throws with `:op :replica-map-pressure` in `ex-data`. The journal,
-watermarks and published snapshot stay unchanged. Finish the callbacks
-and retry on the same connection. A newer reader can still prevent
-resizing after the oldest one finishes. With no borrowed views, the
-replica can reuse pages or grow its map. Empty transfers and verified
-duplicates can always pass this check.
+nonnegative integer and defaults to zero, which skips the check. A
+positive minimum applies only when a column reader prevents resizing
+and the transfer has new work. The check reserves no space.
 
-This [check](../../benchmarks/replication/pressure.md) reserves no space.
-A large commit or a reader starting during replay can still lead to
-`MDB_MAP_FULL`. In that case inspect `:recovery-required?` below.
+| Signal | What to do |
+| --- | --- |
+| `:op :replica-map-pressure` in `ex-data` | Finish the borrowed reads and retry on the same connection. The journal, watermarks and published snapshot are unchanged. |
+| `MDB_MAP_FULL` during replay | Check `(:recovery-required? (d/replica-status reader))`. If true, finish the reads, close and reopen the replica to replay the durable suffix before pulling more work. |
+
+A newer reader can still prevent resizing after the oldest one
+finishes. The unused tail can stay small even when DLMDB has
+[reusable pages](../../benchmarks/replication/pressure.md#when-the-check-pauses-too-early).
+A large commit or a reader starting after admission can
+[exhaust the map](../../benchmarks/replication/pressure.md#when-the-check-misses-a-failure)
+despite a successful check.
 
 The replica verifies and syncs all unseen frames before applying them.
 One native transaction covers up to 16 journal commits or 8 MiB of

@@ -153,6 +153,35 @@ def exercise(binary, tmp):
         run(case, "follow-batched")
         restart(case / "replica", 20, action="check-batch-replica")
 
+    # Stop with the scoped reader still pinned. A pre-append refusal must
+    # preserve the exact journal prefix. A real map failure after one native
+    # batch must recover only its durable suffix, even on repeated restart.
+    pressure = tmp / "pressure"
+    pressure.mkdir()
+    run(pressure, "pressure-init")
+    prefix = (pressure / "replica/javelin.wal").read_bytes()
+    check(prefix, "Expected an existing replica journal prefix")
+    for mode in ("pressure-live", "pressure-sealed"):
+        for phase, applied, served in (("paused", 2, 2), ("full", 18, 19)):
+            case = clone(pressure, f"{mode}-{phase}")
+            replica = case / "replica"
+            journal = replica / "javelin.wal"
+            run(case, mode, phase, stop=True)
+            after = journal.read_bytes()
+            check(after.startswith(prefix) and (after == prefix) == (phase == "paused"),
+                  "Unexpected journal change under reader pressure")
+            run(replica, "check-native-marker", applied)
+            restart(replica, served, action="check-pressure")
+            check(journal.read_bytes() == after, "Recovery rewrote the durable journal")
+            run(case, mode, "retry")
+            complete = journal.read_bytes()
+            check(complete.startswith(prefix) and len(complete) > len(prefix), "Missing suffix")
+            if phase == "full":
+                check(complete == after, "Reappended the recovered suffix")
+            run(case, mode, "retry")
+            restart(replica, 19, action="check-pressure")
+            check(journal.read_bytes() == complete, "Retry duplicated journal frames")
+
     for fmt in ("copy", "blocks"):
         path = clone(original, fmt)
         run(path, fmt, "before-publish", stop=True)

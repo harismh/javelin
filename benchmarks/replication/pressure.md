@@ -1,10 +1,10 @@
 # Can a replica pause before its map fills?
 
-**All three replicas that paused resumed on the same connection.** With
-the check disabled, all three hit `MDB_MAP_FULL` after writing new
-journal frames and had to reopen. Both paths caught up to the same
-8,192 writes and eight compactions. Their original immutable snapshots
-remained readable.
+**Keep the threshold opt-in.** It gave callers 11–39 transfers of
+warning while two long reads pinned the map. In a separate experiment,
+replacing a long read with short reads let DLMDB reuse pages.
+All 530 transfers that the threshold refused in that phase succeeded
+on immediate retry with the same reader pinned.
 
 ## How much warning did the caller get?
 
@@ -25,6 +25,11 @@ from the start of its first transfer below the threshold to the start
 of its failed transfer. The journal was already complete and the replica
 replayed it without pacing. A caller polling once a second could miss
 the entire interval. An in-transfer check gives it time to act.
+
+All three guarded replicas resumed on the same connection. The three
+controls hit `MDB_MAP_FULL` after journal append and had to reopen.
+Both paths caught up to the same 8,192 writes and eight compactions.
+Their original immutable snapshots remained readable.
 
 [Summary](results/pressure/summary.csv) ·
 [All 558 attempts while readers held pages](results/pressure/attempts.csv)
@@ -48,6 +53,66 @@ transfer synced through journal position 1,731. DLMDB committed through
 1,715. Readers continued seeing 1,699, the last complete publication.
 Reopening applied the remaining durable entries before the next pull.
 The guarded path left all three positions at 1,347 during both pauses.
+
+## When the check pauses too early
+
+The [page reuse trial](reuse_pressure_bench.jank) asks how much of the
+unused tail a transfer actually needs. One replica held its initial
+reader until the tail fell below 25%. It then released that reader and
+borrowed the latest revision for each subsequent transfer. A second
+replica borrowed a fresh view per transfer from the start.
+
+| Map | Writes at release | Eligible pages on first retry | Refusals | Successful retries | High-water growth |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 MiB | 1,088 | 351 | 222 | 222 | 0 pages |
+| 16 MiB | 2,208 | 731 | 187 | 187 | 0 pages |
+| 32 MiB | 4,320 | 1,492 | 121 | 121 | 0 pages |
+
+The first inventory runs after the replacement reader opens, before
+the next write. The [sampler](retention.md#counting-pages) classifies
+pages against that reader's transaction ID.
+
+After each refusal the driver retried **the same transfer under the
+same read transaction**, setting the minimum to zero. Each retry took
+at least one previously free page back into use, potentially for free
+list maintenance. No retry extended the committed address range. The
+530 retries included 17 batches with a compaction. All 768 transfers
+on the replicas using short reads throughout passed the original check.
+
+This deliberately recreates an unfavorable case for a fixed threshold.
+The numbers apply to this journal and these reader lifetimes. A larger
+allocation may still need a contiguous span that the free list cannot
+supply. The trial disables the guard to measure what fits. A caller
+handling live traffic should finish the borrowed reads before retrying.
+
+[Summary](results/reuse-pressure/summary.csv) ·
+[Transfer attempts](results/reuse-pressure/steps.csv) ·
+[Native page inventories](results/reuse-pressure/inventory.csv)
+
+## When the check misses a failure
+
+The [boundary tests](../../test/jank/replica_pressure_limits.jank) leave
+four appendable pages on a fresh, idle replica by reducing its local
+mapping for the test. Each page was 16 KiB on this machine. Both cases
+start at journal position 2.
+
+| Transfer | Why the replica admitted it | What happened |
+| --- | --- | --- |
+| One compaction | A pinned reader held the map. The 64 KiB tail exceeded the 16 KiB minimum. | The new string pool alone needed just over 1 MiB. The journal reached position 3. |
+| Compaction and an edit | No reader held the map when the replica checked it. | A reader arrived after append and before journal sync. It prevented resizing during replay. The journal reached position 4. |
+
+For the second transfer, the same minimum of 65,537 bytes rejected
+the request when a reader was present from the start. Both admitted
+transfers hit `MDB_MAP_FULL`. The old snapshot stayed readable at
+position 2. Finishing the callbacks freed the pins, but the replica
+already had a durable suffix. Reopening brought its rows, indexes and
+query answers into agreement with the primary.
+
+The [crash tests](../recovery/README.md#what-survived-a-restart) cover
+a different failure point. More than 25% of the map was unused when
+the check ran. A first batch of 16 commits succeeded, then a single
+large value exhausted the map. Both live and sealed transfers
+recovered from the persisted marker without duplicating the first batch.
 
 ## Using the check
 
@@ -73,7 +138,7 @@ the check. The caller gets no reservation or guaranteed warning time.
 
 ## Reproduce
 
-The [driver](pressure_bench.jank) uses the [mixed workload](refresh.md)
+The [original driver](pressure_bench.jank) uses the [mixed workload](refresh.md)
 with 8,192 imported rows, 256 warm-up writes and a checkpoint. The
 primary changes a score and a parent per write, changes a full-text term
 every 1,024 writes and compacts at each term change. Each map size runs
@@ -90,13 +155,30 @@ The clock times include the driver's checks and sampling between pulls.
 We used the M8 changes on top of Javelin `3f90dac0`, jank 0.1-alpha at
 `-O 3` and stock synchronous DLMDB with 16 KiB pages on an Apple M4 Pro
 with 24 GiB of memory running macOS 27.0.1.
-[Build fingerprints](results/pressure/hashes.json) follow the
-[M6 convention](coordination.md#how-we-measured).
+The [reuse experiment](reuse_pressure.py) uses the same engine at
+`d040a863` and the same workload, page size and build settings. It runs
+one pair per map size, alternating between the two replicas on each
+batch. The driver checks the borrowed sum before and after each retry,
+then verifies both replicas against the primary before and after reopen.
+We repeated all three pairs. Both runs produced identical page inventories
+and transfer outcomes. The linked data records the second run.
+The [original](results/pressure/hashes.json) and
+[reuse](results/reuse-pressure/hashes.json) build fingerprints follow
+the [M6 convention](coordination.md#how-we-measured).
 
 ```sh
 script/build-jank-dlmdb
 work=$(mktemp -d)
 script/build-jank-benchmark pressure src "$work/bin"
 python3 -B benchmarks/replication/pressure.py "$work/bin/pressure-bench" "$work/results"
+script/build-jank-benchmark reuse-pressure src "$work/bin"
+python3 -B benchmarks/replication/reuse_pressure.py "$work/bin/reuse-pressure-bench" "$work/reuse"
 python3 -B -m unittest discover -s benchmarks/replication
+```
+
+Run the boundary tests and crash harness with the [regression suite](../../script/test-jank).
+
+```sh
+script/build-jank-benchmark recovery
+script/test-jank --recovery-binary target/jank/recovery/recovery-driver
 ```

@@ -6,7 +6,8 @@
             [javelin.index :as index]
             [javelin.lmdb :as lmdb]
             [javelin.wal :as wal]
-            [javelin.wal-segment :as segment]))
+            [javelin.wal-segment :as segment]
+            [pressure-recovery :as pressure]))
 
 (def schema {:code {:db/valueType :db.type/string :db/unique :db.unique/identity}
              :score {:db/valueType :db.type/long}
@@ -248,6 +249,9 @@
         (fn [txn]
           (check (= arg (or (lmdb/lookup txn "javelin/wal-applied") "0")))))
       "check-batch-replica" (check-batch-replica! root (parse-long arg))
+      "pressure-init" (pressure/init! root)
+      ("pressure-live" "pressure-sealed") (pressure/exercise! root action arg)
+      "check-pressure" (pressure/check-recovered! root (parse-long arg))
       "check-rows" (check-rows! root (parse-long arg))
       "check-bounded" (check-bounded! root (parse-long arg))
       "reject" (check (try (exercise! root arg archive) false (catch :default _ true)))
