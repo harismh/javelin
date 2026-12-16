@@ -470,7 +470,15 @@ with a reducer that can [spill groups to disk](src/javelin/query/spill.jank).
 Text and vector indexes belong to the same revision as the rows they
 describe. A transaction updates the affected [text postings](src/javelin/search/fulltext.jank)
 and [vectors](src/javelin/search/vector_index.jank). Earlier snapshots retain
-their own matches. Opening a store rebuilds these Datalog indexes from facts.
+their own matches.
+
+By default, opening a store rebuilds both indexes from facts. After a
+bulk load, call [`(d/persist-search-indexes! conn)`](examples/jank/README.md#saving-search-indexes)
+to save them on disk. Later transactions record which entities changed.
+On reopen, Javelin loads the saved indexes and revisits those entities.
+In the [reopen benchmark](benchmarks/search/README.md), saving the graph
+for 1,024 vectors cut median open time from 1.61 s to 16.5 ms. That
+store used 51% more space including its journal.
 
 Vector search defaults to exact squared Euclidean distance over float32
 components. With `:approximate? true`, Javelin searches an HNSW graph and
@@ -584,7 +592,7 @@ Credentials travel in clear text. Use it only on a trusted local machine.
 
 | Area | Current limits |
 | --- | --- |
-| [Secondary indexes](doc/adr/0016-transactional-indexes.md) | Datalog text postings and vector graphs rebuild on open. Phrase positions, automatic embeddings and a durable queue for index updates are still missing. |
+| [Secondary indexes](doc/adr/0022-persistent-search-indexes.md) | Saving indexes is manual. A graph rebuild still blocks its writer. Phrase positions, automatic embeddings and a durable queue for index updates are missing. |
 | Documents | `idoc-match` scans documents. There is no persistent index of nested paths and values. |
 | Large queries | Grouped counts can spill to disk. General joins, unbounded sorting and large returned relations can still exhaust memory. |
 | Deployment | Replication is local and caller-driven. Network replication, promotion and automatic failover remain open. |

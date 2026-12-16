@@ -1,0 +1,7 @@
+(ns reopen-bench
+  (:require [javelin.core :as d]
+            [reopen-workload :as workload]))
+
+(defn -main [path action kind rows mode]
+  (workload/trial path action kind rows
+    (case mode "saved" d/persist-search-indexes! "rebuild" nil)))

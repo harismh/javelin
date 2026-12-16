@@ -315,6 +315,9 @@
           (= "javelin/header" k) (if (= op :put) ids (reduced nil))
           (str/starts-with? k "a/") ids
           (str/starts-with? k delta/key-prefix) ids
+          ;; Search edit markers reference the same complete e/ records.
+          ;; Replacing an entire generation still requires a fresh root.
+          (str/starts-with? k "javelin/search/edit/") ids
           (str/starts-with? k "e/")
           (let [eid (parse-long (subs k 2))]
             (if (and (nat-int? eid) (= k (str "e/" eid))

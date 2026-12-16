@@ -68,10 +68,11 @@ recovered edges from a checkpoint that predates the changes.
 The [store](../../src/javelin/store.jank) publishes one immutable
 [search index](../../src/javelin/search/snapshot.jank) per eligible
 attribute with the rows for each logical revision. A grouped write
-retains the intermediate indexes for its reports. The header omits
-derived structures. Opening a store rebuilds them from the recovered
-facts. A missing or mismatched index triggers an exact scan of the
-requested snapshot. `d/explain` reports the reason.
+retains the intermediate indexes for its reports. By default, opening a
+store rebuilds them from recovered facts. [M9](0022-persistent-search-indexes.md)
+can load a saved base and apply later changes. The header holds descriptors
+while the decoded maps belong to the snapshot. If a query lacks a matching
+index, it scans the requested snapshot. `d/explain` reports the reason.
 
 - [Full-text postings](../../src/javelin/search/fulltext.jank) map each
   term to ordered blocks of 1,024 entity IDs. A transaction reads the

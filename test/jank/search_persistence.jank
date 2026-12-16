@@ -1,0 +1,215 @@
+(ns search-persistence-checks
+  (:include "dlmdb.h")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.search.fulltext :as text]
+            [javelin.search.vector-index :as vectors]
+            [javelin.store :as store]))
+
+(def root (first *command-line-args*))
+(def schema {:body {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+             :embedding {:db/valueType :db.type/vec}
+             :tag {:db/valueType :db.type/long}})
+(def seed (mapv (fn [e] {:db/id e :body (if (zero? e) "amber amber" "blue")
+                         :embedding [e 0] :tag e}) (range 100)))
+(def opts {:wal? true :vector-opts {:dimensions 2}})
+(def text-query '[:find ?e ?v ?score :in $ ?word
+                  :where [(fulltext $ :body ?word {:display :refs+scores}) [[?e _ ?v ?score]]]
+                  :order-by [?score :desc ?e]])
+(def vector-query '[:find ?e ?v ?distance :in $ ?q ?opts
+                    :where [(vec-neighbors $ :embedding ?q ?opts) [[?e _ ?v ?distance]]]
+                    :order-by [?distance ?e]])
+(def nearest {:top 5 :display :refs+dists})
+(defn answers [db]
+  [(d/q text-query db "amber") (d/q text-query db "purple") (d/q text-query db "blue")
+   (d/q vector-query db [0 0] nearest)])
+(defn approximate [db]
+  (d/q vector-query db [0 0] (assoc nearest :approximate? true :ef-search 16)))
+(defn verify! [db]
+  (assert (= (answers (dissoc db :search-indexes)) (answers db)))
+  (doseq [attr [:body :embedding]]
+    (assert (= (:revision db) (get-in db [:search-indexes attr :revision])))))
+(defn no-build [& _] (throw (ex-info "Unexpected search rebuild" {})))
+(defn rejected [f] (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+(defn saved! [db]
+  (assert (= :generation (:index-origin (:selected-plan-alternative
+                                          (d/explain {} text-query db "amber")))))
+  (doseq [attr [:body :embedding]]
+    (assert (= :generation (get-in db [:search-indexes attr :origin])) attr))
+  (verify! db))
+(defn cleared! [conn]
+  (assert (nil? (:search-generation @conn)))
+  (lmdb/transact (store/checkpoint-handle conn) false
+    (fn [txn]
+      (assert (zero? (lmdb/reduce-prefix txn "javelin/search/" (fn [n _ _] (inc n)) 0))))))
+
+(defn change! [conn]
+  (d/transact! conn [[:db/add 1 :body "purple"] [:db/add 1 :embedding [0.25 1]]
+                     [:db/retractEntity 0] [:db/add 99 :tag 10]])
+  (d/transact! conn [[:db/add 1 :body "purple purple"] [:db/add 1 :embedding [0.5 0]]])
+  (d/transact! conn [[:db/add 4 :tag 99]]))
+
+(doseq [storage [:memory :disk]]
+  (let [path (str root "/" (name storage)) options (assoc opts :snapshot-storage storage)
+        [old latest]
+        (d/with-conn [conn (d/create-conn path schema options)]
+          (d/transact! conn seed)
+          (let [old @conn receipt (d/persist-search-indexes! conn)]
+            (assert (= #{:body :embedding} (:attributes receipt)))
+            (assert (= (:revision old) (:revision receipt) (:revision @conn)))
+            (assert (pos? (:bytes receipt)))
+            (d/with-transaction [tx conn]
+              (assert (rejected #(d/persist-search-indexes! tx)))
+              (d/transact! tx [[:db/add 8 :body "uncommitted"] [:db/add 7 :embedding [8 9]]])
+              (d/abort-transact tx))
+            (with-redefs [text/freeze no-build vectors/freeze no-build] (change! conn))
+            (doseq [attr [:body :embedding]]
+              (assert (= 2 (get-in @conn [:search-generation :entries attr :edits])) attr))
+            ;; The replacement deletes its predecessor before encoding.
+            ;; Aborting at that point must restore every old key.
+            (with-redefs [text/freeze no-build]
+              (assert (rejected #(d/persist-search-indexes! conn))))
+            (verify! @conn)
+            [old @conn]))]
+    (with-redefs [text/build no-build vectors/build no-build]
+      (d/with-conn [conn (d/create-conn path nil {:snapshot-storage storage})]
+        (saved! @conn)
+        (assert (= (answers latest) (answers @conn)))
+        (assert (= (approximate latest) (approximate @conn)))
+        (d/transact! conn [[:db/add 2 :body "amber"] [:db/add 3 :embedding [0 0]]])
+        (verify! @conn)
+        (when (= storage :disk) (d/compact-rows! conn))
+        (d/persist-search-indexes! conn))
+      (d/with-conn [conn (d/create-conn path nil {:snapshot-storage storage})]
+        (saved! @conn)
+        (assert (every? zero? (map :edits (vals (get-in @conn [:search-generation :entries])))))))
+    (verify! old)
+    (verify! latest)
+    (assert (not= (answers old) (answers latest)))))
+
+;; Both pre-checkpoint and later search maintenance participate in physical replay.
+(let [base (str root "/base") target (str root "/replica") segment (str root "/segment")
+      restored (str root "/restored")]
+  (d/with-conn [primary (d/create-conn (str root "/primary") schema opts)]
+    (d/transact! primary seed)
+    (d/persist-search-indexes! primary)
+    (d/checkpoint! primary base)
+    (d/bootstrap-replica! base target)
+    (with-redefs [text/build no-build vectors/build no-build]
+      (d/with-conn [reader (d/open-replica target)]
+        (saved! @reader)
+        (assert (rejected #(d/persist-search-indexes! reader)))
+        (let [before @reader]
+          (change! primary)
+          (assert (= :incremental (:refresh (d/sync-replica! reader primary))))
+          (assert (= (answers @primary) (answers @reader)))
+          (verify! before)
+          (d/persist-search-indexes! primary)
+          (let [receipt (d/sync-replica! reader primary)]
+            (assert (:caught-up? receipt))
+            (assert (= :full (:refresh receipt))))
+          (assert (= (:search-generation @primary) (:search-generation @reader)))
+          (saved! @reader)))
+      (d/export-journal! primary base segment)
+      (d/restore-checkpoint! base segment restored)
+      (d/with-conn [copy (d/get-conn restored)]
+        (saved! @copy)
+        (assert (= (answers @primary) (answers @copy))))
+      (d/with-conn [reader (d/open-replica target)]
+        (saved! @reader)
+        (assert (= (answers @primary) (answers @reader)))))))
+
+;; Force a real graph rollover. The existing text base must survive and the
+;; next vector write must attach to the replacement graph.
+(let [path (str root "/rollover")
+      [old current]
+      (d/with-conn [c (d/create-conn path schema opts)]
+        (d/transact! c seed)
+        (d/persist-search-indexes! c)
+        (let [old @c
+              ids #(get-in %1 [:search-generation :entries %2 :id])]
+          (d/transact! c (mapv (fn [e] [:db/add e :embedding [e 1]]) (range 65)))
+          (assert (= (ids old :body) (ids @c :body)))
+          (assert (not= (ids old :embedding) (ids @c :embedding)))
+          (d/transact! c [[:db/add 8 :embedding [1 1]]])
+          (assert (= 1 (get-in @c [:search-generation :entries :embedding :edits])))
+          [old @c]))]
+  (with-redefs [vectors/build no-build text/build no-build]
+    (d/with-conn [c (d/get-conn path)]
+      (saved! @c)
+      (assert (= (approximate current) (approximate @c)))
+      (assert (= (answers current) (answers @c)))))
+  (verify! old))
+
+;; Exercise an imported base, overlay and folded columns at distinct revisions.
+(let [path (str root "/typed") dir (str root "/columns") typed (dissoc schema :embedding)]
+  (d/with-conn [c (d/create-conn path typed {:wal? true})]
+    (d/persist-search-indexes! c)
+    (d/with-conn [source (d/create-conn nil typed)]
+      (d/transact! source [{:db/id 1 :body "old" :tag 1} {:db/id 2 :body "old" :tag 2}])
+      (d/fill-transactional-columns! c dir (d/export-columns! @source dir)))
+    (cleared! c)
+    (d/persist-search-indexes! c)
+    (d/transact! c [[:db/add 1 :body "new"]])
+    (let [old @c]
+      (d/compact-transactional-columns! c)
+      (assert (= (d/q text-query old "new") (d/q text-query @c "new")))))
+  (with-redefs [text/build no-build]
+    (d/with-conn [c (d/get-conn path)]
+      (assert (= :generation (get-in @c [:search-indexes :body :origin])))
+      (assert (= [1] (mapv first (d/q text-query @c "new"))))
+      (assert (= [2] (mapv first (d/q text-query @c "old")))))))
+
+;; Damage derived data on closed, unjournaled fixtures. Good attributes must
+;; remain usable. Repair with an explicit save, then reopen without a rebuild.
+(defn damage! [path which]
+  (let [raw (lmdb/open path 0 cpp/MDB_NOTLS 0)]
+    (try
+      (lmdb/transact raw true
+        (fn [txn]
+          (let [header (edn/read-string (lmdb/lookup txn store/header-key))
+                id (get-in header [:search-generation :entries :body :id])
+                key (str "javelin/search/base/" id)]
+            (case which
+              :missing (lmdb/store! txn key nil)
+              :checksum (lmdb/store! txn key (str "X" (subs (lmdb/lookup txn key) 1)))
+              :edit (lmdb/store! txn (str "javelin/search/edit/" id "/1") nil)
+              :schema (lmdb/store! txn store/header-key
+                        (edn/encode (assoc-in header [:search-generation :entries :body :spec] {})))
+              :revision (lmdb/store! txn store/header-key
+                          (edn/encode (assoc-in header [:search-generation :through] -1)))))))
+      (finally (lmdb/close-env raw)))))
+
+(doseq [which [:missing :checksum :edit :schema :revision]]
+  (let [path (str root "/damage-" (name which))
+        latest (d/with-conn [c (d/create-conn path schema {:vector-opts {:dimensions 2}})]
+                 (d/transact! c (subvec seed 0 6))
+                 (assert (nil? (:search-generation @c)))
+                 (d/persist-search-indexes! c)
+                 (d/transact! c [[:db/add 1 :body "purple"]])
+                 @c)]
+    (damage! path which)
+    (d/with-conn [c (d/get-conn path)]
+      (verify! @c)
+      (assert (= (answers latest) (answers @c)))
+      (assert (nil? (get-in @c [:search-generation :entries :body])))
+      (assert (= (not= which :revision) (= :generation (get-in @c [:search-indexes :embedding :origin]))))
+      (d/persist-search-indexes! c))
+    (with-redefs [vectors/build no-build text/build no-build]
+      (d/with-conn [c (d/get-conn path)] (saved! @c)))))
+
+(let [path (str root "/options")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (d/persist-search-indexes! c))
+  (d/with-conn [c (d/create-conn path nil {:closed-schema? true})]
+    (cleared! c)
+    (d/transact! c (subvec seed 0 4))
+    (verify! @c)))
+
+(d/with-conn [c (d/create-conn nil schema {:vector-opts {:dimensions 2}})]
+  (assert (rejected #(d/persist-search-indexes! c))))
+(d/with-conn [c (d/create-conn (str root "/plain") {:tag (:tag schema)})]
+  (assert (rejected #(d/persist-search-indexes! c))))
+
+(println :search-persistence-passed)

@@ -92,6 +92,13 @@ def exercise(binary, tmp):
     rows = tmp / "rows"
     rows.mkdir()
     run(rows, "rows-init")
+    # Crash after journal sync but before DLMDB commit for both the
+    # generation and the first edit. Each restart must use the saved indexes.
+    saved = clone(rows, "saved")
+    run(saved, "rows-save", "after-flush", stop=True)
+    restart(saved / "live", 1, action="check-saved")
+    run(saved, "rows-edit", "after-flush", stop=True)
+    restart(saved / "live", 2, action="check-saved")
     run(rows, "copy")
     exercise_commit(rows, "rows-edit", 1, 2, action="check-rows")
     run(rows, "export")

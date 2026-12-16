@@ -1,6 +1,5 @@
 (ns javelin.search.snapshot
-  "Derived immutable search indexes. The store publishes these with its rows
-   and rebuilds them from recovered facts, including on disk-backed opens."
+  "Derived immutable search indexes published with their source rows."
   (:require [javelin.search.fulltext :as fulltext]
             [javelin.search.vector-index :as vectors]))
 
@@ -16,14 +15,16 @@
             fulltext (fulltext/build db attr)
             vec-neighbors (vectors/build db attr))})
 
-(defn build [db]
-  (let [indexes (reduce-kv
-                  (fn [out a spec]
-                    (if-let [op (operator spec)]
-                      (assoc out a (build-entry db a op))
-                      out))
-                  {} (:schema db))]
-    (if (seq indexes) (assoc db :search-indexes indexes) db)))
+(defn build
+  ([db] (build db nil))
+  ([db restore]
+   (let [indexes (reduce-kv
+                   (fn [out a spec]
+                     (if-let [op (operator spec)]
+                       (assoc out a (or (when restore (restore a op)) (build-entry db a op)))
+                       out))
+                   {} (:schema db))]
+     (if (seq indexes) (assoc db :search-indexes indexes) db))))
 
 (defn fallback-reason [db op attr]
   (let [entry (get (:search-indexes db) attr)]

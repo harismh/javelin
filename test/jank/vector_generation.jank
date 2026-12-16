@@ -1,0 +1,97 @@
+(ns vector-generation-checks
+  (:require [javelin.search.vector-index :as vi]))
+
+(def attr :embedding)
+(defn- value [i]
+  [(mod (* i 73) 997) (- (double (mod (* i 137) 991)) 0.25) -0.0])
+(def db
+  {:schema {attr {:db/valueType :db.type/vec}}
+   :opts {:vector-opts {:dimensions 3}}
+   :entities (into {0 {attr #{[0 0.0 -0.0]}}
+                    9223372036854775807 {attr #{[0 0.0 -0.0]}}}
+                  (map (fn [i] [i {attr #{(value i)}}]) (range 1 129)))})
+(def base (vi/build db attr))
+(def edited
+  (vi/apply-updates base db attr
+    [{:e 0 :a attr :v [0 0.0 -0.0] :added false}
+     {:e 1 :a attr :v (value 1) :added false}
+     {:e 1 :a attr :v [0 0.0 -0.0] :added true}
+     {:e 4000000001 :a attr :v [0 0.0 -0.0] :added true}
+     {:e 99 :a :other :v 10 :added true}]))
+
+(defn- check-generation [original]
+  (let [encoded (vi/freeze original)
+        restored (vi/thaw encoded attr 3)]
+    (assert (= original restored))
+    ;; Re-encoding also checks the raw floating point bits, including -0.0.
+    (assert (= encoded (vi/freeze restored)))
+    (assert (= (vi/describe original {:approximate? true})
+               (vi/describe restored {:approximate? true})))
+    (doseq [q [[0 0 0] [7 9 2] (value 31)]
+            top [1 5 50 200]
+            approximate? [false true]]
+      (let [opts {:top top :approximate? approximate? :ef-search 32}]
+        (assert (= (vi/hits original q opts) (vi/hits restored q opts)))))
+    restored))
+
+(def restored-base (check-generation base))
+(def restored (check-generation edited))
+(assert (= (vi/compact edited) (vi/compact restored)))
+(check-generation (vi/compact restored))
+(def further
+  (vi/apply-updates restored db attr
+    [{:e 2 :a attr :v (value 2) :added false}
+     {:e 4000000001 :a attr :v [0 0.0 -0.0] :added false}
+     {:e 4294967296 :a attr :v [2 3 4] :added true}]))
+(check-generation further)
+(assert (= 130 (:documents (vi/describe restored-base {}))))
+(assert (= 129 (:documents (vi/describe further {}))))
+(assert (= [0 9223372036854775807]
+           (mapv #(get-in % [1 0]) (vi/hits restored-base [0 0 0] {:top 2}))))
+(assert (= [1 4000000001 9223372036854775807]
+           (mapv #(get-in % [1 0]) (vi/hits restored [0 0 0] {:top 3}))))
+
+(defn- rejected? [encoded dimensions]
+  (try (vi/thaw encoded attr dimensions) false
+       (catch cpp/jank.runtime.object_ref _ true)))
+
+(let [encoded (vi/freeze edited)]
+  (assert (rejected? nil 3))
+  (assert (rejected? encoded 2))
+  (assert (rejected? (str "BAD1" (subs encoded 4)) 3))
+  (assert (rejected? (subs encoded 0 (dec (count encoded))) 3))
+  (assert (rejected? (str encoded "x") 3)))
+
+;; A valid one-node generation, and a self-link, invalid ordinal and
+;; noncanonical count in otherwise well-formed encodings.
+(let [zero (char 0) one (char 1)
+      id (apply str (repeat 8 zero))
+      header (str "JVI1" one one one id)
+      node (str zero zero id) ; vector tag, integer tag and its eight-byte value
+      valid (str header node zero zero)]
+  (assert (= [[0.0 [0 attr [0]]]] (vi/hits (vi/thaw valid attr 1) [0] {:top 1})))
+  (assert (rejected? (str header node one zero zero) 1))
+  (assert (rejected? (str header node one one zero) 1))
+  (assert (rejected? (str "JVI1" (char 129) zero zero zero zero) 1)))
+
+(let [listed (vi/apply-updates base db attr
+               [{:e 42 :a attr :v (list 1 2.5 3) :added true}])
+      restored (vi/thaw (vi/freeze listed) attr 3)]
+  (assert (list? (get-in restored [:delta 42])))
+  (assert (= (get-in listed [:delta 42]) (get-in restored [:delta 42])))
+  (assert (= (vi/hits listed [1 2 3] {:top 10})
+             (vi/hits restored [1 2 3] {:top 10}))))
+
+(let [large (vi/apply-updates base db attr
+              [{:e 42 :a attr :v [9223372036854775808N 1 2] :added true}])
+      restored (vi/thaw (vi/freeze large) attr 3)]
+  (assert (= large restored))
+  (assert (= (vi/freeze large) (vi/freeze restored))))
+
+(let [empty-index (vi/build (assoc db :entities {}) attr)]
+  (assert (= empty-index (vi/thaw (vi/freeze empty-index) attr 3)))
+  (check-generation
+    (vi/apply-updates empty-index db attr
+      [{:e 7 :a attr :v [1 2 3] :added true}])))
+
+(println :jank-vector-generation-passed)

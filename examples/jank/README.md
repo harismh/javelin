@@ -101,6 +101,49 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
   those reads finish. Closing the store prevents new work immediately.
   The native environment stays open until its last reader exits.
 
+### Saving search indexes
+
+For a local on-disk Datalog connection, save after loading documents or
+vectors. The operation takes the writer and returns the logical revision,
+the attributes it saved and the total bytes in their encoded values.
+
+```clojure
+(def schema
+  {:body {:db/valueType :db.type/string
+          :db/fulltext true :db.fulltext/autoDomain true}
+   :embedding {:db/valueType :db.type/vec}})
+
+(d/with-conn [c (d/create-conn "catalog" schema {:wal? true :vector-opts {:dimensions 2}})]
+  (d/transact! c [{:db/id 1 :body "Night Train" :embedding [1 0]}])
+  (d/persist-search-indexes! c)
+  (d/transact! c [[:db/add 1 :body "Night Bus"]]))
+
+(def find-title
+  '[:find ?e :in $ ?word :where [(fulltext $ :body ?word) [[?e _ _]]]])
+
+(d/with-conn [c (d/get-conn "catalog")]
+  [(d/q find-title @c "bus")
+   (get-in (d/explain {} find-title @c "bus")
+           [:selected-plan-alternative :index-origin])])
+;; => [#{[1]} :generation]
+```
+
+The save leaves the Datalog revision unchanged. On a journaled store
+it commits a new log record. It requires an ordinary writable connection
+outside a transaction and at least one supported index. The standalone
+lexical engine has separate storage.
+
+Each later transaction marks the changed IDs once per saved attribute.
+Another save replaces the bases and clears those markers. A vector graph
+rebuild also replaces that attribute's base. On reopen, `:generation` means
+Javelin loaded the saved index and applied changes from the current rows.
+`:rows` means it built the index from facts. A failed validation falls
+back to those facts. Save again to repair the stored copy. Changing stored
+options or importing a new column group clears the saved indexes.
+
+See the [design](../../doc/adr/0022-persistent-search-indexes.md) and
+[reopen timings](../../benchmarks/search/README.md) for the tradeoffs.
+
 ## Loopback service
 
 The [server](../../src/javelin/server.jank) binds to `127.0.0.1` and

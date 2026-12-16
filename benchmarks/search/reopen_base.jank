@@ -1,0 +1,6 @@
+(ns reopen-base
+  "Build the same workload against Javelin before the persistence API."
+  (:require [reopen-workload :as workload]))
+
+(defn -main [path action kind rows]
+  (workload/trial path action kind rows nil))

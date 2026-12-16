@@ -125,7 +125,8 @@
           plan {:operator op :attribute attr :top (:top options)}]
       (if reason
         (assoc plan :method :scan :search-fallback-reason reason :strategy :exact)
-        (merge plan {:index-revision (:revision db)}
+        (merge plan {:index-revision (:revision db)
+                     :index-origin (get-in db [:search-indexes attr :origin] :rows)}
                (case op
                  fulltext {:method :fulltext :strategy :inverted-index
                            :documents (:doc-count index)}

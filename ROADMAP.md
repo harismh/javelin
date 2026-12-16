@@ -70,6 +70,7 @@ verified journal segments. M6 tests whether [independent stores](#m6-coordinate-
 can sustain concurrent writes and replay without a growing queue.
 M7 adds [column compaction and retained readers](#m7-replicate-during-column-compaction)
 to the same schedule. M8 tests [replica replay on small maps](#m8-pause-replica-replay-under-map-pressure).
+M9 measures [saving and reopening Datalog search indexes](#m9-persist-datalog-search-indexes).
 
 ## M0 Measure contention
 
@@ -164,9 +165,9 @@ indexes with scans. [Hybrid queries](test/jank/search_hybrid.jank)
 intersect ranked hits and probe typed columns at the same revision.
 
 Next, index document paths and typed values. Extend candidate joins to
-incoming references. Measure the cost of rebuilding search indexes on
-open and the write latency of graph compaction before choosing a
-persistent representation.
+incoming references. [M9](#m9-persist-datalog-search-indexes) measures
+the cost of rebuilding search indexes on open and replacing a graph
+during a write.
 
 Compare exact results with a scan at the requested revision during
 writes, index rebuilds and recovery. Check ordering and limits as well
@@ -354,6 +355,34 @@ verified that live and sealed transfers recover from the last native
 commit without publishing a partial result or duplicating journal entries.
 
 [ADR-0021 · Pause replica replay under map pressure](doc/adr/0021-replica-map-pressure.md)
+
+## M9 Persist Datalog search indexes
+
+**M9 complete. Keep saves opt-in.** A local writer can
+[save its current text postings and vector graphs](examples/jank/README.md#saving-search-indexes)
+without changing the Datalog revision. Later transactions mark changed
+entities. On open, Javelin checks the saved bases and applies each marked
+entity's final value from the recovered rows. A damaged base causes that
+attribute to rebuild. The default still rebuilds both indexes on open.
+
+[Lifecycle tests](test/jank/search_persistence.jank) cover retained readers,
+aborted saves, edits, deletes, graph replacement, typed column compaction
+and replica refresh. Two [crash tests](benchmarks/recovery/README.md#what-survived-a-restart)
+interrupt a save and a later edit between journal sync and DLMDB commit.
+
+In the [four-round comparison](benchmarks/search/README.md), median
+open time for 1,024 vectors fell from 1.61 s to 16.5 ms. With
+4,096 documents, saved text opened in 413 ms. Original Datalevin
+opened that store in 116 ms. Saving increased Javelin's on-disk
+size by 51–77% across the three fixtures.
+
+Next, build a replacement graph from an immutable snapshot outside
+the writer. Before publishing, verify the source generation and carry
+forward intervening edits. Test concurrent deletions and a second
+replacement. Measure how long writes pause and how much journal data
+a replacement adds.
+
+[ADR-0022 · Persist Datalog search indexes](doc/adr/0022-persistent-search-indexes.md)
 
 ## How to evaluate a change
 

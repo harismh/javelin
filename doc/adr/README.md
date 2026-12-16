@@ -4,7 +4,7 @@
 
 On December 14, 2026, we accepted ADRs 0001–0012 as the record of the
 design implemented in [`cc4dae7a`](https://github.com/harismh/javelin/commit/cc4dae7af7dcf1ccd838836b1e77888cf294e473).
-ADRs 0013–0021 are proposals. Each describes an experiment, the guarantees
+ADRs 0013–0022 are proposals. Each describes an experiment, the guarantees
 it must preserve and the evidence needed to decide whether to adopt it.
 
 ## Current design
@@ -37,6 +37,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M6 | [0019 · Coordinate independent stores](0019-independent-stores.md) | 0006, 0007, 0013, 0018 |
 | M7 | [0020 · Refresh replicas across column compactions](0020-replica-columns.md) | 0005, 0006, 0016, 0018, 0019 |
 | M8 | [0021 · Pause replica replay under map pressure](0021-replica-map-pressure.md) | 0003, 0006, 0018–0020 |
+| M9 | [0022 · Persist Datalog search indexes](0022-persistent-search-indexes.md) | 0011, 0014–0016, 0018, 0020 |
 
 ## Reviewing a proposal
 

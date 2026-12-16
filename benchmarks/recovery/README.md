@@ -74,7 +74,7 @@ to return an error immediately when a write requires remapping.
 
 ## What survived a restart
 
-The [crash harness](../../test/jank/recovery.py) runs 88 process exit
+The [crash harness](../../test/jank/recovery.py) runs 90 process exit
 cases. It stops a compiled [child](../../test/jank/recovery_driver.jank)
 with `_exit` during import, edits, compaction, checkpoint publication,
 rotation, archive retirement, journal export and restore. Both the
@@ -83,6 +83,13 @@ recover in fresh processes. The ordinary fixture includes a unique upsert, a new
 entity, a reference retraction and edits across sparse column pages.
 It compares the expected entities, EAV and AVE reads, count queries,
 schema, revision and applied log sequence number (LSN).
+
+Two exits fall between journal sync and the native commit. One interrupts
+a [search index save](../../doc/adr/0022-persistent-search-indexes.md),
+the other a transaction that updates both indexed attributes. The harness
+restarts twice after each exit and checks the loaded indexes, query results,
+revision and LSN with both memory and disk snapshots. The save advances
+only the LSN.
 
 Twenty-eight cases exercise the [local replica](../../examples/jank/README.md#local-read-replicas).
 Ten interrupt bootstrap of the two checkpoint formats before and after

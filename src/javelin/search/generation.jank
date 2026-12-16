@@ -1,0 +1,155 @@
+(ns javelin.search.generation
+  "Opt-in immutable search generations in the same native transaction as
+   the Datalog header. A marker names a changed entity, never its old value."
+  (:include "jtl/immutable_string.hpp" "zlib.h")
+  (:require [javelin.lmdb :as lmdb]
+            [javelin.query :as query]
+            [javelin.search.fulltext :as text]
+            [javelin.search.snapshot :as snapshot]
+            [javelin.search.vector-index :as vectors]))
+
+(def ^:private prefix "javelin/search/")
+(defn- blob-key [id] (str prefix "base/" id))
+(defn- edits-prefix [id] (str prefix "edit/" id "/"))
+
+(defn- fingerprint [data]
+  (let [s (cpp/cast cpp/jtl.immutable_string data)
+        bytes (long (.size s))]
+    (when (> bytes 2147483647)
+      (throw (ex-info "Search generation exceeds the journal field limit" {:bytes bytes})))
+    [bytes (long (cpp/crc32 0 (cpp/unsafe-cast (:* (:const Bytef)) (.data s))
+                            (cpp/cast cpp/uInt bytes)))]))
+
+(defn- encode! [txn db attr {:keys [operator index]}]
+  (let [id (str (random-uuid))
+        blob (case operator
+               fulltext (text/freeze index)
+               vec-neighbors (vectors/freeze index))
+        stamp (fingerprint blob)]
+    (lmdb/store! txn (blob-key id) blob)
+    {:id id :attr attr :spec (get-in db [:schema attr])
+     :base (:revision db) :stamp stamp :edits 0}))
+
+(defn discard! [txn db]
+  ;; Changing stored options or admitting a new column group invalidates
+  ;; the old base. Remove its keys in the same transaction as its header.
+  (if (:search-generation db)
+    (do (lmdb/delete-prefix! txn prefix)
+        (dissoc db :search-generation))
+    db))
+
+(defn save! [txn db]
+  ;; Replacement and cleanup are atomic. A reader of an older transaction
+  ;; can still see its generation. Open snapshots own all decoded values.
+  (lmdb/delete-prefix! txn prefix)
+  (let [entries (reduce-kv
+                  (fn [out attr entry]
+                    (if (and (:index entry) (= (:revision db) (:revision entry)))
+                      (assoc out attr (encode! txn db attr entry))
+                      out))
+                  {} (:search-indexes db))]
+    (when (empty? entries)
+      (throw (ex-info "No supported Datalog search indexes to persist" {:op :no-search-indexes})))
+    [{:revision (:revision db)
+      :bytes (reduce + 0 (map #(first (:stamp %)) (vals entries)))
+      :attributes (set (keys entries))}
+     (assoc db :search-generation {:version 1 :through (:revision db) :entries entries})]))
+
+(defn- retire! [txn id]
+  (lmdb/store! txn (blob-key id) nil)
+  (lmdb/delete-prefix! txn (edits-prefix id)))
+
+(defn- mark! [txn descriptor updates]
+  (let [base (edits-prefix (:id descriptor))
+        n (reduce
+            (fn [n eid]
+              (let [k (str base eid)]
+                (if (lmdb/lookup txn k) n
+                  (do (lmdb/store! txn k (str (second (fingerprint k))))
+                      (inc n)))))
+            (:edits descriptor) (into #{} (map :e) updates))]
+    (assoc descriptor :edits n)))
+
+(defn advance! [txn before after updates]
+  (let [manifest (:search-generation before)
+        entries (:entries manifest)
+        edits (group-by :a (filter #(contains? entries (:a %)) updates))
+        changed
+        (reduce-kv
+          (fn [out attr descriptor]
+            (let [{:keys [operator index] :as entry} (get-in after [:search-indexes attr])
+                  old (get-in before [:search-indexes attr :index])]
+              (cond
+                (nil? index)
+                (do (retire! txn (:id descriptor)) (dissoc out attr))
+                ;; A new graph has a different topology and suppression set.
+                ;; Persist that generation once, leaving other attributes alone.
+                (and (= operator 'vec-neighbors) (not (identical? (:graph old) (:graph index))))
+                (do (retire! txn (:id descriptor))
+                    (assoc out attr (encode! txn after attr entry)))
+                (get edits attr)
+                (assoc out attr (mark! txn descriptor (get edits attr)))
+                :else out)))
+          entries entries)]
+    (if (seq changed)
+      (assoc after :search-generation (assoc manifest :entries changed :through (:revision after)))
+      (dissoc after :search-generation))))
+
+(defn- require-valid [condition]
+  (when-not condition
+    (throw (ex-info "Invalid derived search generation" {:op :search-generation}))))
+
+(defn- read-edits [txn db {:keys [id edits]}]
+  (let [base (edits-prefix id)
+        ids (lmdb/reduce-prefix txn base
+              (fn [out k v]
+                (let [eid (parse-long (subs k (count base)))]
+                  (require-valid (and (nat-int? eid) (<= eid (:high-id db))
+                                      (= k (str base eid)) (= v (str (second (fingerprint k))))))
+                  (conj out eid))) [])]
+    (require-valid (= edits (count ids)))
+    ids))
+
+(defn- restore [txn db attr op {:keys [id base stamp spec] :as descriptor}]
+  (require-valid (and (string? id) (= 36 (count id))
+                      (= attr (:attr descriptor)) (= spec (get-in db [:schema attr]))
+                      (nat-int? base) (<= base (:revision db))))
+  (let [blob (lmdb/lookup txn (blob-key id))]
+    (require-valid (and blob (= stamp (fingerprint blob))))
+    (let [ids (read-edits txn db descriptor)
+          index
+          (case op
+            fulltext
+            (let [saved (text/thaw blob attr)]
+              (if (empty? ids) saved
+                (text/apply-updates saved db attr (map (fn [e] {:e e :a attr}) ids))))
+            vec-neighbors
+            (let [saved (vectors/thaw blob attr (get-in db [:opts :vector-opts :dimensions] 128))]
+              (if (empty? ids) saved
+                (vectors/apply-updates saved db attr
+                  (map (fn [e]
+                         (let [v (first (get (query/row db e) attr))]
+                           {:e e :a attr :v v :added (some? v)})) ids)))))]
+      (require-valid (some? index))
+      {:operator op :index index :revision (:revision db) :origin :generation})))
+
+(defn open [txn db]
+  (let [{:keys [version through entries] :as manifest} (:search-generation db)]
+    (if-not (and (= version 1) (= through (:revision db)) (map? entries))
+      (snapshot/build (if manifest (dissoc db :search-generation) db))
+      (let [valid (volatile! {})
+            result (snapshot/build db
+                     (fn [attr op]
+                       (when-let [descriptor (get entries attr)]
+                         (try
+                           (let [entry (restore txn db attr op descriptor)]
+                             (vswap! valid assoc attr descriptor)
+                             entry)
+                           (catch cpp/jank.runtime.object_ref error
+                             ;; Native failures must propagate. Invalid derived
+                             ;; data can be rebuilt from the same recovered rows.
+                             (when (:code (ex-data error)) (throw error))
+                             nil)))))]
+        (if (seq @valid)
+          (assoc-in result [:search-generation :entries] @valid)
+          (dissoc result :search-generation))))))

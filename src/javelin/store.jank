@@ -11,6 +11,7 @@
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]
             [javelin.row-index :as row-index]
+            [javelin.search.generation :as search-generation]
             [javelin.search.snapshot :as search]
             [javelin.sparse :as sparse]
             [javelin.wal :as wal]
@@ -56,8 +57,8 @@
          :row-root :ordered-ave :search-indexes))
 
 (defn- write-header! [txn data]
-  ;; All writers persist the same header. Rebuild immutable indexes from
-  ;; the recovered rows, never from a separately journaled in-memory map.
+  ;; Search descriptors live in the header. Decoded structures and native
+  ;; resources belong only to the immutable snapshot.
   (let [h (stored-header data)]
     (lmdb/store! txn header-key (edn/encode h))
     h))
@@ -233,7 +234,7 @@
                    (fn [rows id attrs] (if (seq attrs) (assoc rows id attrs) (dissoc rows id)))
                     initial)
         ave (index/build (:schema h) entities)]
-    (search/build
+    (search-generation/open txn
       (assoc h :entities entities :ave ave
              :vae (index/build-vae (:schema h) ave) :vae-revision (:revision h)
              :identity-index (tx/identity-index (:schema h) entities)))))
@@ -264,7 +265,7 @@
                                         out (get index a {}))
                              out))
                          {} (:schema h))]
-        (search/build
+        (search-generation/open txn
           (assoc h :row-root (assoc root :store-id store-id) :ordered-ave (row-index/open txn)
                    :ave index :vae (index/build-vae (:schema h) index)
                    :vae-revision (:revision h) :identity-index identities))))
@@ -299,7 +300,8 @@
             current (if (current-format? h) h (rebuild-ave! txn h))]
         (cond
           (not= effective (:opts h {}))
-          (write-header! txn (-> current (assoc :opts effective) (update :revision inc)))
+          (write-header! txn (-> (search-generation/discard! txn current)
+                                 (assoc :opts effective) (update :revision inc)))
           (identical? h current) h
           :else (write-header! txn current))))
     (do
@@ -379,7 +381,7 @@
       changes)))
 
 (defn- replica-compatible? [before h first-compaction last-compaction]
-  (let [fixed #(dissoc % :high-id :revision :ave-overflow :column-delta)
+  (let [fixed #(dissoc % :high-id :revision :ave-overflow :column-delta :search-generation)
         previous (fixed (stored-header before))
         current (fixed h)]
     (if-not last-compaction
@@ -517,6 +519,7 @@
   (let [h (header txn)
         cached (:snapshot @(:published store))]
     (if (and (= (:revision h) (:revision cached))
+             (= (:search-generation h) (:search-generation cached))
              (= (:remote-history h) (:remote-history cached)))
       cached (open-snapshot txn h (:storage store) (:store-id store)))))
 
@@ -919,7 +922,9 @@
           ;; entity (or tombstone) suffices for reopen and the scan fallback.
           (lmdb/store! txn (str "e/" e)
                        (when (or (:transactional-base before) attrs) (edn/encode (or attrs {})))))))
-    (assoc result :after after)))
+    (assoc result :after (if (:search-generation before)
+                           (search-generation/advance! txn before after updates)
+                           after))))
 
 (defn- persist-changes! [txn before forms]
   (let [result (persist-result! txn before (changes before forms (inc (:revision before))))]
@@ -945,6 +950,15 @@
                                                      (lmdb/snapshot-id txn))])))]
           (publish! store after id)
           value)))))
+
+(defn persist-search-indexes! [conn]
+  (when (or (writer conn) (not (:path (writable (live conn)))))
+    (throw (ex-info "Persist search indexes on a local on-disk connection outside a transaction" {})))
+  (write! conn
+    (fn [txn before]
+      (let [[receipt after] (search-generation/save! txn before)]
+        (write-header! txn after)
+        [receipt after]))))
 
 (defn- history-eligible? [h]
   (and (not (:remote-history h)) (not (:transactional-base h)) (not (:sparse-base h))
@@ -1111,7 +1125,8 @@
                 :groups (conj (:groups transactional-base []) revision)
                 :attributes (merge (:attributes transactional-base) attributes)})]
       [(assoc receipt :revision revision)
-       (-> before (dissoc :entities :ave :vae :vae-revision :identity-index :search-indexes)
+       (-> (search-generation/discard! txn before)
+           (dissoc :entities :ave :vae :vae-revision :identity-index :search-indexes)
            (assoc :revision revision :high-id (max high-id (:high-id before)) :transactional-base base))])))
 
 (defn fill-columns! [conn dir expected]
@@ -1271,13 +1286,18 @@
         {:revision (:revision after) :changed (count changed)}))))
 
 (defn- compact-store! [txn before]
-  (let [[receipt after] (compact/compact! txn before)]
-    (when-not (identical? before after)
-      (write-header! txn after))
-    [receipt (search/compact before
+  (let [[receipt compacted] (compact/compact! txn before)
+        data (search/compact before
                (if (index/vae-current? before)
-                 (assoc after :vae-revision (:revision after))
-                 after))]))
+                 (assoc compacted :vae-revision (:revision compacted))
+                 compacted))
+        after (if (:search-generation before)
+                (search-generation/advance! txn before data [])
+                data)]
+    (when (or (not (identical? before compacted))
+              (not= (:search-generation before) (:search-generation after)))
+      (write-header! txn after))
+    [receipt after]))
 
 (defn compact-columns-lazy!
   "Fold committed changes into the base without materializing the whole store."

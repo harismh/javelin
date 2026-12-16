@@ -72,4 +72,34 @@
   (assert (= 0 (:doc-count emptied)))
   (assert (empty? (text/hits emptied "rare" {}))))
 
+(defn round-trip! [index]
+  (let [encoded (text/freeze index)
+        restored (with-redefs [ranked/term-frequencies
+                                (fn [_] (throw (ex-info "Thaw must not tokenize" {})))]
+                   (text/thaw encoded attr))]
+    (assert (= index restored))
+    (assert (= encoded (text/freeze restored)))
+    restored))
+
+(doseq [docs [{} {0 "" far "the and a"}
+              {0 "cat cat" 1023 "Cat" 1024 "Cat mouse" far "café cat"
+               9223372036854775807 (str "cat" (char 0) " café 😀") }]]
+  (let [db (snapshot docs)
+        restored (round-trip! (text/build db attr))]
+    (check-rank! db restored)
+    (let [edited (snapshot {2 "cat house" 1024 "mouse"})
+          changes (mapv #(hash-map :e % :a attr) (into (set (keys docs)) [2 1024]))]
+      (assert (= (text/build edited attr) (text/apply-updates restored edited attr changes))))))
+
+(let [nul (char 0) one (char 1) two (char 2)]
+  (doseq [bad [nil "JFT2" "JFT1" (str "JFT1" one) (str "JFT1" nul nul nul)
+               ;; Two documents with non-increasing entity IDs.
+               (str "JFT1" two nul nul nul nul nul)
+               ;; One posting to a missing document and one with frequency zero.
+               (str "JFT1" one nul nul one one "x" one one one)
+               (str "JFT1" one nul nul one one "x" one nul nul)]]
+    (assert (= :jft1
+               (try (text/thaw bad attr) nil
+                    (catch cpp/jank.runtime.object_ref e (:format (ex-data e))))))))
+
 (println :jank-fulltext-index-passed)

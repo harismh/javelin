@@ -1,7 +1,10 @@
 (ns javelin.search.vector-index
   "Immutable HNSW generations with an exact, revision-local vector overlay."
-  (:include "cstdint")
-  (:require [javelin.query :as query]))
+  (:include "cstdint" "cstring" "string" "jtl/immutable_string.hpp")
+  (:require [javelin.query :as query]
+            [javelin.edn :as edn]
+            [javelin.int64 :as int64]
+            [javelin.native-string :as native-string]))
 
 (defn- as-float [value]
   (cpp/cast cpp/double (cpp/cast cpp/float (double value))))
@@ -277,3 +280,233 @@ int level(uint64_t id) {
                :documents documents :graph-nodes (count vectors)
                :graph-levels (inc level) :delta-count (count delta)}
         approximate? (assoc :ef-search (max top ef-search))))))
+
+;; JVI1: dimensions, node count, entry ordinal + 1, sorted signed IDs,
+;; then each node's raw vector and layer adjacency lists of node ordinals.
+;; Levels are determined by the ID. A sorted delta follows, with a tombstone
+;; byte or a raw vector for each ID. All counts use canonical base-128;
+;; signed IDs and IEEE doubles use fixed-width big-endian bits.
+(cpp/raw "
+namespace javelin_vector_codec {
+inline constexpr char magic[] = {'J', 'V', 'I', '1'};
+inline void start(std::string *out) { out->append(magic, sizeof magic); }
+inline void byte(std::string *out, uint8_t n) { out->push_back(static_cast<char>(n)); }
+inline void number(std::string *out, uint64_t n) {
+  while (n >= 128) { byte(out, static_cast<uint8_t>(n | 128)); n >>= 7; }
+  byte(out, static_cast<uint8_t>(n));
+}
+inline void bits(std::string *out, uint64_t n) {
+  for (int shift = 56; shift >= 0; shift -= 8) byte(out, static_cast<uint8_t>(n >> shift));
+}
+inline void integer(std::string *out, int64_t n) { bits(out, static_cast<uint64_t>(n)); }
+inline void real(std::string *out, double n) {
+  uint64_t b; std::memcpy(&b, &n, sizeof b); bits(out, b);
+}
+inline void text(std::string *out, const char *data, size_t size) { out->append(data, size); }
+struct reader {
+  const char *data;
+  size_t size;
+  size_t at{};
+  bool good{true};
+  reader(const char *p, size_t n) : data(p), size(n) {}
+  bool start() {
+    if (size < sizeof magic || std::memcmp(data, magic, sizeof magic)) return good = false;
+    at = sizeof magic; return true;
+  }
+  size_t remaining() const { return size - at; }
+  int byte() {
+    if (!remaining()) { good = false; return -1; }
+    return static_cast<uint8_t>(data[at++]);
+  }
+  int64_t number() {
+    uint64_t n = 0;
+    for (unsigned shift = 0; shift < 63; shift += 7) {
+      int b = byte();
+      if (b < 0 || (shift && b == 0)) { good = false; return -1; }
+      n |= static_cast<uint64_t>(b & 127) << shift;
+      if (!(b & 128)) return static_cast<int64_t>(n);
+    }
+    good = false; return -1;
+  }
+  uint64_t bits() {
+    if (remaining() < 8) { good = false; return 0; }
+    uint64_t n = 0;
+    for (int i = 0; i < 8; ++i) n = (n << 8) | static_cast<uint8_t>(data[at++]);
+    return n;
+  }
+  int64_t integer() { auto b = bits(); int64_t n; std::memcpy(&n, &b, sizeof n); return n; }
+  double real() { auto b = bits(); double n; std::memcpy(&n, &b, sizeof n); return n; }
+  const char *field(size_t n) {
+    if (n > remaining()) { good = false; return nullptr; }
+    auto p = data + at; at += n; return p;
+  }
+};
+}
+")
+
+(defn- invalid! []
+  (throw (ex-info "Invalid vector generation" {:format :jvi1})))
+
+(defmacro ^:private put-number! [out n]
+  `(cpp/javelin_vector_codec.number (cpp/& ~out) (cpp/uint64_t ~n)))
+
+(defmacro ^:private put-vector! [out value]
+  `(do
+     (when-not (or (vector? ~value) (list? ~value)) (invalid!))
+     (cpp/javelin_vector_codec.byte (cpp/& ~out) (cpp/uint8_t (if (vector? ~value) 0 1)))
+     (doseq [v# ~value]
+       (cond
+         (int64/fits? v#)
+         (do (cpp/javelin_vector_codec.byte (cpp/& ~out) (cpp/uint8_t 0))
+             (cpp/javelin_vector_codec.integer (cpp/& ~out) (cpp/int64_t v#)))
+         (double? v#)
+         (do (cpp/javelin_vector_codec.byte (cpp/& ~out) (cpp/uint8_t 1))
+             (cpp/javelin_vector_codec.real (cpp/& ~out) (cpp/double v#)))
+         :else
+         (let [text# (edn/encode v#)
+               bytes# (cpp/cast cpp/jtl.immutable_string text#)]
+           ;; Refuse a representation that would change the component type.
+           (let [decoded# (edn/read-string text#)]
+             (when-not (and (= v# decoded#) (= (type v#) (type decoded#))) (invalid!)))
+           (cpp/javelin_vector_codec.byte (cpp/& ~out) (cpp/uint8_t 2))
+           (put-number! ~out (.size bytes#))
+           (cpp/javelin_vector_codec.text (cpp/& ~out) (.data bytes#) (.size bytes#)))))))
+
+(defn freeze
+  "Encode an immutable generation, including its exact delta, without rebuilding."
+  [{:keys [dimensions values graph delta] :as index}]
+  (when-not (and (map? index) (pos-int? dimensions)) (invalid!))
+  (let [out (cpp/std.string)
+        ids (vec (sort (keys values)))
+        ordinals (into {} (map-indexed (fn [i eid] [eid i]) ids))]
+    (cpp/javelin_vector_codec.start (cpp/& out))
+    (put-number! out dimensions)
+    (put-number! out (count ids))
+    (put-number! out (if (some? (:entry graph)) (inc (get ordinals (:entry graph))) 0))
+    (doseq [eid ids]
+      (cpp/javelin_vector_codec.integer (cpp/& out) (cpp/int64_t eid)))
+    (doseq [eid ids]
+      (put-vector! out (get values eid))
+      (doseq [neighbors (get-in graph [:links eid])]
+        (put-number! out (count neighbors))
+        (doseq [neighbor (sort neighbors)]
+          (put-number! out (get ordinals neighbor)))))
+    (put-number! out (count delta))
+    (doseq [[eid value] (sort-by key delta)]
+      (cpp/javelin_vector_codec.integer (cpp/& out) (cpp/int64_t eid))
+      (cpp/javelin_vector_codec.byte (cpp/& out) (cpp/uint8_t (if (nil? value) 0 1)))
+      (when (some? value) (put-vector! out value)))
+    (native-string/owned (.data out) (.size out))))
+
+(defn- read-number! [cursor]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
+        n (long (.number r))]
+    (if (neg? n) (invalid!) n)))
+
+(defn- read-count! [cursor]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
+        n (read-number! cursor)]
+    (if (cpp/> (cpp/size_t n) (.remaining r)) (invalid!) n)))
+
+(defn- read-id! [cursor]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
+        id (long (.integer r))]
+    (when-not (.-good r) (invalid!))
+    id))
+
+(defn- read-vector! [cursor dimensions]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
+        kind (long (.byte r))]
+    (when-not (<= 0 kind 1) (invalid!))
+    (when (cpp/> (cpp/uint64_t dimensions) (cpp/cast cpp/uint64_t (.remaining r))) (invalid!))
+    (loop [i (identity 0) out (transient [])]
+      (if (= i dimensions)
+        (let [v (persistent! out)]
+          (when-not (valid-components? v dimensions) (invalid!))
+          (if (= kind 1) (apply list v) v))
+        (let [tag (long (.byte r))
+              value (case tag
+                      0 (read-id! cursor)
+                      1 (let [n (double (.real r))]
+                          (when-not (.-good r) (invalid!))
+                          n)
+                      2 (let [n (read-count! cursor)
+                              p (.field r (cpp/size_t n))]
+                          (when (cpp/== p cpp/nullptr) (invalid!))
+                          (let [v (edn/read-string (native-string/owned p (cpp/size_t n)))]
+                            (when-not (number? v) (invalid!))
+                            v))
+                      (invalid!))]
+          (recur (inc i) (conj! out value)))))))
+
+(defn- read-ids! [cursor n]
+  (loop [i (identity 0) previous nil ids (transient [])]
+    (if (= i n) (persistent! ids)
+      (let [eid (read-id! cursor)]
+        (when (and (some? previous) (<= eid previous)) (invalid!))
+        (recur (inc i) eid (conj! ids eid))))))
+
+(defn- read-neighbors! [cursor ids levels node-index layer]
+  (let [n (read-count! cursor)]
+    (when (> n (layer-degree layer)) (invalid!))
+    (loop [i (identity 0) previous nil out (transient #{})]
+      (if (= i n) (persistent! out)
+        (let [ordinal (read-number! cursor)]
+          (when (or (>= ordinal (count ids)) (= ordinal node-index)
+                    (and (some? previous) (<= ordinal previous))
+                    (< (nth levels ordinal) layer))
+            (invalid!))
+          (recur (inc i) ordinal (conj! out (nth ids ordinal))))))))
+
+(defn- read-links! [cursor ids levels node-index]
+  (loop [layer (identity 0) out (transient [])]
+    (if (> layer (nth levels node-index)) (persistent! out)
+      (recur (inc layer) (conj! out (read-neighbors! cursor ids levels node-index layer))))))
+
+(defn- read-nodes! [cursor dimensions ids levels]
+  (loop [i (identity 0) values (transient {}) links (transient {}) vectors (transient {})]
+    (if (= i (count ids))
+      {:values (persistent! values) :links (persistent! links) :vectors (persistent! vectors)}
+      (let [eid (nth ids i)
+            value (read-vector! cursor dimensions)
+            adjacent (read-links! cursor ids levels i)]
+        (recur (inc i) (assoc! values eid value) (assoc! links eid adjacent)
+               (assoc! vectors eid (mapv as-float value)))))))
+
+(defn- read-delta! [cursor dimensions values]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
+        n (read-count! cursor)]
+    (loop [i (identity 0) previous nil out (transient {})]
+      (if (= i n) (persistent! out)
+        (let [eid (read-id! cursor)
+              tag (long (.byte r))]
+          (when (or (and (some? previous) (<= eid previous)) (not (<= 0 tag 1)))
+            (invalid!))
+          (let [value (when (= tag 1) (read-vector! cursor dimensions))]
+            (when (= value (get values eid)) (invalid!))
+            (recur (inc i) eid (assoc! out eid value))))))))
+
+(defn thaw
+  "Restore a checked generation without a graph build or source-row scan."
+  [encoded attr dimensions]
+  (when-not (and (string? encoded) (keyword? attr) (pos-int? dimensions)) (invalid!))
+  (let [bytes (cpp/cast cpp/jtl.immutable_string encoded)
+        r (cpp/javelin_vector_codec.reader (.data bytes) (.size bytes))
+        cursor (cpp/box (cpp/& r))]
+    (when-not (.start r) (invalid!))
+    (when-not (= dimensions (read-number! cursor)) (invalid!))
+    (let [n (read-count! cursor)
+          entry-ordinal (read-number! cursor)]
+      (when-not (and (<= entry-ordinal n) (or (zero? n) (pos? entry-ordinal))
+                     (cpp/<= (cpp/size_t n) (cpp// (.remaining r) (cpp/size_t 8))))
+        (invalid!))
+      (let [ids (read-ids! cursor n)
+            levels (mapv level-for ids)
+            entry (when (pos? entry-ordinal) (nth ids (dec entry-ordinal)))
+            level (if (nil? entry) -1 (nth levels (dec entry-ordinal)))]
+        (when (and (pos? n) (not= level (reduce max -1 levels))) (invalid!))
+        (let [{:keys [values links vectors]} (read-nodes! cursor dimensions ids levels)
+              delta (read-delta! cursor dimensions values)]
+          (when-not (and (.-good r) (cpp/== 0 (.remaining r))) (invalid!))
+          {:attr attr :dimensions dimensions :values values
+           :graph {:vectors vectors :links links :entry entry :level level} :delta delta})))))

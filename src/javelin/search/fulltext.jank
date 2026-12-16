@@ -1,6 +1,8 @@
 (ns javelin.search.fulltext
   "Immutable full-text postings for cardinality-one Datalog attributes."
-  (:require [javelin.query :as query]
+  (:include "cstdint" "cstring" "string" "jtl/immutable_string.hpp")
+  (:require [javelin.native-string :as native-string]
+            [javelin.query :as query]
             [javelin.search.ranked-text :as ranked]))
 
 (def ^:private block-size 1024)
@@ -65,3 +67,156 @@
                          :let [{:keys [norm value]} (get docs eid)]]
                      [eid freq norm [eid attr value]])}))
     options))
+
+;; Fixed magic, then unsigned base-128 integers and length-prefixed byte
+;; strings. JFT1 stores ordered documents followed by ordered term postings.
+;; Document frequencies, norms and DF are derived without using the analyzer.
+(cpp/raw "
+namespace javelin_fulltext_codec {
+inline constexpr char magic[] = {'J', 'F', 'T', '1'};
+struct reader {
+  const char *data;
+  size_t size;
+  size_t at{};
+  reader(const char *bytes, size_t count) : data(bytes), size(count) {}
+  bool start() {
+    if (size < sizeof(magic) || std::memcmp(data, magic, sizeof(magic))) return false;
+    at = sizeof(magic);
+    return true;
+  }
+  size_t remaining() const { return size - at; }
+  int64_t number() {
+    uint64_t value = 0;
+    for (unsigned shift = 0; shift < 63 && at < size; shift += 7) {
+      auto byte = static_cast<uint8_t>(data[at++]);
+      value |= static_cast<uint64_t>(byte & 127) << shift;
+      if (!(byte & 128)) return shift && !byte ? -1 : static_cast<int64_t>(value);
+    }
+    return -1;
+  }
+  const char *field(size_t n) {
+    if (n > remaining()) return nullptr;
+    auto result = data + at;
+    at += n;
+    return result;
+  }
+};
+inline void start(std::string *out) { out->append(magic, sizeof(magic)); }
+inline void number(std::string *out, uint64_t value) {
+  while (value >= 128) {
+    out->push_back(static_cast<char>(value | 128));
+    value >>= 7;
+  }
+  out->push_back(static_cast<char>(value));
+}
+inline void text(std::string *out, const char *data, size_t size) {
+  number(out, size);
+  out->append(data, size);
+}
+}")
+
+(defmacro ^:private put-number! [out value]
+  `(cpp/javelin_fulltext_codec.number (cpp/& ~out) (cpp/uint64_t ~value)))
+
+(defmacro ^:private put-text! [out value]
+  `(let [bytes# (cpp/cast cpp/jtl.immutable_string ~value)]
+     (cpp/javelin_fulltext_codec.text (cpp/& ~out) (.data bytes#) (.size bytes#))))
+
+(defn freeze
+  "Encode a complete immutable full-text index as a binary string."
+  [{:keys [docs terms]}]
+  (let [out (cpp/std.string)
+        previous (volatile! 0)]
+    (cpp/javelin_fulltext_codec.start (cpp/& out))
+    (put-number! out (count docs))
+    (doseq [[eid {:keys [value]}] (sort-by key docs)]
+      (put-number! out (-' eid @previous))
+      (put-text! out value)
+      (vreset! previous eid))
+    (put-number! out (count terms))
+    (doseq [[term {:keys [df blocks]}] (sort-by key terms)]
+      (put-text! out term)
+      (put-number! out df)
+      (vreset! previous 0)
+      (doseq [[_ entries] blocks [eid freq] entries]
+        (put-number! out (-' eid @previous))
+        (put-number! out freq)
+        (vreset! previous eid)))
+    (native-string/owned (.data out) (.size out))))
+
+(defn- invalid! []
+  (throw (ex-info "Invalid full-text generation" {:format :jft1})))
+
+(defn- read-number! [cursor]
+  (let [r (cpp/unbox (:* javelin_fulltext_codec.reader) cursor)
+        n (long (.number r))]
+    (if (neg? n) (invalid!) n)))
+
+(defn- read-count! [cursor]
+  (let [r (cpp/unbox (:* javelin_fulltext_codec.reader) cursor)
+        n (read-number! cursor)]
+    (if (cpp/> (cpp/size_t n) (.remaining r)) (invalid!) n)))
+
+(defn- read-text! [cursor]
+  (let [r (cpp/unbox (:* javelin_fulltext_codec.reader) cursor)
+        n (read-number! cursor)
+        p (.field r (cpp/size_t n))]
+    (when (cpp/== p cpp/nullptr) (invalid!))
+    (native-string/owned p (cpp/size_t n))))
+
+(defn- read-eid! [cursor previous first?]
+  (let [delta (read-number! cursor)]
+    (when (or (and (not first?) (zero? delta)) (> delta (-' 9223372036854775807 previous)))
+      (invalid!))
+    (+' previous delta)))
+
+(defn- read-documents! [cursor n]
+  (loop [i (identity 0), previous (identity 0), docs (transient {})]
+    (if (= i n) docs
+      (let [eid (read-eid! cursor previous (zero? i))
+            value (read-text! cursor)]
+        (recur (inc i) eid (assoc! docs eid [value (volatile! (transient {}))]))))))
+
+(defn- read-postings! [cursor docs term df]
+  (loop [i (identity 0), previous (identity 0), block nil, entries (sorted-map), blocks (sorted-map)]
+    (if (= i df) (assoc blocks block entries)
+      (let [eid (read-eid! cursor previous (zero? i))
+            freq (read-number! cursor)
+            freqs (second (get docs eid))
+            next-block (quot eid block-size)]
+        (when (or (nil? freqs) (zero? freq))
+          (throw (ex-info "Invalid full-text posting" {:format :jft1 :eid eid :frequency freq})))
+        (vswap! freqs assoc! term freq)
+        (if (= block next-block)
+          (recur (inc i) eid block (assoc entries eid freq) blocks)
+          (recur (inc i) eid next-block (assoc (sorted-map) eid freq)
+                 (if block (assoc blocks block entries) blocks)))))))
+
+(defn- read-terms! [cursor docs doc-count]
+  (let [n (read-count! cursor)]
+    (loop [i (identity 0), terms (transient {})]
+      (if (= i n) (persistent! terms)
+        (let [term (read-text! cursor)
+              df (read-count! cursor)]
+          (when (or (empty? term) (contains? terms term) (not (<= 1 df doc-count)))
+            (invalid!))
+          (recur (inc i) (assoc! terms term {:df df :blocks (read-postings! cursor docs term df)})))))))
+
+(defn thaw
+  "Decode an owned generation without reading or analyzing original rows."
+  [encoded attr]
+  (when-not (string? encoded) (invalid!))
+  (let [bytes (cpp/cast cpp/jtl.immutable_string encoded)
+        r (cpp/javelin_fulltext_codec.reader (.data bytes) (.size bytes))
+        cursor (cpp/box (cpp/& r))]
+    (when-not (.start r) (invalid!))
+    (let [n (read-count! cursor)
+          docs (read-documents! cursor n)
+          terms (read-terms! cursor docs n)]
+      (when (cpp/!= 0 (.remaining r)) (invalid!))
+      {:attr attr :terms terms :doc-count n
+       :docs (persistent!
+               (reduce-kv (fn [out eid [value freqs]]
+                            (let [freqs (persistent! @freqs)]
+                              (assoc! out eid {:value value :freqs freqs :norm (count freqs)})))
+                          (transient {}) (persistent! docs)))})))
