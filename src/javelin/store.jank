@@ -74,26 +74,37 @@
       (throw (ex-info "Missing DLMDB database" {:dir dir}))))
   (lmdb/directory! dir))
 
+(defn- registered-store [path]
+  (or (get @stores path) (get @column-writers path)))
+
 (defn- acquire-columns [dir]
   (let [path (existing-directory dir)]
-    (lmdb/locked
-     (fn []
-       (if-let [{:keys [handle scopes ready? published]} (or (get @stores path) (get @column-writers path))]
-         (do
-           (when (and ready? (not @ready?))
-             (throw (ex-info "The column writer is still initializing" {:path path})))
-           (swap! scopes inc)
-           (swap! (:borrowed-readers handle) inc)
-           {:handle handle :scopes scopes
-            :replica-id (when (:replica? handle) (:id @published))})
-         {:handle (lmdb/open path 0 (bit-or cpp/MDB_RDONLY cpp/MDB_NOTLS cpp/MDB_NORDAHEAD) 0)})))))
+    (loop []
+      (let [entry (or (registered-store path)
+                      (lmdb/locked
+                        (fn []
+                          (or (registered-store path)
+                              {:handle (lmdb/open path 0 (bit-or cpp/MDB_RDONLY cpp/MDB_NOTLS cpp/MDB_NORDAHEAD) 0)}))))
+            {:keys [handle scopes ready? published]} entry]
+        (if-not scopes entry
+          (or (lmdb/locked handle
+                (fn []
+                  (when (identical? entry (registered-store path))
+                    (when (and ready? (not @ready?))
+                      (throw (ex-info "The column writer is still initializing" {:path path})))
+                    (swap! scopes inc)
+                    (swap! (:borrowed-readers handle) inc)
+                    {:handle handle :scopes scopes
+                     :replica-id (when (:replica? handle) (:id @published))})))
+              (recur)))))))
 
 (defn- release-columns! [{:keys [handle scopes]}]
   (if scopes
-    (lmdb/locked
-     (fn []
-       (swap! (:borrowed-readers handle) dec)
-       (swap! scopes dec)))
+    (do
+      ;; The final decrement permits logical close. The native transaction
+      ;; has ended before either of these pins is released.
+      (swap! (:borrowed-readers handle) dec)
+      (swap! scopes dec))
     (lmdb/close-env handle)))
 
 (defn- with-column-lease [{:keys [handle scopes] :as lease} accept f mode]
@@ -433,7 +444,7 @@
           (fn [txn root]
             (let [id (lmdb/snapshot-id txn)]
               [root id (if (= id (:id root)) (:snapshot root) (read-current store txn))])))]
-    (lmdb/locked
+    (lmdb/locked handle
       (fn []
         (live conn)
         (when (identical? root @published)
@@ -481,22 +492,28 @@
                     (contains? (get-in opts [:kv-opts :flags]) :inmemory))
         path (when-not memory? (lmdb/directory! dir))
         opts (if memory? (assoc-in opts [:kv-opts :inmemory?] true) opts)]
-    (lmdb/locked
-      (fn []
-        (when (and path (contains? @column-writers path))
-          (throw (ex-info "A column writer owns this database directory" {:path path})))
-        (let [store (writable (or (get @stores path) (new-store path schema opts (or storage :memory) false)))
-              existing (first @(:members store))
-              current (if existing (db existing) (:snapshot @(:published store)))]
-          (validate-schema! schema current)
-          (when (and existing
-                     (or (and storage (not= storage (:storage store)))
-                         (not= (dissoc opts :kv-opts)
-                               (select-keys (:opts current) (keys (dissoc opts :kv-opts))))
-                         (not= (:kv-opts opts {})
-                               (select-keys (get-in current [:opts :kv-opts]) (keys (:kv-opts opts))))))
-            (throw (ex-info "Cannot change options on an open database" {:opts opts})))
-          (if (and reuse? existing) existing (add-connection store current)))))))
+    (loop []
+      (let [store (lmdb/locked
+                    (fn []
+                      (when (and path (contains? @column-writers path))
+                        (throw (ex-info "A column writer owns this database directory" {:path path})))
+                      (writable (or (get @stores path)
+                                    (new-store path schema opts (or storage :memory) false)))))]
+        (or (lmdb/locked (:handle store)
+              (fn []
+                (when (or (nil? path) (identical? store (get @stores path)))
+                  (let [existing (first @(:members store))
+                        current (if existing (db existing) (:snapshot @(:published store)))]
+                    (validate-schema! schema current)
+                    (when (and existing
+                               (or (and storage (not= storage (:storage store)))
+                                   (not= (dissoc opts :kv-opts)
+                                         (select-keys (:opts current) (keys (dissoc opts :kv-opts))))
+                                   (not= (:kv-opts opts {})
+                                         (select-keys (get-in current [:opts :kv-opts]) (keys (:kv-opts opts))))))
+                      (throw (ex-info "Cannot change options on an open database" {:opts opts})))
+                    (if (and reuse? existing) existing (add-connection store current))))))
+            (recur))))))
 
 (defn open-replica [dir]
   (let [path (existing-directory dir)]
@@ -505,7 +522,8 @@
         (when (or (contains? @stores path) (contains? @column-writers path))
           (throw (ex-info "Database already open" {:path path})))
         (let [store (new-store path nil {} :memory true)]
-          (add-connection store (:snapshot @(:published store))))))))
+          (lmdb/locked (:handle store)
+            #(add-connection store (:snapshot @(:published store)))))))))
 
 (defn- replica [conn]
   (let [store (live conn)]
@@ -524,7 +542,7 @@
     database))
 
 (defn replica-status [conn]
-  (lmdb/locked
+  (lmdb/locked (:handle (replica conn))
     (fn []
       (let [{:keys [handle published]} (replica conn)
             {:keys [snapshot position]} @published
@@ -533,11 +551,9 @@
          :received-lsn appended :durable-lsn durable :applied-lsn committed
          :served-lsn (:applied-lsn position) :recovery-required? (some? failure)}))))
 
-(defn with-replica-writer
-  "Reserve the sole replica writer for a scoped operation."
-  [conn f]
+(defn- call-replica-writer [conn f]
   (let [{:keys [handle writing published]}
-        (lmdb/locked
+        (lmdb/locked (:handle (replica conn))
           (fn []
             (let [store (replica conn)]
               (when-not (compare-and-set! (:writing store) false true)
@@ -546,6 +562,15 @@
     (try
       (f handle (:position @published))
       (finally (reset! writing false)))))
+
+(defn with-replica-writer
+  "Reserve the sole replica writer for a scoped operation."
+  [conn f]
+  (if (lmdb/lifecycle-owner?)
+    ;; A nested transfer must not discover a contended follower guard after
+    ;; durably appending frames that it can no longer apply in this scope.
+    (lmdb/locked (:handle (replica conn)) #(call-replica-writer conn f))
+    (call-replica-writer conn f)))
 
 (defn advance-replica!
   "Reserve the sole replay owner across transfer, replay and publication.
@@ -564,7 +589,7 @@
                                (> (:applied-lsn position) (:applied-lsn served))
                                (>= (:revision snapshot) (get-in prior [:snapshot :revision])))
                   (throw (ex-info "Unexpected replica replay position" {:op :replica-marker})))
-                (lmdb/locked
+                (lmdb/locked handle
                   (fn []
                     (reset! published next-root)
                     (reset! conn (view conn snapshot))))
@@ -578,35 +603,41 @@
     {:environment-view? true :env handle :dbis (atom {}) :closed (::closed (meta conn))}))
 
 (defn- close-or-pending [conn]
-  (lmdb/locked
-    (fn []
-      (when-not (closed? conn)
-        (let [{:keys [writing scopes members handle path published]} (live conn)]
-          (when (or @writing (pos? @scopes))
-            (throw (ex-info "Cannot close a store during an active scope" {})))
-          (or @(::tail (meta conn))
-              (do
-                (reset! (::closed (meta conn)) true)
-                (reset! conn nil)
-                (swap! members #(filterv (fn [c] (not (identical? c conn))) %))
-                (when (empty? @members)
-                  (when path (swap! stores dissoc path))
-                  ;; A following prepared plan may keep this closed connection
-                  ;; alive. Retained reports own their roots independently.
-                  (when-let [root (:row-root (:snapshot @published))] (generation/retire! root))
-                  (reset! published {:id nil :snapshot nil})
-                  (try (wal/close! handle) (finally (lmdb/close-env handle))))
-                nil)))))))
+  (when-not (closed? conn)
+    (lmdb/locked (:handle (group conn))
+      (fn []
+        (when-not (closed? conn)
+          (let [{:keys [writing scopes members handle path published]} (live conn)]
+            (when (or @writing (pos? @scopes))
+              (throw (ex-info "Cannot close a store during an active scope" {})))
+            (or @(::tail (meta conn))
+                (do
+                  (reset! (::closed (meta conn)) true)
+                  (reset! conn nil)
+                  (swap! members #(filterv (fn [c] (not (identical? c conn))) %))
+                  (when (empty? @members)
+                    ;; A following prepared plan may keep this closed connection
+                    ;; alive. Retained reports own their roots independently.
+                    (when-let [root (:row-root (:snapshot @published))] (generation/retire! root))
+                    (reset! published {:id nil :snapshot nil})
+                    (try (wal/close! handle)
+                         (finally
+                           (lmdb/close-env handle)
+                           (when path (swap! stores dissoc path)))))
+                  nil))))))))
 
 (defn close [conn]
   (loop []
     (when-let [pending (close-or-pending conn)]
+      (when (and (lmdb/lifecycle-owner?) (not (realized? pending)))
+        (throw (ex-info "Cannot wait for a queued close inside a lifecycle scope"
+                        {:op :lifecycle-busy})))
       @pending
       (recur))))
 
 (defn submit! [conn write callback]
   (when (writer conn) (throw (ex-info "Cannot queue work from a write scope" {})))
-  (lmdb/locked
+  (lmdb/locked (:handle (live conn))
     (fn []
       (when @(:writing (writable (live conn)))
         (throw (ex-info "Cannot queue work from a write scope" {})))
@@ -650,7 +681,7 @@
             candidate (generation/compact source)
             installed (volatile! false)]
         (try
-          (lmdb/locked
+          (lmdb/locked (:handle store)
             (fn []
               (live conn)
               (when @writing (throw (ex-info "Cannot compact inside a write transaction" {})))
@@ -678,7 +709,7 @@
 
 (defn with-db [conn f]
   (let [active (atom true)
-        snapshot (lmdb/locked
+        snapshot (lmdb/locked (:handle (live conn))
                    (fn []
                      (let [data (db conn)]
                        (swap! (:scopes (group conn)) inc)
@@ -695,7 +726,7 @@
   [database mode fallback f]
   (let [conn (connection database)
         lease (when conn
-                (lmdb/locked
+                (lmdb/locked (:handle (group conn))
                   (fn []
                     (when-not (or (closed? conn) (writer conn))
                       (let [{:keys [handle scopes published writing path]} (group conn)
@@ -801,7 +832,7 @@
      :tx-data (mapv #(-> % (dissoc :report-only) (assoc :tx id)) tx-data)}))
 
 (defn- write! [conn f]
-  (lmdb/locked
+  (lmdb/locked (:handle (live conn))
     (fn []
       (let [{:keys [handle writing] :as store} (live conn)]
         (when @writing (throw (ex-info "Use the transaction-bound connection for writes" {})))
@@ -893,7 +924,7 @@
         [after (lmdb/snapshot-id txn) outcomes]))))
 
 (defn- commit-requests! [{:keys [handle members writing] :as store} requests]
-  (lmdb/locked
+  (lmdb/locked handle
     (fn []
       (let [batch (when (and (seq @members) (not @writing))
                     (wal/transact-growing handle
@@ -931,7 +962,7 @@
   (when (seq opts) (throw (ex-info "Unsupported transaction options" {:options opts})))
   (if (writer conn)
     (do (live conn) (f conn))
-    (lmdb/locked
+    (lmdb/locked (:handle (live conn))
       (fn []
         (let [{:keys [writing handle] :as store} (live conn)]
           (when @writing (throw (ex-info "Use the write connection for nested work" {})))
@@ -1026,7 +1057,7 @@
 (defn close-column-writer!
   "Close the writer after all borrowed views have returned."
   [{:keys [path handle scopes] :as writer}]
-  (lmdb/locked
+  (lmdb/locked handle
     (fn []
       (when (identical? writer (get @column-writers path))
         (when (pos? @scopes)
@@ -1034,8 +1065,8 @@
         (try
           (wal/close! handle)
           (finally
-            (swap! column-writers dissoc path)
-            (lmdb/close-env handle)))))))
+            (lmdb/close-env handle)
+            (swap! column-writers dissoc path)))))))
 
 (defn- lazy-schema? [schema]
   (and (map? schema)
@@ -1087,7 +1118,7 @@
        (finally (when-not @(:ready? writer) (close-column-writer! writer)))))))
 
 (defn- write-columns! [{:keys [handle]} f]
-  (lmdb/locked
+  (lmdb/locked handle
     (fn []
       (when @(:closed handle) (throw (ex-info "Column writer is closed" {})))
       (wal/transact-growing handle
@@ -1182,7 +1213,7 @@
                 (if (= id (:id root))
                   cached
                   (let [data (read-current store txn)]
-                    (lmdb/locked
+                    (lmdb/locked handle
                       (fn []
                         (when (and (conn? conn) (identical? root @published))
                           (publish! store data id))))

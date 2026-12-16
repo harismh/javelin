@@ -18,11 +18,13 @@ def command(args, label, root):
         return (["clojure", "-J-Xmx5g", "-M:dev", HERE / "datalevin.clj", HERE / "writes.cljc",
                  root / "primary", str(args.rows), str(args.writes)], args.datalevin)
     binary = args.base if label in ("full", "scan") else args.binary
-    mode = label if label in ("writer", "trim") else "follow"
+    if label == "previous":
+        binary = args.previous
+    mode = label if label in ("writer", "trim", "replay") else "follow"
     return ([binary.resolve(), root, mode, str(args.rows), str(args.writes), str(args.batch)], HERE)
 
 
-def collect(args, label, run, order, rate=None):
+def collect(args, label, run, order, rate=None, profiles=None):
     with tempfile.TemporaryDirectory(prefix="javelin-follow-") as scratch:
         cmd, cwd = command(args, label, Path(scratch))
         if rate:
@@ -38,6 +40,10 @@ def collect(args, label, run, order, rate=None):
     following = label not in ("writer", "datalevin")
     key = dict(run=run, order=order, mode=label)
     for event, *values in lines[:-1]:
+        if profiles is not None and event in ("write", "batch"):
+            width = 2 if event == "write" else (11 if rate else 9)
+            profiles[event].append(tuple(map(int, values[width:])))
+            values = values[:width]
         if event == "schedule":
             if origin is not None or rate != int(values[1]):
                 raise ValueError("Unexpected write schedule")

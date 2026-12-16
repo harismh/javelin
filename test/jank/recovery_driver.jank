@@ -4,6 +4,7 @@
   (:require [javelin.core :as d]
             [javelin.checkpoint :as checkpoint]
             [javelin.index :as index]
+            [javelin.lmdb :as lmdb]
             [javelin.wal :as wal]
             [javelin.wal-segment :as segment]))
 
@@ -120,6 +121,17 @@
                       (d/count-query '[:find ?e :where [?e :score ?s]] view)))
             (doseq [row expected] (check (= row (d/entity view (:db/id row)))))))))))
 
+(defn- check-batch-replica! [dir lsn]
+  (d/with-conn [c (d/open-replica dir)]
+    (let [{:keys [received-lsn durable-lsn applied-lsn served-lsn revision]}
+          (d/replica-status c)]
+      (check (= lsn received-lsn durable-lsn applied-lsn served-lsn))
+      (check (= lsn revision))
+      (check (= bounded-schema (d/schema c)))
+      (check (= lsn (count (d/datoms @c :eav))))
+      (doseq [eid (range 1 (inc lsn))]
+        (check (= (* eid 10) (:score (d/entity @c eid))))))))
+
 (defn- update-batch! [c]
   ;; Two reports, one physical commit. The first reuses an identity and
   ;; creates an entity, the second retracts a reference from another row.
@@ -184,6 +196,17 @@
           (check (identical? before @reader))
           (check (= (:through receipt) (:served-lsn (d/replica-status reader))))
           (ack!)))
+      "batch-replica-init"
+      (d/with-conn [primary (d/create-conn dir bounded-schema {:wal? true})]
+        (d/checkpoint! primary base)
+        (d/bootstrap-replica! base (str root "/replica"))
+        (doseq [eid (range 1 21)]
+          (d/transact! primary [{:db/id eid :score (* eid 10)}])))
+      "follow-batched"
+      (d/with-conn [primary (d/get-conn dir)]
+        (d/with-conn [reader (d/open-replica (str root "/replica"))]
+          (d/sync-replica! reader primary {:max-commits 32})
+          (ack!)))
       "follow"
       (d/with-conn [primary (d/get-conn dir)]
         (d/with-conn [reader (d/open-replica (str root "/replica"))]
@@ -208,11 +231,23 @@
         (ack!)))))
 
 (defn -main [root action arg archive]
-  (let [stop (fn [phase] (when (= (name phase) arg) (cpp/_exit 77) nil))]
+  (let [batches (volatile! 0)
+        stop (fn [phase]
+               (let [ordinal (when (= phase :after-replica-batch) (vswap! batches inc))
+                     phase-name (name phase)]
+                 (when (or (= phase-name arg)
+                           (and ordinal (= (str phase-name "-" ordinal) arg)))
+                   (cpp/_exit 77))
+                 nil))]
     (case action
       "check-refs" (check-refs! root (parse-long arg))
       "check" (check-store! root (parse-long arg) false)
       "check-replica" (check-store! root (parse-long arg) true)
+      "check-native-marker"
+      (lmdb/with-read-only root
+        (fn [txn]
+          (check (= arg (or (lmdb/lookup txn "javelin/wal-applied") "0")))))
+      "check-batch-replica" (check-batch-replica! root (parse-long arg))
       "check-rows" (check-rows! root (parse-long arg))
       "check-bounded" (check-bounded! root (parse-long arg))
       "reject" (check (try (exercise! root arg archive) false (catch :default _ true)))

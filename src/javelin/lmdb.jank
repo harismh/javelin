@@ -1,7 +1,7 @@
 (ns javelin.lmdb
   "DLMDB handles and copied UTF-8 records. Cursors never escape their transaction."
   (:include "dlmdb.h" "filesystem" "jank/runtime/obj/opaque_box.hpp" "jank/runtime/rtti.hpp"
-            "jtl/immutable_string.hpp" "mutex" "pthread.h" "string_view")
+            "jtl/immutable_string.hpp" "gc/gc.h" "mutex" "new" "pthread.h" "string_view")
   (:require [clojure.string :as str]
             [javelin.native-string :as native-string]))
 
@@ -23,6 +23,17 @@
 
 (cpp/raw "
 namespace javelin_lmdb {
+using lifecycle_mutex = std::recursive_mutex;
+inline lifecycle_mutex *make_lifecycle_mutex() {
+  auto *mem = GC_malloc(sizeof(lifecycle_mutex));
+  if (!mem) return nullptr;
+  auto *mutex = new (mem) lifecycle_mutex;
+  GC_register_finalizer_no_order(mutex, [](void *p, void *) {
+    static_cast<lifecycle_mutex *>(p)->~lifecycle_mutex();
+  }, nullptr, nullptr, nullptr);
+  return mutex;
+}
+inline void retain_lifecycle_mutex(lifecycle_mutex *mutex) { GC_reachable_here(mutex); }
 inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::object_ref exemplar) {
   using namespace jank::runtime;
   auto const source = expect_object<obj::opaque_box>(exemplar);
@@ -38,20 +49,26 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
   []
   (cpp/!= cpp/nullptr (cpp/pthread_getspecific (cpp/pthread_key_t guard-key))))
 
-(defmacro ^:private with-lifecycle-lock [& body]
-  `(let [mutex# (cpp/unbox (:* std.recursive_mutex) guard)
-         key# (cpp/pthread_key_t guard-key)
-         outer# (cpp/== cpp/nullptr (cpp/pthread_getspecific key#))]
-     (.lock mutex#)
-     (try
-       (when (and outer# (cpp/!= 0 (cpp/pthread_setspecific key# (cpp/unsafe-cast (:* void) mutex#))))
-         (throw (ex-info "Cannot mark the lifecycle lock owner" {})))
-       ~@body
-       (finally
-         (when outer# (cpp/pthread_setspecific key# cpp/nullptr))
-         (.unlock mutex#)))))
+(defn- call-locked [lock f]
+  (let [mutex (cpp/unbox (:* std.recursive_mutex) lock)
+        key (cpp/pthread_key_t guard-key)
+        outer? (cpp/== cpp/nullptr (cpp/pthread_getspecific key))]
+    (if outer?
+      (do (.lock mutex) nil)
+      (when-not (.try_lock mutex)
+        (throw (ex-info "Nested lifecycle scope is busy" {:op :lifecycle-busy}))))
+    (try
+      (when (and outer? (cpp/!= 0 (cpp/pthread_setspecific key (cpp/unsafe-cast (:* void) mutex))))
+        (throw (ex-info "Cannot mark the lifecycle lock owner" {})))
+      (f)
+      (finally
+        (when outer? (cpp/pthread_setspecific key cpp/nullptr))
+        (.unlock mutex)
+        (cpp/javelin_lmdb.retain_lifecycle_mutex mutex)))))
 
-(defn locked [f] (with-lifecycle-lock (f)))
+(defn locked
+  ([f] (call-locked guard f))
+  ([handle f] (call-locked (:guard handle) f)))
 
 (defn check [op rc]
   (when-not (zero? rc)
@@ -151,7 +168,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
   ;; A failed renewal may have removed the transaction. Close may be waiting
   ;; for this owner even when the slot is now empty.
   (reset! slot (when @idle idle))
-  (when @(:closed handle) (locked #(finish-close! handle))))
+  (when @(:closed handle) (locked handle #(finish-close! handle))))
 
 (defn- try-probe-slot [handle slot]
   (when-let [idle (claim-probe! slot)]
@@ -177,29 +194,36 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (vreset! probe nil)))
 
 (defn- guarded-probe-id [{:keys [probe probe-slots] :as handle} on-id]
-  (with-lifecycle-lock
-    (check-open handle)
-    (check-idle-exclusive handle)
-    (let [id (probe-id handle probe)]
-      (if on-id
-        ;; A reentrant callback can request a close or a map resize.
-        (do (swap! (:readers handle) inc)
-            (try (on-id id) (finally (release-reader! handle))))
-        (do (seed-probe! probe probe-slots) id)))))
+  (locked handle
+    (fn []
+      (check-open handle)
+      (check-idle-exclusive handle)
+      (let [id (probe-id handle probe)]
+        (if on-id
+          ;; A reentrant callback can request a close or a map resize.
+          (do (swap! (:readers handle) inc)
+              (try (on-id id) (finally (release-reader! handle))))
+          (do (seed-probe! probe probe-slots) id))))))
 
 (defn committed-id
   "Read the latest committed ID. Try the bounded slot cache before falling back
    to the lifecycle lock. The optional callback always runs under the lock
    after the read transaction has released its revision."
-  ([handle] (or (try-probe handle) (guarded-probe-id handle nil)))
+  ([handle] (or (when-not (lifecycle-owner?) (try-probe handle))
+                (guarded-probe-id handle nil)))
   ([handle on-id] (guarded-probe-id handle on-id)))
 
 (defn- with-native-transaction [handle box write? f]
   (let [txn (cpp/unbox (:* MDB_txn) box)
         consumed (volatile! false)]
     (try
-      (let [result (f (with-meta [box (:dbi handle) (:key-limit handle)]
-                        {::handle handle ::write? write?}))]
+      (let [tx (with-meta [box (:dbi handle) (:key-limit handle)]
+                 {::handle handle ::write? write?})
+            ;; A callback may write to another environment. The inner write
+            ;; owns its journal, including replay and application markers.
+            result (if (and write? *record-mutation*)
+                     (binding [*record-mutation* nil] (f tx))
+                     (f tx))]
         (when write?
           ;; Commit consumes the native transaction even on error.
           (vreset! consumed true)
@@ -222,7 +246,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
   (when (identical? box @exclusive) (reset! exclusive nil)))
 
 (defn- begin-read! [handle prepare]
-  (locked
+  (locked handle
     (fn []
       (check-open handle)
       (check-idle-exclusive handle)
@@ -234,7 +258,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
           (swap! (:readers handle) inc)
           [box context])))))
 
-(defn read-transaction
+(defn- scoped-read
   "Capture context with prepare under the lifecycle lock, then call (f txn context)
    outside that lock. Borrowed pointers and cursors belong to that callback."
   [handle prepare f]
@@ -242,10 +266,17 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (try
       (with-native-transaction handle box false #(f % context))
       (finally
-        (locked
+        (locked handle
           (fn []
             (release-exclusive! handle box)
             (release-reader! handle)))))))
+
+(defn read-transaction [handle prepare f]
+  ;; Under another lifecycle scope, keep admission through abort. Cleanup
+  ;; cannot reacquire a contended lock while a different owner is held.
+  (if (lifecycle-owner?)
+    (locked handle #(scoped-read handle prepare f))
+    (scoped-read handle prepare f)))
 
 (def ^:private no-read-slot (atom nil))
 
@@ -279,7 +310,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (try
       (with-stable-read handle box context f)
       (finally
-        (locked
+        (locked handle
           (fn []
             (when-not (and (not @(:closed handle)) (stash-probe! box slots))
               (cpp/mdb_txn_abort (cpp/unbox (:* MDB_txn) box)))
@@ -290,7 +321,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
    Prepare only reads DBI state. The callback uses existing DBIs and closes
    its cursors before returning."
   [{:keys [probe-slots] :as handle} prepare f]
-  (if-not probe-slots
+  (if (or (not probe-slots) (lifecycle-owner?))
     (read-transaction handle prepare f)
     (loop [i 0]
       (if (< i (count probe-slots))
@@ -299,7 +330,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         (seed-stable-read! handle probe-slots prepare f)))))
 
 (defn- write-transaction [handle f]
-  (locked
+  (locked handle
     (fn []
       (check-open handle)
       (check-idle-exclusive handle)
@@ -330,7 +361,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (reset! exclusive box)))
 
 (defn named-dbi [[box :as tx] name flags]
-  (locked
+  (locked (::handle (meta tx))
     (fn []
       ;; DLMDB requires mdb_dbi_open calls in different transactions to be
       ;; serialized through commit/abort. Other transactions must not see
@@ -358,7 +389,10 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         (when (zero? bytes) (check :mapsize (cpp/mdb_env_set_mapsize env 0)))
         (let [cache? (and (pos? (bit-and flags cpp/MDB_NOTLS))
                           (zero? (bit-and flags cpp/MDB_NOLOCK)))
-              handle {:path path :env (cpp/box env) :closed (atom false)
+              lock (cpp/javelin_lmdb.make_lifecycle_mutex)
+              _ (when (cpp/== lock cpp/nullptr)
+                  (throw (ex-info "Cannot allocate a DLMDB lifecycle lock" {})))
+              handle {:guard (cpp/box lock) :path path :env (cpp/box env) :closed (atom false)
                       :native-closed (volatile! false)
                       :probe (when cache? (volatile! nil))
                       :probe-slots (when cache? (mapv (fn [_] (atom nil)) (range probe-slot-count)))
@@ -372,17 +406,22 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
 
 (defn open [dir bytes flags max-dbs]
   (let [path (directory! dir)]
-    (locked
-      (fn []
-        ;; Multiple independent mdb_env_open calls on one path break process locks.
-        (when (and path (contains? @paths path))
-          (throw (ex-info "DLMDB environment already open" {:path path})))
+    ;; Reserve before opening. Native open/close on one path may not overlap
+    ;; because POSIX process locks do not distinguish its file descriptors.
+    (when path
+      (swap! paths (fn [reserved]
+                     (when (contains? reserved path)
+                       (throw (ex-info "DLMDB environment already open" {:path path})))
+                     (conj reserved path))))
+    (let [ready? (volatile! false)]
+      (try
         (let [handle (create-env path bytes flags max-dbs)]
-          (when path (swap! paths conj path))
-          handle)))))
+          (vreset! ready? true)
+          handle)
+        (finally (when (and path (not @ready?)) (swap! paths disj path)))))))
 
 (defn close-env [{:keys [closed] :as handle}]
-  (locked
+  (locked handle
     (fn []
       (when (compare-and-set! closed false true)
         (finish-close! handle))
@@ -401,7 +440,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
              (not (#{0 cpp/MDB_CP_COMPACT} flags)))
      (throw (ex-info "Invalid or reentrant DLMDB copy" {})))
    (let [path (cpp/cast cpp/std.string dir)
-         copy (locked
+         copy (locked handle
                 (fn []
                   (check-open handle)
                   (check-idle-exclusive handle)
@@ -419,7 +458,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
        (finally
          (try
            (check :copy-close (cpp/mdb_env_copy_close (cpp/unbox (:* MDB_copy) copy)))
-           (finally (locked (fn [] (release-reader! handle))))))))))
+           (finally (locked handle (fn [] (release-reader! handle))))))))))
 
 (defn with-read-only [dir f]
   (let [path (cpp/std.filesystem.path (cpp/cast cpp/std.string (str dir "/data.mdb")))]
@@ -430,7 +469,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
            (finally (close-env handle))))))
 
 (defn map-size [{:keys [env] :as handle}]
-  (locked
+  (locked handle
     (fn []
       (check-open handle)
       (let [info (cpp/MDB_envinfo)]
@@ -438,7 +477,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         (.-me_mapsize info)))))
 
 (defn env-flags [{:keys [env] :as handle}]
-  (locked
+  (locked handle
     (fn []
       (check-open handle)
       (let [flags (cpp/uint32_t)]
@@ -446,7 +485,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
         flags))))
 
 (defn sync-env! [{:keys [env] :as handle} force]
-  (locked
+  (locked handle
     (fn []
       (check-open handle)
       (check :sync (cpp/mdb_env_sync (cpp/unbox (:* MDB_env) env) force)))))
@@ -454,7 +493,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
 (defn transact-growing
   "Retry a replayable write after growing the mapping when there are no readers."
   [handle f]
-  (locked
+  (locked handle
     (fn []
       (loop []
         (let [[ok result] (try [true (transact handle true f)]
@@ -488,7 +527,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
 (defn populated? [txn] (pos? (:entries (stats txn))))
 
 (defn clear-dbi! [[box dbi _ name :as txn] delete?]
-  (locked
+  (locked (::handle (meta txn))
     (fn []
       ;; Emptying a DBI retains its native handle. Dropping it can invalidate
       ;; an older transaction's DBI/cursor even though its pages are pinned.

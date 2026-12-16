@@ -1,5 +1,8 @@
 # Sustained local replication
 
+This experiment measures M5. The [M6 follow-up](coordination.md)
+compares per-store coordination and bounded replay against this cursor build.
+
 Javelin used to scan every retained primary commit at each sync. Now a
 [verified cursor](../../doc/adr/0018-replicas-and-transport.md#local-implementation)
 lets each replica resume at its last batch boundary. The replica also

@@ -135,6 +135,24 @@ def exercise(binary, tmp):
     run(bounded, "restore")
     restart(bounded / "restored", 3, action="check-bounded")
 
+    # A large durable follower suffix is replayed in atomic native batches.
+    # Kill the process before the first batch, between batches, and after the
+    # last batch but before the serving snapshot can be published.
+    batches = tmp / "replica-batches"
+    batches.mkdir()
+    run(batches, "batch-replica-init")
+    for phase, applied in (("before-replica-batch", 0),
+                           ("after-replica-batch-1", 16),
+                           ("after-replica-batch-2", 20)):
+        case = clone(batches, "replica-" + phase)
+        run(case, "follow-batched", phase, stop=True)
+        # An ordinary attach must replay the entire synced suffix. Inspect
+        # the persisted native marker without running recovery first.
+        run(case / "replica", "check-native-marker", applied)
+        restart(case / "replica", 20, action="check-batch-replica")
+        run(case, "follow-batched")
+        restart(case / "replica", 20, action="check-batch-replica")
+
     for fmt in ("copy", "blocks"):
         path = clone(original, fmt)
         run(path, fmt, "before-publish", stop=True)
@@ -214,7 +232,7 @@ def exercise(binary, tmp):
         check(not (stream / "restored").exists(), "Damaged journal was published")
     log.write_bytes(good)
     # The source has three physical commits and four logical revisions.
-    # Even a crash after the first apply must recover the full durable suffix.
+    # Even a crash before publication must recover the full durable suffix.
     follower = clone(stream, "follower")
     run(follower, "bootstrap")
     prefix = (follower / "replica/javelin.wal").read_bytes()

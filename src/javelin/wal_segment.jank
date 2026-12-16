@@ -76,7 +76,7 @@ bool directory_path(int dir, const char *path) {
 (defn- capture [handle id]
   ;; Only the committed extent is pinned. Later appends cannot change these
   ;; bytes, and the mapping owns its own reference after the descriptor closes.
-  (lmdb/locked
+  (lmdb/locked handle
     (fn []
       (let [{:keys [path state store-id]} (:journal handle)]
         (io/check (and state (= id store-id) (not (:replica? handle)) (not @(:writing handle)))
@@ -212,7 +212,7 @@ bool directory_path(int dir, const char *path) {
     (try
       ;; The first rotation protocol serializes exports with commits. Only
       ;; independent export and checkpoint capture allow concurrent appends.
-      (lmdb/locked
+      (lmdb/locked handle
         (fn []
           (let [receipt (export! handle base next-log)
                 old (:fd @state)
@@ -267,7 +267,7 @@ bool directory_path(int dir, const char *path) {
 
 (defn- capture-live-proof! [handle id path end]
   (let [[position mark mapping]
-        (lmdb/locked
+        (lmdb/locked handle
           (fn []
             (let [{:keys [fd] :as position} (live-state! handle id)]
               [position (disk/file-mark path false) (io/read-map-fd fd path)])))]
@@ -315,7 +315,7 @@ bool directory_path(int dir, const char *path) {
     (disk/with-input segment
       (fn [backup-fd _]
         (let [backup-stamp (cpp/javelin_archive.snapshot backup-fd)]
-          (lmdb/locked
+          (lmdb/locked handle
             (fn []
               (let [{:keys [fd]} (live-state! handle store-id)]
                 (io/check (cpp/javelin_archive.independent archive-stamp fd backup-fd)
@@ -331,7 +331,7 @@ bool directory_path(int dir, const char *path) {
             (prove-restore! root directory segment base end)
             (let [path (get-in handle [:journal :path])
                   [captured mark] (capture-live-proof! handle store-id path end)]
-              (lmdb/locked
+              (lmdb/locked handle
                 (fn []
                   (let [{:keys [fd] :as position} (live-state! handle store-id)
                         live-stamp (cpp/javelin_archive.snapshot fd)]
@@ -374,7 +374,7 @@ bool directory_path(int dir, const char *path) {
     (try
       (let [archive-fd (cpp/javelin_archive.archive_fd root-fd name)]
         (if (and (neg? archive-fd) (cpp/javelin_archive.missing))
-          (lmdb/locked
+          (lmdb/locked handle
             (fn []
               (live-state! handle store-id)
               ;; Finish directory durability if a prior call was interrupted
@@ -431,7 +431,7 @@ bool directory_path(int dir, const char *path) {
         staging (io/create-staging! path)
         staged-log (str staging "/" wal/filename)]
     (try
-      (lmdb/locked
+      (lmdb/locked handle
         (fn []
           (let [{:keys [fd state] :as position} (replica-boundary! handle boundary)
                 _ (io/check (and root-mark

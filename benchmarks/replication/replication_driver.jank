@@ -8,11 +8,14 @@
   (long (cpp/std.filesystem.file_size
           (cpp/std.filesystem.path (cpp/cast cpp/std.string (str target "/javelin.wal"))))))
 
-(defn- follow! [primary reader target start rows n batch trim! rate]
+(defn- follow! [primary reader target start rows n batch trim! rate replay?]
   (let [requests (w/inputs rows n)
         initial @reader
         completed (atom 0)
-        writer (future (w/write-all! primary requests completed rate))]
+        ;; An idle-source control drains the same journal through sync-replica!.
+        ;; Finish every real write before timing the first transfer.
+        writer (future (w/write-all! primary requests completed rate))
+        _ (when replay? @writer)]
     (try
       (let [steps
             (mapv
@@ -61,8 +64,9 @@
         rows (parse-long rows)]
     (w/check! (and (<= 64 rows) (pos-int? n) (<= 1 size rows) (zero? (mod n size))
                    (or (nil? rate) (pos-int? rate))
-                   (or (#{"writer" "follow"} mode) (and (= mode "trim") trim!)))
-              "Expected writer, follow or trim with a whole number of batches")
+                   (or (#{"writer" "follow"} mode) (and (= mode "trim") trim!)
+                       (and (= mode "replay") (nil? rate))))
+              "Expected writer, follow, trim or unpaced replay with whole batches")
     (d/with-conn [primary (w/open-primary source)]
       (w/seed! primary rows)
       ;; All native runs begin with the same short primary log. Its previous
@@ -78,7 +82,8 @@
                 (d/bootstrap-replica! base target)
                 (let [samples (d/with-conn [reader (d/open-replica target)]
                                 (let [samples (follow! primary reader target start rows n size
-                                                       (when (= mode "trim") trim!) rate)]
+                                                       (when (= mode "trim") trim!) rate
+                                                       (= mode "replay"))]
                                   (check-reader! primary reader)
                                   samples))]
                   (d/with-conn [reopened (d/open-replica target)]

@@ -76,7 +76,8 @@ def main():
         jank("test/jank/column_pages.jank", tmp / "pages")
         for name in ["checkpoint", "journal_columns", "journal_writer", "recovery_workloads",
                      "journal_segments", "journal_archives", "replica_bootstrap", "replica_replay",
-                     "replica", "replica_incremental", "replica_retention", "replica_cursor"]:
+                     "replica", "replica_incremental", "replica_retention", "replica_cursor",
+                     "store_isolation", "replica_batch"]:
             (tmp / name).mkdir()
             jank(f"test/jank/{name}.jank", tmp / name)
         if args.recovery_binary:

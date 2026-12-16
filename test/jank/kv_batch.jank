@@ -24,7 +24,7 @@
 (defn- grouped! [db leader followers before-release]
   (let [queue (:batch db)]
     (assert (some? queue))
-    (lmdb/locked
+    (lmdb/locked (:env db)
       (fn []
         (let [first-job (future (outcome leader))]
           (wait-until! #(some? @queue))

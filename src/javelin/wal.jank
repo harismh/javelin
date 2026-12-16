@@ -16,6 +16,8 @@
 (def ^:private chain-key "javelin/wal-chain")
 (def ^:private replica-key "javelin/replica")
 (def filename "javelin.wal")
+(def ^:private replay-batch-max-commits 16)
+(def ^:private replay-batch-max-bytes (* 8 1024 1024))
 
 ;; The crash harness can terminate the process at a precise durable boundary.
 (def ^:dynamic *commit-hook* nil)
@@ -92,7 +94,7 @@
 (defn attach
   "Replay durable entries, initialize the handle and retain the local journal lock."
   [handle requested initialize!]
-  (lmdb/locked
+  (lmdb/locked handle
     (fn []
       ;; Rotation and retirement must name the same file even when the
       ;; caller opened the store through a directory alias.
@@ -184,7 +186,7 @@
 (defn- transact* [handle write f]
   (io/check (not (:replica? handle)) "A follower cannot originate transactions" {:op :replica-read-only})
   (if-let [{:keys [state store-id] :as journal} (:journal handle)]
-    (lmdb/locked
+    (lmdb/locked handle
       (fn []
         (check-open! state)
         (let [{id :committed chain :chain fd :fd} @state
@@ -241,7 +243,7 @@
 
 (defn sync! [handle force]
   (if-let [{:keys [state]} (:journal handle)]
-    (lmdb/locked
+    (lmdb/locked handle
       (fn []
         (check-open! state)
         (file/flush! (:fd @state))
@@ -250,7 +252,7 @@
 
 (defn close! [handle]
   (when-let [{:keys [state]} (:journal handle)]
-    (lmdb/locked
+    (lmdb/locked handle
       (fn []
         (io/check (not (:replaying? @state)) "Cannot close a journal during replay" {:op :replica-busy})
         (when-not (:closed? @state)
@@ -280,7 +282,7 @@
 (defn replica-position
   "Return the follower's durable DLMDB replay marker."
   [handle]
-  (lmdb/locked
+  (lmdb/locked handle
     (fn []
       (let [state (replica-state! handle)
             position (marker handle)]
@@ -321,12 +323,58 @@
           :else (reduced nil)))
       ids mutations)))
 
+(defn- apply-replay-batch! [handle state batch row-ids]
+  (when (seq batch)
+    (let [last-commit (peek batch)]
+      (replica-event! :before-replica-batch)
+      (lmdb/transact-growing handle
+        (fn [txn]
+          (doseq [{:keys [mutations]} batch]
+            (replay! txn mutations))
+          ;; All mutations in this native transaction become visible together.
+          (mark! txn (:lsn last-commit) (:chain last-commit))))
+      (vreset! row-ids
+        (reduce (fn [ids {:keys [mutations]}] (replay-row-ids ids mutations))
+                @row-ids batch))
+      (swap! state assoc :committed (:lsn last-commit) :chain (:chain last-commit))
+      (replica-event! :after-replica-batch)
+      ;; Retain the older hook name for crash harnesses. Its boundary is now
+      ;; one bounded atomic batch rather than one logical journal commit.
+      (replica-event! :after-replica-apply))))
+
+(defn- replay-suffix! [handle mapping base offset state row-ids]
+  (let [batch (volatile! [])
+        batch-bytes (volatile! 0)
+        prior-end (volatile! offset)]
+    (letfn [(flush! []
+              (when (seq @batch)
+                (let [ready @batch]
+                  (apply-replay-batch! handle state ready row-ids)
+                  (vreset! batch [])
+                  (vreset! batch-bytes 0))))]
+      (let [result
+            (log/scan! mapping base
+              (fn [{:keys [mutations lsn chain end]}]
+                (let [size (- end @prior-end)]
+                  (when (and (seq @batch)
+                             (> (+ @batch-bytes size) replay-batch-max-bytes))
+                    (flush!))
+                  (vswap! batch conj {:mutations mutations :lsn lsn :chain chain})
+                  (vswap! batch-bytes + size)
+                  (vreset! prior-end end)
+                  ;; One oversized journal commit remains indivisible.
+                  (when (or (>= (count @batch) replay-batch-max-commits)
+                            (>= @batch-bytes replay-batch-max-bytes))
+                    (flush!)))))]
+        (flush!)
+        result))))
+
 (defn- with-replay [handle f]
-  ;; Reserve this descriptor and its commit chain. Only individual native
-  ;; commits need the process-wide lifecycle lock. The primary can keep
-  ;; writing while this store verifies, syncs and decodes its journal.
+  ;; Reserve this descriptor and its commit chain. Each native batch takes
+  ;; the follower's lifecycle lock. The primary can keep writing throughout
+  ;; journal verification, sync and replay.
   (let [[state base]
-        (lmdb/locked
+        (lmdb/locked handle
           (fn []
             (let [base (replica-position handle)
                   state (get-in handle [:journal :state])]
@@ -377,15 +425,11 @@
               (file/flush! fd)
               (swap! state assoc :durable last-lsn)
               (replica-event! :after-replica-sync)
-              (log/scan! mapping base
-                (fn [{:keys [mutations lsn chain]}]
-                  (lmdb/transact-growing handle
-                    (fn [txn]
-                      (replay! txn mutations)
-                      (mark! txn lsn chain)))
-                  (vswap! row-ids replay-row-ids mutations)
-                  (swap! state assoc :committed lsn :chain chain)
-                  (replica-event! :after-replica-apply)))
+              (let [replayed (replay-suffix! handle mapping base offset state row-ids)]
+                (io/check (and (not (:torn? replayed))
+                               (= (:last-lsn replayed) last-lsn)
+                               (= (:chain replayed) chain))
+                          "Replayed journal suffix disagrees with its verified endpoint" {}))
               (cond-> (replica-receipt endpoint :applied)
                 (some? @row-ids) (assoc :change-base base :row-ids @row-ids))
               (catch cpp/jank.runtime.object_ref failure
@@ -404,7 +448,7 @@
    (io/check (and (string? path) (seq path) (not (str/includes? path (str (char 0))))
                   (pos-int? max-bytes) (every? #{:max-bytes} (keys opts)))
              "Invalid follower journal transfer arguments" {})
-   (lmdb/locked #(replica-state! handle))
+   (lmdb/locked handle #(replica-state! handle))
    (let [root (io/create-staging! (str (:path handle) "/replica-input"))
          staged (str root "/sealed")]
      (try

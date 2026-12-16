@@ -96,7 +96,7 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
       ;; The first guarded probe seeds the non-blocking fast slot.
       (lmdb/committed-id handle)
       (let [locker (future
-                     (lmdb/locked
+                     (lmdb/locked handle
                        (fn []
                          (deliver entered true)
                          @release)))
@@ -155,7 +155,7 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
                         (when (= workers (swap! claims inc)) (deliver entered true))
                         (await! release)
                         id))]
-        (lmdb/locked
+        (lmdb/locked handle
           (fn []
             (let [jobs (mapv (fn [_] (future (lmdb/committed-id handle))) (range workers))]
               (try (await! entered) (finally (deliver release true)))
@@ -403,7 +403,7 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
             decode codec/decode]
         (assert (= "one" (point 1)))
         ;; Both warmed paths can renew their slot under a held lifecycle lock.
-        (lmdb/locked
+        (lmdb/locked (:env db)
           (fn []
             (assert (= "one" (await! (future (point 1)))))
             (assert (= [[2 "two"] [1 "one"]] (await! (future (scan)))))))
@@ -433,7 +433,7 @@ inline int reset_slots(MDB_env *env) { return count_slots(env, true); }
               box @@slot]
           ;; Force the first cached renewal to fail with an already active
           ;; transaction. Checkout must discard it and begin a fresh reader.
-          (lmdb/locked (fn [] (lmdb/check :forced-renew (cpp/mdb_txn_renew (cpp/unbox (:* MDB_txn) box)))))
+          (lmdb/locked (:env db) (fn [] (lmdb/check :forced-renew (cpp/mdb_txn_renew (cpp/unbox (:* MDB_txn) box)))))
           (assert (= "new" (point 1)))
           (assert (not (identical? box @@slot))))
         (kv/open-dbi db "reused")

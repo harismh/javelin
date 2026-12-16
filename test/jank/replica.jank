@@ -127,8 +127,8 @@
               (check [0 :unchanged 0 0] ((juxt :bytes :refresh :changed-rows :scanned-commits)
                                          (d/sync-replica! reader primary)))
               (check true (identical? same @reader)))
-            ;; Stop after only the first of two native commits. Readers must
-            ;; still see the old view, including through prepared operations.
+            ;; Stop after a replay batch. Readers still see the old published
+            ;; view even though both small commits in this batch are applied.
             (score! primary 14)
             (score! primary 15)
             (binding [wal/*replica-hook*
@@ -136,7 +136,7 @@
                         (when (= stage :after-replica-apply)
                           (throw (ex-info "Interrupted" {:op :interrupted}))))]
               (check :interrupted (rejected #(d/sync-replica! reader primary))))
-            (check [5 6 6 5 4] (progress (d/replica-status reader)))
+            (check [5 6 6 6 4] (progress (d/replica-status reader)))
             (check true (:recovery-required? (d/replica-status reader)))
             (check true (some? (rejected #(d/trim-replica! reader))))
             (check [13] (query ["a"]))

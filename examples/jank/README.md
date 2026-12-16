@@ -55,10 +55,15 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
 ## Connections and transactions
 
 * `d/get-conn` reuses an open handle for the directory. `d/create-conn`
-  creates an independent handle on the shared environment. Writers and
-  changes to the lifetime of native handles use a process-wide recursive
-  lock. Readers can run concurrently once they pin a read transaction.
-  Close handles with `d/close` or `d/with-conn`.
+  creates an independent handle on the shared environment. Each environment
+  serializes its writers and changes to native handles. Separate open
+  stores can commit concurrently. Readers can run concurrently once they
+  pin a read transaction. Close handles with `d/close` or `d/with-conn`.
+* A transaction callback can read the previous committed snapshot through
+  its parent connection. If a nested operation would wait for another
+  store's lock, it throws with `:op :lifecycle-busy`. Run that operation
+  outside the callback. Writes to different stores commit independently.
+  Aborting the outer transaction cannot undo a nested commit elsewhere.
 * `@conn` returns the last locally published immutable snapshot. `d/db` also
   checks for commits from other processes. Ordinary snapshots remain usable
   after a close. A view obtained through `d/with-db` is scoped to the callback.
@@ -294,6 +299,12 @@ the exception data includes `:op :journal-budget` and `:required-bytes`.
 Retry with enough space for that commit. The receipt's `:caught-up?`
 refers to the primary position captured for that call. A primary can
 commit again before the call returns.
+
+The replica verifies and syncs all unseen frames before applying them.
+One native transaction covers up to 16 journal commits or 8 MiB of
+encoded frames. A larger individual commit runs alone. The applied
+position can advance several times during a sync. Queries continue to
+see the previous snapshot until the entire transfer is ready to serve.
 
 The replica keeps its last verified primary journal offsets in memory.
 The receipt's `:scanned-commits` counts primary commits read to locate

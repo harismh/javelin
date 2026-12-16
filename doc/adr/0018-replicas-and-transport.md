@@ -72,7 +72,8 @@ already locates the first unseen byte. An exact duplicate can likewise
 prove its endpoint against that marker. Older endpoints need the
 retained local history.
 
-Each native transaction applies one commit and its marker together. The
+Each native transaction applies a [bounded group of commits](0019-independent-stores.md)
+and writes its final marker atomically. The
 [store](../../src/javelin/store.jank) publishes one immutable snapshot
 after replay and index construction. Separate applied and served
 positions make a failure during a batch observable. A read that requests

@@ -1,0 +1,102 @@
+(ns replica-batch-checks
+  (:require [javelin.core :as d]
+            [javelin.wal :as wal]))
+
+(def root (first *command-line-args*))
+(defn path [leaf] (str root "/" leaf))
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Replica batch check failed" {:expected expected :actual actual}))))
+(defn rejected [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e (ex-data e))))
+(defn add! [conn eid]
+  (d/transact! conn [{:db/id eid :item/score (* eid 10)}]))
+(defn sync-all! [replica primary]
+  (d/sync-replica! replica primary {:max-commits 32}))
+(defn status-progress [status]
+  (select-keys status [:received-lsn :durable-lsn :applied-lsn :served-lsn :revision]))
+
+(let [primary-path (path "primary")
+      base-path (path "base")
+      before-path (path "before-first-batch")
+      between-path (path "between-batches")
+      publish-path (path "before-publication")
+      schema {:item/score {:db/valueType :db.type/long}}]
+  (d/with-conn [primary (d/create-conn primary-path schema {:wal? true})]
+    (d/checkpoint! primary base-path)
+    (d/bootstrap-replica! base-path before-path)
+    (d/bootstrap-replica! base-path between-path)
+    (d/bootstrap-replica! base-path publish-path)
+    (doseq [eid (range 1 21)] (add! primary eid))
+
+    ;; Failure before the first native batch leaves the DLMDB marker unchanged,
+    ;; although the whole incoming suffix is already appended and durable.
+    (d/with-conn [replica (d/open-replica before-path)]
+      (binding [wal/*replica-hook*
+                #(when (= % :before-replica-batch)
+                   (throw (ex-info "Stopped before first replay batch" {:op :injected})))]
+        (check :injected (:op (rejected #(sync-all! replica primary)))))
+      (check {:received-lsn 20 :durable-lsn 20 :applied-lsn 0 :served-lsn 0 :revision 0}
+             (status-progress (d/replica-status replica))))
+    (d/with-conn [recovered (d/open-replica before-path)]
+      (check 20 (:applied-lsn (d/replica-status recovered)))
+      (check 200 (:item/score (d/entity (d/db recovered) 20))))
+
+    ;; The first 16 commits are one atomic batch. Failure between groups leaves
+    ;; an exact marker and a fully durable suffix for attach to finish.
+    (d/with-conn [replica (d/open-replica between-path)]
+      (binding [wal/*replica-hook*
+                #(when (= % :after-replica-batch)
+                   (throw (ex-info "Stopped between replay batches" {:op :injected})))]
+        (check :injected (:op (rejected #(sync-all! replica primary)))))
+      (check {:received-lsn 20 :durable-lsn 20 :applied-lsn 16 :served-lsn 0 :revision 0}
+             (status-progress (d/replica-status replica))))
+    (d/with-conn [recovered (d/open-replica between-path)]
+      (check 20 (:applied-lsn (d/replica-status recovered)))
+      (check 200 (:item/score (d/entity (d/db recovered) 20))))
+
+    ;; A failure after the last native batch is still before immutable snapshot
+    ;; publication. The current connection serves its old root until reopened.
+    (d/with-conn [replica (d/open-replica publish-path)]
+      (let [batches (atom 0)]
+        (binding [wal/*replica-hook*
+                  (fn [phase]
+                    (when (and (= phase :after-replica-apply)
+                               (= 2 (swap! batches inc)))
+                      (throw (ex-info "Stopped before snapshot publication" {:op :injected}))))]
+          (check :injected (:op (rejected #(sync-all! replica primary)))))
+        (check {:received-lsn 20 :durable-lsn 20 :applied-lsn 20 :served-lsn 0 :revision 0}
+               (status-progress (d/replica-status replica)))
+        (check nil (d/entity (d/db replica) 20))))
+    (d/with-conn [recovered (d/open-replica publish-path)]
+      (check 20 (:applied-lsn (d/replica-status recovered)))
+      (check 200 (:item/score (d/entity (d/db recovered) 20))))))
+
+;; The byte ceiling can flush a group before its 16-commit ceiling. The one
+;; oversized logical commit exception is handled by the same indivisible path.
+(let [primary-path (path "byte-primary")
+      base-path (path "byte-base")
+      replica-path (path "byte-replica")
+      payload (apply str (repeat 600000 "x"))
+      schema {:item/blob {:db/valueType :db.type/string :db/noindex true}}]
+  (d/with-conn [primary (d/create-conn primary-path schema {:wal? true})]
+    (d/checkpoint! primary base-path)
+    (d/bootstrap-replica! base-path replica-path)
+    (doseq [eid (range 1 18)]
+      (d/transact! primary [{:db/id eid :item/blob payload}]))
+    (d/with-conn [replica (d/open-replica replica-path)]
+      (binding [wal/*replica-hook*
+                #(when (= % :after-replica-batch)
+                   (throw (ex-info "Stop after first byte-bounded group" {:op :injected})))]
+        (check :injected (:op (rejected #(sync-all! replica primary)))))
+      (let [{:keys [received-lsn durable-lsn applied-lsn]} (d/replica-status replica)]
+        (check 17 received-lsn)
+        (check 17 durable-lsn)
+        (check true (pos? applied-lsn))
+        (check true (< applied-lsn 16))))
+    (d/with-conn [recovered (d/open-replica replica-path)]
+      (check 17 (:applied-lsn (d/replica-status recovered)))
+      (check payload (:item/blob (d/entity (d/db recovered) 17))))))
+
+(println :replica-batch-passed)

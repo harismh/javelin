@@ -2,6 +2,7 @@
 import unittest
 from argparse import Namespace
 
+from coordination import PHASES, breakdown, replay
 from sustained import measure
 
 
@@ -52,6 +53,27 @@ class Accounting(unittest.TestCase):
         self.batches[2]["scanned"] = 3
         with self.assertRaisesRegex(ValueError, "scan count"):
             self.trace()
+
+    def test_idle_source_starts_after_writes(self):
+        with self.assertRaisesRegex(ValueError, "primary was idle"):
+            replay(self.args, {}, self.writes, self.batches)
+        for b in self.batches:
+            b["start_ns"] += 2_100_000_000
+            b["published_ns"] += 2_100_000_000
+        stats = replay(self.args, {}, self.writes, self.batches)
+        self.assertEqual(2_800_000_000, stats["replay_ns"])
+        self.assertEqual(800_000_000, stats["sync_p99_ns"])
+        self.assertNotIn("lag_p99_ns", stats)
+
+    def test_phase_accounting(self):
+        sample = [2] * len(PHASES) + [1] * len(PHASES)
+        result = list(breakdown({}, "batch", [sample, sample], [27, 33]))
+        self.assertEqual(60, sum(row["total_ns"] for row in result))
+        self.assertEqual(2, result[0]["calls"])
+        with self.assertRaisesRegex(ValueError, "Overlapping"):
+            list(breakdown({}, "batch", [sample], [1]))
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            list(breakdown({}, "write", [], [27]))
 
 
 if __name__ == "__main__":

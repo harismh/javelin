@@ -1,0 +1,102 @@
+(ns store-isolation
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]))
+
+(defn await! [result]
+  (loop [remaining 1000]
+    (if (realized? result) @result
+      (do
+        (assert (pos? remaining) "Timed out waiting for an independent store")
+        (cpp/usleep 5000)
+        (recur (dec remaining))))))
+
+(defn busy-op [f]
+  (try (f)
+       (catch cpp/jank.runtime.object_ref e (:op (ex-data e)))))
+
+(def schema {:score {:db/valueType :db.type/long}})
+(defn score [conn] (:score (d/entity (d/db conn) 1)))
+(defn set-score! [conn n] (d/transact-ack! conn [[:db/add 1 :score n]]))
+
+(let [root (first *command-line-args*)
+      base (str root "/base")
+      suffix (str root "/suffix")
+      follower-dir (str root "/follower")]
+  (d/with-conn [primary (d/create-conn (str root "/primary") schema {:wal? true})]
+    (set-score! primary 1)
+    (d/checkpoint! primary base)
+    (d/bootstrap-replica! base follower-dir)
+    (set-score! primary 2)
+    (d/export-journal! primary base suffix)
+    (d/with-conn [follower (d/open-replica follower-dir)]
+      (let [entered (promise)
+            release (promise)
+            in-flight
+            (future
+              (d/with-transaction [tx primary]
+                (set-score! tx 3)
+                (deliver entered [(score tx) (score primary)])
+                (await! release)))]
+        (try
+          (assert (= [3 2] (await! entered)))
+          ;; The primary owns its write scope until released. A previously
+          ;; sealed transfer can still publish independently on the follower.
+          (assert (= :incremental
+                     (:refresh (await! (future (d/apply-replica-segment! follower suffix))))))
+          (assert (= 2 (score follower)))
+          (assert (not (realized? in-flight)))
+          (finally
+            (deliver release true)
+            (await! in-flight)))
+        (assert (= 3 (score primary)))
+        (assert (= :applied (:status (d/sync-replica! follower primary))))
+        (assert (= 3 (score follower))))
+      (let [primary-handle (store/checkpoint-handle primary)
+            follower-handle (:handle (::store/store (meta follower)))
+            entered (promise)
+            release (promise)
+            holding (future (lmdb/locked follower-handle
+                              (fn [] (deliver entered true) (await! release))))]
+        (try
+          (await! entered)
+          ;; A nested callback may safely reenter the same environment.
+          (assert (= :same
+                     (lmdb/locked primary-handle
+                       #(lmdb/locked primary-handle (constantly :same)))))
+          ;; If a different owner is busy, unwind rather than waiting
+          ;; with the current owner held.
+          (assert (= :lifecycle-busy
+                     (lmdb/locked primary-handle
+                       #(busy-op (fn [] (lmdb/locked follower-handle (constantly :cross)))))))
+          (finally (deliver release true)))
+        (await! holding)
+        (assert (= :cross
+                   (lmdb/locked primary-handle
+                     #(lmdb/locked follower-handle (constantly :cross)))))))))
+
+;; A nested write may commit independently. Restoring the outer journal
+;; must never reconstruct the other store's rows or its application marker.
+(let [root (first *command-line-args*)
+      base (str root "/outer-base")
+      suffix (str root "/outer-suffix")
+      restored (str root "/restored")]
+  (d/with-conn [outer (d/create-conn (str root "/outer") schema {:wal? true})]
+    (d/checkpoint! outer base)
+    (d/with-conn [other (d/create-conn (str root "/other") schema)]
+      (d/with-conn [journaled (d/create-conn (str root "/journaled") schema {:wal? true})]
+        (d/with-transaction [tx outer]
+          (set-score! tx 11)
+          (d/transact-ack! other [[:db/add 2 :score 22]])
+          (d/transact-ack! journaled [[:db/add 3 :score 33]])
+          (set-score! tx 44))
+        (assert (= 22 (:score (d/entity @other 2))))
+        (assert (= 33 (:score (d/entity @journaled 3))))))
+    (d/export-journal! outer base suffix)
+    (d/restore-checkpoint! base suffix restored)
+    (d/with-conn [recovered (d/get-conn restored)]
+      (assert (= 44 (score recovered)))
+      (assert (= (:entities @outer) (:entities @recovered))))))
+
+(println :store-isolation-passed)

@@ -1,6 +1,16 @@
 # Local replica lag and primary writes
 
-## Sustained writes
+## Independent stores
+
+At **1,024 scheduled writes/s for one minute**, median p99 replica lag
+fell from **16.52 s to 191 ms** across three rounds. The replica stayed
+within 80 acknowledged commits throughout all three M6 runs. The
+[comparison](coordination.md) separates delays before acknowledgement
+from time spent waiting for the replica.
+
+![Scheduled writes missing from the replica in each paired trial](results/coordination/queues.svg)
+
+## M5 journal cursors
 
 At **1,024 scheduled writes/s for 12 seconds**, the median number of
 acknowledged commits awaiting publication at the end fell from **5,760
@@ -61,10 +71,10 @@ behind all 32 native commits. Its p99 reached **9.325 ms**.
 The [per-batch data](results/batch-lock-batches.csv) records the
 publication times and journal sizes.
 
-The [per-commit replay path](../../src/javelin/wal.jank) reserves the
-replica's journal for one owner. It holds the lifecycle lock separately
-for each native commit. Another database can write between those commits
-while the reader keeps its previous snapshot. In the second experiment
+The M5 replay path reserved the replica's journal for one owner.
+It held the lifecycle lock separately for each native commit. Another
+database could write between those commits while the reader kept its
+previous snapshot. In the second experiment
 the primary completed 1,966 writes/s against 1,364 in the first.
 Write p99 fell to **0.790 ms** and lag p99 rose to **177 ms**. A faster
 producer and more interleaving leave more work queued for the replica.

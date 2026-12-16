@@ -38,7 +38,7 @@
     (assert (some? queue))
     ;; The leader starts its write while the process lock is held here.
     ;; Admit followers one at a time to give the next batch a known order.
-    (lmdb/locked
+    (lmdb/locked (:env (store/datalog-kv conn))
       (fn []
         (let [first-job (future (attempt leader))]
           (await! #(some? @queue))

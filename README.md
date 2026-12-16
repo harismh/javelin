@@ -540,12 +540,15 @@ updates finish. `(d/replica-db reader revision)` reports lag if the replica
 has yet to publish the requested revision.
 
 A [verified cursor](doc/adr/0018-replicas-and-transport.md#local-implementation)
-lets the next sync resume where the last one ended.
-In [four 12-second trials](benchmarks/replication/sustained.md) at 1,024
-scheduled writes/s, the median final backlog fell from **5,760 to 32
-commits**. Two one-minute runs at that rate ended **886 and 30,935**
-acknowledged commits behind. Both caught up after writes stopped.
-Sustained capacity remains an open question.
+lets the next sync resume where the last one ended. Each store has its
+own lifecycle lock. The replica syncs its journal before applying groups
+of commits to DLMDB and publishes one snapshot for the whole transfer.
+
+In [three one-minute trials](benchmarks/replication/coordination.md)
+at 1,024 scheduled writes/s, the replica stayed within **80 acknowledged
+commits** of the primary. Median p99 lag fell from **16.52 s to 191 ms**.
+Lag starts at acknowledgement. The primary still had as many as 5,075
+scheduled writes awaiting acknowledgement in one run.
 
 ### Loopback service
 

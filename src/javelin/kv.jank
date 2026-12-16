@@ -193,7 +193,7 @@
            (throw e)))))))
 
 (defn- close-or-pending [db]
-  (lmdb/locked
+  (lmdb/locked (:env db)
     (fn []
       (when-not (closed-kv? db)
         (or @(:tail db)
@@ -206,6 +206,8 @@
   (when (:environment-view? db) (fail "Cannot close a KV environment view" {}))
   (loop []
     (when-let [pending (close-or-pending db)]
+      (when (and (lmdb/lifecycle-owner?) (not (realized? pending)))
+        (fail "Cannot wait for a queued close inside a lifecycle scope" {:op :lifecycle-busy}))
       @pending
       (recur))))
 
@@ -221,7 +223,7 @@
    (let [flags (get opts :flags #{:create})
          _ (when-not (set? flags) (fail "DBI flags must be a set" {:flags flags}))
          bitmask (flag-mask dbi-bits flags)]
-     (lmdb/locked
+     (lmdb/locked (:env db)
        (fn []
          (check-live db)
          (or (get @(:dbis db) name)
@@ -259,7 +261,7 @@
     (fn [txn dbis] (with-dbis txn dbis f))))
 
 (defn write-dbis! [db f]
-  (lmdb/locked
+  (lmdb/locked (:env db)
     (fn []
       (check-writable db)
       (let [dbis @(:dbis db)]
@@ -272,7 +274,7 @@
 (defn drop-dbi [db name]
   (check-writable db)
   (check-user-name name)
-  (lmdb/locked
+  (lmdb/locked (:env db)
     (fn []
       (write-dbis! db
         (fn [get-txn]
@@ -290,13 +292,13 @@
    (read-dbi lmdb/read-transaction db name lmdb/stats)))
 (defn entries [db name] (:entries (stat db name)))
 (defn get-env-flags [db]
-  (lmdb/locked
+  (lmdb/locked (:env db)
     (fn []
       (let [flags (lmdb/env-flags (:env (check-live db)))]
         (into #{} (keep (fn [[k bit]] (when (pos? (bit-and flags bit)) k))) env-bits)))))
 (defn sync
   ([db] (sync db 1))
-  ([db force] (lmdb/locked #(wal/sync! (:env (check-live db))
+  ([db force] (lmdb/locked (:env db) #(wal/sync! (:env (check-live db))
                             (if (and (number? force) (zero? force)) 0 (if force 1 0))))))
 (defn txlog-watermarks [db] (wal/watermarks (:env (check-live db))))
 
@@ -395,7 +397,7 @@
   ([db name txs kt vt] (transact-kv-async db name txs kt vt nil))
   ([db name txs kt vt callback]
    (let [rows (vec txs)]
-     (lmdb/locked
+     (lmdb/locked (:env db)
        (fn []
          (check-writable db)
          (writer/enqueue! (:tail db) #(transact-kv db name rows kt vt) callback))))))

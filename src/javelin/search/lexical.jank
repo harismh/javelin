@@ -61,15 +61,15 @@
     (let [terms (term-frequencies (:analyzer opts) text)
           document (cond-> {:ref ref :terms terms}
                      (:include-text? opts) (assoc :text text))]
-      (lmdb/locked
+      (lmdb/locked (:env db)
        (fn []
          (when (kv/closed-kv? db)
            (throw (ex-info "Search store is closed" {})))
          (swap! pending conj document)))))
   nil)
 
-(defn discard! [{:keys [pending]}]
-  (lmdb/locked #(reset! pending []))
+(defn discard! [{:keys [db pending]}]
+  (lmdb/locked (:env db) #(reset! pending []))
   nil)
 
 (defn- insert-document! [txn state document]
@@ -102,7 +102,7 @@
     (put-record! txn key (when (seq postings) postings))))
 
 (defn commit [{:keys [db pending table]}]
-  (lmdb/locked
+  (lmdb/locked (:env db)
    (fn []
      (let [documents @pending]
        (kv/write-dbis! db

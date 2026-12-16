@@ -65,6 +65,10 @@ checks how the same row source and aggregate handle several combinations
 of joins, arithmetic and top-k. [Operator fusion](benchmarks/analytics/fusion.md)
 reduces median execution time and allocation on all five cases.
 
+M5 serves [immutable replicas](#m5-replicate-and-serve-snapshots) from
+verified journal segments. M6 tests whether [independent stores](#m6-coordinate-independent-stores)
+can sustain concurrent writes and replay without a growing queue.
+
 ## M0 Measure contention
 
 First separate the four connection metadata reads from the two snapshot
@@ -256,20 +260,43 @@ each 32-commit sync read 32 primary commits. At 1,024 scheduled writes/s
 for 12 seconds, median backlog growth fell from 521 commits/s to zero.
 One trial still stalled, and the longer runs exposed queues on both sides.
 
-Next, time the primary and replica separately during those stalls.
-Measure lifecycle lock waits, journal sync, native commit and snapshot
-publication against the same arrival schedule. Compare the primary
-alone with a colocated replica before changing the locking or durability
-model. Track each consumer's required history before automating
-retirement on the primary.
-
-Then budget retired data across sessions, limit cursor lifetimes and
+Track each consumer's required history before automating retirement
+on the primary. Budget retired data across sessions, limit cursor lifetimes and
 test slow clients and reconnects during compaction. Keep the service on
 loopback while designing authenticated, encrypted transport and bounded
 streaming results. Compare remote YCSB latency with the embedded baseline.
 Automatic failover needs a separate design for write ownership.
 
 [ADR-0018 · Replication and remote access](doc/adr/0018-replicas-and-transport.md)
+
+## M6 Coordinate independent stores
+
+The [native environment](src/javelin/lmdb.jank) owns its writer and
+lifecycle lock. All connections to that environment share it. A replica
+can [apply a sealed transfer](test/jank/store_isolation.jank) while a
+primary write is still open. Live export still has to capture a committed
+boundary on the primary.
+
+After syncing a verified suffix, the [replica](src/javelin/wal.jank)
+commits groups of up to 16 entries or 8 MiB to DLMDB. One larger entry
+runs alone. Readers see a single publication for the entire transfer.
+[Crash tests](test/jank/recovery.py) check the native marker before
+reopening and verify the recovered snapshot after each interruption.
+
+In [three one-minute trials](benchmarks/replication/coordination.md)
+at 1,024 scheduled writes/s, replica backlog peaked at 56, 49 and 80
+commits. Median p99 lag fell from 16.52 s to 191 ms. The primary still
+queued up to 5,075 writes with a replica and 5,026 on its own.
+
+In a separate [timing run](benchmarks/replication/coordination.md#where-the-time-went),
+the standalone writer spent 76% of its service time in native commit.
+One commit took 3.51 s. Next, separate page writes, data sync and
+metadata writes inside DLMDB. Measure time off CPU and response time
+from the scheduled deadline with synchronous durability unchanged.
+Repeat during compaction with readers holding older snapshots before
+setting a sustained rate.
+
+[ADR-0019 · Coordinate independent stores](doc/adr/0019-independent-stores.md)
 
 ## How to evaluate a change
 
