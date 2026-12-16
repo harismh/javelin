@@ -570,7 +570,8 @@
                     (reset! conn (view conn snapshot))))
                 (select-keys next-root [:refresh :changed-rows])))]
         (merge (replica-status conn)
-               (select-keys receipt [:status :captured-lsn :caught-up? :bytes]) refresh)))))
+               (select-keys receipt [:status :captured-lsn :caught-up? :bytes :scanned-commits])
+               refresh)))))
 
 (defn datalog-kv [conn]
   (let [{:keys [handle]} (writable (live conn))]

@@ -250,11 +250,18 @@ journal trimming every 128 writes cut peak retained bytes by 75%.
 The same tests show a tradeoff between time spent waiting for the
 primary and time spent waiting for the replica.
 
-Next, measure backlog during a sustained write stream. Export still
-scans the primary's retained journal on each poll. Locate a verified
-resume point without rescanning that prefix, then test it across
-rotation, interruption and stale replica positions. Track each
-consumer's required history before automating retirement on the primary.
+Each reader now [resumes at a verified journal position](test/jank/replica_cursor.jank).
+Rotation and reopen invalidate old offsets. In the [sustained benchmark](benchmarks/replication/sustained.md),
+each 32-commit sync read 32 primary commits. At 1,024 scheduled writes/s
+for 12 seconds, median backlog growth fell from 521 commits/s to zero.
+One trial still stalled, and the longer runs exposed queues on both sides.
+
+Next, time the primary and replica separately during those stalls.
+Measure lifecycle lock waits, journal sync, native commit and snapshot
+publication against the same arrival schedule. Compare the primary
+alone with a colocated replica before changing the locking or durability
+model. Track each consumer's required history before automating
+retirement on the primary.
 
 Then budget retired data across sessions, limit cursor lifetimes and
 test slow clients and reconnects during compaction. Keep the service on

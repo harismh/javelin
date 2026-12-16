@@ -295,6 +295,15 @@ Retry with enough space for that commit. The receipt's `:caught-up?`
 refers to the primary position captured for that call. A primary can
 commit again before the call returns.
 
+The replica keeps its last verified primary journal offsets in memory.
+The receipt's `:scanned-commits` counts primary commits read to locate
+and fill the batch. After a warm sync, a 32-commit limit normally costs
+32 reads. A byte limit can require one extra read to size the next
+commit. An idle warm sync reads zero commits. Reopening either store,
+rotating the primary journal or applying an independent segment can
+require a new scan from the retained origin. Trimming the replica's
+own journal leaves its primary offsets valid.
+
 The sync receipt reports how the replica refreshed its immutable view.
 Ordinary row edits use `:refresh :incremental`. The `:changed-rows`
 count excludes rows that returned to their previous value within the
@@ -339,9 +348,9 @@ of its history has been retired.
 
 The caller controls polling and retries. Use trusted local files.
 Checksums detect damaged input and do not authenticate a sender.
-Transfer limits cover journal bytes and commits. Export still scans
-the primary's retained history. Local trimming is explicit and affects
-only the replica.
+Transfer limits cover journal bytes and commits. Standalone
+`d/export-journal!` verifies the retained history it captures.
+`d/sync-replica!` can resume at the last verified position.
 
 ### Editing a large import
 
@@ -432,7 +441,7 @@ the general evaluator.
 | Import | [Ingestion](../../src/javelin/columns/ingest.jank) encodes datoms as a fact stream. [`javelin.columns`](../../src/javelin/columns.jank) defines the layout, imports the stream in two passes and opens immutable snapshots. |
 | Column access | The [query source](../../src/javelin/columns/source.jank) provides scans, postings and cardinality estimates. [Transactional reads](../../src/javelin/columns/transactional.jank) borrow column groups from DLMDB and apply [overlays](../../src/javelin/columns/overlay.jank) for later writes. |
 | Datalog | The [general evaluator](../../src/javelin/query.jank) handles input bindings, rules, expressions, joins, aggregates, ordering, windows, pull and projected counts. On typed columns the [tree planner](../../src/javelin/query/semijoin.jank) can compute [minima](../../src/javelin/query/reduce_tree.jank) and [join counts](../../src/javelin/query/count_tree.jank) without producing the full join. |
-| Search | [Datalog search](../../src/javelin/search.jank) evaluates documents and text against the snapshot and uses exact float32 squared L2 for vectors. The [standalone lexical engine](../../src/javelin/search/lexical.jank) persists term postings in named KV databases. |
+| Search | [Datalog search](../../src/javelin/search.jank) uses snapshot text indexes and scans documents. Vector search defaults to exact float32 squared L2. Set `:approximate? true` to request [HNSW](../../src/javelin/search/vector_index.jank). The [standalone lexical engine](../../src/javelin/search/lexical.jank) persists term postings in named KV databases. |
 | Data operations | [Transactions](../../src/javelin/transaction.jank), [pull](../../src/javelin/pull.jank), [document operations](../../src/javelin/idoc.jank) and [text ranking](../../src/javelin/search/ranked_text.jank) run directly in jank. |
 | Native interop | [DLMDB](../../src/javelin/lmdb.jank), [file mapping](../../src/javelin/columns/io.jank) and [journal I/O](../../src/javelin/wal_file.jank) use jank's C and C++ interop. The small raw adapters expose platform constants, errno and atomic publication. |
 
@@ -443,10 +452,10 @@ retains the caller's dynamic bindings and runs once even if a resize
 requires the storage engine to replay the write. Avoid relying on
 thread identity inside a callback.
 
-Javelin does not support disk spilling or the USearch accelerator.
-The planner uses the general evaluator for shapes outside
-its optimized subset. Very large joins on that path can require substantial
-memory.
+Typed grouped counts can [spill sorted runs to disk](../../doc/adr/0017-compiled-operators.md#group-memory-and-ordered-limits).
+The group budget covers one reduction stage. Large joins in the general
+evaluator and large returned relations can still require substantial memory.
+Javelin does not use the USearch accelerator.
 
 ## Tests
 

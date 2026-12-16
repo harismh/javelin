@@ -1,6 +1,6 @@
 (ns writes
   "The same synchronous transactions and post-run checks on both primaries."
-  #?(:jank (:include "time.h"))
+  #?(:jank (:include "time.h" "unistd.h"))
   (:require [clojure.string :as str]
             #?(:clj [datalevin.core :as d] :jank [javelin.core :as d])
             #?(:clj [datalevin.kv :as kv])))
@@ -34,21 +34,39 @@
   (dotimes [i 256]
     (d/transact-ack! conn [[:db/add 1 :row/score (- (inc i))]])))
 
-(defn- parent [e] (+ 2 (mod e 63)))
+(defn- parent [e lap] (+ 2 (mod (+ e lap) 63)))
 
-(defn inputs [n]
-  (mapv (fn [e] [[:db/add e :row/score e] [:db/add e :row/parent (parent e)]])
-        (range 1 (inc n))))
-
-(defn write-all! [conn requests completed]
+(defn inputs [rows n]
+  ;; Each lap changes both attributes, even when the working set wraps.
   (mapv (fn [i]
-          (let [form (nth requests i)
-                start (nanos)
-                _ (d/transact-ack! conn form)
-                end (nanos)]
-            (reset! completed (inc i))
-            [start end]))
-        (range (count requests))))
+          (let [e (inc (mod i rows))]
+            [[:db/add e :row/score (inc i)] [:db/add e :row/parent (parent e (quot i rows))]]))
+        (range n)))
+
+(defn- wait-until! [deadline]
+  (loop []
+    (let [left (- deadline (nanos))]
+      (when (pos? left)
+        #?(:clj (java.util.concurrent.locks.LockSupport/parkNanos (long left))
+           :jank (cpp/usleep (cpp/uint32_t (min 500000 (inc (quot left 1000))))))
+        (recur)))))
+
+(defn write-all! [conn requests completed rate]
+  ;; Absolute deadlines keep slow calls in the queue. Never reset the clock
+  ;; or discard a request when the writer falls behind the offered rate.
+  (let [origin (nanos)
+        samples (mapv (fn [i]
+                        (let [form (nth requests i)
+                              ;; Plain * can narrow this product to 32 bits in jank AOT.
+                              _ (when rate (wait-until! (+' origin (quot (*' i 1000000000) rate))))
+                              start (nanos)
+                              _ (d/transact-ack! conn form)
+                              end (nanos)]
+                          (reset! completed (inc i))
+                          [start end]))
+                      (range (count requests)))]
+    (when rate (emit! "schedule" origin rate))
+    samples))
 
 (defn verify! [conn rows n]
   (let [marks (#?(:clj kv/txlog-watermarks :jank d/txlog-watermarks) (d/datalog-kv conn))
@@ -61,7 +79,9 @@
                     :jank true)) "Primary WAL is behind")
     (check! (= rows (count result)) "Unexpected row count")
     (doseq [i (range 1 (inc rows))]
-      (check! (contains? result (if (<= i n) [i i (parent i)] [i 0 1])) "Incorrect primary row"))))
+      (let [lap (when (<= i n) (quot (- n i) rows))]
+        (check! (contains? result (if lap [i (+ i (* lap rows)) (parent i lap)] [i 0 1]))
+                "Incorrect primary row")))))
 
 (defn report! [samples]
   (doseq [[start end] samples] (emit! "write" start end))

@@ -1,0 +1,106 @@
+(ns replica-cursor-checks
+  (:include "cstdio")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.wal :as wal]
+            [javelin.wal-segment :as segment]))
+
+(def root (first *command-line-args*))
+(defn path [leaf] (str root "/" leaf))
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Replica cursor check failed" {:expected expected :actual actual}))))
+(defn rejected [f]
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e (or (:op (ex-data e)) :rejected))))
+(defn add! [conn eid score]
+  (d/transact! conn [{:db/id eid :item/score score}]))
+(defn sync-one!
+  ([replica primary expected-lsn] (sync-one! replica primary expected-lsn 1))
+  ([replica primary expected-lsn expected-scans]
+   (let [receipt (d/sync-replica! replica primary {:max-commits 1})]
+     (check expected-lsn (:applied-lsn receipt))
+     (check expected-scans (:scanned-commits receipt))
+     receipt)))
+(defn flip-byte! [filename offset]
+  (let [handle (io/open-file filename "r+b")
+        fd (cpp/unbox (:* FILE) handle)]
+    (try
+      (assert (cpp/== 0 (cpp/fseek fd (cpp/long offset) cpp/SEEK_SET)))
+      (let [old (cpp/fgetc fd)]
+        (assert (not (neg? old)))
+        (assert (cpp/== 0 (cpp/fseek fd (cpp/long offset) cpp/SEEK_SET)))
+        (assert (not (neg? (cpp/fputc (bit-xor old 1) fd))))
+        (assert (cpp/== 0 (cpp/fflush fd))))
+      (finally (io/close-file handle)))))
+
+(let [primary-path (path "primary") base (path "base") checkpoint (path "before-rotation")
+      a-path (path "replica-a") b-path (path "replica-b") stale-path (path "replica-stale")
+      exported (path "old-suffix") corrupt (path "corrupted-suffix")
+      schema {:item/score {:db/valueType :db.type/long}}]
+  (d/with-conn [primary (d/create-conn primary-path schema {:wal? true})]
+    (d/checkpoint! primary base)
+    (doseq [target [a-path b-path stale-path]] (d/bootstrap-replica! base target))
+    (doseq [eid (range 1 5)] (add! primary eid (* eid 10)))
+    (d/checkpoint! primary checkpoint)
+    (d/with-conn [b (d/open-replica b-path)]
+      (d/with-conn [a (d/open-replica a-path)]
+        ;; A byte limit reads one more commit to find out it won't fit.
+        (let [size (:bytes (sync-one! a primary 1))
+              journal (str primary-path "/" wal/filename)
+              result (d/sync-replica! b primary {:max-bytes size})]
+          (check 1 (:served-lsn result))
+          (check 2 (:scanned-commits result))
+          ;; The next batch must verify that lookahead again. This unrotated
+          ;; journal starts at LSN 0, so the second commit begins at size.
+          (flip-byte! journal size)
+          (try
+            (check true (some? (rejected #(d/sync-replica! b primary {:max-commits 1}))))
+            (check 1 (:served-lsn (d/replica-status b)))
+            (finally (flip-byte! journal size))))
+        (doseq [lsn (range 2 5)] (sync-one! a primary lsn))
+        ;; The second reader can retry its own offset after a failed export.
+        (binding [segment/*export-hook*
+                  #(when (= % :before-export) (throw (ex-info "Stop" {:op :stop})))]
+          (check :stop (rejected #(sync-one! b primary 2))))
+        (check 1 (:served-lsn (d/replica-status b)))
+        (sync-one! b primary 2))
+      (add! primary 5 50)
+      (d/export-journal! primary base exported)
+      (d/export-journal! primary base corrupt)
+      ;; Reopening A requires a cold seek through 4 commits before the fifth.
+      (d/with-conn [a (d/open-replica a-path)]
+        (sync-one! a primary 5 5)
+        (doseq [lsn (range 3 6)] (sync-one! b primary lsn))
+        (check 5 (:through (d/trim-replica! b)))
+        (add! primary 6 60)
+        (sync-one! b primary 6)
+        (sync-one! a primary 6)
+        ;; The new file begins at LSN 4, so both readers must prove 5 and 6.
+        (d/rotate-journal! primary checkpoint)
+        (add! primary 7 70)
+        (sync-one! a primary 7 3)
+        (sync-one! b primary 7 3))
+      (d/with-conn [stale (d/open-replica stale-path)]
+        (check :journal-gap (rejected #(d/sync-replica! stale primary)))
+        (check true (some? (rejected #(d/apply-replica-segment! stale (path "missing")))))
+        (flip-byte! corrupt 0)
+        (check true (some? (rejected #(d/apply-replica-segment! stale corrupt))))
+        (check 0 (:applied-lsn (d/replica-status stale)))
+        (check :applied (:status (d/apply-replica-segment! stale exported)))
+        (check 5 (:applied-lsn (d/replica-status stale)))
+        (sync-one! stale primary 6 2))
+      ;; Reopening the same primary path also invalidates a live cursor.
+      (d/close primary)
+      (d/with-conn [reopened (d/get-conn primary-path)]
+        (add! reopened 8 80)
+        (sync-one! b reopened 8 4)
+        (add! reopened 9 90)
+        (binding [wal/*replica-hook*
+                  #(when (= % :after-replica-sync)
+                     (throw (ex-info "Interrupted after durable append" {:op :interrupted})))]
+          (check :interrupted (rejected #(d/sync-replica! b reopened {:max-commits 1})))))))
+  (d/with-conn [recovered (d/open-replica b-path)]
+    (check 9 (:applied-lsn (d/replica-status recovered)))
+    (check 90 (:item/score (d/entity @recovered 9)))))
+(println :replica-cursor-passed)

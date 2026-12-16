@@ -1,5 +1,18 @@
 # Local replica lag and primary writes
 
+## Sustained writes
+
+At **1,024 scheduled writes/s for 12 seconds**, the median number of
+acknowledged commits awaiting publication at the end fell from **5,760
+to 32**. A verified journal cursor lets a replica start each transfer
+at its last proven position. One of four runs still stalled for seconds.
+The [sustained benchmark](sustained.md) includes that run and longer
+tests at five rates.
+
+![Backlog and sync time with full journal scans and verified cursors](results/sustained/backlog.svg)
+
+## The original 512-write burst
+
 **Incremental refresh cut p99 replica lag from 2.31 s to 177 ms and
 primary write p99 from 7.72 ms to 0.79 ms** in this 512-write burst.
 The replica updated 32 rows per sync in a database of 8,192 rows.
@@ -9,6 +22,10 @@ length by 75%, with a write p99 of 1.03 ms.
 [Replica API](../../examples/jank/README.md#local-read-replicas) ·
 [Trials](results/trials.csv) · [Batches](results/batches.csv) ·
 [Build hashes](results/hashes.json)
+
+The burst results below use the drivers from commit `5f3e86ab`.
+They predate the cursor optimization. The current driver can run the
+same burst by leaving the optional write rate unset.
 
 ![Median and range of write and lag p99 over five trials for four replica configurations](results/latency.svg)
 
@@ -44,7 +61,7 @@ behind all 32 native commits. Its p99 reached **9.325 ms**.
 The [per-batch data](results/batch-lock-batches.csv) records the
 publication times and journal sizes.
 
-The [current replay path](../../src/javelin/wal.jank) reserves the
+The [per-commit replay path](../../src/javelin/wal.jank) reserves the
 replica's journal for one owner. It holds the lifecycle lock separately
 for each native commit. Another database can write between those commits
 while the reader keeps its previous snapshot. In the second experiment

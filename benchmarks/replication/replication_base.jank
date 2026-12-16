@@ -3,4 +3,4 @@
   (:require [replication-driver :as driver]))
 
 (defn -main [root mode rows writes batch]
-  (driver/trial root mode rows writes batch nil))
+  (driver/trial root mode rows writes batch nil nil))

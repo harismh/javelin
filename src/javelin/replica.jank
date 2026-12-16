@@ -25,9 +25,9 @@
               dir (io/create-staging! (str (:path handle) "/replica-sync"))
               path (str dir "/segment")]
           (try
-            (let [capture (segment/export! primary base path limits)
+            (let [capture (segment/export-replica! primary handle base path limits)
                   receipt (if (= (:through capture) (:applied-lsn base))
                             (assoc base :status :already-applied)
                             (wal/apply-segment! handle path (select-keys limits [:max-bytes])))]
-              (merge receipt (select-keys capture [:captured-lsn :caught-up? :bytes])))
+              (merge receipt (select-keys capture [:captured-lsn :caught-up? :bytes :scanned-commits])))
             (finally (disk/remove-tree! dir))))))))

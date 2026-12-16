@@ -1,5 +1,6 @@
 """Run fresh primary and replica processes and validate their publication boundaries."""
 import argparse
+from bisect import bisect_right
 import csv
 from pathlib import Path
 import subprocess
@@ -16,31 +17,39 @@ def command(args, label, root):
     if label == "datalevin":
         return (["clojure", "-J-Xmx5g", "-M:dev", HERE / "datalevin.clj", HERE / "writes.cljc",
                  root / "primary", str(args.rows), str(args.writes)], args.datalevin)
-    binary = args.base if label == "full" else args.binary
+    binary = args.base if label in ("full", "scan") else args.binary
     mode = label if label in ("writer", "trim") else "follow"
     return ([binary.resolve(), root, mode, str(args.rows), str(args.writes), str(args.batch)], HERE)
 
 
-def trial(args, label, run, order):
+def collect(args, label, run, order, rate=None):
     with tempfile.TemporaryDirectory(prefix="javelin-follow-") as scratch:
         cmd, cwd = command(args, label, Path(scratch))
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=300)
+        if rate:
+            cmd.append(str(rate))
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                              timeout=300 + (args.writes // rate if rate else 0))
         lines = list(csv.reader(proc.stdout.splitlines()))
         # AOT errors can be returned in stdout with a zero exit status.
         if proc.returncode or not lines or lines[-1] != ["verified", str(args.writes)]:
             raise RuntimeError(f"{label} trial failed\n{proc.stderr[-1600:]}\n{proc.stdout[-1600:]}")
     writes, batches = [], []
+    origin = None
     following = label not in ("writer", "datalevin")
     key = dict(run=run, order=order, mode=label)
     for event, *values in lines[:-1]:
-        if event == "write":
+        if event == "schedule":
+            if origin is not None or rate != int(values[1]):
+                raise ValueError("Unexpected write schedule")
+            origin = int(values[0])
+        elif event == "write":
             start, end = map(int, values)
             if start > end or (writes and start < writes[-1][1]):
                 raise ValueError("Primary timestamps out of order")
             writes.append((start, end))
         elif event == "batch":
             through, start, end, size, before, after, trim = map(int, values[:7])
-            refresh, changed = values[7:]
+            refresh, changed = values[7:9]
             if (through != (len(batches) + 1) * args.batch or size <= 0 or end < start
                     or (batches and start < batches[-1]["published_ns"])):
                 raise ValueError("Invalid sync boundary")
@@ -56,27 +65,44 @@ def trial(args, label, run, order):
             batches.append(dict(**key, through=through, start_ns=start, published_ns=end,
                                 body_bytes=size, wal_before=before, wal_after=after,
                                 trim_ns=trim, refresh=refresh, changed_rows=changed))
+            if rate:
+                captured, scanned = map(int, values[9:])
+                if not through <= captured <= args.writes:
+                    raise ValueError("Capture outside measured history")
+                batches[-1].update(captured=captured, scanned=scanned)
         else:
             raise ValueError(f"Unexpected benchmark event {event}")
     if len(writes) != args.writes or len(batches) != (args.writes // args.batch if following else 0):
         raise ValueError("Incomplete run")
+    if rate and origin is None:
+        raise ValueError("Missing write schedule")
+    return key, writes, batches, origin
+
+
+def summarize(args, key, writes, batches):
     elapsed = writes[-1][1] - writes[0][0]
     latency = [end - start for start, end in writes]
     result = dict(**key, rows=args.rows, writes=args.writes, batch=args.batch,
                   writer_ns=elapsed, write_p50_ns=percentile(latency, 50),
                   write_p99_ns=percentile(latency, 99), syncs=len(batches))
-    if following:
+    if batches:
         lag = [batches[i // args.batch]["published_ns"] - end for i, (_, end) in enumerate(writes)]
         if min(lag) < 0 or any(b["start_ns"] < writes[b["through"] - 1][1] for b in batches):
             raise ValueError("Published before the last acknowledgement in a batch")
+        published = [b["published_ns"] for b in batches]
         result.update(lag_p50_ns=percentile(lag, 50), lag_p99_ns=percentile(lag, 99),
                       sync_ns=sum(b["published_ns"] - b["start_ns"] for b in batches),
                       drain_ns=lag[-1], trim_ns=sum(b["trim_ns"] for b in batches),
-                      overlap_writes=sum(any(b["start_ns"] < end and start < b["published_ns"]
-                                             for b in batches) for start, end in writes),
+                      overlap_writes=sum(batches[bisect_right(published, start)]["start_ns"] < end
+                                         for start, end in writes),
                       peak_wal_bytes=max(b["wal_before"] for b in batches),
                       final_wal_bytes=batches[-1]["wal_after"])
-    return result, batches
+    return result
+
+
+def trial(args, label, run, order):
+    key, writes, batches, _ = collect(args, label, run, order)
+    return summarize(args, key, writes, batches), batches
 
 
 def save(path, rows):

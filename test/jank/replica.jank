@@ -115,9 +115,17 @@
             (check [5 4 4 4 4] (progress (d/sync-replica! reader primary)))
             (check (answers @primary) (answers @reader))
             (check original (answers before))
-            (let [same @reader]
-              (check [0 :unchanged 0] ((juxt :bytes :refresh :changed-rows)
-                                       (d/sync-replica! reader primary)))
+            ;; A restored primary has the same store identity. Its fourth
+            ;; commit can still disagree with our validated fourth commit.
+            (let [same @reader fork-path (path "fork")]
+              (d/restore-checkpoint! base suffix fork-path)
+              (d/with-conn [fork (d/get-conn fork-path)]
+                (score! fork 93)
+                (score! fork 94)
+                (check true (some? (rejected #(d/sync-replica! reader fork))))
+                (check [5 4 4 4 4] (progress (d/replica-status reader))))
+              (check [0 :unchanged 0 0] ((juxt :bytes :refresh :changed-rows :scanned-commits)
+                                         (d/sync-replica! reader primary)))
               (check true (identical? same @reader)))
             ;; Stop after only the first of two native commits. Readers must
             ;; still see the old view, including through prepared operations.

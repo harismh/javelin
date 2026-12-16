@@ -84,24 +84,61 @@ bool directory_path(int dir, const char *path) {
         (wal/check-open! state)
         [@state (io/read-map-fd (:fd @state) path)]))))
 
-(defn- bounded-end [mapping base offset end {:keys [max-bytes max-commits]}]
+(defn- bounded-end [mapping base offset end segment {:keys [max-bytes max-commits]}]
   (loop [at offset lsn (:applied-lsn base) chain (:chain base) commits (identity 0)]
+    (log/check-boundary! segment at lsn chain)
     (if (or (= at end) (= commits max-commits))
-      {:end at :last-lsn lsn :chain chain}
+      {:end at :last-lsn lsn :chain chain :scanned-commits commits}
       (let [commit (log/read-commit mapping at (:store-id base) lsn chain)
+            _ (io/check (and (map? commit) (<= (:end commit) end))
+                        "Journal is missing committed records" {:lsn lsn})
             needed (- (:end commit) offset)]
         (if (and max-bytes (> needed max-bytes))
           (do (io/check (pos? commits) "Next journal commit exceeds the byte limit"
                         {:op :journal-budget :required-bytes needed :lsn (:lsn commit)})
-              {:end at :last-lsn lsn :chain chain})
+              {:end at :last-lsn lsn :chain chain :scanned-commits (inc' commits)})
           (recur (:end commit) (:lsn commit) (:chain commit) (inc' commits)))))))
 
-(defn- write-segment! [fd mapping base state opts]
-  (let [{:keys [offset end last-lsn chain torn?]} (log/scan! mapping base nil)
-        _ (io/check (and (not torn?) (= last-lsn (:committed state)) (= chain (:chain state)))
-                    "Journal does not reach the committed position" {})
-        {:keys [end last-lsn chain]} (if (seq opts) (bounded-end mapping base offset end opts)
-                                      {:end end :last-lsn last-lsn :chain chain})
+(defn- replica-range [mapping base state opts continuation]
+  (let [generation (:export-generation state)
+        same-generation? (and generation (= generation (:generation continuation)))
+        prior-origin (:origin continuation)
+        ;; A live, unsealed origin only contains ordinary commits. Do not
+        ;; checksum its first commit again when continuing that generation.
+        segment (if (and same-generation? prior-origin (nil? (:through prior-origin)))
+                  prior-origin
+                  (log/origin mapping (:store-id base)))
+        extent (:size mapping)
+        cached (when (and same-generation? (= segment prior-origin))
+                 (get (:offsets continuation) base))
+        {:keys [offset seek-commits]}
+        (if (and cached (<= (:start segment) cached extent))
+          {:offset cached :seek-commits 0}
+          (log/seek! mapping base segment))
+        {:keys [end last-lsn chain scanned-commits] :as batch}
+        (bounded-end mapping base offset extent segment opts)
+        committed (:committed state)]
+    (io/check (and (<= last-lsn committed)
+                   (if (= last-lsn committed)
+                     (and (= end extent) (= chain (:chain state))
+                          (>= last-lsn (:through segment 0)))
+                     (< end extent)))
+              "Journal does not reach the committed position" {})
+    (assoc batch :offset offset :scanned-commits (+ seek-commits scanned-commits)
+                 :continuation {:generation generation :origin segment
+                                :offsets (assoc {base offset}
+                                           (assoc base :applied-lsn last-lsn :chain chain) end)})))
+
+(defn- write-segment! [fd mapping base state opts continuation]
+  (let [{:keys [offset end last-lsn chain scanned-commits continuation]}
+        (if continuation
+          (replica-range mapping base state opts continuation)
+          (let [{:keys [offset end last-lsn chain torn?] :as history} (log/scan! mapping base nil)]
+            (io/check (and (not torn?) (= last-lsn (:committed state)) (= chain (:chain state)))
+                      "Journal does not reach the committed position" {})
+            (if (seq opts)
+              (assoc (bounded-end mapping base offset end nil opts) :offset offset)
+              history)))
         metadata {:base (:applied-lsn base) :chain (:chain base)
                   :through last-lsn :end-chain chain :bytes (- end offset)}]
     (frame/with-encoded 0 [[:segment nil (:store-id base) (edn/encode metadata)]]
@@ -113,40 +150,54 @@ bool directory_path(int dir, const char *path) {
           (recur (+ at n)))))
     (cond-> metadata
       (seq opts) (assoc :captured-lsn (:committed state)
-                        :caught-up? (= last-lsn (:committed state))))))
+                        :caught-up? (= last-lsn (:committed state)))
+      continuation (assoc :continuation continuation :scanned-commits scanned-commits))))
+
+(defn- export-range! [handle base target opts continuation]
+  (io/check (and (map? opts) (every? #{:max-bytes :max-commits} (keys opts))
+                 (every? pos-int? (vals opts)))
+            "Invalid journal export limits" {:options opts})
+  (io/check (and (string? target) (seq target) (not (str/includes? target (str (char 0))))
+                 (not (io/exists? target))) "Expected a new local journal path" {})
+  (let [parent (.parent_path (cpp/std.filesystem.path (cpp/cast cpp/std.string target)))
+        root (if (.empty parent) "." (.string parent))
+        staging (io/create-staging! target)
+        path (str staging "/" wal/filename)]
+    (try
+      (let [[state mapping] (capture handle (:store-id base))
+            metadata (try (disk/with-output path #(write-segment! % mapping base state opts continuation))
+                          (finally (io/unmap! mapping)))]
+        ;; Re-read the staged export before making it visible.
+        (let [copy (io/read-map path)]
+          (try
+            (let [verified (log/scan! copy (assoc base :sealed? true) nil)]
+              (io/check (and (not (:torn? verified))
+                             (= (:last-lsn verified) (:through metadata))
+                             (= (:chain verified) (:end-chain metadata)))
+                        "Journal export failed verification" {}))
+            (finally (io/unmap! copy))))
+        (when *export-hook* (*export-hook* :before-export))
+        (io/publish! path target)
+        (disk/sync! root true)
+        (when *export-hook* (*export-hook* :after-export))
+        metadata)
+      (finally (disk/remove-tree! staging)))))
 
 (defn export!
   "Seal a committed journal suffix, optionally limiting its body bytes or commits."
   ([handle base target] (export! handle base target {}))
-  ([handle base target opts]
-   (io/check (and (map? opts) (every? #{:max-bytes :max-commits} (keys opts))
-                  (every? pos-int? (vals opts)))
-             "Invalid journal export limits" {:options opts})
-   (io/check (and (string? target) (seq target) (not (str/includes? target (str (char 0))))
-                  (not (io/exists? target))) "Expected a new local journal path" {})
-   (let [parent (.parent_path (cpp/std.filesystem.path (cpp/cast cpp/std.string target)))
-         root (if (.empty parent) "." (.string parent))
-         staging (io/create-staging! target)
-         path (str staging "/" wal/filename)]
-     (try
-       (let [[state mapping] (capture handle (:store-id base))
-             metadata (try (disk/with-output path #(write-segment! % mapping base state opts))
-                           (finally (io/unmap! mapping)))]
-         ;; Re-read the staged export before making it visible.
-         (let [copy (io/read-map path)]
-           (try
-             (let [verified (log/scan! copy (assoc base :sealed? true) nil)]
-               (io/check (and (not (:torn? verified))
-                              (= (:last-lsn verified) (:through metadata))
-                              (= (:chain verified) (:end-chain metadata)))
-                         "Journal export failed verification" {}))
-             (finally (io/unmap! copy))))
-         (when *export-hook* (*export-hook* :before-export))
-         (io/publish! path target)
-         (disk/sync! root true)
-         (when *export-hook* (*export-hook* :after-export))
-         metadata)
-       (finally (disk/remove-tree! staging))))))
+  ([handle base target opts] (export-range! handle base target opts nil)))
+
+(defn export-replica!
+  "Export one bounded batch using this follower's last validated primary boundary."
+  [primary follower base target opts]
+  (let [state (get-in follower [:journal :state])
+        _ (io/check (and (:replica? follower) state (= base (wal/replica-position follower))
+                         (pos-int? (:max-commits opts)) (pos-int? (:max-bytes opts)))
+                    "Expected a current follower marker and bounded export options" {})
+        metadata (export-range! primary base target opts (get @state ::continuation {}))]
+    (swap! state assoc ::continuation (:continuation metadata))
+    (dissoc metadata :continuation)))
 
 (defn rotate!
   "Install a verified suffix while retaining the old inode under a unique
@@ -165,6 +216,7 @@ bool directory_path(int dir, const char *path) {
         (fn []
           (let [receipt (export! handle base next-log)
                 old (:fd @state)
+                generation (str (random-uuid))
                 fresh (file/acquire! staging next-log)
                 installed? (volatile! false)]
             (try
@@ -173,7 +225,7 @@ bool directory_path(int dir, const char *path) {
               (when *export-hook* (*export-hook* :before-rotate))
               (io/replace-file! next-log path)
               (vreset! installed? true)
-              (swap! state assoc :fd fresh)
+              (swap! state assoc :fd fresh :export-generation generation)
               (try
                 (disk/sync! root true)
                 (when *export-hook* (*export-hook* :after-rotate))

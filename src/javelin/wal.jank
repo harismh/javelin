@@ -135,7 +135,8 @@
                     active (assoc handle :journal
                                   {:path path :opts opts :store-id (:store-id base)
                                    :state (atom {:fd fd :committed last-lsn :chain chain
-                                                 :appended last-lsn :durable last-lsn})})]
+                                                 :appended last-lsn :durable last-lsn
+                                                 :export-generation (str (random-uuid))})})]
                 (when stored (initialize! active))
                 (lmdb/sync-env! handle 1)
                 (vreset! ready? true)
@@ -338,22 +339,34 @@
   (with-replay handle
     (fn [state base]
       (let [fd (:fd @state)
-            {:keys [last-lsn end offset chain]} (log/verify-segment! mapping (:store-id base))
+            verified (log/verify-segment! mapping (:store-id base))
+            {:keys [last-lsn end offset chain]} verified
             endpoint (assoc base :applied-lsn last-lsn :chain chain)]
         (io/check (<= (- end offset) max-bytes) "Incoming journal exceeds the byte limit"
                   {:op :journal-budget :bytes (- end offset) :max-bytes max-bytes})
         (if (<= last-lsn (:applied-lsn base))
-          ;; Even a fully applied segment must prove its endpoint is on the
-          ;; local chain since bootstrap or the most recent trim.
-          (let [local (io/read-map-fd fd (get-in handle [:journal :path]))]
-            (try
-              (let [result (log/scan! local endpoint nil)]
-                (io/check (and (not (:torn? result)) (= (:last-lsn result) (:applied-lsn base))
-                               (= (:chain result) (:chain base)))
-                          "Duplicate segment is not part of the follower history" {:op :replica-history}))
-              (finally (io/unmap! local)))
-            (replica-receipt base :already-applied))
-          (let [offset (:offset (log/scan! mapping base nil))
+          ;; A duplicate ending at the exact durable marker is proven by the
+          ;; verified segment endpoint and the current DLMDB marker. Older
+          ;; endpoints still need local history, when it has not been trimmed.
+          (if (= last-lsn (:applied-lsn base))
+            (do
+              (io/check (= chain (:chain base))
+                        "Duplicate segment is not part of the follower history"
+                        {:op :replica-history})
+              (replica-receipt base :already-applied))
+            (let [local (io/read-map-fd fd (get-in handle [:journal :path]))]
+              (try
+                (let [result (log/scan! local endpoint nil)]
+                  (io/check (and (not (:torn? result)) (= (:last-lsn result) (:applied-lsn base))
+                                 (= (:chain result) (:chain base)))
+                            "Duplicate segment is not part of the follower history" {:op :replica-history}))
+                (finally (io/unmap! local)))
+              (replica-receipt base :already-applied)))
+          (let [offset (if (= base (:origin verified))
+                         offset
+                         ;; Overlapping segments must prove the local marker
+                         ;; against their earlier origin before append.
+                         (:offset (log/scan! mapping base nil)))
                 row-ids (volatile! #{})]
             ;; The staged segment was checked in full and meets our applied
             ;; marker. Persist complete unseen frames before any native replay.

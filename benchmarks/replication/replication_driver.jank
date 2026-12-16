@@ -8,11 +8,11 @@
   (long (cpp/std.filesystem.file_size
           (cpp/std.filesystem.path (cpp/cast cpp/std.string (str target "/javelin.wal"))))))
 
-(defn- follow! [primary reader target start n batch trim!]
-  (let [requests (w/inputs n)
+(defn- follow! [primary reader target start rows n batch trim! rate]
+  (let [requests (w/inputs rows n)
         initial @reader
         completed (atom 0)
-        writer (future (w/write-all! primary requests completed))]
+        writer (future (w/write-all! primary requests completed rate))]
     (try
       (let [steps
             (mapv
@@ -32,17 +32,20 @@
                         end (if trim-now? (w/nanos) b)]
                     (w/check! (= (+ start through) (:served-lsn result) (:applied-lsn result)
                                  (:durable-lsn result) (:revision @reader)) "Wrong batch boundary")
-                    (w/check! (= through (:row/score (d/entity @reader through))) "Stale replica")
+                    (w/check! (= through (:row/score (d/entity @reader (inc (mod (dec through) rows)))))
+                              "Stale replica")
                     (when trim-now?
                       (w/check! (= retained (:before-bytes receipt)) "Incorrect WAL size")
                       (w/check! (= (wal-size target) (:after-bytes receipt)) "Incorrect trimmed size"))
-                    [through a b (:bytes result) retained (or (:after-bytes receipt) retained)
-                     (if trim-now? (- end trim-start) 0) (name (:refresh result :full))
-                     (:changed-rows result -1)])))
+                    (cond-> [through a b (:bytes result) retained (or (:after-bytes receipt) retained)
+                             (if trim-now? (- end trim-start) 0) (name (:refresh result :full))
+                             (:changed-rows result -1)]
+                      rate (conj (- (:captured-lsn result) start) (:scanned-commits result -1))))))
               (range 1 (inc (quot n batch))))]
         (w/check! (= -256 (:row/score (d/entity initial 1))) "Pinned row changed")
-        (doseq [step steps] (apply w/emit! "batch" step))
-        @writer)
+        (let [samples @writer]
+          (doseq [step steps] (apply w/emit! "batch" step))
+          samples))
       (finally @writer))))
 
 (defn- check-reader! [primary reader]
@@ -52,11 +55,12 @@
     (doseq [key [:entities :ave :vae :identity-index]]
       (w/check! (= (get p key) (get r key)) "Replica index mismatch"))))
 
-(defn trial [root mode rows writes size trim!]
+(defn trial [root mode rows writes size trim! rate]
   (let [source (str root "/primary") base (str root "/checkpoint")
         target (str root "/reader") n (parse-long writes) size (parse-long size)
         rows (parse-long rows)]
-    (w/check! (and (<= 64 rows) (<= 1 n rows) (pos-int? size) (zero? (mod n size))
+    (w/check! (and (<= 64 rows) (pos-int? n) (<= 1 size rows) (zero? (mod n size))
+                   (or (nil? rate) (pos-int? rate))
                    (or (#{"writer" "follow"} mode) (and (= mode "trim") trim!)))
               "Expected writer, follow or trim with a whole number of batches")
     (d/with-conn [primary (w/open-primary source)]
@@ -69,12 +73,12 @@
             _ (w/check! (= start (:revision @primary)) "Expected one revision per commit")
             samples
             (if (= mode "writer")
-              (w/write-all! primary (w/inputs n) (atom 0))
+              (w/write-all! primary (w/inputs rows n) (atom 0) rate)
               (do
                 (d/bootstrap-replica! base target)
                 (let [samples (d/with-conn [reader (d/open-replica target)]
-                                (let [samples (follow! primary reader target start n size
-                                                       (when (= mode "trim") trim!))]
+                                (let [samples (follow! primary reader target start rows n size
+                                                       (when (= mode "trim") trim!) rate)]
                                   (check-reader! primary reader)
                                   samples))]
                   (d/with-conn [reopened (d/open-replica target)]

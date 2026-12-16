@@ -48,9 +48,31 @@ the directory with a read-only marker. Each replica owns a journal
 starting at that checkpoint. A single caller at a time can advance it
 from a sealed export or a live local primary.
 
+For a [live transfer](../../src/javelin/wal_segment.jank), the replica
+remembers the start and end of its last verified batch. Each byte
+offset belongs to an exact store ID, applied LSN and checksum chain.
+The primary assigns a fresh generation when it opens or rotates the
+journal. Within that generation, the writer only appends to the
+committed prefix. This lets the replica resume or retry without
+retaining a mapping or a growing table of offsets.
+
+On a miss, the exporter walks from the retained origin to prove the
+replica's marker. It then checks each commit in the requested batch,
+checks any sealed boundary it crosses and compares the terminal chain
+when it reaches the captured tip. It verifies the staged export before
+publishing it. Damage beyond the batch may surface on a later sync.
+Recovery, backup export and rotation still verify the entire history
+they capture. [Cursor tests](../../test/jank/replica_cursor.jank) cover
+independent readers and stale positions.
+
 The [replay path](../../src/javelin/wal.jank) verifies the whole segment
-and its overlap with local history before syncing unseen commits. Each
-native transaction applies one commit and its marker together. The
+and its overlap with local history before syncing unseen commits.
+When the sealed origin matches the durable replica marker, verification
+already locates the first unseen byte. An exact duplicate can likewise
+prove its endpoint against that marker. Older endpoints need the
+retained local history.
+
+Each native transaction applies one commit and its marker together. The
 [store](../../src/javelin/store.jank) publishes one immutable snapshot
 after replay and index construction. Separate applied and served
 positions make a failure during a batch observable. A read that requests
