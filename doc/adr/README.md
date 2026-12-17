@@ -46,6 +46,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M15 | [0027 · Use a private workspace for graph search](0027-vector-search-workspace.md) | 0023–0026 |
 | M16 | [0028 · Bound intermediate storage for general joins](0028-bounded-general-joins.md) | 0008–0010, 0017 |
 | M17 | [0029 · Differential checks for query compilation](0029-compiler-properties.md) | 0017, 0028 |
+| M18 | [0030 · Compile typed relation projections](0030-compiled-relation-projections.md) | 0017, 0028, 0029 |
 
 ## Reviewing a proposal
 

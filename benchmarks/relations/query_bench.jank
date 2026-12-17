@@ -1,0 +1,93 @@
+(ns query-bench
+  (:include "cstdio" "time.h" "filesystem")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query :as query]
+            [javelin.query.projection :as index-projection]
+            [javelin.query.spill :as spill]))
+
+(defn- nanos []
+  (let [t (cpp/timespec)]
+    (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& t))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec t)) (cpp/int64_t 1000000000))
+                  (cpp/int64_t (.-tv_nsec t))))))
+
+(defn- line! [& fields]
+  (println (apply str (interpose "," fields)))
+  (cpp/fflush cpp/nullptr))
+
+(defn- operation [db {:keys [form args]} prepared?]
+  (if prepared?
+    (let [q (d/prepare-q db form)] #(d/execute-prepared q args))
+    #(apply d/q form db args)))
+
+(defn- count-answer [case expected actual]
+  (let [tuple? (= :tuple (:shape case))]
+    (when-not (if (or tuple? (:ordered? case))
+                (= expected actual)
+                (and (= (count expected) (count actual)) (= (set expected) (set actual))))
+      (throw (ex-info "Query disagrees with independent relation oracle"
+                      {:id (:id case) :expected-rows (count expected) :actual-rows (count actual)
+                       :expected-head (take 4 expected) :actual-head (take 4 actual)})))
+    (if tuple? (if (some? actual) 1 0) (count actual))))
+
+(defn- event-wrapper [trace name f]
+  (fn [& args]
+    (let [result (apply f args)]
+      (swap! trace conj (if (and (= :compiled-projection name) (nil? result))
+                          :compiled-decline name))
+      result)))
+
+(defn- trace-route! [db case prepared? expected]
+  (let [events (atom [])
+        compile-current index-projection/compile-current
+        project-var (when (find-ns 'javelin.query.project-rows)
+                      (find-var 'javelin.query.project-rows/execute))
+        redefs (cond-> {#'query/q (event-wrapper events :general query/q)
+                       #'index-projection/execute (event-wrapper events :direct-index index-projection/execute)
+                       #'index-projection/compile-current
+                       (fn [plan] (event-wrapper events :prepared-index (compile-current plan)))}
+                 project-var (assoc project-var (event-wrapper events :compiled-projection
+                                                  (cpp/jank.runtime.var_get_root project-var))))]
+    (with-redefs-fn redefs
+      (fn [] (count-answer case expected ((operation db case prepared?)))))
+    (line! "route" (apply str (interpose "+" (map name @events))))))
+
+(defn- measure! [db case expected prepared? iterations scratch]
+  (binding [spill/*options* {:directory scratch}]
+    (let [preparing (nanos)
+          invoke (operation db case prepared?)
+          preparation (if prepared? (-' (nanos) preparing) 0)]
+      (line! "prepare" preparation)
+      (dotimes [pass (inc iterations)]
+        (line! "begin" pass)
+        (let [started (nanos)
+              actual (invoke)
+              elapsed (-' (nanos) started)]
+          (line! "measured" pass)
+          (line! "end" pass (count-answer case expected actual) elapsed)
+          (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path scratch)))))
+      (trace-route! db case prepared? expected)
+      (let [{:keys [typed-fallback-reason selected-plan-alternative]}
+            (apply d/explain {} (:form case) db (:args case))]
+        (line! "plan" (name (or (:method selected-plan-alternative) :none))
+               (name (or typed-fallback-reason :none))
+               (name (or (get-in selected-plan-alternative [:source :method]) :none))))
+      (line! "done"))))
+
+(defn -main [data workload id mode iterations scratch]
+  (let [cases (edn/read-string (slurp workload))
+        case (some #(when (= (keyword id) (:id %)) %) cases)
+        expected (edn/read-string (slurp (str data "/" id ".edn")))
+        iterations (parse-long iterations)]
+    (assert case)
+    (if (= :rows (:source case))
+      (let [{:keys [schema facts]} (edn/read-string (slurp (str data "/manifest.edn")))]
+        (d/with-conn [conn (d/create-conn nil schema)]
+          (d/fill-db @conn (d/canonical-datoms (str data "/facts.bin")
+                                              (str data "/schema.tsv") facts))
+          (measure! (d/db conn) case expected (= mode "prepared") iterations scratch)))
+      (let [db (d/open-column-db (str data "/columns"))]
+        (try
+          (measure! db case expected (= mode "prepared") iterations scratch)
+          (finally (d/close-db db)))))))

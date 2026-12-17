@@ -1165,3 +1165,11 @@
                                                         (empty? (:with query)))))]
         {:access-path-selected? true :preferred-access-plan report :selected-plan-alternative report})
       (apply explain-legacy {} form inputs))))
+
+(defn small-probe? [patterns database]
+  (and (some? (:ave database))
+       (= 1 (count (set (map first patterns))))
+       (some (fn [[_ a v]]
+               (and (some? v) (not= v '_) (not (expr/variable? v))
+                    (<= (count (get-in database [:ave a v])) 32)))
+             patterns)))

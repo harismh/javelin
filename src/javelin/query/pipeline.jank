@@ -8,14 +8,16 @@
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
             [javelin.query.fusion :as fusion]
+            [javelin.query.project-rows :as project]
             [javelin.query.row-source :as rows]
             [javelin.store :as store]))
 
-(defn- candidate? [form]
+(defn- candidate? [q]
   ;; Leave simple extrema to the page and semijoin kernels.
-  (let [items (if (map? form) (:find form) form)]
-    (and (sequential? items)
-         (some #(and (seq? %) (contains? '#{sum avg max count min} (first %))) items))))
+  (let [items (:find q)]
+    (and (seq items)
+         (or (every? expr/variable? items)
+             (some #(and (seq? %) (contains? '#{sum avg max count min} (first %))) items)))))
 
 (defn- split-clauses [where params]
   (reduce
@@ -34,21 +36,22 @@
     {:patterns [] :predicates [] :bindings []} where))
 
 (defn prepare [form]
-  (when (candidate? form)
-    (let [{:keys [find where with] :as q} (query/sections form)
-          in (get q :in '[$])
-          params (vec (rest in))
-          names (set params)]
-      (when (and (every? #{:find :where :with :in :order-by :limit :offset :keys :strs :syms}
-                         (keys q))
-                 (seq find) (seq where) (= '$ (first in))
-                 (= (count params) (count names)) (every? expr/variable? params)
-                 (not-any? names (expr/variables [find with (:order-by q)]))
-                 (not (every? #(and (seq? %) (= 'min (first %))) find)))
-        (when-let [{:keys [patterns] :as parts} (split-clauses where names)]
-          (when (seq patterns)
-            (assoc parts :query (assoc q :in '[$]) :params params
-                         :attrs (set (map second patterns)))))))))
+  (let [{:keys [find where with] :as q} (query/sections form)]
+    (when (candidate? q)
+      (let [in (get q :in '[$])
+            params (vec (rest in))
+            names (set params)]
+        (when (and (every? #{:find :where :with :in :order-by :limit :offset :keys :strs :syms}
+                           (keys q))
+                   (seq find) (seq where) (= '$ (first in))
+                   (= (count params) (count names)) (every? expr/variable? params)
+                   (not-any? names (expr/variables [find with (:order-by q)]))
+                   (not (every? #(and (seq? %) (= 'min (first %))) find)))
+          (when-let [{:keys [patterns] :as parts} (split-clauses where names)]
+            (when (seq patterns)
+              (assoc parts :query (assoc q :in '[$]) :params params
+                           :projection? (every? expr/variable? find)
+                           :attrs (set (map second patterns))))))))))
 
 (defn- bind-clause [values clause]
   ;; Substitution is restricted to value positions. Never turn a scalar
@@ -78,25 +81,42 @@
 
 (defn- run [mode count? db {:keys [query patterns predicates bindings]}]
   (when-let [source (rows/plan db patterns predicates)]
-    (when-let [sink (aggregate/plan query bindings source)]
-      (let [batch (fusion/plan db source sink)]
+    (when-let [sink (or (aggregate/plan query bindings source)
+                        (when (and (not count?) (empty? bindings))
+                          (project/plan query source)))]
+      (let [projection? (contains? sink :project)
+            batch (when-not projection? (fusion/plan db source sink))]
         (if (= :explain mode)
-          (let [window (query/describe-window query {})
-                report (cond-> (assoc (aggregate/describe sink) :source (rows/describe source))
+          (let [window (if projection? (project/window-report sink)
+                           (query/describe-window query {}))
+                report (cond-> (assoc (if projection? (project/describe sink) (aggregate/describe sink))
+                                      :source (rows/describe source))
                          batch (assoc :kernel :fused-batch :batch-rows blocks/block-rows)
                          window (assoc :window window))]
             [:result {:access-path-selected? true
                       :preferred-access-plan report :selected-plan-alternative report}])
-          (when-some [answer (or (when batch (fusion/execute db batch count?))
-                                 (aggregate/execute sink count? #(rows/produce! db source %)))]
-            [:result answer]))))))
+          (if projection?
+            [:result (project/execute sink false #(rows/produce! db source %))]
+            (when-some [answer (or (when batch (fusion/execute db batch count?))
+                                   (aggregate/execute sink count? #(rows/produce! db source %)))]
+              [:result answer])))))))
+
+(defn- handle-fallback [ex request]
+  (cond
+    (blocks/fallback? ex) [:fallback (:reason (ex-data ex))]
+    (and (:projection? request)
+         (contains? #{:unsupported-spill-value :record-too-large :spill-record-limit}
+                    (:reason (ex-data ex)))) [:fallback :projection-spill-limit]
+    :else (throw ex)))
 
 (defn dispatch [mode count? form inputs template]
   (let [db (first inputs)]
     (when (or (:columns db) (and (:transactional-base db) (not (:scan db))))
       (when-let [prepared (if (= :auto template) (prepare form) template)]
+       (when-not (and count? (:projection? prepared))
         (when-let [{:keys [attrs] :as request} (bind-inputs prepared (rest inputs))]
-          (when-not (some #(get-in db [:schema % :db/noindex]) attrs)
+          (when-not (or (some #(get-in db [:schema % :db/noindex]) attrs)
+                        (and (:projection? request) (query/small-probe? (:patterns request) db)))
             (try
               (cond
                 (:columns db) (run mode count? db request)
@@ -105,6 +125,4 @@
                 :else (store/with-query-fields db attrs #(vector :fallback %)
                         #(run mode count? % request)))
               (catch cpp/jank.runtime.object_ref ex
-                (if (blocks/fallback? ex)
-                  [:fallback (:reason (ex-data ex))]
-                  (throw ex))))))))))
+                (handle-fallback ex request))))))))))

@@ -9,6 +9,7 @@
             [javelin.query.external-sort :as sort-runs]
             [javelin.query.fused-aggregate :as fused]
             [javelin.query.minimum :as minimum]
+            [javelin.query.project-rows :as project-rows]
             [javelin.query.projection :as projection]
             [javelin.query.reduce-tree :as tree]
             [javelin.query.spill :as spill]
@@ -44,7 +45,19 @@
     :where [?post :post/rank ?rank] [(*' ?rank 2) ?charge]])
 
 (def selective '[:find (min ?rank) :where [?post :post/rank ?rank] [?post :post/owner 10]])
-(def unsupported '[:find ?rank :where [?post :post/rank ?rank]])
+(def unsupported
+  '[:find ?rank :where [?post :post/rank ?rank] (not [?post :post/year 1999])])
+(def joined-projection
+  '[:find ?rank ?name :in $ ?floor
+    :where [?post :post/owner ?owner] [?owner :person/name ?name]
+           [?post :post/rank ?rank] [(>= ?rank ?floor)]
+    :order-by [?rank :desc ?name :asc] :limit 2])
+(def distinct-projection
+  '[:find ?name :where [?post :post/owner ?owner] [?owner :person/name ?name]])
+(def with-projection
+  '[:find ?name :with ?rank
+    :where [?post :post/owner ?owner] [?owner :person/name ?name] [?post :post/rank ?rank]
+    :order-by ?name])
 (def point '[:find [?name] :in $ ?name :where [?e :person/name ?name]])
 (def range-page
   '[:find ?name :in $ ?first ?limit
@@ -71,7 +84,7 @@
       (cond-> (merge {:access-path-selected? (:access-path-selected? report)}
                      (select-keys report [:typed-fallback-reason])
                      (select-keys selected [:method :strategy :attribute :root :empty? :first-clause
-                                            :limit :direction :distinct-basis?]))
+                                            :limit :direction :distinct-basis? :basis-stage :slots]))
         (some? basis) (assoc :basis (if (set? basis) (vec (sort basis)) basis))
         (:fallback-on selected) (assoc :fallback-on (vec (sort (:fallback-on selected))))
         stages (assoc :stages (mapv #(fields % [:method :keys :clause]) stages))
@@ -152,6 +165,7 @@
                   minimum/filtered (observed events :minimum-kernel minimum/filtered)
                   count-tree/run (observed events :count-tree count-tree/run)
                   fused/execute (observed events :fused-batch fused/execute)
+                  project-rows/execute (observed events :compiled-projection project-rows/execute)
                   projection/execute (observed events :direct-index projection/execute)
                   projection/compile-current
                   (fn [plan] (observed events (:method plan) (compile-current plan)))
@@ -206,6 +220,9 @@
         (record! :transactional-tree {} count-owners db 5)
         (record! :generated-minimum {} filtered-minimum db 5)
         (record! :fused-aggregate {} charges db)
+        (record! :compiled-projection {} joined-projection db 3)
+        (record! :distinct-projection {} distinct-projection db)
+        (record! :with-projection {} with-projection db)
         (record! :minima-tree {} minima db)
         (record! :selective-probe {} selective db)
         (record! :unsupported-shape {} unsupported db)
@@ -217,7 +234,15 @@
           #(d/execute-prepared (d/prepare-q db charges) []))
         (execute! :minima-tree [["Ada" 3]] [[:minima-tree :ran]] #(d/q minima db))
         (execute! :selective-probe [[3]] [[:generic-rows :ran]] #(d/q selective db))
-        (execute! :unsupported-shape #{[3] [8]} [[:generic-rows :ran]] #(d/q unsupported db))
+        (execute! :unsupported-shape #{[3]} [[:generic-rows :ran]] #(d/q unsupported db))
+        (execute! :projection-direct [[8 "Nils"] [3 "Ada"]] [[:top-k :ran] [:compiled-projection :ran]]
+          #(d/q joined-projection db 3))
+        (execute! :projection-prepared [[8 "Nils"] [3 "Ada"]] [[:top-k :ran] [:compiled-projection :ran]]
+          #(d/execute-prepared (d/prepare-q db joined-projection) [3]))
+        (execute! :distinct-projection #{["Ada"] ["Nils"]} [[:compiled-projection :ran]]
+          #(d/q distinct-projection db))
+        (execute! :with-projection [["Ada"] ["Nils"]] [[:compiled-projection :ran]]
+          #(d/q with-projection db))
         (execute! :unique-direct ["Ada"] [[:direct-index :ran]] #(d/q point db "Ada"))
         (execute! :unique-prepared ["Ada"] [[:unique-lookup :ran]]
           #(d/execute-prepared (d/prepare-q db point) ["Ada"]))

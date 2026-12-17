@@ -101,7 +101,7 @@
           (assert (= :indexed-probe (method report)))
           (assert (= :selective-indexed-probe (:typed-fallback-reason report))))
         (assert (= [[3]] (d/q point old)))
-        (let [unsupported '[:find ?name :where [?e :person/name ?name]]
+        (let [unsupported '[:find ?name :where [?e :person/name ?name] [(str ?name) ?copy]]
               report (d/explain {} unsupported old)]
           (assert (= :indexed-probe (method report)))
           (assert (= :unsupported-query-shape (:typed-fallback-reason report)))

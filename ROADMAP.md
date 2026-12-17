@@ -79,6 +79,7 @@ M14 refreshes [replica vector graphs](#m14-incremental-replica-vector-refresh) f
 M15 reduces [vector repair traversal cost](#m15-reduce-vector-repair-traversal-cost).
 M16 bounds [general query intermediates](#m16-bound-general-query-intermediates).
 M17 checks [query compilation with plans and generated cases](#m17-check-query-compilation-with-plans-and-generated-cases).
+M18 compiles [typed relation projections](#m18-compile-typed-relation-projections).
 
 ## M0 Measure contention
 
@@ -533,6 +534,18 @@ EDN without changing normal query APIs. All 106 seeds across the default
 and extended ranges passed, including observed ordered-distinct and
 JIT execution. The plan fixtures verify physical execution as well as
 the reported plans.
+
+## M18 Compile typed relation projections
+
+[ADR-0030](doc/adr/0030-compiled-relation-projections.md) extends the typed
+row source to ordinary relation projections. Reusable precompiled slot readers support
+joins, filters and prepared inputs. Existing selective and aggregate plans
+retain priority. Distinctness, `:with` and ordered windows use the existing
+bounded operators where needed. Ambiguous pagination and unsupported
+shapes retain the general evaluator. See the [projection experiment](benchmarks/relations/README.md)
+for measured results and tradeoffs. Warm direct projection improved from
+479.1 to 143.9 ms and the filtered join from 205.3 to 35.5 ms against M17.
+Datalevin remained faster on these warm cases.
 
 ## How to evaluate a change
 

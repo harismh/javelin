@@ -1,0 +1,113 @@
+(ns javelin.query.project-rows
+  "Fixed-slot relation projection over a validated typed row source."
+  (:require [clojure.set :as set]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.query.external-sort :as sort]
+            [javelin.query.spill :as spill]))
+
+(defn- slot-reader [slots vars]
+  ;; These closures are compiled once and reused for every row in the scan.
+  ;; Common widths avoid allocating an index sequence on the hot path.
+  (let [indexes (mapv slots vars)
+        a (nth indexes 0 nil) b (nth indexes 1 nil)
+        c (nth indexes 2 nil) d (nth indexes 3 nil)]
+    (case (count indexes)
+      0 (constantly [])
+      1 (fn [row] [(nth row a)])
+      2 (fn [row] [(nth row a) (nth row b)])
+      3 (fn [row] [(nth row a) (nth row b) (nth row c)])
+      4 (fn [row] [(nth row a) (nth row b) (nth row c) (nth row d)])
+      (fn [row] (mapv #(nth row %) indexes)))))
+
+(defn- window-number [value]
+  (if (sequential? value) (first value) value))
+
+(defn plan
+  "Compile a flat relation projection from source metadata. Nil declines.
+   Pagination requires an order determining the projected tuple or source key."
+  [q {:keys [variables basis] :as source}]
+  (let [find (:find q)
+        with (:with q)]
+    (when (and (vector? find) (seq find) (every? expr/variable? find)
+               (every? expr/variable? with)
+               (set? basis) (set/subset? basis (set variables)))
+      (let [slots (zipmap variables (range))
+            refs (set (concat find with))
+            limit (window-number (:limit q))
+            offset (window-number (:offset q))
+            paginated? (or (and (some? limit) (not= -1 limit))
+                           (and (some? offset) (not= 0 offset)))
+            order (when (seq (:order-by q)) (query/window-order q find))
+            order-vars (set (map #(nth find (first %)) order))
+            labels (filter #(contains? q %) [:keys :strs :syms])]
+        (when (and (set/subset? refs (set variables))
+                   (<= (count labels) 1)
+                   (or (empty? labels) (= (count find) (count (get q (first labels)))))
+                   (or (not paginated?)
+                       (and (seq order)
+                            (or (set/subset? (set find) order-vars)
+                                (set/subset? basis order-vars)))))
+          (let [unique? (set/subset? basis refs)
+                basis-vars (vec (distinct (concat find with)))
+                basis-slots (zipmap basis-vars (range))]
+            {:query q :source source :slots (mapv slots find)
+             :basis basis :unique? unique? :with? (boolean (seq with))
+             :project (slot-reader slots find)
+             :basis-reader (when-not unique? (slot-reader slots basis-vars))
+             :basis-project (when-not unique? (slot-reader basis-slots find))}))))))
+
+(defn describe [{:keys [slots basis unique? with?]}]
+  (cond-> {:method :compiled-projection :slots slots :basis basis
+           :distinct-basis? (not unique?)}
+    (and with? (not unique?)) (assoc :basis-stage :external-distinct)))
+
+(defn- small-window [q]
+  (let [window (query/describe-window q {})]
+    (when (and window
+               (<= (:capacity window)
+                   (min 1024 (quot (:budget-bytes (spill/limits)) 256))))
+      window)))
+
+(defn window-report [{:keys [query unique? with?]}]
+  (when (or (:order-by query) (:limit query) (:offset query))
+    (or (small-window query)
+        (query/describe-reduction query {} (and (not unique?) (not with?))))))
+
+(defn execute
+  "Consume a synchronous typed row producer. Distinct basis rows before
+   projecting when :with contributes variables outside the source key."
+  [{:keys [query project basis-reader basis-project unique? with?]} count? produce!]
+  (let [;; The producer is callback based. Keep only the reducer state here.
+        fold-rows (fn [reader rf init]
+                    (let [acc (volatile! init)]
+                      (produce! (fn [row]
+                                  (when-not (reduced? @acc)
+                                    (vreset! acc (rf @acc (reader row))))))
+                      (unreduced @acc)))
+        fold (if unique?
+               (fn [rf init] (fold-rows project rf init))
+               (if with?
+                 (fn [rf init]
+                   (sort/reduce-rows spill/*options* nil true
+                     (fn [step start] (fold-rows basis-reader step start))
+                     (fn [acc row] (rf acc (basis-project row))) init))
+                 (fn [rf init] (fold-rows project rf init))))
+        distinct? (and (not unique?) (not with?))
+        small-top? (small-window query)]
+    (cond
+      count? nil
+      small-top? (query/finish-relation query {} false distinct? fold)
+      :else
+      (let [labels? (some #(contains? query %) [:keys :strs :syms])
+            unordered-set? (and (not with?) (empty? (:order-by query)) (not labels?))
+            result (query/reduce-relation query {} (and distinct? (not unordered-set?)) fold conj
+                                          (if unordered-set? #{} []) true)
+            limit (window-number (:limit query))
+            offset (window-number (:offset query))]
+        ;; The general evaluator retains its empty relation set when an
+        ;; unwindowed ordering has no rows to sort.
+        (if (and (empty? result) (not with?) (not labels?)
+                 (not (and limit (pos? limit))) (not (and offset (pos? offset))))
+          #{}
+          result)))))

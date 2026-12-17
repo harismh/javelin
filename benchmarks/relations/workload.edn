@@ -1,0 +1,51 @@
+;; Fixed before M18 tuning. Entity/rank ties are broken by the projected EID.
+[{:id :projection
+  :source :columns
+  :ordered? false
+  :args [17 81]
+  :form [:find ?r ?rank :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [(<= ?lo ?rank ?hi)]]}
+ {:id :duplicates
+  :source :columns
+  :ordered? false
+  :args [17 81]
+  :form [:find ?tag :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [?r :reading/tag ?tag] [(<= ?lo ?rank ?hi)]]}
+ {:id :filtered-join
+  :source :columns
+  :ordered? false
+  :args [38 "west"]
+  :form [:find ?r ?region ?units :in $ ?floor ?wanted
+         :where [?r :reading/owner ?p] [?p :person/region ?region]
+                [?r :reading/rank ?rank] [?r :reading/units ?units]
+                [(>= ?rank ?floor)] [(= ?region ?wanted)]]}
+ {:id :join-window
+  :source :columns
+  :ordered? true
+  :args [15 80 128]
+  :form [:find ?r ?rank ?region :in $ ?low ?high ?limit
+         :where [?r :reading/owner ?p] [?p :person/region ?region]
+                [?r :reading/rank ?rank] [(<= ?low ?rank ?high)]
+         :order-by [?rank :desc ?r :asc] :offset 41 :limit ?limit]}
+ {:id :heldout-chain
+  :source :columns
+  :ordered? false
+  :args [9 40]
+  :form [:find ?label ?r ?units :in $ ?lo ?hi
+         :where [?r :reading/owner ?p] [?p :person/group ?g]
+                [?g :group/label ?label] [?r :reading/units ?units]
+                [(< ?lo ?units ?hi)]]}
+ {:id :indexed-point
+  :source :rows
+  :ordered? true
+  :shape :tuple
+  :args ["person-19"]
+  :form [:find [?region ?key] :in $ ?key
+         :where [?p :person/key ?key] [?p :person/region ?region]]}
+ {:id :negation-control
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not [?r :reading/units _])]}]

@@ -11,9 +11,11 @@ projection order, and edge directions are significant.
 The golden compares planning evidence from public `d/explain`. Separate
 test assertions check actual answers and operator calls observed through
 test-only wrappers. These include a generated count branch and its JIT
-variant, a fused arithmetic aggregate, typed minima, prepared point and
-range readers, top-k, and an outdated snapshot that must decline borrowed
-columns. The JIT plan and execution checks require the dynamic jank runtime.
+variant, a fused arithmetic aggregate, typed minima, and prepared point and
+range readers. The compiled relation cases exercise distinct projection,
+ordered top-k, and the separate distinct basis required by `:with`. An
+outdated snapshot must decline borrowed columns. The JIT plan and execution
+checks require the dynamic jank runtime.
 
 The bounded sort fixtures deliberately include identical explain plans
 for two inputs. One runs a fused order and distinct pass. The other

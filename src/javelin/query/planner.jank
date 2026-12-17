@@ -38,16 +38,9 @@
       (semijoin/plan form catalog)))
 
 (defn- small-probe? [form database]
-  ;; A bound value on a single alias can use AVE and then EAV for the
-  ;; remaining patterns without allocating masks or visiting unrelated rows.
   (let [{:keys [where]} (semijoin/sections form)
         patterns (filter #(and (vector? %) (= 3 (count %)) (keyword? (second %))) where)]
-    (and (some? (:ave database))
-         (= 1 (count (set (map first patterns))))
-         (some (fn [[_ a v]]
-                 (and (some? v) (not= v '_) (not (expr/variable? v))
-                      (<= (count (get-in database [:ave a v])) 32)))
-               patterns))))
+    (query/small-probe? patterns database)))
 
 (defn- candidate-rejection [count? form database]
   (cond

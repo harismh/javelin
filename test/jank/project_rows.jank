@@ -1,0 +1,135 @@
+(ns project-rows-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.project-rows :as project]
+            [javelin.query.spill :as spill]))
+
+(def schema
+  {:person/name {:db/valueType :db.type/string}
+   :person/kind {:db/valueType :db.type/string}
+   :post/owner {:db/valueType :db.type/ref}
+   :post/rank {:db/valueType :db.type/long}
+   :post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})
+
+(def seed
+  [{:db/id 1 :person/name "Ada" :person/kind "a"}
+   {:db/id 2 :person/name "Nils" :person/kind "a"}
+   {:db/id 3 :person/name "Zoë" :person/kind "b"}
+   {:db/id 10 :post/owner 1 :post/rank 4 :post/tag ["x" "y"]}
+   {:db/id 11 :post/owner 1 :post/rank 4 :post/tag ["x"]}
+   {:db/id 12 :post/owner 2 :post/rank 2 :post/tag ["x" "z"]}
+   {:db/id 13 :post/owner 3 :post/rank 8 :post/tag ["z"]}
+   {:db/id 14 :post/owner 3 :post/rank -3 :post/tag ["x"]}])
+
+(def window
+  '[:find ?p ?name ?rank :in $ ?lo
+    :where [?p :post/owner ?a] [?a :person/name ?name] [?p :post/rank ?rank]
+           [(>= ?rank ?lo)]
+    :order-by [?rank :desc ?p :asc] :offset 1 :limit 3])
+(def distinct-rows
+  '[:find ?kind ?tag
+    :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]
+    :order-by [?kind :asc ?tag :asc]])
+(def with-rows
+  '[:find ?kind ?tag :with ?p
+    :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]
+    :order-by [?kind :asc ?tag :asc]])
+(def hidden-basis
+  '[:find ?kind :with ?tag
+    :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]
+    :order-by [?kind :asc]])
+(def unordered
+  '[:find ?kind ?tag
+    :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]])
+(def labels
+  '[:find ?kind ?tag :keys kind tag
+    :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]
+    :order-by [?kind :asc ?tag :asc]])
+(defn- facts [db] (mapv (juxt :e :a :v) (d/datoms db :eav)))
+(defn- oracle [form db args]
+  (with-redefs [query/bounded-plan (constantly nil)]
+    (apply query/q form (facts db) args)))
+(defn- check! [form db args]
+  (assert (= :compiled-projection (get-in (apply d/explain {} form db args)
+                                           [:selected-plan-alternative :method])))
+  (let [calls (atom 0)
+        execute project/execute]
+    (with-redefs [project/execute (fn [& xs]
+                                   (let [result (apply execute xs)]
+                                     (swap! calls inc)
+                                     result))]
+      (assert (= (oracle form db args) (apply d/q form db args))))
+    (assert (= 1 @calls)))
+  (let [prepared (d/prepare-q db form)]
+    (assert (= (oracle form db args) (d/execute-prepared prepared db args)))))
+(defn- method [form db & args]
+  (get-in (apply d/explain {} form db args) [:selected-plan-alternative :method]))
+
+(assert (seq (first *command-line-args*)))
+(let [root (io/create-staging! (str (first *command-line-args*) "/project-rows"))
+      path (str root "/db")
+      base (str root "/base")]
+  (try
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source seed)
+      (d/with-conn [conn (d/create-conn path schema)]
+        (d/fill-transactional-columns! conn base (d/export-columns! @source base))
+        (let [old (d/db conn)
+              prepared (d/prepare-q old window)]
+          (doseq [n [-10 3 100]] (check! window old [n]))
+          (doseq [form [distinct-rows with-rows hidden-basis unordered labels]] (check! form old []))
+          (assert (= (oracle window old [3]) (d/execute-prepared prepared [3])))
+          ;; The projected rank alone does not break ties between different posts.
+          (assert (not= :compiled-projection
+                        (method '[:find ?p ?rank :where [?p :post/owner ?a]
+                                  [?a :person/name ?name] [?p :post/rank ?rank]
+                                  :order-by [?rank] :limit 2] old)))
+          (d/transact! conn [[:db/add 11 :post/rank 12] [:db/add 12 :post/tag "y"]
+                             [:db/retract 10 :post/tag "x"]])
+          (let [current (d/db conn)]
+            (check! window current [3])
+            (check! with-rows current [])
+            (assert (= (oracle window old [3]) (d/execute-prepared prepared old [3])))
+            (assert (= (oracle window current [3]) (d/execute-prepared prepared [3])))
+            (d/compact-transactional-columns! conn)
+            (check! window (d/db conn) [3])
+            (assert (not= :compiled-projection (method with-rows old)))
+            (assert (= (oracle with-rows old []) (d/q with-rows old))))
+          ;; A small budget forces external ordering on a current snapshot.
+          (d/transact! conn (mapv (fn [i] {:db/id (+ 100 i) :post/owner 1 :post/rank (mod i 11)})
+                                 (range 150)))
+          (let [events (atom [])
+                large '[:find ?p ?rank :where [?p :post/owner ?a] [?a :person/name ?name]
+                         [?p :post/rank ?rank] :order-by [?rank :desc ?p :asc] :limit 65 :offset 1]
+                current (d/db conn)]
+            (binding [spill/*options* {:budget-bytes 4096 :fan-in 2 :directory root
+                                       :on-stage #(swap! events conj %)}]
+              (assert (= :compiled-projection (method large current)))
+              (assert (= :external-sort (get-in (d/explain {} large current)
+                                                [:selected-plan-alternative :window :method])))
+              (assert (= (oracle large current []) (d/q large current)))
+              (assert (some #(and (pos? (:bytes-written %)) (> (:runs %) 1)) @events))))
+          ;; An oversized sortable value declines the spill path without
+          ;; changing the result or leaving staged files behind.
+          (d/transact! conn [[:db/add 3 :person/name (apply str (repeat 20000 "z"))]])
+          (let [current (d/db conn)
+                dir (io/create-staging! (str root "/spill"))
+                form '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
+                        :order-by [?name :asc ?p :asc] :limit 65]
+                attempts (atom 0)
+                execute project/execute]
+            (binding [spill/*options* {:budget-bytes 4096 :fan-in 2 :directory dir}]
+              (assert (= :compiled-projection (method form current)))
+              (with-redefs [project/execute (fn [& xs] (swap! attempts inc) (apply execute xs))]
+                (assert (= (oracle form current []) (d/q form current))))
+              (assert (= 1 @attempts))
+              (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path dir)))))
+          ;; Simulated snapshots decline the physical compiler and retain values.
+          (let [sim (d/db-with old [[:db/add 10 :post/rank 99]])]
+            (assert (not= :compiled-projection (method window sim 3)))
+            (assert (= (oracle window sim [3]) (d/q window sim 3)))))))
+    (finally
+      (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string root))))))
+(println :jank-project-rows-passed)

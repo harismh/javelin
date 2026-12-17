@@ -7,6 +7,7 @@
             [javelin.query :as query]
             [javelin.query.count-kernel :as kernel]
             [javelin.query.count-tree :as tree]
+            [javelin.query.project-rows :as projection]
             [javelin.query.spill :as spill]))
 
 ;; All randomness is local to a case. The serialized case contains the actual
@@ -25,6 +26,7 @@
    :score :post/score :tag :post/tag})
 
 (def ^:dynamic *evidence* nil)
+(def ^:dynamic *case-seed* nil)
 
 (defn observe! [category value]
   (when *evidence*
@@ -54,6 +56,11 @@
    {:id :projection
     :form '[:find ?kind ?tag
             :where [?a :person/kind ?kind] [?p :post/owner ?a] [?p :post/tag ?tag]
+            :order-by [?kind :asc ?tag :asc]]
+    :args :none}
+   {:id :projection-with
+    :form '[:find ?kind ?tag :with ?p
+            :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]
             :order-by [?kind :asc ?tag :asc]]
     :args :none}
    {:id :minimum
@@ -170,6 +177,7 @@
                                        tag tags] [id tag])))]
                 (when (pos? n) n))
       :projection (->> pairs (map (fn [[kind _ tag]] [kind tag])) set sort vec)
+      :projection-with (->> pairs distinct (map (fn [[kind _ tag]] [kind tag])) sort vec)
       :minimum (->> posts
                     (keep (fn [{:keys [kind score]}] (when (and kind (some? score)) [kind score])))
                     (group-by first)
@@ -187,7 +195,22 @@
             check (fn [path f]
                     (observe! :checks [phase id path])
                     (try
-                      (let [actual (f)
+                      (let [observed (volatile! false)
+                            execute projection/execute
+                            actual
+                            (if (contains? #{:disk-before :disk-after :disk-compact :disk-held
+                                             :disk-retained :disk-retained-current} phase)
+                              (with-redefs [projection/execute
+                                            (fn [plan count? produce!]
+                                              (let [result (execute plan count? produce!)]
+                                                (when (some? result) (vreset! observed true))
+                                                result))]
+                                (f))
+                              (f))
+                            _ (when @observed
+                                (observe! :compiled-projections [phase id path])
+                                (when (some? *case-seed*)
+                                  (observe! :compiled-seeds *case-seed*)))
                             actual (if (and fault (= id :scalar) (some? actual))
                                      (inc actual) actual)]
                         (when-not (= expected actual)
@@ -234,7 +257,9 @@
                     (when-not failure (d/compact-transactional-columns! conn))
                     (or failure
                         (compare-result case after :disk-compact (d/db conn) true false)
-                        (compare-result case before :disk-retained old true false)
+                        (compare-result case before
+                          (if (= (:revision old) (:revision now)) :disk-retained-current :disk-retained)
+                          old true false)
                         (compare-result case after :disk-held now true false))))))))
       (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir))))))
 
@@ -334,11 +359,13 @@
       (finally (io/close-file file)))))
 
 (defn main! [args]
-  (let [[root seed-text count-text output] args
+  (let [[root mode-or-seed & more] args
+        all-disk? (= "all-disk" mode-or-seed)
+        [seed-text count-text output] (if all-disk? more (cons mode-or-seed more))
         seed (if seed-text (parse-long seed-text) 1701)
         n (if count-text (parse-long count-text) 6)]
     (when-not (and root (some? seed) (some? n) (pos? n))
-      (throw (ex-info "Expected scratch-root [seed count [failure-file]] or scratch-root replay file" {})))
+      (throw (ex-info "Expected scratch-root [all-disk] [seed count [failure-file]] or scratch-root replay file" {})))
     ;; A deliberate mismatch verifies shrinking without modifying the engine.
     (let [sample (-> (generate 1701)
                      (assoc :base [[1 {:kind "A" :active 1}]
@@ -369,8 +396,10 @@
         (check-jit! (generate 1701) root)
         (doseq [i (range n)]
           (let [sample (generate (+ seed i))
-                run #(run-case % root (< i 2) false)]
-            (when-let [failure (run sample)]
+                run #(run-case % root (or all-disk? (< i 2)) false)]
+            (when-let [failure (if all-disk?
+                                 (binding [*case-seed* (+ seed i)] (run sample))
+                                 (run sample))]
               (let [small (if (= :harness (:phase failure))
                             sample
                             (binding [*evidence* nil] (shrink sample run failure)))
@@ -380,11 +409,21 @@
                 (throw (ex-info "Compiler property failed" {:seed (+ seed i)
                                                            :failure (:failure report)}))))))
       (assert (contains? (:stages @evidence) :ordered-distinct))
+      (let [compiled (:compiled-projections @evidence)
+            phases (set (map first compiled))]
+        ;; Individual seeds may repeat a clause and deliberately decline.
+        (when (and (= seed 1701) (<= 2 n))
+          (assert (contains? phases :disk-before))
+          (assert (contains? phases :disk-compact))
+          (assert (some #(= [:projection-with :prepared] (subvec % 1)) compiled)))
+        (assert (not (contains? phases :disk-retained))))
       (let [checks (:checks @evidence)]
         (println "compiler properties passed"
-                 {:seed seed :cases n :families (set (map second checks))
-                  :phases (set (map first checks)) :stages (:stages @evidence)
-                  :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)}))))))
+                 (cond-> {:seed seed :cases n :families (set (map second checks))
+                          :phases (set (map first checks)) :stages (:stages @evidence)
+                          :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)
+                          :compiled-projections (:compiled-projections @evidence)}
+                   all-disk? (assoc :compiled-seed-count (count (:compiled-seeds @evidence))))))))))
 
 (let [args *command-line-args*]
   (if (= "replay" (second args))
