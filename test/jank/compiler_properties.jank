@@ -1,0 +1,395 @@
+(ns compiler-properties
+  (:include "filesystem" "string" "cstdio")
+  (:require [clojure.walk :as walk]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query :as query]
+            [javelin.query.count-kernel :as kernel]
+            [javelin.query.count-tree :as tree]
+            [javelin.query.spill :as spill]))
+
+;; All randomness is local to a case. The serialized case contains the actual
+;; schema, rows, operations and query forms, so replay does not need this RNG.
+(defn random-source [seed]
+  (let [state (volatile! (inc (mod seed 2147483646)))]
+    (fn [bound]
+      (mod (vswap! state #(mod (* % 48271) 2147483647)) bound))))
+
+(defn shuffled [draw xs]
+  (mapv second (sort-by first (mapv (fn [i x] [[(draw 2147483646) i] x])
+                                    (range) xs))))
+
+(def canonical-attrs
+  {:kind :person/kind :active :person/active :owner :post/owner
+   :score :post/score :tag :post/tag})
+
+(def ^:dynamic *evidence* nil)
+
+(defn observe! [category value]
+  (when *evidence*
+    (swap! *evidence* update category (fnil conj #{}) value)))
+
+(def templates
+  [{:id :window
+    :form '[:find ?p ?score :in $ ?lo
+            :where [?p :post/score ?score] [(>= ?score ?lo)]
+                   [?p :post/owner ?a] [?a :person/active 1]
+            :order-by [?score :desc ?p :asc] :offset 1 :limit 4]
+    :args :cutoff}
+   {:id :pairs
+    :form '[:find ?kind (count ?p) :with ?tag
+            :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]
+            :order-by [?kind]]
+    :args :none}
+   {:id :owners
+    :form '[:find ?kind (count-distinct ?p)
+            :where [?p :post/tag ?tag] [?p :post/owner ?a] [?a :person/kind ?kind]
+            :order-by [?kind]]
+    :args :none}
+   {:id :scalar
+    :form '[:find (count ?p) . :with ?tag :in $ ?lo
+            :where [?p :post/tag ?tag] [?p :post/score ?score] [(>= ?score ?lo)]]
+    :args :cutoff}
+   {:id :projection
+    :form '[:find ?kind ?tag
+            :where [?a :person/kind ?kind] [?p :post/owner ?a] [?p :post/tag ?tag]
+            :order-by [?kind :asc ?tag :asc]]
+    :args :none}
+   {:id :minimum
+    :form '[:find ?kind (min ?score)
+            :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/score ?score]
+            :order-by [?kind]]
+    :args :none}])
+
+(defn variables-in [form]
+  (let [vars (volatile! #{})]
+    (walk/postwalk (fn [x]
+                     (when (and (symbol? x) (= \? (first (name x))))
+                       (vswap! vars conj x))
+                     x) form)
+    (vec (sort-by str @vars))))
+
+(defn generate [seed]
+  (let [draw (random-source seed)
+        variant (draw 2)
+        attrs (if (zero? variant) canonical-attrs
+                {:kind :author/region :active :author/enabled :owner :article/author
+                 :score :article/rank :tag :article/label})
+        many? (zero? (draw 2))
+        schema {(attrs :kind) {:db/valueType :db.type/string}
+                (attrs :active) {:db/valueType :db.type/long}
+                (attrs :owner) {:db/valueType :db.type/ref}
+                (attrs :score) {:db/valueType :db.type/long}
+                (attrs :tag) (cond-> {:db/valueType :db.type/string}
+                               many? (assoc :db/cardinality :db.cardinality/many))}
+        people (mapv (fn [i] [i {:kind (nth ["A" "B" "C"] (draw 3))
+                                  :active (if (zero? (draw 3)) 0 1)}])
+                     (range 1 (+ 4 (draw 3))))
+        posts (mapv (fn [i]
+                      (let [owner (first (nth people (draw (count people))))
+                            tags (into #{} (map (fn [_] (nth ["x" "y" "z"] (draw 3))))
+                                       (range (if many? (inc (draw 3)) 1)))]
+                        [i (cond-> {:owner owner :tag tags}
+                             (not (zero? (draw 5))) (assoc :score (- (draw 12) 3)))]))
+                    (range 100 (+ 110 (draw 7))))
+        edits (mapv (fn [_]
+                      (let [eid (first (nth posts (draw (count posts))))]
+                        (case (draw (if many? 3 1))
+                          0 [:add eid :score (- (draw 12) 3)]
+                          1 [:add eid :tag (nth ["x" "y" "z"] (draw 3))]
+                          2 [:retract eid :tag (nth ["x" "y" "z"] (draw 3))])))
+                    (range (+ 2 (draw 5))))
+        cutoff (- (draw 12) 3)
+        queries
+        (mapv (fn [{:keys [id form args]}]
+                (let [form (query/sections form)
+                      vars (variables-in form)
+                      names (shuffled draw (mapv #(symbol (str "?v" %)) (range (count vars))))
+                      rename (into {} (map vector vars names))
+                      form (walk/postwalk (fn [x] (get rename x (get (zipmap (vals canonical-attrs)
+                                                                              (map attrs (keys canonical-attrs))) x x))) form)
+                      clauses (shuffled draw (:where form))
+                      clauses (if (zero? (draw 2)) (conj clauses (first clauses)) clauses)]
+                  {:id id :form (assoc form :where clauses)
+                   :args (if (= args :cutoff) [cutoff] [])}))
+              templates)]
+    {:version 1 :seed seed :attrs attrs :schema schema :many? many?
+     :base (into people posts) :edits edits :queries queries}))
+
+;; This model uses only ordinary maps and sets. It does not call Javelin's
+;; transaction, index, query, or aggregation code.
+(defn model-base [case] (into {} (:base case)))
+
+(defn model-edit [model [op eid attr value]]
+  (cond
+    (= attr :tag) (update-in model [eid :tag]
+                     (fn [tags] ((if (= op :add) conj disj) (or tags #{}) value)))
+    (= op :add) (assoc-in model [eid attr] value)
+    :else (if (= value (get-in model [eid attr])) (update model eid dissoc attr) model)))
+
+(defn model-after [case] (reduce model-edit (model-base case) (:edits case)))
+
+(defn tx-base [case]
+  (let [{:keys [attrs]} case]
+    (vec (for [[eid fields] (:base case)
+               [attr value] fields
+               v (if (= attr :tag) value [value])]
+           [:db/add eid (attrs attr) v]))))
+
+(defn tx-edits [case]
+  (mapv (fn [[op eid attr value]] [(if (= op :add) :db/add :db/retract)
+                                    eid ((:attrs case) attr) value]) (:edits case)))
+
+(defn model-facts [case model]
+  (vec (for [[eid fields] model
+             [attr value] fields
+             v (if (= attr :tag) value [value])]
+         [eid ((:attrs case) attr) v])))
+
+(defn oracle [_ model {:keys [id args]}]
+  (let [cutoff (first args)
+        posts (for [[eid p] model :when (contains? p :owner)
+                    :let [owner (get model (:owner p))]]
+                {:id eid :kind (:kind owner) :active (:active owner)
+                 :score (:score p) :tags (:tag p)})
+        pairs (for [{:keys [id kind tags]} posts :when kind tag tags]
+                [kind id tag])]
+    (case id
+      :window (->> posts
+                   (keep (fn [{:keys [id score active]}]
+                           (when (and (= 1 active) (some? score) (>= score cutoff)) [id score])))
+                   (sort-by (fn [[id score]] [(- score) id]))
+                   (drop 1) (take 4) vec)
+      :pairs (->> pairs distinct (group-by first)
+                  (map (fn [[kind xs]] [kind (count xs)])) sort vec)
+      :owners (->> pairs (map #(subvec (vec %) 0 2)) distinct (group-by first)
+                   (map (fn [[kind xs]] [kind (count xs)])) sort vec)
+      :scalar (let [n (count (set (for [{:keys [id score tags]} posts
+                                       :when (and (some? score) (>= score cutoff))
+                                       tag tags] [id tag])))]
+                (when (pos? n) n))
+      :projection (->> pairs (map (fn [[kind _ tag]] [kind tag])) set sort vec)
+      :minimum (->> posts
+                    (keep (fn [{:keys [kind score]}] (when (and kind (some? score)) [kind score])))
+                    (group-by first)
+                    (map (fn [[kind xs]] [kind (apply min (map second xs))]))
+                    sort vec))))
+
+(defn exception-info [e]
+  {:class (str (type e))
+   :message (try (ex-message e) (catch cpp/jank.runtime.object_ref _ nil))})
+
+(defn compare-result [case model phase source prepared? fault]
+  (reduce
+    (fn [_ {:keys [id form args] :as spec}]
+      (let [expected (oracle case model spec)
+            check (fn [path f]
+                    (observe! :checks [phase id path])
+                    (try
+                      (let [actual (f)
+                            actual (if (and fault (= id :scalar) (some? actual))
+                                     (inc actual) actual)]
+                        (when-not (= expected actual)
+                          {:kind :value :phase phase :query id :path path
+                           :expected expected :actual actual}))
+                      (catch cpp/jank.runtime.object_ref e
+                        {:kind :exception :phase phase :query id :path path
+                         :exception (exception-info e)})))
+            failure (or (check :direct #(apply d/q form source args))
+                        (when prepared?
+                          (check :prepared
+                            #(let [p (d/prepare-q source form)]
+                               (d/execute-prepared p source args)))))]
+        (if failure (reduced failure) nil)))
+    nil (:queries case)))
+
+(defn check-memory [case fault]
+  (d/with-conn [conn (d/create-conn nil (:schema case))]
+    (d/transact! conn (tx-base case))
+    (let [old (d/db conn) before (model-base case)]
+      (or (compare-result case before :memory-before old true fault)
+          (do
+            (d/transact! conn (tx-edits case))
+            (let [now (d/db conn) after (model-after case)
+                  simulated (d/db-with old (tx-edits case))]
+              (or (compare-result case after :memory-after now true fault)
+                  (compare-result case before :memory-retained old true fault)
+                  (compare-result case after :simulated simulated true fault))))))))
+
+(defn check-disk [case root]
+  (let [dir (io/create-staging! (str root "/case"))]
+    (try
+      (d/with-conn [src (d/create-conn nil (:schema case))]
+        (d/transact! src (tx-base case))
+        (d/with-conn [conn (d/create-conn (str dir "/db") (:schema case))]
+          (d/fill-transactional-columns! conn (str dir "/columns")
+                                         (d/export-columns! @src (str dir "/columns")))
+          (let [old (d/db conn) before (model-base case)]
+            (or (compare-result case before :disk-before old true false)
+                (do
+                  (d/transact! conn (tx-edits case))
+                  (let [now (d/db conn) after (model-after case)
+                        failure (compare-result case after :disk-after now true false)]
+                    (when-not failure (d/compact-transactional-columns! conn))
+                    (or failure
+                        (compare-result case after :disk-compact (d/db conn) true false)
+                        (compare-result case before :disk-retained old true false)
+                        (compare-result case after :disk-held now true false))))))))
+      (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir))))))
+
+(defn check-facts [case]
+  (let [model (model-after case) facts (model-facts case model)]
+    (or (binding [spill/*options* {:budget-bytes 4096 :fan-in 3
+                                  :on-stage #(observe! :stages (or (:phase %) (:stage %)))}]
+          (compare-result case model :bounded facts false false))
+        (with-redefs [query/bounded-plan (constantly nil)]
+          (binding [spill/*options* {:budget-bytes 1073741824}]
+            (compare-result case model :general facts false false))))))
+
+(defn check-jit! [sample root]
+  (when (kernel/dynamic-runtime?)
+    (let [attrs (:attrs sample)
+          form {:find '[(count ?post) .] :with '[?owner] :in '[$ ?cutoff]
+                :where [(vector '?post (attrs :owner) '?owner)
+                        (vector '?owner (attrs :kind) '_)
+                        '[?post :jit/present _]
+                        (vector '?post (attrs :score) '?rank) '[(<= ?rank ?cutoff)]]}
+          cutoff 0
+          n (count (for [[_ fields] (model-base sample)
+                         :when (and (contains? fields :score) (<= (:score fields) cutoff))]
+                     1))
+          expected (when (pos? n) n)
+          dir (io/create-staging! (str root "/jit"))]
+      (try
+        (d/with-conn [conn (d/create-conn nil (assoc (:schema sample) :jit/present
+                                                    {:db/valueType :db.type/long}))]
+          (d/transact! conn (tx-base sample))
+          (d/transact! conn (mapv (fn [[eid _]] [:db/add eid :jit/present 1])
+                                   (filter (fn [[_ p]] (contains? p :owner)) (:base sample))))
+          (d/export-columns! @conn (str dir "/columns")))
+        (let [db (d/open-column-db (str dir "/columns")) events (atom [])]
+          (try
+            (with-redefs [tree/jit-compiler
+                          (tree/compiler :jit
+                            (fn [shape]
+                              (when-let [compiled (kernel/compile-kernel shape)]
+                                (fn [leaf columns parent sums cutoff]
+                                  (let [result (compiled leaf columns parent sums cutoff)]
+                                    (swap! events conj :ran)
+                                    result)))))]
+              (let [prepared (d/prepare-q db form {:compile :jit})]
+                (assert (= expected (d/execute-prepared prepared [cutoff])))
+                (assert (seq @events))
+                (observe! :paths :jit)))
+            (finally (d/close-db db))))
+        (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir)))))))
+
+(defn failure-key [failure]
+  (when failure (select-keys failure [:kind :phase :query :path :exception])))
+
+(defn without-ids [case ids]
+  (-> case
+      (update :base #(filterv (fn [[eid _]] (not (contains? ids eid))) %))
+      (update :edits #(filterv (fn [[_ eid]] (not (contains? ids eid))) %))))
+
+(defn smaller [case]
+  (let [base (:base case)
+        edits (:edits case)]
+    (concat
+      (map (fn [[eid fields]]
+             (let [dependents (into #{eid}
+                                (keep (fn [[id p]] (when (= eid (:owner p)) id))) base)]
+               (without-ids case dependents))) base)
+      (map (fn [i] (assoc case :edits (into (subvec edits 0 i) (subvec edits (inc i)))))
+           (range (count edits)))
+      (for [[i [_ fields]] (map-indexed vector base)
+            tag (:tag fields)]
+        (update-in case [:base i 1 :tag] disj tag)))))
+
+(defn shrink [case run failure]
+  (let [target (failure-key failure)]
+    (loop [current case]
+      (if-let [next (some (fn [candidate]
+                           (when (= target (failure-key (run candidate))) candidate))
+                         (smaller current))]
+        (recur next)
+        current))))
+
+(defn run-case [case root disk? fault]
+  (try
+    (or (check-memory case fault)
+        (when-not fault (check-facts case))
+        (when (and disk? (not fault)) (check-disk case root)))
+    (catch cpp/jank.runtime.object_ref e
+      {:kind :exception :phase :harness :exception (exception-info e)})))
+
+(defn save-case! [path case failure]
+  (let [file (io/open-file path "wbx")
+        data (cpp/cast cpp/jtl.immutable_string (edn/encode {:case case :failure failure}))]
+    (try
+      (io/check (cpp/== (.size data) (cpp/fwrite (.data data) 1 (.size data)
+                                                (cpp/unbox (:* FILE) file)))
+                "Cannot save property failure" {})
+      (finally (io/close-file file)))))
+
+(defn main! [args]
+  (let [[root seed-text count-text output] args
+        seed (if seed-text (parse-long seed-text) 1701)
+        n (if count-text (parse-long count-text) 6)]
+    (when-not (and root (some? seed) (some? n) (pos? n))
+      (throw (ex-info "Expected scratch-root [seed count [failure-file]] or scratch-root replay file" {})))
+    ;; A deliberate mismatch verifies shrinking without modifying the engine.
+    (let [sample (-> (generate 1701)
+                     (assoc :base [[1 {:kind "A" :active 1}]
+                                   [100 {:owner 1 :score 1 :tag #{"x" "y"}}]
+                                   [101 {:owner 1 :score 2 :tag #{"x"} }]
+                                   [102 {:owner 1 :score 3 :tag #{"z"} }]]
+                            :edits [])
+                     (update :queries
+                             #(mapv (fn [q] (assoc q :args [-10]))
+                                    (filterv (fn [q] (= :scalar (:id q))) %))))
+          run #(run-case % root false true)
+          failure (run sample)]
+      (assert (= :value (:kind failure)))
+      (assert (= :scalar (:query failure)))
+      (let [small (shrink sample run failure)]
+        (assert (= (failure-key failure) (failure-key (run small))))
+        (assert (< (count (:base small)) (count (:base sample))))
+        (let [dir (io/create-staging! (str root "/roundtrip"))
+              path (str dir "/failure.edn")]
+          (try
+            (save-case! path small (run small))
+            (let [saved (edn/read-string (slurp path))]
+              (assert (= small (:case saved)))
+              (assert (= (failure-key failure) (failure-key (run (:case saved))))))
+            (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir)))))))
+    (let [evidence (atom {})]
+      (binding [*evidence* evidence]
+        (check-jit! (generate 1701) root)
+        (doseq [i (range n)]
+          (let [sample (generate (+ seed i))
+                run #(run-case % root (< i 2) false)]
+            (when-let [failure (run sample)]
+              (let [small (if (= :harness (:phase failure))
+                            sample
+                            (binding [*evidence* nil] (shrink sample run failure)))
+                    report {:case small :failure (run small)}]
+                (when output (save-case! output small (:failure report)))
+                (println "compiler property failure" (edn/encode report))
+                (throw (ex-info "Compiler property failed" {:seed (+ seed i)
+                                                           :failure (:failure report)}))))))
+      (assert (contains? (:stages @evidence) :ordered-distinct))
+      (let [checks (:checks @evidence)]
+        (println "compiler properties passed"
+                 {:seed seed :cases n :families (set (map second checks))
+                  :phases (set (map first checks)) :stages (:stages @evidence)
+                  :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)}))))))
+
+(let [args *command-line-args*]
+  (if (= "replay" (second args))
+    (let [{:keys [case]} (edn/read-string (slurp (nth args 2)))]
+      (if-let [failure (run-case case (first args) true false)]
+        (throw (ex-info "Replayed compiler property failure" failure))
+        (println "replayed case passed")))
+    (main! args)))

@@ -78,6 +78,7 @@ M13 reduces [graph repair and replay work](#m13-reduce-graph-repair-and-replay-w
 M14 refreshes [replica vector graphs](#m14-incremental-replica-vector-refresh) from verified repairs.
 M15 reduces [vector repair traversal cost](#m15-reduce-vector-repair-traversal-cost).
 M16 bounds [general query intermediates](#m16-bound-general-query-intermediates).
+M17 checks [query compilation with plans and generated cases](#m17-check-query-compilation-with-plans-and-generated-cases).
 
 ## M0 Measure contention
 
@@ -518,6 +519,20 @@ full-column ordered distinct into one sort stage, with bounded merge passes.
 At 100,000 rows it took 1.442 s and 193.2 MiB versus M15's 1.576 s and
 354.7 MiB. Original Datalevin took 0.102 s and 773.9 MiB. Duplicate-heavy
 inputs still lag M15. All 144 passes verified output and cleanup.
+
+## M17 Check query compilation with plans and generated cases
+
+[ADR-0029](doc/adr/0029-compiler-properties.md) adds 15 normalized
+[plan fixtures](test/reference/compiler-plans/README.md) with actual
+execution checks and deterministic property checks against an independent
+map-and-set model. Generated
+schemas, query shapes and transactions exercise direct, prepared,
+bounded and retained-snapshot execution. Typed imports and compaction
+are checked on disk. Failures can be minimized and saved as replayable
+EDN without changing normal query APIs. All 106 seeds across the default
+and extended ranges passed, including observed ordered-distinct and
+JIT execution. The plan fixtures verify physical execution as well as
+the reported plans.
 
 ## How to evaluate a change
 

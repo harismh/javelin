@@ -1,0 +1,317 @@
+(ns compiler-plan-checks
+  (:include "filesystem")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query :as query]
+            [javelin.query.count-kernel :as kernel]
+            [javelin.query.count-tree :as count-tree]
+            [javelin.query.external-sort :as sort-runs]
+            [javelin.query.fused-aggregate :as fused]
+            [javelin.query.minimum :as minimum]
+            [javelin.query.projection :as projection]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.spill :as spill]
+            [javelin.query.spill-io :as spill-io]
+            [javelin.query.top-k :as top-k]
+            [javelin.store :as store]))
+
+(def schema {:person/name {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :post/owner {:db/valueType :db.type/ref}
+             :post/rank {:db/valueType :db.type/long}
+             :post/year {:db/valueType :db.type/long}})
+
+(def posts [{:db/id 10 :person/name "Ada"}
+            {:db/id 11 :person/name "Nils"}
+            {:db/id 20 :post/owner 10 :post/rank 3 :post/year 2000}
+            {:db/id 21 :post/owner 11 :post/rank 8 :post/year 1999}])
+
+(def count-owners
+  '[:find (count ?post) . :with ?owner :in $ ?cutoff
+    :where [?post :post/owner ?owner] [?owner :person/name _]
+           [?post :post/year _] [?post :post/rank ?rank] [(<= ?rank ?cutoff)]])
+
+(def filtered-minimum
+  '[:find (min ?year) :in $ ?cutoff
+    :where [?post :post/rank ?rank] [?post :post/year ?year] [(>= ?rank ?cutoff)]])
+
+(def minima
+  '[:find (min ?name) (min ?rank)
+    :where [?post :post/owner ?owner] [?owner :person/name ?name] [?post :post/rank ?rank]])
+
+(def charges
+  '[:find (sum ?charge) (count ?post)
+    :where [?post :post/rank ?rank] [(*' ?rank 2) ?charge]])
+
+(def selective '[:find (min ?rank) :where [?post :post/rank ?rank] [?post :post/owner 10]])
+(def unsupported '[:find ?rank :where [?post :post/rank ?rank]])
+(def point '[:find [?name] :in $ ?name :where [?e :person/name ?name]])
+(def range-page
+  '[:find ?name :in $ ?first ?limit
+    :where [?e :person/name ?name] [(>= ?name ?first)]
+    :order-by ?name :limit ?limit])
+(def ordered '[:find ?e ?rank :where [?e :metrics/rank ?rank] :order-by ?rank :desc ?e])
+(def small-top-k (into ordered [:offset 1 :limit 2]))
+
+(def joined
+  '[:find ?a ?b :in $ $right
+    :where [?a :left/id ?key] [$right ?b :right/id ?key]
+    :order-by ?a ?b :desc])
+
+(defn- ordered-map [m]
+  (into (sorted-map) m))
+
+(defn- fields [m ks]
+  (ordered-map (select-keys m ks)))
+
+(defn- normalize [report]
+  (let [{:keys [basis stages joins branches minima kernel window projection source] :as selected}
+        (:selected-plan-alternative report)]
+    (ordered-map
+      (cond-> (merge {:access-path-selected? (:access-path-selected? report)}
+                     (select-keys report [:typed-fallback-reason])
+                     (select-keys selected [:method :strategy :attribute :root :empty? :first-clause
+                                            :limit :direction :distinct-basis?]))
+        (some? basis) (assoc :basis (if (set? basis) (vec (sort basis)) basis))
+        (:fallback-on selected) (assoc :fallback-on (vec (sort (:fallback-on selected))))
+        stages (assoc :stages (mapv #(fields % [:method :keys :clause]) stages))
+        joins (assoc :joins (ordered-map (map (fn [[alias edges]]
+                                               [alias (vec (sort-by pr-str (map #(fields % [:attr :other :out?]) edges)))])
+                                             joins)))
+        branches (assoc :branches (mapv #(assoc (fields % [:leaf :columns :parent :implementation])
+                                               :shape (ordered-map (:shape %))) branches))
+        minima (assoc :minima minima)
+        kernel (assoc :kernel (if (map? kernel)
+                               (fields kernel [:op :implementation :shape :filter-attr :output-attr])
+                               kernel))
+        window (assoc :window (fields window [:method :limit :offset :capacity]))
+        projection (assoc :projection (fields projection [:method :limit :offset :distinct? :ordered-distinct-fusion]))
+        source (assoc :source (fields source [:method :strategy :order :root :anchor :variables]))))))
+
+(defn- difference [path expected actual]
+  (cond
+    (and (map? expected) (map? actual))
+    (mapcat (fn [key]
+              (difference (conj path key) (get expected key ::absent) (get actual key ::absent)))
+            (sort-by str (into (set (keys expected)) (keys actual))))
+    (and (vector? expected) (vector? actual) (= (count expected) (count actual)))
+    (mapcat (fn [index] (difference (conj path index) (nth expected index) (nth actual index)))
+            (range (count expected)))
+    (= expected actual) []
+    :else [{:path path :expected expected :actual actual}]))
+
+(let [plan {:access-path-selected? true
+            :selected-plan-alternative
+            {:method :weighted-tree
+             :root '?parent
+             :kernel {:op :filtered-minimum :shape :dense-pair}
+             :branches [{:leaf '?child :columns [:id :parent :rank]
+                         :implementation :generated :shape {:ref-width 4}}]}}
+      noisy (-> plan
+                (assoc :revision 27 :estimated-candidates 4000)
+                (assoc-in [:selected-plan-alternative :cache-key] (gensym))
+                (assoc-in [:selected-plan-alternative :kernel :jank] (list (gensym)))
+                (assoc-in [:selected-plan-alternative :branches 0 :cached?] true)
+                (assoc-in [:selected-plan-alternative :branches 0 :jank] (list (gensym))))]
+  (assert (= (normalize plan) (normalize noisy)))
+  (assert (not= (normalize plan) (normalize (assoc-in noisy
+                                            [:selected-plan-alternative :branches 0 :shape :ref-width] 8)))))
+
+(def ^:dynamic *print-differences* true)
+
+(defn- show-mismatch! [differences]
+  (doseq [difference differences] (prn difference)))
+
+(defn- check! [reason expected actual]
+  (let [differences (vec (difference [] expected actual))]
+    (when (seq differences)
+      (when *print-differences* (show-mismatch! differences))
+      (throw (ex-info "Compiler plan verification mismatch" {:reason reason :differences differences})))))
+
+(defn- observed [events tag operation]
+  (fn [& args]
+    (let [result (apply operation args)]
+      (swap! events conj [tag (if (nil? result) :declined :ran)])
+      result)))
+
+(defn- trace-compiler [events kind compile!]
+  (count-tree/compiler kind
+    (fn [shape]
+      (when-let [kernel (compile! shape)]
+        (fn [leaf columns parent sums cutoff]
+          (let [result (kernel leaf columns parent sums cutoff)]
+            (swap! events conj [kind :ran])
+            result))))))
+
+(defn- run-observed [events f]
+  (let [compile-current projection/compile-current
+        borrow-columns store/with-query-columns]
+    (with-redefs [query/q (observed events :generic-rows query/q)
+                  query/count-query (observed events :generic-count query/count-query)
+                  tree/run (observed events :minima-tree tree/run)
+                  minimum/filtered (observed events :minimum-kernel minimum/filtered)
+                  count-tree/run (observed events :count-tree count-tree/run)
+                  fused/execute (observed events :fused-batch fused/execute)
+                  projection/execute (observed events :direct-index projection/execute)
+                  projection/compile-current
+                  (fn [plan] (observed events (:method plan) (compile-current plan)))
+                  store/with-query-columns
+                  (fn [db decline read]
+                    (borrow-columns db
+                      (fn [reason] (swap! events conj [:column-decline reason]) (decline reason))
+                      read))
+                  top-k/select (observed events :top-k top-k/select)]
+      (binding [count-tree/*compiler* (trace-compiler events :generated kernel/aot-kernel)]
+        (with-redefs [count-tree/jit-compiler
+                      (when (kernel/dynamic-runtime?) (trace-compiler events :jit kernel/compile-kernel))]
+          (f))))))
+
+(defn- execute! [name want path run]
+  (let [events (atom [])
+        answer (run-observed events run)]
+    (check! :answer {name want} {name answer})
+    (check! :execution {name path} {name @events})))
+
+(defn- check-branches! [record! source]
+  (let [db (d/open-column-db source)]
+    (try
+      (record! :weighted-tree {} count-owners db 5)
+      (execute! :count-direct 1 [[:generated :ran] [:count-tree :ran]] #(d/q count-owners db 5))
+      (execute! :count-prepared 1 [[:generated :ran] [:count-tree :ran]]
+        #(d/execute-prepared (d/prepare-q db count-owners) [5]))
+      (when (kernel/dynamic-runtime?)
+        (record! :jit-weighted-tree {:compile :jit} count-owners db 5)
+        (execute! :count-jit 1 [[:jit :ran] [:count-tree :ran]]
+          #(d/execute-prepared (d/prepare-q db count-owners {:compile :jit}) [5])))
+      (finally (d/close-db db)))))
+
+(defn- physical-plans [scratch]
+  (let [plans (atom (sorted-map))
+        record! (fn [name options form & inputs]
+                  (swap! plans assoc name (normalize (apply d/explain options form inputs))))
+        source (str scratch "/base")
+        path (str scratch "/store")]
+    (d/with-conn [conn (d/create-conn path schema)]
+      (d/with-conn [memory (d/create-conn nil schema)]
+        (d/transact! memory posts)
+        (let [db (d/db memory)]
+          (record! :unique-range {} range-page db "Ada" 1)
+          (execute! :range-direct [["Ada"]] [[:direct-index :ran]]
+            #(d/q range-page db "Ada" 1))
+          (execute! :range-prepared [["Ada"]] [[:ave-range :ran]]
+            #(d/execute-prepared (d/prepare-q db range-page) ["Ada" 1])))
+        (d/fill-transactional-columns! conn source (d/export-columns! @memory source)))
+      (check-branches! record! source)
+      (let [db (d/db conn)]
+        (record! :transactional-tree {} count-owners db 5)
+        (record! :generated-minimum {} filtered-minimum db 5)
+        (record! :fused-aggregate {} charges db)
+        (record! :minima-tree {} minima db)
+        (record! :selective-probe {} selective db)
+        (record! :unsupported-shape {} unsupported db)
+        (record! :unique-point {} point db "Ada")
+        (execute! :generated-minimum [[1999]] [[:minimum-kernel :ran] [:minima-tree :ran]]
+          #(d/q filtered-minimum db 5))
+        (execute! :fused-aggregate [[22 2]] [[:fused-batch :ran]] #(d/q charges db))
+        (execute! :fused-prepared [[22 2]] [[:fused-batch :ran]]
+          #(d/execute-prepared (d/prepare-q db charges) []))
+        (execute! :minima-tree [["Ada" 3]] [[:minima-tree :ran]] #(d/q minima db))
+        (execute! :selective-probe [[3]] [[:generic-rows :ran]] #(d/q selective db))
+        (execute! :unsupported-shape #{[3] [8]} [[:generic-rows :ran]] #(d/q unsupported db))
+        (execute! :unique-direct ["Ada"] [[:direct-index :ran]] #(d/q point db "Ada"))
+        (execute! :unique-prepared ["Ada"] [[:unique-lookup :ran]]
+          #(d/execute-prepared (d/prepare-q db point) ["Ada"]))
+        ;; Force the advertised tree to decline while the general fallback
+        ;; returns the identical result. A value-only test would pass.
+        (let [error (try
+                      (binding [*print-differences* false]
+                        (with-redefs [tree/run (constantly nil)]
+                          (execute! :forced-tree-decline [["Ada" 3]] [[:minima-tree :ran]]
+                            #(d/q minima db))))
+                      nil
+                      (catch cpp/jank.runtime.object_ref e (ex-data e)))]
+          (assert (= :execution (:reason error)))
+          (assert (= [{:path [:forced-tree-decline]
+                       :expected [[:minima-tree :ran]]
+                       :actual [[:minima-tree :declined] [:generic-rows :ran]]}]
+                     (:differences error))))
+        (d/transact! conn [[:db/add 20 :post/rank 9]])
+        (record! :retained-snapshot {} minima db)
+        (execute! :retained-snapshot [["Ada" 3]]
+          [[:column-decline :snapshot-not-current] [:generic-rows :ran]]
+          #(d/execute-prepared (d/prepare-q db minima) db []))))
+    @plans))
+
+(defn- bounded-plans [scratch]
+  (let [facts (mapv (fn [i] [i :metrics/rank i]) (range 48))
+        mixed (assoc facts 47 [47 :metrics/rank 47.5])
+        stage (atom [])
+        observe (fn [event] (swap! stage conj event))
+        opts {:budget-bytes 8192 :fan-in 3 :directory scratch :on-stage observe}
+        ordered-result (mapv (fn [i] [i i]) (range 47 -1 -1))
+        left (mapv (fn [i] [i :left/id (mod i 2)]) (range 8))
+        right (mapv (fn [i] [i :right/id (mod i 2)]) (range 10 18))
+        join-result (vec (for [i (range 8) j (range 17 9 -1) :when (= (mod i 2) (mod j 2))] [i j]))
+        stage-phases (fn [] (vec (keep :phase @stage)))
+        phases! (fn [name expected] (check! :execution {name expected} {name (stage-phases)}))
+        explain #(normalize (d/explain {} %1 %2))]
+    (binding [spill/*options* opts]
+      (let [report (explain ordered facts)
+            mixed-report (explain ordered mixed)
+            top-k-report (explain small-top-k facts)
+            join-report (normalize (d/explain {} joined left right))]
+        (assert (= report mixed-report))
+        (check! :answer {:ordered ordered-result} {:ordered (d/q ordered facts)})
+        (phases! :ordered [:ordered-distinct])
+        (assert (some #(and (= :ordered-distinct (:phase %)) (pos? (:bytes-written %))) @stage))
+        (reset! stage [])
+        (let [declined (atom false)
+              reduce-rows sort-runs/reduce-rows]
+          (with-redefs [sort-runs/reduce-rows
+                        (fn [opts order distinct? fold rf init fuse?]
+                          (try
+                            (reduce-rows opts order distinct? fold rf init fuse?)
+                            (catch cpp/jank.runtime.object_ref e
+                              (when (sort-runs/fusion-unsupported? e)
+                                (reset! declined true))
+                              (throw e))))]
+            (check! :answer {:decline (assoc ordered-result 0 [47 47.5])}
+                    {:decline (d/q ordered mixed)}))
+          (assert @declined))
+        (phases! :late-fusion-decline [:distinct :sort])
+        (reset! stage [])
+        (check! :answer {:join join-result} {:join (d/q joined left right)})
+        (phases! :ordered-join [:ordered-distinct])
+        (assert (some #(and (= :join (:stage %)) (pos? (:hash-blocks %))) @stage))
+        (execute! :top-k [[46 46] [45 45]] [[:top-k :ran] [:generic-rows :ran]]
+          #(d/q small-top-k facts))
+        {:bounded-order report :bounded-mixed-decline mixed-report
+         :bounded-join join-report :top-k top-k-report}))))
+
+(defn- emit-candidate! [plans]
+  (println "{")
+  (doseq [[name report] plans]
+    (println (str " " name " " (pr-str report))))
+  (println "}"))
+
+(defn- check-plans! [root option fixture]
+  (let [actual (ordered-map (merge (physical-plans root) (bounded-plans root)))]
+    (if (= "--emit-candidate" option)
+      (emit-candidate! actual)
+      (do
+        (let [expected (edn/read-string (slurp fixture))]
+          (check! :golden (if (kernel/dynamic-runtime?) expected (dissoc expected :jit-weighted-tree))
+                  actual))
+        (println "compiler plans and execution passed")))))
+
+(defn- run-checks! [directory option path]
+  (assert directory)
+  (assert (contains? #{nil "--emit-candidate" "--check"} option))
+  (let [root (io/create-staging! (str directory "/compiler-plans"))
+        fixture (or path "test/reference/compiler-plans/plans.edn")]
+    (try
+      (check-plans! root option fixture)
+      (finally (spill-io/remove-stage! root)))))
+
+(let [[directory option path] *command-line-args*]
+  (run-checks! directory option path))

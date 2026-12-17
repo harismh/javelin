@@ -676,6 +676,11 @@ python3 test/jank/job.py --jvm-root ../datalevin --corpus target/jank/fixture.ed
 script/test-jank --job-corpus target/jank/fixture.edn
 ```
 
+Compiler coverage includes [reviewable physical plan fixtures](../../test/reference/compiler-plans/README.md)
+and [generated query comparisons](../../test/jank/compiler_properties.jank).
+The plan test separately checks the operators that run and the expected
+fallbacks. The generated cases check the answers against a relational oracle.
+
 The [JOB guide](../../benchmarks/JOB-bench/README.md) covers the full IMDb
 snapshot and the four-engine charts. The [STATS-CEB guide](../../benchmarks/stats-ceb/README.md)
 shows how to verify all 146 join counts against the published answers.
