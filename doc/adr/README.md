@@ -48,6 +48,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M17 | [0029 · Differential checks for query compilation](0029-compiler-properties.md) | 0017, 0028 |
 | M18 | [0030 · Compile typed relation projections](0030-compiled-relation-projections.md) | 0017, 0028, 0029 |
 | M19 | [0031 · Fuse typed projection batches](0031-late-materialized-projections.md) | 0017, 0028, 0030 |
+| M20 | [0032 · Construct owned projection results efficiently](0032-owned-projection-results.md) | 0028, 0030, 0031 |
 
 ## Reviewing a proposal
 

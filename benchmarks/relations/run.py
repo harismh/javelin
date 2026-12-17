@@ -60,10 +60,10 @@ def trial(args, engine, case, mode, repeat):
         if not (info["method"] == "compiled-projection" and
                 info["route"] == "compiled-projection"):
             raise ValueError(f"M18 observed an unexpected path for {mode}/{case}: {info}")
-    if engine == "m19" and case in COMPILED:
+    if engine in {"m19", "m20"} and case in COMPILED:
         if not (info["method"] == "compiled-projection" and
                 info["kernel"] == info["route"] == "fused-projection"):
-            raise ValueError(f"M19 observed an unexpected path for {mode}/{case}: {info}")
+            raise ValueError(f"{engine.upper()} observed an unexpected path for {mode}/{case}: {info}")
     if engine != "datalevin" and case == "indexed-point":
         if not (info["method"] == "unique-lookup" and info["route"] == f"{mode}-index"):
             raise ValueError(f"Point query left its indexed path for {mode}: {info}")
@@ -88,9 +88,9 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=ALL, default=ALL)
     parser.add_argument("--modes", nargs="+", choices=("direct", "prepared"),
                         default=("direct", "prepared"))
-    parser.add_argument("--baseline-label", choices=("m17", "m18"), default="m17")
-    parser.add_argument("--candidate-label", choices=("m18", "m19"), default="m18")
-    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "m19", "datalevin"))
+    parser.add_argument("--baseline-label", choices=("m17", "m18", "m19"), default="m17")
+    parser.add_argument("--candidate-label", choices=("m18", "m19", "m20"), default="m18")
+    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "m19", "m20", "datalevin"))
     parser.add_argument("--scale", type=int, default=32768, help="Number of input readings")
     parser.add_argument("--allocation", action="store_true",
                         help="Separate native-only BDWGC diagnostic run")

@@ -8,6 +8,7 @@ rows and reference relationships to derive each complete answer. Every
 pass checks it, including distinctness and the requested order.
 
 See the [M19 late-materialization comparison](late-materialization.md)
+and [M20 result-materialization comparison](result-materialization.md)
 for the same queries at three input sizes.
 
 ## Workload

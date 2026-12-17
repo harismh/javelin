@@ -1,6 +1,10 @@
 (ns javelin.query.fused-projection
   "Bounded, late-materialized projection over borrowed typed batches."
-  (:include "algorithm" "cstdint" "cstdlib" "cstring" "functional" "string_view")
+  (:include "algorithm" "array" "cstdint" "cstdlib" "cstring" "functional" "memory"
+            "string_view" "type_traits"
+            "jtl/immutable_string.hpp" "gc/gc.h" "jank/runtime/core/make_box.hpp"
+            "jank/runtime/obj/persistent_vector.hpp" "jank/runtime/obj/transient_hash_set.hpp"
+            "jank/runtime/rtti.hpp")
   (:require [clojure.set :as set]
             [javelin.columns :as columns]
             [javelin.native-string :as bytes]
@@ -38,6 +42,64 @@ inline uint64_t hash(int64_t const *row, int64_t const *fields, int64_t n) {
 inline bool equal(int64_t a, int64_t b, bool text_) {
   return a == b || (text_ && view(a) == view(b));
 }
+// Construct the ordinary persistent vector directly as an immutable leaf.
+// No borrowed column address is stored in any returned object.
+// The cache is on the GC-scanned stack during one synchronous batch.
+// Entries hold owned Jank strings; the address is used solely as a key.
+struct text_cache {
+  std::array<int64_t, 64> keys{};
+  std::array<jank::runtime::object_ref, 64> values;
+};
+inline jank::runtime::object_ref owned_text(int64_t value, text_cache *cache) {
+  using namespace jank::runtime;
+  if (cache) {
+    auto i=(uint64_t(value)>>2)&63;
+    if (cache->keys[i]==value) return cache->values[i];
+    auto result=make_box(jtl::immutable_string_view{text(value), size_t(length(value))});
+    cache->values[i]=result;
+    cache->keys[i]=value;
+    return result;
+  }
+  return make_box(jtl::immutable_string_view{text(value), size_t(length(value))});
+}
+inline jank::runtime::object_ref owned_tuple_cached(int64_t const *row, int64_t const *spec,
+                                                   int64_t width, text_cache *cache) {
+  using namespace jank::runtime;
+  using vector = obj::persistent_vector::value_type;
+  using tree = std::remove_cvref_t<decltype(std::declval<vector>().impl())>;
+  std::array<object_ref, 32> fields;
+  for (int64_t i=0;i<width;++i) {
+    auto v=row[spec[2*i]];
+    fields[i]=spec[2*i+1]
+      ? owned_text(v, cache)
+      : make_box(v);
+  }
+  if constexpr (32 <= (size_t{1} << vector::bits_leaf)
+                && !vector::memory_policy::use_transient_rvalues) {
+    auto *tail=tree::node_t::make_leaf_n(size_t(width));
+    std::uninitialized_copy(fields.begin(), fields.begin()+width, tail->leaf());
+    return make_box<obj::persistent_vector>(
+      vector{tree{size_t(width), vector::bits_leaf, tree::empty_root(), tail}});
+  } else {
+    return make_box<obj::persistent_vector>(vector(fields.begin(), fields.begin()+width));
+  }
+}
+inline jank::runtime::object_ref owned_tuple(int64_t const *row, int64_t const *spec, int64_t width) {
+  return owned_tuple_cached(row,spec,width,nullptr);
+}
+inline jank::runtime::object_ref consume_batch(jank::runtime::object_ref out,
+                                               int64_t const *rows, int64_t n, int64_t stride,
+                                               int64_t const *spec, int64_t width, bool text_) {
+  using namespace jank::runtime;
+  auto set=expect_object<obj::transient_hash_set>(out);
+  text_cache cache{};
+  for (int64_t i=0;i<n;++i) {
+    auto row=owned_tuple_cached(rows+i*stride,spec,width,text_ ? &cache : nullptr);
+    set=set->conj_in_place(row);
+  }
+  GC_reachable_here(&cache);
+  return set;
+}
 // UTF-8 lead bytes for U+E000..U+FFFF follow supplementary characters in
 // UTF-16 order. Continuation bytes cannot occur at a differing lead position.
 inline int byte_order(unsigned char c) {
@@ -56,23 +118,54 @@ inline int compare_text(int64_t a, int64_t b) {
 }
 // Return false before modifying any externally visible state on capacity
 // exhaustion. The caller discards the private table and retries on M18.
+inline uint64_t stored_hash(int64_t const *entry, int64_t const *fields, int64_t width) {
+  uint64_t h=1469598103934665603ULL;
+  for (int64_t j=0;j<width;++j) {
+    auto v=entry[j+1];
+    auto x=fields[2*j+1] ? uint64_t(std::hash<std::string_view>{}(view(v))) : uint64_t(v);
+    h=(h ^ mix(x))*1099511628211ULL;
+  }
+  return h;
+}
+// Entries are densely packed in insertion order. The bucket array grows
+// inside the already budgeted allocation, so resizing needs no second table.
+inline void grow(int64_t const *table, int64_t const *fields, int64_t width,
+                 int64_t *buckets, int64_t size, int64_t cap) {
+  std::memset(buckets,0,size_t(cap)*sizeof(int64_t));
+  for (int64_t i=0;i<size;++i) {
+    auto entry=table+i*(width+1);
+    auto b=int64_t(stored_hash(entry,fields,width)&uint64_t(cap-1));
+    while (buckets[b]) b=(b+1)&(cap-1);
+    buckets[b]=i+1;
+  }
+}
 inline bool insert(int64_t const *batch, int64_t rows, int64_t stride,
                    int64_t const *fields, int64_t width, int64_t *table,
-                   int64_t cap, int64_t *used, int64_t *size) {
+                   int64_t maximum, int64_t *buckets, int64_t *state) {
   auto entry_width=width+1;
   for (int64_t i=0;i<rows;++i) {
     auto row=batch+i*stride;
-    auto bucket=int64_t(hash(row,fields,width)&uint64_t(cap-1));
+    auto h=hash(row,fields,width);
+    auto cap=state[1];
+    auto bucket=int64_t(h&uint64_t(cap-1));
     for (int64_t probes=0;probes<cap;++probes) {
-      auto entry=table+bucket*entry_width;
-      if (!entry[0]) {
-        if (*size >= cap - cap/4) return false;
-        entry[0]=*size+1;
-        used[*size]=bucket;
-        ++*size;
+      auto index=buckets[bucket];
+      if (!index) {
+        if (state[0] >= cap - cap/4) {
+          if (cap == maximum) return false;
+          cap*=2;
+          state[1]=cap;
+          grow(table,fields,width,buckets,state[0],cap);
+          bucket=int64_t(h&uint64_t(cap-1));
+          while (buckets[bucket]) bucket=(bucket+1)&(cap-1);
+        }
+        auto entry=table+state[0]*entry_width;
+        entry[0]=state[0]+1;
+        buckets[bucket]=++state[0];
         for (int64_t j=0;j<width;++j) entry[j+1]=row[fields[2*j]];
         break;
       }
+      auto entry=table+(index-1)*entry_width;
       bool same=true;
       for (int64_t j=0;j<width;++j)
         if (!equal(entry[j+1],row[fields[2*j]],fields[2*j+1]!=0)) {same=false;break;}
@@ -82,6 +175,9 @@ inline bool insert(int64_t const *batch, int64_t rows, int64_t stride,
     }
   }
   return true;
+}
+inline void insertion_order(int64_t *buckets, int64_t size) {
+  for (int64_t i=0;i<size;++i) buckets[i]=i;
 }
 inline bool before(int64_t const *left, int64_t const *right,
                    int64_t const *order, int64_t keys) {
@@ -187,14 +283,8 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
   (let [spec (mapv #(nth fields %) output)
         reader (fn [[slot text?]]
                  (fn [p base] (owned-value p base slot (= 1 text?))))
-        rs (mapv reader spec)
-        a (nth rs 0 nil) b (nth rs 1 nil) c (nth rs 2 nil) d (nth rs 3 nil)]
-    (case (count rs)
-      1 (fn [p i] [(a p i)])
-      2 (fn [p i] [(a p i) (b p i)])
-      3 (fn [p i] [(a p i) (b p i) (c p i)])
-      4 (fn [p i] [(a p i) (b p i) (c p i) (d p i)])
-      (fn [p i] (mapv #(% p i) rs)))))
+        rs (mapv reader spec)]
+    (fn [p i] (mapv #(% p i) rs))))
 
 (defn- labels [q]
   (when-let [[k names] (first (filter (fn [[k _]] (contains? q k))
@@ -217,22 +307,6 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
                (not (and limit (pos? limit))) (not (and offset (pos? offset))))
         #{} result))))
 
-(defn- stream-result [db {:keys [scan sink fields output]}]
-  (let [read! (output-reader fields output)
-        q (:query sink)]
-    (emit-result q read!
-      (fn [accept!]
-        (rows/produce! db scan
-          (fn [buffer n]
-            (let [p (cpp/unbox (:* int64_t) buffer)
-                  stride (cpp/int64_t (count (:variables (:source sink))))
-                  i (cpp/int64_t 0)]
-              (loop []
-                (when (cpp/< i (cpp/int64_t n))
-                  (accept! buffer (* (long i) (long stride)))
-                  (cpp/= i (cpp/+ i 1))
-                  (recur))))))))))
-
 (defn- capacity [available entry-bytes]
   (let [maximum (min 1073741824 (quot available entry-bytes))]
     (when (pos? maximum)
@@ -244,6 +318,57 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
 
 (defn- get-slot [ptr slot]
   (long (cpp/aget (cpp/unbox (:* int64_t) ptr) (cpp/int64_t slot))))
+
+(defn- with-reader [fields output f]
+  (if (or (empty? output) (> (count output) 32))
+    (f (output-reader fields output) nil 0)
+    (let [width (count output)
+          ptr (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t (* 2 width)) 8))]
+      (when (cpp/== ptr cpp/nullptr) (retry!))
+      (try
+        (let [spec (cpp/box ptr)]
+          (doseq [i (range width)]
+            (let [[slot text?] (nth fields (nth output i))]
+              (set-slot! spec (* 2 i) slot)
+              (set-slot! spec (inc (* 2 i)) text?)))
+          (f (fn [buffer base]
+               (cpp/javelin_projection.owned_tuple
+                 (cpp/+ (cpp/unbox (:* int64_t) buffer) (cpp/int64_t base))
+                 ptr (cpp/int64_t width)))
+             spec width))
+        (finally (cpp/free ptr))))))
+
+(defn- consume-owned-batch [out buffer n spec width stride text?]
+  (cpp/javelin_projection.consume_batch out
+    (cpp/unbox (:* int64_t) buffer) (cpp/int64_t n) (cpp/int64_t stride)
+    (cpp/unbox (:* int64_t) spec) (cpp/int64_t width) (boolean text?)))
+
+(defn- stream-result [db {:keys [scan sink fields output]}]
+  (with-reader fields output
+    (fn [read! spec width]
+      (let [q (:query sink)
+            stride (count (:variables (:source sink)))]
+        (if (and spec (not (seq (:with q))) (not (labels q)))
+          ;; The transient is private until all batches finish. Update the
+          ;; outer cell once per batch and reuse owned strings only within it.
+          (let [out (volatile! (transient #{}))
+                text? (some #(= 1 (second (nth fields %))) output)]
+            (rows/produce! db scan
+              (fn [buffer n]
+                (when-not (<= 1 n blocks/block-rows) (retry!))
+                (vreset! out (consume-owned-batch @out buffer n spec width stride text?))))
+            (persistent! @out))
+          (emit-result q read!
+            (fn [accept!]
+              (rows/produce! db scan
+                (fn [buffer n]
+                  (let [stride (cpp/int64_t stride)
+                        i (cpp/int64_t 0)]
+                    (loop []
+                      (when (cpp/< i (cpp/int64_t n))
+                        (accept! buffer (long (cpp/* i stride)))
+                        (cpp/= i (cpp/+ i 1))
+                        (recur)))))))))))))
 
 (defn- table-result [db {:keys [scan sink fields output ranking limit offset top?]}]
   (let [width (count fields)
@@ -259,7 +384,7 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
               (capacity available (* 8 (+ width 2))))]
     (when (and cap (>= cap (if top? 1 4)))
       (let [slots (+' fixed (*' cap (+ width 2)))
-            ptr (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t slots) 8))]
+            ptr (cpp/cast (:* int64_t) (cpp/malloc (cpp/size_t (*' slots 8))))]
         (when (cpp/!= ptr cpp/nullptr)
           (try
             (let [memory (cpp/box ptr)
@@ -269,10 +394,16 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
                   table (cpp/box (cpp/+ ptr (cpp/int64_t fixed)))
                   used (cpp/box (cpp/+ (cpp/unbox (:* int64_t) table)
                                         (cpp/int64_t (* cap (inc width)))))]
+              (set-slot! memory 0 0)
+              (set-slot! memory 1 (if top? 0 (min cap 32)))
               (doseq [[i v] (map-indexed vector (mapcat identity fields))]
                 (set-slot! field-meta i v))
               (doseq [[i v] (map-indexed vector (mapcat identity ranking))]
                 (set-slot! order-meta i v))
+              (when-not top?
+                (cpp/javelin_projection.grow (cpp/unbox (:* int64_t) table)
+                  (cpp/unbox (:* int64_t) field-meta) (cpp/int64_t width)
+                  (cpp/unbox (:* int64_t) used) (cpp/int64_t 0) (cpp/int64_t (min cap 32))))
               (rows/produce! db scan
                 (fn [buffer n]
                   (when-not (and (<= 1 n blocks/block-rows)
@@ -294,20 +425,23 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
                     (retry!))))
               (let [size (get-slot memory 0)
                     bound (if (and limit (pos? limit)) (min size (+' offset limit)) size)]
+                (when-not top?
+                  (cpp/javelin_projection.insertion_order (cpp/unbox (:* int64_t) used)
+                                                         (cpp/int64_t size)))
                 (when (seq ranking)
                   (cpp/javelin_projection.rank (cpp/unbox (:* int64_t) table) (cpp/int64_t width)
                     (cpp/unbox (:* int64_t) used) (cpp/int64_t size)
                     (cpp/unbox (:* int64_t) order-meta) (cpp/int64_t (count ranking))
                     (cpp/int64_t bound)))
-                (let [basis-fields (mapv (fn [i [_ text?]] [i text?]) (range) fields)
-                      read! (output-reader basis-fields output)
-                      q (:query sink)]
-                  (emit-result q read!
-                    (fn [accept!]
-                      (doseq [i (range (min offset bound) bound)]
-                        (let [bucket (get-slot used i)
-                              base (+ 1 (* bucket (inc width)))]
-                          (accept! table base))))))))
+                (let [basis-fields (mapv (fn [i [_ text?]] [i text?]) (range) fields)]
+                  (with-reader basis-fields output
+                    (fn [read! _ _]
+                      (emit-result (:query sink) read!
+                        (fn [accept!]
+                          (doseq [i (range (min offset bound) bound)]
+                            (let [bucket (get-slot used i)
+                                  base (+ 1 (* bucket (inc width)))]
+                              (accept! table base))))))))))
             (finally (cpp/free ptr))))))))
 
 (defn- retry-or-throw [ex]

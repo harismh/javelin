@@ -1,0 +1,16 @@
+engine,readings,case,profile_seconds,interval_ms,first_warm_ns,second_warm_ns,main_thread_samples,frame,inclusive_samples
+m19,1000000,projection,1,5,2190570000,401741000,50,jank-vector-construction,40
+m19,1000000,projection,1,5,2190570000,401741000,50,bdwgc-allocation-under-vector-construction,39
+m19,1000000,projection,1,5,2190570000,401741000,50,transient-set-insertion,7
+m19,1000000,heldout-chain,1,5,1256363000,436158000,153,jank-vector-construction,103
+m19,1000000,heldout-chain,1,5,1256363000,436158000,153,bdwgc-allocation-under-vector-construction,103
+m19,1000000,heldout-chain,1,5,1256363000,436158000,153,transient-set-insertion,32
+m19,1000000,heldout-chain,1,5,1256363000,436158000,153,vector-hash-under-set-insertion,1
+m20-pre-tune,1000000,projection,1,5,344316000,1191092000,31,transient-set-insertion,21
+m20-pre-tune,1000000,projection,1,5,344316000,1191092000,31,vector-hash-under-set-insertion,1
+m20-pre-tune,1000000,projection,1,5,344316000,1191092000,31,owned-tuple-construction,1
+m20,1000000,projection,1,5,1037995000,309506000,48,public-query,24
+m20,1000000,projection,1,5,1037995000,309506000,48,native-batch-consumer,21
+m20,1000000,projection,1,5,1037995000,309506000,48,transient-set-insertion,18
+m20,1000000,projection,1,5,1037995000,309506000,48,bdwgc-allocation-under-set-insertion,12
+m20,1000000,projection,1,5,1037995000,309506000,48,owned-tuple-construction,3

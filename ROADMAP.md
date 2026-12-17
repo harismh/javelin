@@ -81,6 +81,7 @@ M16 bounds [general query intermediates](#m16-bound-general-query-intermediates)
 M17 checks [query compilation with plans and generated cases](#m17-check-query-compilation-with-plans-and-generated-cases).
 M18 compiles [typed relation projections](#m18-compile-typed-relation-projections).
 M19 adds [late materialization](#m19-fuse-typed-projection-batches).
+M20 improves [owned projection results](#m20-construct-owned-projection-results-efficiently).
 
 ## M0 Measure contention
 
@@ -556,6 +557,18 @@ typed batches. Strings are copied only for emitted results. Unsupported
 shapes and budget exhaustion retry through M18. The
 [late-materialization experiment](benchmarks/relations/late-materialization.md)
 records measured results and remaining costs.
+
+## M20 Construct owned projection results efficiently
+
+[ADR-0032](doc/adr/0032-owned-projection-results.md) constructs narrow
+immutable tuples directly and grows the active hash buckets as needed
+inside one budgeted allocation. Dense entries retain insertion order
+through rehashing. Wide results retain the general reader. The
+[result-materialization experiment](benchmarks/relations/result-materialization.md)
+records the measured tradeoffs. At one million readings, warm large-output
+queries improved 1.24–1.41×, below the 2–4× target. Managed allocation
+fell 44–50% across those queries. The roughly 12 MiB duplicate-query
+footprint penalty disappeared.
 
 ## How to evaluate a change
 

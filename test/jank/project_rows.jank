@@ -154,7 +154,31 @@
           (let [view (d/db conn)]
             (check! '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
                       [(>= ?p 1010)] :order-by [?name :asc ?p :asc] :limit 8] view [])
-            (check! '[:find ?name :where [?p :post/owner ?a] [?a :person/name ?name]] view []))
+            (check! '[:find ?name :where [?p :post/owner ?a] [?a :person/name ?name]] view [])
+            ;; The same source string is referenced by several output rows.
+            (check! '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
+                      [(>= ?p 100)] [(< ?p 105)]] view []))
+          ;; Repeated output slots may be wider than the distinct basis.
+          ;; The wide path still returns ordinary reusable persistent vectors.
+          (let [view (d/db conn)
+                form (assoc (query/sections '[:find ?rank :where [?p :post/rank ?rank]])
+                            :find (vec (repeat 40 '?rank)))]
+            (check! form view [])
+            (let [row (first (d/q form view))]
+              (assert (= 40 (count row)))
+              (assert (= :end (peek (conj row :end))))
+              (assert (= :changed (nth (assoc row 0 :changed) 0)))
+              (assert (= (hash row) (hash (vec row))))))
+          (let [view (d/db conn)
+                form '[:find ?p ?rank :where [?p :post/rank ?rank]
+                       :order-by [?p :asc] :limit 1]]
+            (check! form view [])
+            (let [row (first (d/q form view))]
+              (assert (= [10 4] row))
+              (assert (= (hash [10 4]) (hash row)))
+              (assert (= [10 4 :end] (conj row :end)))
+              (assert (= [99 4] (assoc row 0 99)))
+              (assert (= [10 4 :end] (persistent! (conj! (transient row) :end))))))
           ;; A late full hash table discards the private reduction. The
           ;; caller can then retry M18 without observing partial results.
           (d/with-transactional-columns path
@@ -181,6 +205,32 @@
                       (assert (nil? (fused/execute view plan)))
                       (assert (= 2 @calls))))
                   (finally (cpp/free ptr))))))
+          ;; Grow several times across batches, then revisit old keys in
+          ;; reverse order. Only first occurrences enter the result set.
+          (d/with-transactional-columns path
+            (fn [view]
+              (let [source (row-source/plan view '[[?p :post/rank ?rank]] [])
+                    sink (project/plan '{:find [?rank] :order-by [?rank :asc]} source)
+                    plan (fused/plan source sink)
+                    ptr (cpp/cast (:* int64_t) (cpp/calloc 8192 8))
+                    expected (mapv vector (range 6144))]
+                (assert plan)
+                (assert (cpp/!= ptr cpp/nullptr))
+                (try
+                  (binding [spill/*options* {:budget-bytes 1048576}]
+                    (with-redefs [batches/produce!
+                                  (fn [_ _ accept!]
+                                    (doseq [batch (range 3)]
+                                      (dotimes [i 4096]
+                                        (let [v (case batch
+                                                  0 i
+                                                  1 (+ 2048 i)
+                                                  (- 4095 i))]
+                                          (cpp/= (cpp/aget ptr (cpp/int64_t (* 2 i))) (cpp/int64_t v))
+                                          (cpp/= (cpp/aget ptr (cpp/int64_t (inc (* 2 i)))) (cpp/int64_t v))))
+                                      (accept! (cpp/box ptr) 4096)))]
+                      (assert (= expected (fused/execute view plan)))))
+                  (finally (cpp/free ptr))))))
           ;; Simulated snapshots decline the physical compiler and retain values.
           (let [sim (d/db-with old [[:db/add 10 :post/rank 99]])]
             (assert (not= :compiled-projection (method window sim 3)))
@@ -188,10 +238,15 @@
           (let [owned (d/q '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
                                [(>= ?p 1010)] :order-by [?name :asc ?p :asc] :limit 8] (d/db conn))
                 expected [[1016 "Ada"] [1014 "a\u0000b"] [1012 "\uD7FF"]
-                          [1011 "😀"] [1015 "😀"] [1010 "\uE000"] [1013 "\uFFFF"]]]
+                          [1011 "😀"] [1015 "😀"] [1010 "\uE000"] [1013 "\uFFFF"]]
+                streamed (d/q '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
+                                 [(>= ?p 100)] [(< ?p 105)]] (d/db conn))
+                expected-stream #{[100 "Ada"] [101 "Ada"] [102 "Ada"] [103 "Ada"] [104 "Ada"]}]
             (d/compact-transactional-columns! conn)
             (d/close conn)
-            (assert (= expected owned))))))
+            (assert (= expected owned))
+            (assert (= expected-stream streamed))
+            (assert (= (hash expected-stream) (hash streamed)))))))
     (finally
       (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string root))))))
 (println :jank-project-rows-passed)

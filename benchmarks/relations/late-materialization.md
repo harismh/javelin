@@ -186,8 +186,9 @@ Use a fresh scratch directory for each run.
 ```sh
 root="$PWD"
 work="$root/target/jank/relations-m19"
-mkdir -p "$work/m18" "$work/datalevin"
+mkdir -p "$work/m18" "$work/m19" "$work/datalevin"
 git archive dc2d8fe6 src | tar -xf - -C "$work/m18"
+git archive 0e56b488 src | tar -xf - -C "$work/m19"
 git archive fc56446e29e0384e4ce5e373c29b6c524c263255 | tar -xf - -C "$work/datalevin"
 (cd "$work/datalevin" && clojure -T:build compile-java)
 
@@ -200,7 +201,7 @@ for scale in 32768 100000 1000000; do
 done
 
 script/build-jank-benchmark relations "$work/m18/src" "$work/m18-bin"
-script/build-jank-benchmark relations "$root/src" "$work/m19-bin"
+script/build-jank-benchmark relations "$work/m19/src" "$work/m19-bin"
 
 run_relation_comparison() {
   scale=$1 output=$2

@@ -21,12 +21,13 @@
 (def schema {:person/name {:db/valueType :db.type/string :db/unique :db.unique/identity}
              :post/owner {:db/valueType :db.type/ref}
              :post/rank {:db/valueType :db.type/long}
+             :post/shared {:db/valueType :db.type/ref}
              :post/year {:db/valueType :db.type/long}})
 
 (def posts [{:db/id 10 :person/name "Ada"}
             {:db/id 11 :person/name "Nils"}
-            {:db/id 20 :post/owner 10 :post/rank 3 :post/year 2000}
-            {:db/id 21 :post/owner 11 :post/rank 8 :post/year 1999}])
+            {:db/id 20 :post/owner 10 :post/rank 3 :post/shared 10 :post/year 2000}
+            {:db/id 21 :post/owner 11 :post/rank 8 :post/shared 10 :post/year 1999}])
 
 (def count-owners
   '[:find (count ?post) . :with ?owner :in $ ?cutoff
@@ -60,6 +61,11 @@
     :order-by [?rank :desc ?post :asc] :limit 1])
 (def fused-stream
   '[:find ?post ?rank :where [?post :post/rank ?rank]])
+(def fused-text-stream
+  '[:find ?post ?label :where [?post :post/shared ?person] [?person :person/name ?label]])
+(def wide-fused-stream
+  {:find (into ['?post] (repeat 32 '?rank))
+   :where '[[?post :post/rank ?rank]]})
 (def large-window (conj (pop fused-window) 4096))
 (def distinct-projection
   '[:find ?name :where [?post :post/owner ?owner] [?owner :person/name ?name]])
@@ -192,6 +198,25 @@
                       (when (kernel/dynamic-runtime?) (trace-compiler events :jit kernel/compile-kernel))]
           (f))))))
 
+(defn- projection-reader-events [events f]
+  (let [reader (find-var 'javelin.query.fused-projection/with-reader)
+        wide (find-var 'javelin.query.fused-projection/output-reader)
+        batch (find-var 'javelin.query.fused-projection/consume-owned-batch)
+        consume (cpp/jank.runtime.var_get_root batch)]
+    (with-redefs-fn
+      {reader (observed events :tuple-reader (cpp/jank.runtime.var_get_root reader))
+       wide (observed events :wide-tuple-reader (cpp/jank.runtime.var_get_root wide))
+       batch (fn [out buffer n spec width stride text?]
+               (let [trace (if text? :owned-text-batch :owned-batch)]
+                 ((observed events trace consume) out buffer n spec width stride text?)))}
+      #(run-observed events f))))
+
+(defn- execute-projection-reader! [name want path run]
+  (let [events (atom [])
+        answer (projection-reader-events events run)]
+    (check! :answer {name want} {name answer})
+    (check! :execution {name path} {name @events})))
+
 (defn- execute! [name want path run]
   (let [events (atom [])
         answer (run-observed events run)]
@@ -235,6 +260,7 @@
         (record! :compiled-projection {} joined-projection db 3)
         (record! :fused-window {} fused-window db 3)
         (record! :fused-stream {} fused-stream db)
+        (record! :fused-text-stream {} fused-text-stream db)
         (record! :projection-large-window {} large-window db 3)
         (record! :distinct-projection {} distinct-projection db)
         (record! :with-projection {} with-projection db)
@@ -256,8 +282,16 @@
           #(d/execute-prepared (d/prepare-q db joined-projection) [3]))
         (execute! :fused-window [[21 8 "Nils"]] [[:fused-projection :ran]]
           #(d/q fused-window db 3))
-        (execute! :fused-stream #{[20 3] [21 8]} [[:fused-projection :ran]]
+        (execute-projection-reader! :fused-stream #{[20 3] [21 8]}
+          [[:owned-batch :ran] [:tuple-reader :ran] [:fused-projection :ran]]
           #(d/q fused-stream db))
+        (execute-projection-reader! :fused-text-stream #{[20 "Ada"] [21 "Ada"]}
+          [[:owned-text-batch :ran] [:tuple-reader :ran] [:fused-projection :ran]]
+          #(d/q fused-text-stream db))
+        (execute-projection-reader! :wide-fused-stream
+          #{(into [20] (repeat 32 3)) (into [21] (repeat 32 8))}
+          [[:wide-tuple-reader :ran] [:tuple-reader :ran] [:fused-projection :ran]]
+          #(d/q wide-fused-stream db))
         (execute! :projection-large-window [[21 8 "Nils"] [20 3 "Ada"]] [[:compiled-projection :ran]]
           #(d/q large-window db 3))
         (execute! :distinct-projection #{["Ada"] ["Nils"]} [[:fused-projection :ran]]
