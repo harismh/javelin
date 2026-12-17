@@ -7,8 +7,9 @@ were frozen before tuning. An independent Python model uses the fixture's
 rows and reference relationships to derive each complete answer. Every
 pass checks it, including distinctness and the requested order.
 
-See the [M19 late-materialization comparison](late-materialization.md)
-and [M20 result-materialization comparison](result-materialization.md)
+See the [M19 late-materialization comparison](late-materialization.md),
+the [M20 result-materialization comparison](result-materialization.md),
+and the [M21 bulk projection experiment](bulk-projection.md)
 for the same queries at three input sizes.
 
 ## Workload

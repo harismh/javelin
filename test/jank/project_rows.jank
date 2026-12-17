@@ -1,5 +1,5 @@
 (ns project-rows-checks
-  (:include "filesystem" "string" "cstdint" "cstdlib")
+  (:include "filesystem" "string" "cstdint" "cstdlib" "gc/gc.h")
   (:require [javelin.columns.io :as io]
             [javelin.core :as d]
             [javelin.query :as query]
@@ -69,6 +69,57 @@
     (assert (= (oracle form db args) (d/execute-prepared prepared db args)))))
 (defn- method [form db & args]
   (get-in (apply d/explain {} form db args) [:selected-plan-alternative :method]))
+
+(defn- bulk-row [i]
+  (case i
+    0 [1880 90749480]
+    1 [25705 1240806055]
+    [(+ 100000 i) i]))
+
+(defn- bulk-check! [view sizes budget expected-bulk expected-drains]
+  (let [source (row-source/plan view '[[?p :post/rank ?rank]] [])
+        sink (project/plan '{:find [?p ?rank]} source)
+        plan (fused/plan source sink)
+        slots (zipmap (:variables source) (range))
+        finish fused/bulk-finish
+        drain fused/bulk-drain
+        built (atom 0)
+        drained (atom 0)
+        ptr (cpp/cast (:* int64_t) (cpp/calloc 8192 8))
+        expected (into #{} (map bulk-row) (range (reduce + sizes)))]
+    (assert (:stream? plan))
+    (assert (cpp/!= ptr cpp/nullptr))
+    (try
+      (binding [spill/*options* {:budget-bytes budget}]
+        (with-redefs [fused/bulk-finish (fn [s]
+                                         (let [result (finish s)]
+                                           (when (some? result) (swap! built inc))
+                                           result))
+                      fused/bulk-drain (fn [s out] (swap! drained inc) (drain s out))
+                      batches/produce!
+                      (fn [_ _ accept!]
+                        (loop [remaining sizes start 0]
+                          (when-let [n (first remaining)]
+                            (dotimes [i n]
+                              (let [[p rank] (bulk-row (+ start i))]
+                                (cpp/= (cpp/aget ptr (cpp/int64_t (+ (* 2 i) (get slots '?p))))
+                                       (cpp/int64_t p))
+                                (cpp/= (cpp/aget ptr (cpp/int64_t (+ (* 2 i) (get slots '?rank))))
+                                       (cpp/int64_t rank))))
+                            (accept! (cpp/box ptr) n)
+                            (recur (next remaining) (+ start n)))))]
+          (let [actual (fused/execute view plan)]
+            (assert (= expected actual))
+            (assert (= actual expected))
+            (assert (= (hash expected) (hash actual)))
+            (assert (contains? actual [1880 90749480]))
+            (assert (contains? actual [25705 1240806055]))
+            (assert (= (disj expected [1880 90749480]) (disj actual [1880 90749480])))
+            (assert (= (conj expected [:new]) (persistent! (conj! (transient actual) [:new]))))
+            (assert (= expected (into #{} actual))))))
+      (assert (= expected-bulk @built))
+      (assert (= expected-drains @drained))
+      (finally (cpp/free ptr)))))
 
 (assert (seq (first *command-line-args*)))
 (let [root (io/create-staging! (str (first *command-line-args*) "/project-rows"))
@@ -205,6 +256,14 @@
                       (assert (nil? (fused/execute view plan)))
                       (assert (= 2 @calls))))
                   (finally (cpp/free ptr))))))
+          ;; Exercise the real canonical hash collision, a partial final
+          ;; batch, and an overflow after several complete batches.
+          (assert (= (hash [1880 90749480]) (hash [25705 1240806055])))
+          (d/with-transactional-columns path
+            (fn [view]
+              (bulk-check! view [4096 2000] 1048576 1 0)
+              (bulk-check! view [4096 4096 4096 4096] 1048576 1 0)
+              (bulk-check! view [4096 4096 4096 4096] 262144 0 1)))
           ;; Grow several times across batches, then revisit old keys in
           ;; reverse order. Only first occurrences enter the result set.
           (d/with-transactional-columns path
@@ -235,18 +294,37 @@
           (let [sim (d/db-with old [[:db/add 10 :post/rank 99]])]
             (assert (not= :compiled-projection (method window sim 3)))
             (assert (= (oracle window sim [3]) (d/q window sim 3))))
+          ;; A bulk-built set owns its strings and remains a normal Jank set
+          ;; through collection, compaction, close, and subsequent updates.
+          (d/transact-ack! conn
+            (mapv (fn [i] {:db/id (+ 20000 i) :person/name "rooted\u0000😀"}) (range 8200)))
           (let [owned (d/q '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
                                [(>= ?p 1010)] :order-by [?name :asc ?p :asc] :limit 8] (d/db conn))
                 expected [[1016 "Ada"] [1014 "a\u0000b"] [1012 "\uD7FF"]
                           [1011 "😀"] [1015 "😀"] [1010 "\uE000"] [1013 "\uFFFF"]]
                 streamed (d/q '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
                                  [(>= ?p 100)] [(< ?p 105)]] (d/db conn))
-                expected-stream #{[100 "Ada"] [101 "Ada"] [102 "Ada"] [103 "Ada"] [104 "Ada"]}]
+                expected-stream #{[100 "Ada"] [101 "Ada"] [102 "Ada"] [103 "Ada"] [104 "Ada"]}
+                form '[:find ?p ?name :where [?p :person/name ?name] [(>= ?p 20000)]]
+                built (atom 0)
+                finish fused/bulk-finish
+                bulk-owned (with-redefs [fused/bulk-finish
+                                         (fn [s] (let [r (finish s)]
+                                                   (when (some? r) (swap! built inc))
+                                                   r))]
+                             (d/q form (d/db conn)))
+                bulk-expected (into #{} (map (fn [i] [(+ 20000 i) "rooted\u0000😀"])) (range 8200))]
+            (assert (= 1 @built))
             (d/compact-transactional-columns! conn)
+            (cpp/GC_gcollect)
             (d/close conn)
+            (cpp/GC_gcollect)
             (assert (= expected owned))
             (assert (= expected-stream streamed))
-            (assert (= (hash expected-stream) (hash streamed)))))))
+            (assert (= (hash expected-stream) (hash streamed)))
+            (assert (= bulk-expected bulk-owned))
+            (assert (= (hash bulk-expected) (hash bulk-owned)))
+            (assert (= (conj bulk-expected [:extra]) (persistent! (conj! (transient bulk-owned) [:extra]))))))))
     (finally
       (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string root))))))
 (println :jank-project-rows-passed)

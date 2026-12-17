@@ -283,6 +283,55 @@
           (binding [spill/*options* {:budget-bytes 1073741824}]
             (compare-result case model :general facts false false))))))
 
+(defn check-large-bulk! [seed root]
+  (let [draw (random-source seed)
+        names (mapv (fn [_] (nth ["A" "a\u0000b" "∆" "😀" "z"] (draw 5))) (range 24))
+        facts (mapv (fn [i]
+                      [(+ 100 i) (inc (draw 24)) (when-not (zero? (mod i 17)) (- (draw 4096) 2048))])
+                    (range 5500))
+        schema {:bulk/group {:db/valueType :db.type/ref}
+                :bulk/name {:db/valueType :db.type/string}
+                :bulk/rank {:db/valueType :db.type/long}}
+        expected (into #{}
+                       (keep (fn [[e group rank]]
+                               (when (some? rank) [e (nth names (dec group)) rank])))
+                       facts)
+        form '[:find ?e ?name ?rank
+               :where [?e :bulk/group ?group] [?group :bulk/name ?name] [?e :bulk/rank ?rank]]
+        dir (io/create-staging! (str root "/large-bulk"))
+        path (str dir "/columns")]
+    (assert (> (count expected) 4096))
+    (try
+      (d/with-conn [conn (d/create-conn nil schema)]
+        (d/transact! conn (into (mapv (fn [i name] [:db/add (inc i) :bulk/name name])
+                                     (range 24) names)
+                              (mapcat (fn [[e group rank]]
+                                        (cond-> [[:db/add e :bulk/group group]]
+                                          (some? rank) (conj [:db/add e :bulk/rank rank]))))
+                              facts))
+        (d/export-columns! @conn path))
+      (let [db (d/open-column-db path)
+            finish (find-var 'javelin.query.fused-projection/bulk-finish)
+            complete (cpp/jank.runtime.var_get_root finish)]
+        (try
+          (doseq [[mode invoke] [[:direct #(d/q form db)]
+                                 [:prepared #(d/execute-prepared (d/prepare-q db form) [])]]]
+            (let [completed? (volatile! false)
+                  result (with-redefs-fn
+                           {finish (fn [stage]
+                                     (let [value (complete stage)]
+                                       (when (some? value) (vreset! completed? true))
+                                       value))}
+                           invoke)]
+              (when-not (and @completed? (set? result) (= (count expected) (count result))
+                             (every? #(contains? result %) expected))
+                (throw (ex-info "Generated string join disagrees with bulk oracle"
+                                {:seed seed :mode mode :expected (count expected)
+                                 :actual (count result) :bulk-completed? @completed?})))
+              (observe! :large-bulk mode)))
+          (finally (d/close-db db))))
+      (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir))))))
+
 (defn check-jit! [sample root]
   (when (kernel/dynamic-runtime?)
     (let [attrs (:attrs sample)
@@ -404,6 +453,7 @@
             (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir)))))))
     (let [evidence (atom {})]
       (binding [*evidence* evidence]
+        (check-large-bulk! seed root)
         (check-jit! (generate 1701) root)
         (doseq [i (range n)]
           (let [sample (generate (+ seed i))
@@ -439,6 +489,7 @@
                  (cond-> {:seed seed :cases n :families (set (map second checks))
                           :phases (set (map first checks)) :stages (:stages @evidence)
                           :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)
+                          :large-bulk (:large-bulk @evidence)
                           :compiled-projections (:compiled-projections @evidence)
                           :fused-projections (:fused-projections @evidence)}
                    all-disk? (assoc :compiled-seed-count (count (:compiled-seeds @evidence))

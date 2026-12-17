@@ -82,6 +82,7 @@ M17 checks [query compilation with plans and generated cases](#m17-check-query-c
 M18 compiles [typed relation projections](#m18-compile-typed-relation-projections).
 M19 adds [late materialization](#m19-fuse-typed-projection-batches).
 M20 improves [owned projection results](#m20-construct-owned-projection-results-efficiently).
+M21 [bulk-builds owned projection sets](#m21-bulk-build-owned-projection-sets).
 
 ## M0 Measure contention
 
@@ -569,6 +570,17 @@ records the measured tradeoffs. At one million readings, warm large-output
 queries improved 1.24–1.41×, below the 2–4× target. Managed allocation
 fell 44–50% across those queries. The roughly 12 MiB duplicate-query
 footprint penalty disappeared.
+
+## M21 Bulk-build owned projection sets
+
+[ADR-0033](doc/adr/0033-bulk-projection-sets.md) stages unique unordered
+projection tuples with canonical hashes and builds ordinary persistent
+sets bottom-up. Small streams and exhausted staging budgets retain the
+M20 insertion path. The adapter depends on the installed Jank/Immer
+node layout. The [bulk-projection experiment](benchmarks/relations/bulk-projection.md)
+records performance and limitations. At one million readings, warm
+projection improved 3.07× with 37.2% less managed allocation. Filtered
+join improved 1.44× and the held-out chain 1.90×.
 
 ## How to evaluate a change
 

@@ -2,8 +2,9 @@
   "Bounded, late-materialized projection over borrowed typed batches."
   (:include "algorithm" "array" "cstdint" "cstdlib" "cstring" "functional" "memory"
             "string_view" "type_traits"
-            "jtl/immutable_string.hpp" "gc/gc.h" "jank/runtime/core/make_box.hpp"
-            "jank/runtime/obj/persistent_vector.hpp" "jank/runtime/obj/transient_hash_set.hpp"
+            "jtl/immutable_string.hpp" "gc/gc.h" "new" "jank/type.hpp" "jank/runtime/core/make_box.hpp"
+            "jank/runtime/obj/persistent_vector.hpp" "jank/runtime/obj/persistent_hash_set.hpp"
+            "jank/runtime/obj/transient_hash_set.hpp"
             "jank/runtime/rtti.hpp")
   (:require [clojure.set :as set]
             [javelin.columns :as columns]
@@ -226,6 +227,177 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
 }
 ")
 
+;; Jank's public range constructor inserts each value into a transient.
+;; This adapter builds the same Immer CHAMP from hash-partitioned values.
+(cpp/raw "
+namespace javelin_bulk {
+using namespace jank::runtime;
+using set_type = obj::persistent_hash_set::value_type;
+using hasher = typename set_type::hasher;
+using equal = typename set_type::key_equal;
+using impl_type = std::remove_cvref_t<decltype(std::declval<set_type>().impl())>;
+using node_type = typename impl_type::node_t;
+using hash_type = typename impl_type::hash_t;
+// This adapter targets the installed Jank/Immer CHAMP headers. The node
+// constructors and accessors are part of that specific header contract.
+template <class Node> struct node_layout {
+  static constexpr bool supported = requires(Node *p) {
+    p->impl.d.data.inner.datamap;
+    p->impl.d.data.inner.nodemap;
+  };
+  static void maps(Node *p, typename Node::bitmap_t data, typename Node::bitmap_t nodes) {
+    if constexpr (supported) {
+      p->impl.d.data.inner.datamap=data;
+      p->impl.d.data.inner.nodemap=nodes;
+    }
+  }
+};
+constexpr auto bits=impl_type::bits;
+constexpr auto fanout=size_t{1} << bits;
+constexpr auto depth_limit=immer::detail::hamts::max_depth<hash_type,bits>;
+constexpr bool supported =
+  std::is_same_v<typename set_type::memory_policy_type, jank::memory_policy>
+  && std::is_same_v<typename jank::memory_policy::refcount, immer::no_refcount_policy>
+  && std::is_same_v<typename jank::memory_policy::heap::type, immer::gc_heap>
+  && std::is_same_v<typename jank::memory_policy::transience, immer::gc_transience_policy>
+  && !jank::memory_policy::use_transient_rvalues
+  && bits == 5 && sizeof(hash_type) == sizeof(size_t) && node_layout<node_type>::supported;
+struct item { object_ref value; hash_type hash; };
+static_assert(std::is_trivially_destructible_v<item>);
+constexpr size_t chunk_size=4096, max_chunks=256, stack_allowance=32768;
+struct stage {
+  std::array<item*, max_chunks> chunks{};
+  size_t count=0, allocated=0, max=0;
+  item &at(size_t i) { return chunks[i/chunk_size][i%chunk_size]; }
+};
+inline stage *create(int64_t budget) {
+  if (!supported || budget < int64_t(sizeof(stage)+stack_allowance+chunk_size*sizeof(item)))
+    return nullptr;
+  auto *mem=GC_malloc(sizeof(stage));
+  if (!mem) return nullptr;
+  auto *s=new (mem) stage{};
+  s->max=std::min(max_chunks, size_t(budget-sizeof(stage)-stack_allowance)/(chunk_size*sizeof(item)));
+  return s;
+}
+inline void release(stage *s) {
+  if (!s) return;
+  for (size_t i=0;i<s->allocated;++i) GC_free(s->chunks[i]);
+  s->~stage();
+  GC_free(s);
+}
+inline bool reserve(stage *s, size_t n) {
+  if (n > s->max*chunk_size-s->count) return false;
+  auto needed=(s->count+n+chunk_size-1)/chunk_size;
+  while (s->allocated < needed) {
+    auto *p=static_cast<item*>(GC_malloc(chunk_size*sizeof(item)));
+    if (!p) return false;
+    s->chunks[s->allocated++]=p;
+  }
+  return true;
+}
+inline void append(stage *s, object_ref value) {
+  auto hash=hasher{}(value);
+  new (&s->at(s->count++)) item{value,hash};
+}
+inline bool append_batch(stage *s, int64_t const *rows, int64_t n, int64_t stride,
+                         int64_t const *spec, int64_t width, bool text) {
+  if (n < 1 || n > int64_t(chunk_size) || !reserve(s,size_t(n))) return false;
+  javelin_projection::text_cache cache{};
+  for (int64_t i=0;i<n;++i)
+    append(s,javelin_projection::owned_tuple_cached(rows+i*stride,spec,width,text ? &cache : nullptr));
+  GC_reachable_here(&cache);
+  GC_reachable_here(s);
+  return true;
+}
+inline object_ref drain(stage *s, object_ref out) {
+  auto target=expect_object<obj::transient_hash_set>(out);
+  for (size_t i=0;i<s->count;++i) target=target->conj_in_place(s->at(i).value);
+  return target;
+}
+struct branch {
+  node_type *node=nullptr;
+  object_ref value{};
+  size_t count=0;
+};
+inline size_t digit(hash_type hash, size_t depth) {
+  return (hash >> (depth*bits)) & (fanout-1);
+}
+// In-place radix partitioning uses only fixed-size stack arrays. Values
+// remain rooted in GC-scanned chunks until the resulting set is boxed.
+inline branch build(stage &s, size_t lo, size_t hi, size_t depth) {
+  if (hi-lo == 1) return {nullptr,s.at(lo).value,1};
+  if (depth == depth_limit) {
+    size_t n=0;
+    for (size_t i=lo;i<hi;++i) {
+      bool duplicate=false;
+      for (size_t j=0;j<n;++j)
+        if (equal{}(s.at(lo+j).value,s.at(i).value)) {
+          duplicate=true; break;
+        }
+      if (!duplicate) { if (lo+n != i) std::swap(s.at(lo+n),s.at(i)); ++n; }
+    }
+    if (n == 1) return {nullptr,s.at(lo).value,1};
+    auto *node=node_type::make_collision_n(n);
+    for (size_t i=0;i<n;++i) new (node->collisions()+i) object_ref{s.at(lo+i).value};
+    return {node,{},n};
+  }
+  std::array<size_t,fanout> counts{}, starts{}, next{}, ends{};
+  for (size_t i=lo;i<hi;++i) ++counts[digit(s.at(i).hash,depth)];
+  size_t pos=lo;
+  for (size_t b=0;b<fanout;++b) {
+    starts[b]=next[b]=pos; pos+=counts[b]; ends[b]=pos;
+  }
+  for (size_t b=0;b<fanout;++b) {
+    while (next[b] < ends[b]) {
+      auto i=next[b], dest=digit(s.at(i).hash,depth);
+      if (dest == b) ++next[b];
+      else { auto j=next[dest]++; std::swap(s.at(i),s.at(j)); }
+    }
+  }
+  std::array<branch,fanout> children{};
+  size_t total=0, nv=0, nc=0;
+  for (size_t b=0;b<fanout;++b) {
+    if (!counts[b]) continue;
+    children[b]=build(s,starts[b],ends[b],depth+1);
+    total+=children[b].count;
+    if (children[b].count == 1) ++nv; else ++nc;
+  }
+  if (total == 1) {
+    for (auto const &c:children) if (c.count) return c;
+  }
+  auto *node=node_type::make_inner_n(nc,nv);
+  typename node_type::bitmap_t data=0, nodes=0;
+  size_t vi=0, ni=0;
+  for (size_t b=0;b<fanout;++b) {
+    auto const &c=children[b];
+    if (!c.count) continue;
+    if (c.count == 1) {
+      data |= typename node_type::bitmap_t{1} << b;
+      new (node->values()+vi++) object_ref{c.value};
+    } else {
+      nodes |= typename node_type::bitmap_t{1} << b;
+      node->children()[ni++]=c.node;
+    }
+  }
+  node_layout<node_type>::maps(node,data,nodes);
+  GC_reachable_here(children.data());
+  return {node,{},total};
+}
+inline object_ref finish(stage *s) {
+  if (!supported || !s->count) return jank_nil;
+  auto root=build(*s,0,s->count,0);
+  if (root.count == 1) {
+    auto bit=typename node_type::bitmap_t{1} << digit(hasher{}(root.value),0);
+    root.node=node_type::make_inner_n(0,bit,root.value);
+  }
+  auto value=make_box<obj::persistent_hash_set>(set_type{impl_type{root.node,root.count}});
+  GC_reachable_here(root.node);
+  GC_reachable_here(s);
+  return value;
+}
+}
+")
+
 (defn- retry! []
   (throw (ex-info "Fused projection requires ordinary evaluation"
                   {:javelin.query.fusion/retry true})))
@@ -343,6 +515,52 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
     (cpp/unbox (:* int64_t) buffer) (cpp/int64_t n) (cpp/int64_t stride)
     (cpp/unbox (:* int64_t) spec) (cpp/int64_t width) (boolean text?)))
 
+(defn- bulk-create [budget]
+  (let [stage (cpp/javelin_bulk.create (cpp/int64_t budget))]
+    (when (cpp/!= stage cpp/nullptr) (cpp/box stage))))
+
+(defn- bulk-stage-batch [stage buffer n spec width stride text?]
+  (cpp/javelin_bulk.append_batch (cpp/unbox (:* javelin_bulk.stage) stage)
+    (cpp/unbox (:* int64_t) buffer) (cpp/int64_t n) (cpp/int64_t stride)
+    (cpp/unbox (:* int64_t) spec) (cpp/int64_t width) (boolean text?)))
+
+(defn- bulk-drain [stage out]
+  (cpp/javelin_bulk.drain (cpp/unbox (:* javelin_bulk.stage) stage) out))
+
+(defn- bulk-finish [stage]
+  (let [result (cpp/javelin_bulk.finish (cpp/unbox (:* javelin_bulk.stage) stage))]
+    (when (some? result) result)))
+
+(defn- release-stage! [state]
+  (when-let [stage @state]
+    (vreset! state nil)
+    (cpp/javelin_bulk.release (cpp/unbox (:* javelin_bulk.stage) stage)))
+  nil)
+
+(defn- owned-stream [db scan spec width stride text? state]
+  (let [out (volatile! (transient #{}))
+        started? (volatile! false)]
+    (rows/produce! db scan
+      (fn [buffer n]
+        (when-not (<= 1 n blocks/block-rows) (retry!))
+        (when-not @started?
+          (vreset! started? true)
+          (when (= n blocks/block-rows)
+            (vreset! state (bulk-create (:budget-bytes (spill/limits))))))
+        (if-let [stage @state]
+          (when-not (bulk-stage-batch stage buffer n spec width stride text?)
+            (vreset! out (bulk-drain stage @out))
+            (release-stage! state)
+            (vreset! out (consume-owned-batch @out buffer n spec width stride text?)))
+          (vreset! out (consume-owned-batch @out buffer n spec width stride text?)))))
+    (or (when-let [stage @state] (bulk-finish stage))
+        (persistent! (if-let [stage @state] (bulk-drain stage @out) @out)))))
+
+(defn- with-owned-stream [db scan spec width stride text?]
+  (let [state (volatile! nil)]
+    (try (owned-stream db scan spec width stride text? state)
+         (finally (release-stage! state)))))
+
 (defn- stream-result [db {:keys [scan sink fields output]}]
   (with-reader fields output
     (fn [read! spec width]
@@ -351,13 +569,8 @@ inline void rank(int64_t const *table, int64_t width, int64_t *used,
         (if (and spec (not (seq (:with q))) (not (labels q)))
           ;; The transient is private until all batches finish. Update the
           ;; outer cell once per batch and reuse owned strings only within it.
-          (let [out (volatile! (transient #{}))
-                text? (some #(= 1 (second (nth fields %))) output)]
-            (rows/produce! db scan
-              (fn [buffer n]
-                (when-not (<= 1 n blocks/block-rows) (retry!))
-                (vreset! out (consume-owned-batch @out buffer n spec width stride text?))))
-            (persistent! @out))
+          (let [text? (some #(= 1 (second (nth fields %))) output)]
+            (with-owned-stream db scan spec width stride text?))
           (emit-result q read!
             (fn [accept!]
               (rows/produce! db scan

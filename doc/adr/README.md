@@ -49,6 +49,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M18 | [0030 · Compile typed relation projections](0030-compiled-relation-projections.md) | 0017, 0028, 0029 |
 | M19 | [0031 · Fuse typed projection batches](0031-late-materialized-projections.md) | 0017, 0028, 0030 |
 | M20 | [0032 · Construct owned projection results efficiently](0032-owned-projection-results.md) | 0028, 0030, 0031 |
+| M21 | [0033 · Bulk-build owned projection sets](0033-bulk-projection-sets.md) | 0031, 0032 |
 
 ## Reviewing a proposal
 

@@ -1,0 +1,59 @@
+--- a/src/javelin/query/fused_projection.jank
++++ b/src/javelin/query/fused_projection.jank
+@@ -3 +3 @@
+-  (:include "algorithm" "array" "cstdint" "cstdlib" "cstring" "functional" "memory"
++  (:include "cstdio" "time.h" "algorithm" "array" "cstdint" "cstdlib" "cstring" "functional" "memory"
+@@ -89,0 +90,18 @@
++struct phase_counts {
++  uint64_t rows, tuple_ns, tuple_bytes, tuple_gc, set_ns, set_bytes, set_gc;
++};
++static thread_local phase_counts phase{};
++inline uint64_t phase_ns() {
++  struct timespec now{};
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  return uint64_t(now.tv_sec)*1000000000ULL + uint64_t(now.tv_nsec);
++}
++inline void report_phases() {
++  std::printf(\"phases,%llu,%llu,%llu,%llu,%llu,%llu,%llu\",
++     (unsigned long long)phase.rows, (unsigned long long)phase.tuple_ns,
++     (unsigned long long)phase.tuple_bytes, (unsigned long long)phase.tuple_gc,
++     (unsigned long long)phase.set_ns, (unsigned long long)phase.set_bytes,
++     (unsigned long long)phase.set_gc);
++  std::putchar(10);
++  phase={};
++}
+@@ -96,4 +114,19 @@
+-  for (int64_t i=0;i<n;++i) {
+-    auto row=owned_tuple_cached(rows+i*stride,spec,width,text_ ? &cache : nullptr);
+-    set=set->conj_in_place(row);
+-  }
++  std::array<object_ref,4096> batch{};
++  auto bytes0=GC_get_total_bytes();
++  auto gc0=GC_get_gc_no();
++  auto t0=phase_ns();
++  for (int64_t i=0;i<n;++i)
++    batch[i]=owned_tuple_cached(rows+i*stride,spec,width,text_ ? &cache : nullptr);
++  auto t1=phase_ns();
++  auto bytes1=GC_get_total_bytes();
++  auto gc1=GC_get_gc_no();
++  for (int64_t i=0;i<n;++i)
++    set=set->conj_in_place(batch[i]);
++  auto t2=phase_ns();
++  phase.rows+=n;
++  phase.tuple_ns+=t1-t0;
++  phase.tuple_bytes+=bytes1-bytes0;
++  phase.tuple_gc+=gc1-gc0;
++  phase.set_ns+=t2-t1;
++  phase.set_bytes+=GC_get_total_bytes()-bytes1;
++  phase.set_gc+=GC_get_gc_no()-gc1;
+@@ -100,0 +134 @@
++  GC_reachable_here(&batch);
+@@ -458,0 +493,2 @@
++
++(defn report-phases! [] (cpp/javelin_projection.report_phases))
+--- a/benchmarks/relations/query_bench.jank
++++ b/benchmarks/relations/query_bench.jank
+@@ -5,0 +6 @@
++            [javelin.query.fused-projection :as phase]
+@@ -77,0 +79 @@
++          (phase/report-phases!)

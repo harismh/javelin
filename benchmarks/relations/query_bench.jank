@@ -35,7 +35,7 @@
 (defn- event-wrapper [trace name f]
   (fn [& args]
     (let [result (apply f args)]
-      (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection} name)
+      (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection :bulk-set} name)
                                  (nil? result))
                           (keyword (str (clojure.core/name name) "-decline")) name))
       result)))
@@ -47,6 +47,8 @@
                       (find-var 'javelin.query.project-rows/execute))
         fused-var (when (find-ns 'javelin.query.fused-projection)
                     (find-var 'javelin.query.fused-projection/execute))
+        bulk-var (when fused-var (find-var 'javelin.query.fused-projection/bulk-finish))
+        drain-var (when bulk-var (find-var 'javelin.query.fused-projection/bulk-drain))
         redefs (cond-> {#'query/q (event-wrapper events :general query/q)
                        #'index-projection/execute (event-wrapper events :direct-index index-projection/execute)
                        #'index-projection/compile-current
@@ -54,7 +56,11 @@
                  project-var (assoc project-var (event-wrapper events :compiled-projection
                                                   (cpp/jank.runtime.var_get_root project-var)))
                  fused-var (assoc fused-var (event-wrapper events :fused-projection
-                                              (cpp/jank.runtime.var_get_root fused-var))))]
+                                              (cpp/jank.runtime.var_get_root fused-var)))
+                 bulk-var (assoc bulk-var (event-wrapper events :bulk-set
+                                            (cpp/jank.runtime.var_get_root bulk-var)))
+                 drain-var (assoc drain-var (event-wrapper events :bulk-drain
+                                               (cpp/jank.runtime.var_get_root drain-var))))]
     (with-redefs-fn redefs
       (fn [] (count-answer case expected ((operation db case prepared?)))))
     (line! "route" (apply str (interpose "+" (map name @events))))))

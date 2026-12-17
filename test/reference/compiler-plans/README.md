@@ -22,6 +22,11 @@ verifies that this ordinary route remains available at runtime. An outdated
 snapshot must decline borrowed columns.
 The JIT plan and execution checks require the dynamic jank runtime.
 
+The bulk collision fixture keeps two unequal projected tuples with the
+same runtime hash. It checks bulk completion through direct and prepared
+queries. Under a smaller staging budget the same query actually drains
+to the ordinary transient. Both paths preserve exact set membership.
+
 The bounded sort fixtures deliberately include identical explain plans
 for two inputs. One runs a fused order and distinct pass. The other
 encounters a mixed numeric row late, declines fusion, and runs distinct

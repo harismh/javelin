@@ -372,6 +372,45 @@
         {:bounded-order report :bounded-mixed-decline mixed-report
          :bounded-join join-report :top-k top-k-report}))))
 
+(defn- observe-bulk! [name expect-route f expected]
+  (let [events (atom [])
+        finish (find-var 'javelin.query.fused-projection/bulk-finish)
+        drain (find-var 'javelin.query.fused-projection/bulk-drain)
+        result (with-redefs-fn
+                 {finish (observed events :bulk-finish (cpp/jank.runtime.var_get_root finish))
+                  drain (observed events :bulk-drain (cpp/jank.runtime.var_get_root drain))}
+                 #(run-observed events f))]
+    (check! :execution {name expect-route} {name @events})
+    (assert (set? result))
+    (assert (= (count expected) (count result)))
+    (assert (every? #(contains? result %) expected))
+    result))
+
+(defn- bulk-plans [root]
+  (let [left [1880 90749480]
+        right [25705 1240806055]
+        rows (into [left right] (map (fn [e] [e (- e)]) (range 30000 38192)))
+        formula '[:find ?e ?v :where [?e :bulk/rank ?v]]
+        source (str root "/bulk")]
+    (assert (not= left right))
+    (assert (= (hash left) (hash right)))
+    (d/with-conn [conn (d/create-conn nil {:bulk/rank {:db/valueType :db.type/long}})]
+      (d/transact! conn (mapv (fn [[e v]] [:db/add e :bulk/rank v]) rows))
+      (d/export-columns! @conn source))
+    (let [db (d/open-column-db source)]
+      (try
+        (let [result (observe-bulk! :bulk-collision [[:bulk-finish :ran] [:fused-projection :ran]]
+                       #(d/q formula db) rows)]
+          (assert (= (disj (set rows) left) (disj result left)))
+          (assert (contains? (disj result left) right)))
+        (observe-bulk! :bulk-collision-prepared [[:bulk-finish :ran] [:fused-projection :ran]]
+          #(d/execute-prepared (d/prepare-q db formula) []) rows)
+        (binding [spill/*options* {:budget-bytes 102400}]
+          (observe-bulk! :bulk-over-budget [[:bulk-drain :ran] [:fused-projection :ran]]
+            #(d/q formula db) rows))
+        {:bulk-collision (normalize (d/explain {} formula db))}
+        (finally (d/close-db db))))))
+
 (defn- emit-candidate! [plans]
   (println "{")
   (doseq [[name report] plans]
@@ -379,7 +418,7 @@
   (println "}"))
 
 (defn- check-plans! [root option fixture]
-  (let [actual (ordered-map (merge (physical-plans root) (bounded-plans root)))]
+  (let [actual (ordered-map (merge (physical-plans root) (bounded-plans root) (bulk-plans root)))]
     (if (= "--emit-candidate" option)
       (emit-candidate! actual)
       (do

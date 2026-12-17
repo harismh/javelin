@@ -64,6 +64,12 @@ def trial(args, engine, case, mode, repeat):
         if not (info["method"] == "compiled-projection" and
                 info["kernel"] == info["route"] == "fused-projection"):
             raise ValueError(f"{engine.upper()} observed an unexpected path for {mode}/{case}: {info}")
+    if engine == "m21" and case in COMPILED:
+        large_stream = case in {"projection", "filtered-join", "heldout-chain"} and rows[0]["rows"] >= 4096
+        route = "bulk-set+fused-projection" if large_stream else "fused-projection"
+        if not (info["method"] == "compiled-projection" and
+                info["kernel"] == "fused-projection" and info["route"] == route):
+            raise ValueError(f"M21 observed an unexpected path for {mode}/{case}: {info}")
     if engine != "datalevin" and case == "indexed-point":
         if not (info["method"] == "unique-lookup" and info["route"] == f"{mode}-index"):
             raise ValueError(f"Point query left its indexed path for {mode}: {info}")
@@ -88,9 +94,11 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=ALL, default=ALL)
     parser.add_argument("--modes", nargs="+", choices=("direct", "prepared"),
                         default=("direct", "prepared"))
-    parser.add_argument("--baseline-label", choices=("m17", "m18", "m19"), default="m17")
-    parser.add_argument("--candidate-label", choices=("m18", "m19", "m20"), default="m18")
-    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "m19", "m20", "datalevin"))
+    parser.add_argument("--all-prepared", action="store_true",
+                        help="Include prepared cases beyond the standard matrix")
+    parser.add_argument("--baseline-label", choices=("m17", "m18", "m19", "m20"), default="m17")
+    parser.add_argument("--candidate-label", choices=("m18", "m19", "m20", "m21"), default="m18")
+    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "m19", "m20", "m21", "datalevin"))
     parser.add_argument("--scale", type=int, default=32768, help="Number of input readings")
     parser.add_argument("--allocation", action="store_true",
                         help="Separate native-only BDWGC diagnostic run")
@@ -123,7 +131,7 @@ def main():
             order = args.arms if repeat % 2 else list(reversed(args.arms))
             for case in args.cases:
                 for mode in args.modes:
-                    if mode == "prepared" and case not in PREPARED:
+                    if mode == "prepared" and case not in PREPARED and not args.all_prepared:
                         continue
                     for engine in order:
                         print(repeat, mode, case, engine, flush=True)

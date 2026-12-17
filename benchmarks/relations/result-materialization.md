@@ -222,8 +222,9 @@ Clojure CLI, and a JDK available.
 ```sh
 root="$PWD"
 work="$root/target/jank/relations-m20"
-mkdir -p "$work/m19" "$work/datalevin"
+mkdir -p "$work/m19" "$work/m20" "$work/datalevin"
 git archive 0e56b488 src | tar -xf - -C "$work/m19"
+git archive 400a4aea src | tar -xf - -C "$work/m20"
 git archive fc56446e29e0384e4ce5e373c29b6c524c263255 | tar -xf - -C "$work/datalevin"
 (cd "$work/datalevin" && clojure -T:build compile-java)
 
@@ -238,7 +239,7 @@ done
   shasum -a 256 -c "$root/benchmarks/relations/results/2026-12-18/m20/corpus.SHA256SUMS")
 
 script/build-jank-benchmark relations "$work/m19/src" "$work/m19-bin"
-script/build-jank-benchmark relations "$root/src" "$work/m20-bin"
+script/build-jank-benchmark relations "$work/m20/src" "$work/m20-bin"
 
 run_relation_comparison() {
   input_size=$1 output=$2
