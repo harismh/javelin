@@ -7,6 +7,9 @@ were frozen before tuning. An independent Python model uses the fixture's
 rows and reference relationships to derive each complete answer. Every
 pass checks it, including distinctness and the requested order.
 
+See the [M19 late-materialization comparison](late-materialization.md)
+for the same queries at three input sizes.
+
 ## Workload
 
 The measurements used a Mac16,8 with Apple M4 Pro, 24 GiB RAM, and
@@ -111,12 +114,14 @@ From the repository root with jank, DLMDB, Clojure CLI and a JDK:
 
 ```sh
 work="$PWD/target/jank/relations-repro"
-mkdir -p "$work/m17" "$work/datalevin"
+mkdir -p "$work/m17" "$work/m18" "$work/datalevin"
 git archive bebafad4 src | tar -xf - -C "$work/m17"
+git archive dc2d8fe6 src | tar -xf - -C "$work/m18"
 git archive fc56446e29e0384e4ce5e373c29b6c524c263255 | tar -xf - -C "$work/datalevin"
 
 bench="$PWD/benchmarks/relations"
-cp "$bench/workload.edn" "$bench/prepare.py" "$work/"
+cp "$bench/workload.edn" "$work/"
+git show dc2d8fe6:benchmarks/relations/prepare.py > "$work/prepare.py"
 python3 -B "$work/prepare.py" "$work/data"
 (cd "$work" && shasum -a 256 -c "$bench/results/2026-12-17/corpus.SHA256SUMS")
 script/jank-import "$work/data/facts.bin" "$work/data/schema.tsv" "$work/data/columns"
@@ -125,15 +130,15 @@ driver="$PWD/benchmarks/relations/datalevin.clj"
 (cd "$work/datalevin" && clojure -M:dev "$driver" load "$work/data" "$work/data/datalevin")
 
 script/build-jank-benchmark relations "$work/m17/src" "$work/m17-bin"
-script/build-jank-benchmark relations "$PWD/src" "$work/m18-bin"
+script/build-jank-benchmark relations "$work/m18/src" "$work/m18-bin"
 python3 -B benchmarks/relations/run.py \
   --baseline "$work/m17-bin/query-bench" --candidate "$work/m18-bin/query-bench" \
   --datalevin "$work/datalevin" --data "$work/data" --output "$work/results"
 ```
 
 To check the M18 source identity against the archived manifest digest,
-run this from the repository root:
+run this in the same shell:
 
 ```sh
-(cd src && find . -type f | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256
+(cd "$work/m18/src" && find . -type f | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256
 ```

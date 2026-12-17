@@ -38,8 +38,8 @@
   (let [tuple? (= :tuple (:shape case))]
     (when-not (if (or tuple? (:ordered? case))
                 (= expected actual)
-                (and (= (count expected) (count actual))
-                     (= (set expected) (set actual))))
+                (and (set? actual) (= (count expected) (count actual))
+                     (every? #(contains? actual %) expected)))
       (throw (ex-info "Query disagrees with independent relation oracle"
                       {:id (:id case) :expected-head (take 4 expected)
                        :actual-head (take 4 actual)})))

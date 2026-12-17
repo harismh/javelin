@@ -1,5 +1,5 @@
 (ns query-bench
-  (:include "cstdio" "time.h" "filesystem")
+  (:include "cstdio" "time.h" "filesystem" "gc/gc.h")
   (:require [javelin.core :as d]
             [javelin.edn :as edn]
             [javelin.query :as query]
@@ -25,7 +25,8 @@
   (let [tuple? (= :tuple (:shape case))]
     (when-not (if (or tuple? (:ordered? case))
                 (= expected actual)
-                (and (= (count expected) (count actual)) (= (set expected) (set actual))))
+                (and (set? actual) (= (count expected) (count actual))
+                     (every? #(contains? actual %) expected)))
       (throw (ex-info "Query disagrees with independent relation oracle"
                       {:id (:id case) :expected-rows (count expected) :actual-rows (count actual)
                        :expected-head (take 4 expected) :actual-head (take 4 actual)})))
@@ -34,8 +35,9 @@
 (defn- event-wrapper [trace name f]
   (fn [& args]
     (let [result (apply f args)]
-      (swap! trace conj (if (and (= :compiled-projection name) (nil? result))
-                          :compiled-decline name))
+      (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection} name)
+                                 (nil? result))
+                          (keyword (str (clojure.core/name name) "-decline")) name))
       result)))
 
 (defn- trace-route! [db case prepared? expected]
@@ -43,17 +45,21 @@
         compile-current index-projection/compile-current
         project-var (when (find-ns 'javelin.query.project-rows)
                       (find-var 'javelin.query.project-rows/execute))
+        fused-var (when (find-ns 'javelin.query.fused-projection)
+                    (find-var 'javelin.query.fused-projection/execute))
         redefs (cond-> {#'query/q (event-wrapper events :general query/q)
                        #'index-projection/execute (event-wrapper events :direct-index index-projection/execute)
                        #'index-projection/compile-current
                        (fn [plan] (event-wrapper events :prepared-index (compile-current plan)))}
                  project-var (assoc project-var (event-wrapper events :compiled-projection
-                                                  (cpp/jank.runtime.var_get_root project-var))))]
+                                                  (cpp/jank.runtime.var_get_root project-var)))
+                 fused-var (assoc fused-var (event-wrapper events :fused-projection
+                                              (cpp/jank.runtime.var_get_root fused-var))))]
     (with-redefs-fn redefs
       (fn [] (count-answer case expected ((operation db case prepared?)))))
     (line! "route" (apply str (interpose "+" (map name @events))))))
 
-(defn- measure! [db case expected prepared? iterations scratch]
+(defn- measure! [db case expected prepared? iterations scratch allocation?]
   (binding [spill/*options* {:directory scratch}]
     (let [preparing (nanos)
           invoke (operation db case prepared?)
@@ -61,10 +67,15 @@
       (line! "prepare" preparation)
       (dotimes [pass (inc iterations)]
         (line! "begin" pass)
-        (let [started (nanos)
+        (let [start-alloc (when allocation? (long (cpp/GC_get_total_bytes)))
+              start-gc (when allocation? (long (cpp/GC_get_gc_no)))
+              started (nanos)
               actual (invoke)
-              elapsed (-' (nanos) started)]
+              elapsed (-' (nanos) started)
+              bytes (when allocation? (-' (long (cpp/GC_get_total_bytes)) start-alloc))
+              collections (when allocation? (-' (long (cpp/GC_get_gc_no)) start-gc))]
           (line! "measured" pass)
+          (when allocation? (line! "allocation" pass bytes collections))
           (line! "end" pass (count-answer case expected actual) elapsed)
           (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path scratch)))))
       (trace-route! db case prepared? expected)
@@ -72,10 +83,11 @@
             (apply d/explain {} (:form case) db (:args case))]
         (line! "plan" (name (or (:method selected-plan-alternative) :none))
                (name (or typed-fallback-reason :none))
-               (name (or (get-in selected-plan-alternative [:source :method]) :none))))
+               (name (or (get-in selected-plan-alternative [:source :method]) :none))
+               (name (or (:kernel selected-plan-alternative) :none))))
       (line! "done"))))
 
-(defn -main [data workload id mode iterations scratch]
+(defn -main [data workload id mode iterations scratch & [diagnostic]]
   (let [cases (edn/read-string (slurp workload))
         case (some #(when (= (keyword id) (:id %)) %) cases)
         expected (edn/read-string (slurp (str data "/" id ".edn")))
@@ -86,8 +98,8 @@
         (d/with-conn [conn (d/create-conn nil schema)]
           (d/fill-db @conn (d/canonical-datoms (str data "/facts.bin")
                                               (str data "/schema.tsv") facts))
-          (measure! (d/db conn) case expected (= mode "prepared") iterations scratch)))
+          (measure! (d/db conn) case expected (= mode "prepared") iterations scratch (= diagnostic "allocation"))))
       (let [db (d/open-column-db (str data "/columns"))]
         (try
-          (measure! db case expected (= mode "prepared") iterations scratch)
+          (measure! db case expected (= mode "prepared") iterations scratch (= diagnostic "allocation"))
           (finally (d/close-db db)))))))

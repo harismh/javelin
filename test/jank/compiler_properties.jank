@@ -7,6 +7,7 @@
             [javelin.query :as query]
             [javelin.query.count-kernel :as kernel]
             [javelin.query.count-tree :as tree]
+            [javelin.query.fused-projection :as fused]
             [javelin.query.project-rows :as projection]
             [javelin.query.spill :as spill]))
 
@@ -195,20 +196,30 @@
             check (fn [path f]
                     (observe! :checks [phase id path])
                     (try
-                      (let [observed (volatile! false)
+                      (let [observed (volatile! nil)
                             execute projection/execute
+                            execute-fused fused/execute
                             actual
                             (if (contains? #{:disk-before :disk-after :disk-compact :disk-held
                                              :disk-retained :disk-retained-current} phase)
                               (with-redefs [projection/execute
                                             (fn [plan count? produce!]
                                               (let [result (execute plan count? produce!)]
-                                                (when (some? result) (vreset! observed true))
+                                                (when (some? result) (vreset! observed :compiled))
+                                                result))
+                                            fused/execute
+                                            (fn [db plan]
+                                              (let [result (execute-fused db plan)]
+                                                (when (some? result) (vreset! observed :fused))
                                                 result))]
                                 (f))
                               (f))
                             _ (when @observed
                                 (observe! :compiled-projections [phase id path])
+                                (when (= :fused @observed)
+                                  (observe! :fused-projections [phase id path])
+                                  (when (some? *case-seed*)
+                                    (observe! :fused-seeds *case-seed*)))
                                 (when (some? *case-seed*)
                                   (observe! :compiled-seeds *case-seed*)))
                             actual (if (and fault (= id :scalar) (some? actual))
@@ -400,30 +411,38 @@
             (when-let [failure (if all-disk?
                                  (binding [*case-seed* (+ seed i)] (run sample))
                                  (run sample))]
-              (let [small (if (= :harness (:phase failure))
+              (let [_ (when output (save-case! (str output ".initial.edn") sample failure))
+                    small (if (= :harness (:phase failure))
                             sample
                             (binding [*evidence* nil] (shrink sample run failure)))
-                    report {:case small :failure (run small)}]
-                (when output (save-case! output small (:failure report)))
+                    reproduced (run small)
+                    report (if reproduced
+                             {:case small :failure reproduced}
+                             {:case sample :failure failure :reproduced? false})]
+                (when output (save-case! output (:case report) (:failure report)))
                 (println "compiler property failure" (edn/encode report))
                 (throw (ex-info "Compiler property failed" {:seed (+ seed i)
                                                            :failure (:failure report)}))))))
       (assert (contains? (:stages @evidence) :ordered-distinct))
       (let [compiled (:compiled-projections @evidence)
+            fused (:fused-projections @evidence)
             phases (set (map first compiled))]
         ;; Individual seeds may repeat a clause and deliberately decline.
         (when (and (= seed 1701) (<= 2 n))
           (assert (contains? phases :disk-before))
           (assert (contains? phases :disk-compact))
-          (assert (some #(= [:projection-with :prepared] (subvec % 1)) compiled)))
+          (assert (some #(= [:projection-with :prepared] (subvec % 1)) compiled))
+          (assert (some #(= :disk-compact (first %)) fused)))
         (assert (not (contains? phases :disk-retained))))
       (let [checks (:checks @evidence)]
         (println "compiler properties passed"
                  (cond-> {:seed seed :cases n :families (set (map second checks))
                           :phases (set (map first checks)) :stages (:stages @evidence)
                           :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)
-                          :compiled-projections (:compiled-projections @evidence)}
-                   all-disk? (assoc :compiled-seed-count (count (:compiled-seeds @evidence))))))))))
+                          :compiled-projections (:compiled-projections @evidence)
+                          :fused-projections (:fused-projections @evidence)}
+                   all-disk? (assoc :compiled-seed-count (count (:compiled-seeds @evidence))
+                                    :fused-seed-count (count (:fused-seeds @evidence))))))))))
 
 (let [args *command-line-args*]
   (if (= "replay" (second args))

@@ -80,6 +80,7 @@ M15 reduces [vector repair traversal cost](#m15-reduce-vector-repair-traversal-c
 M16 bounds [general query intermediates](#m16-bound-general-query-intermediates).
 M17 checks [query compilation with plans and generated cases](#m17-check-query-compilation-with-plans-and-generated-cases).
 M18 compiles [typed relation projections](#m18-compile-typed-relation-projections).
+M19 adds [late materialization](#m19-fuse-typed-projection-batches).
 
 ## M0 Measure contention
 
@@ -546,6 +547,15 @@ shapes retain the general evaluator. See the [projection experiment](benchmarks/
 for measured results and tradeoffs. Warm direct projection improved from
 479.1 to 143.9 ms and the filtered join from 205.3 to 35.5 ms against M17.
 Datalevin remained faster on these warm cases.
+
+## M19 Fuse typed projection batches
+
+[ADR-0031](doc/adr/0031-late-materialized-projections.md) adds streaming
+owned results, bounded distinct tables and bounded top-k selection over
+typed batches. Strings are copied only for emitted results. Unsupported
+shapes and budget exhaustion retry through M18. The
+[late-materialization experiment](benchmarks/relations/late-materialization.md)
+records measured results and remaining costs.
 
 ## How to evaluate a change
 

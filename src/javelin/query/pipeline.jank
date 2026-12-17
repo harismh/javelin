@@ -8,6 +8,7 @@
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
             [javelin.query.fusion :as fusion]
+            [javelin.query.fused-projection :as fused-project]
             [javelin.query.project-rows :as project]
             [javelin.query.row-source :as rows]
             [javelin.store :as store]))
@@ -85,18 +86,26 @@
                         (when (and (not count?) (empty? bindings))
                           (project/plan query source)))]
       (let [projection? (contains? sink :project)
-            batch (when-not projection? (fusion/plan db source sink))]
+            batch (when-not projection? (fusion/plan db source sink))
+            projected-batch (when projection? (fused-project/plan source sink))]
         (if (= :explain mode)
           (let [window (if projection? (project/window-report sink)
                            (query/describe-window query {}))
                 report (cond-> (assoc (if projection? (project/describe sink) (aggregate/describe sink))
                                       :source (rows/describe source))
                          batch (assoc :kernel :fused-batch :batch-rows blocks/block-rows)
-                         window (assoc :window window))]
+                         projected-batch (merge (fused-project/describe projected-batch))
+                         (and projected-batch (:basis-stage (project/describe sink)))
+                         (assoc :basis-stage :bounded-hash)
+                         (and window (not projected-batch)) (assoc :window window)
+                         (and projected-batch window)
+                         (assoc :window (assoc window :method
+                                          (if (:top? projected-batch) :top-k :bounded-sort))))]
             [:result {:access-path-selected? true
                       :preferred-access-plan report :selected-plan-alternative report}])
           (if projection?
-            [:result (project/execute sink false #(rows/produce! db source %))]
+            [:result (or (when projected-batch (fused-project/execute db projected-batch))
+                         (project/execute sink false #(rows/produce! db source %)))]
             (when-some [answer (or (when batch (fusion/execute db batch count?))
                                    (aggregate/execute sink count? #(rows/produce! db source %)))]
               [:result answer])))))))

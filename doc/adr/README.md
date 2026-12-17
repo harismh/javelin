@@ -47,6 +47,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M16 | [0028 · Bound intermediate storage for general joins](0028-bounded-general-joins.md) | 0008–0010, 0017 |
 | M17 | [0029 · Differential checks for query compilation](0029-compiler-properties.md) | 0017, 0028 |
 | M18 | [0030 · Compile typed relation projections](0030-compiled-relation-projections.md) | 0017, 0028, 0029 |
+| M19 | [0031 · Fuse typed projection batches](0031-late-materialized-projections.md) | 0017, 0028, 0030 |
 
 ## Reviewing a proposal
 

@@ -1,9 +1,12 @@
 (ns project-rows-checks
-  (:include "filesystem" "string")
+  (:include "filesystem" "string" "cstdint" "cstdlib")
   (:require [javelin.columns.io :as io]
             [javelin.core :as d]
             [javelin.query :as query]
             [javelin.query.project-rows :as project]
+            [javelin.query.fused-projection :as fused]
+            [javelin.query.fused-rows :as batches]
+            [javelin.query.row-source :as row-source]
             [javelin.query.spill :as spill]))
 
 (def schema
@@ -55,11 +58,11 @@
   (assert (= :compiled-projection (get-in (apply d/explain {} form db args)
                                            [:selected-plan-alternative :method])))
   (let [calls (atom 0)
-        execute project/execute]
-    (with-redefs [project/execute (fn [& xs]
-                                   (let [result (apply execute xs)]
-                                     (swap! calls inc)
-                                     result))]
+        execute fused/execute]
+    (with-redefs [fused/execute (fn [& xs]
+                                 (let [result (apply execute xs)]
+                                   (when (some? result) (swap! calls inc))
+                                   result))]
       (assert (= (oracle form db args) (apply d/q form db args))))
     (assert (= 1 @calls)))
   (let [prepared (d/prepare-q db form)]
@@ -81,6 +84,12 @@
           (doseq [n [-10 3 100]] (check! window old [n]))
           (doseq [form [distinct-rows with-rows hidden-basis unordered labels]] (check! form old []))
           (assert (= (oracle window old [3]) (d/execute-prepared prepared [3])))
+          ;; Invalid window values must retain the ordinary validation.
+          (doseq [[key value] [[:offset false] [:offset [false]] [:offset -1]
+                               [:limit false] [:limit [false]] [:limit 0]]]
+            (let [form (assoc (query/sections window) key value)
+                  fails? (fn [f] (try (f) false (catch cpp/jank.runtime.object_ref _ true)))]
+              (assert (fails? #(d/q form old 3)))))
           ;; The projected rank alone does not break ties between different posts.
           (assert (not= :compiled-projection
                         (method '[:find ?p ?rank :where [?p :post/owner ?a]
@@ -126,10 +135,63 @@
                 (assert (= (oracle form current []) (d/q form current))))
               (assert (= 1 @attempts))
               (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path dir)))))
+          ;; UTF-16 order differs from UTF-8 byte order around the
+          ;; supplementary plane. Values also occur in separate overlay pools.
+          (d/transact! conn [{:db/id 1000 :person/name "\uE000"}
+                             {:db/id 1001 :person/name "😀"}
+                             {:db/id 1002 :person/name "\uD7FF"}
+                             {:db/id 1003 :person/name "\uFFFF"}
+                             {:db/id 1004 :person/name "a\u0000b"}
+                             {:db/id 1005 :person/name "😀"}
+                             {:db/id 1006 :person/name "Ada"}
+                             {:db/id 1010 :post/owner 1000}
+                             {:db/id 1011 :post/owner 1001}
+                             {:db/id 1012 :post/owner 1002}
+                             {:db/id 1013 :post/owner 1003}
+                             {:db/id 1014 :post/owner 1004}
+                             {:db/id 1015 :post/owner 1005}
+                             {:db/id 1016 :post/owner 1006}])
+          (let [view (d/db conn)]
+            (check! '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
+                      [(>= ?p 1010)] :order-by [?name :asc ?p :asc] :limit 8] view [])
+            (check! '[:find ?name :where [?p :post/owner ?a] [?a :person/name ?name]] view []))
+          ;; A late full hash table discards the private reduction. The
+          ;; caller can then retry M18 without observing partial results.
+          (d/with-transactional-columns path
+            (fn [view]
+              (let [source (row-source/plan view '[[?p :post/rank ?rank]] [])
+                    sink (project/plan '{:find [?rank]} source)
+                    plan (fused/plan source sink)
+                    calls (atom 0)
+                    ptr (cpp/cast (:* int64_t) (cpp/calloc 8192 16))]
+                (assert plan)
+                (assert (cpp/!= ptr cpp/nullptr))
+                (try
+                  (binding [spill/*options* {:budget-bytes 262144}]
+                    (with-redefs [batches/produce!
+                                  (fn [_ _ accept!]
+                                    (doseq [batch (range 2)]
+                                      (dotimes [i 4096]
+                                        (cpp/= (cpp/aget ptr (cpp/int64_t (* 2 i)))
+                                               (cpp/int64_t (+ (* batch 4096) i)))
+                                        (cpp/= (cpp/aget ptr (cpp/int64_t (inc (* 2 i))))
+                                               (cpp/int64_t (+ (* batch 4096) i))))
+                                      (swap! calls inc)
+                                      (accept! (cpp/box ptr) 4096)))]
+                      (assert (nil? (fused/execute view plan)))
+                      (assert (= 2 @calls))))
+                  (finally (cpp/free ptr))))))
           ;; Simulated snapshots decline the physical compiler and retain values.
           (let [sim (d/db-with old [[:db/add 10 :post/rank 99]])]
             (assert (not= :compiled-projection (method window sim 3)))
-            (assert (= (oracle window sim [3]) (d/q window sim 3)))))))
+            (assert (= (oracle window sim [3]) (d/q window sim 3))))
+          (let [owned (d/q '[:find ?p ?name :where [?p :post/owner ?a] [?a :person/name ?name]
+                               [(>= ?p 1010)] :order-by [?name :asc ?p :asc] :limit 8] (d/db conn))
+                expected [[1016 "Ada"] [1014 "a\u0000b"] [1012 "\uD7FF"]
+                          [1011 "😀"] [1015 "😀"] [1010 "\uE000"] [1013 "\uFFFF"]]]
+            (d/compact-transactional-columns! conn)
+            (d/close conn)
+            (assert (= expected owned))))))
     (finally
       (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string root))))))
 (println :jank-project-rows-passed)

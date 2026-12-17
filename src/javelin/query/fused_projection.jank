@@ -1,0 +1,324 @@
+(ns javelin.query.fused-projection
+  "Bounded, late-materialized projection over borrowed typed batches."
+  (:include "algorithm" "cstdint" "cstdlib" "cstring" "functional" "string_view")
+  (:require [clojure.set :as set]
+            [javelin.columns :as columns]
+            [javelin.native-string :as bytes]
+            [javelin.query :as query]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.fused-rows :as rows]
+            [javelin.query.spill :as spill]))
+
+;; Table entries contain an insertion ordinal and the projected basis slots.
+;; String slots point into the pinned column pool. No pointer escapes execute.
+(cpp/raw "
+namespace javelin_projection {
+inline uint32_t length(int64_t value) {
+  auto p = reinterpret_cast<unsigned char const *>(uintptr_t(value));
+  return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|p[3];
+}
+inline char const *text(int64_t value) {
+  return reinterpret_cast<char const *>(uintptr_t(value)) + 4;
+}
+inline std::string_view view(int64_t value) { return {text(value), length(value)}; }
+inline uint64_t mix(uint64_t x) {
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+inline uint64_t hash(int64_t const *row, int64_t const *fields, int64_t n) {
+  uint64_t h = 1469598103934665603ULL;
+  for (int64_t i=0; i<n; ++i) {
+    auto v = row[fields[2*i]];
+    auto x = fields[2*i+1] ? uint64_t(std::hash<std::string_view>{}(view(v))) : uint64_t(v);
+    h = (h ^ mix(x)) * 1099511628211ULL;
+  }
+  return h;
+}
+inline bool equal(int64_t a, int64_t b, bool text_) {
+  return a == b || (text_ && view(a) == view(b));
+}
+// UTF-8 lead bytes for U+E000..U+FFFF follow supplementary characters in
+// UTF-16 order. Continuation bytes cannot occur at a differing lead position.
+inline int byte_order(unsigned char c) {
+  if (c >= 0xee && c <= 0xef) return c + 5;
+  if (c >= 0xf0 && c <= 0xf4) return c - 2;
+  return c;
+}
+inline int compare_text(int64_t a, int64_t b) {
+  auto x=view(a), y=view(b);
+  auto n=std::min(x.size(),y.size());
+  for (size_t i=0;i<n;++i) {
+    auto l=static_cast<unsigned char>(x[i]), r=static_cast<unsigned char>(y[i]);
+    if (l!=r) return byte_order(l)<byte_order(r) ? -1 : 1;
+  }
+  return x.size()<y.size() ? -1 : x.size()>y.size() ? 1 : 0;
+}
+// Return false before modifying any externally visible state on capacity
+// exhaustion. The caller discards the private table and retries on M18.
+inline bool insert(int64_t const *batch, int64_t rows, int64_t stride,
+                   int64_t const *fields, int64_t width, int64_t *table,
+                   int64_t cap, int64_t *used, int64_t *size) {
+  auto entry_width=width+1;
+  for (int64_t i=0;i<rows;++i) {
+    auto row=batch+i*stride;
+    auto bucket=int64_t(hash(row,fields,width)&uint64_t(cap-1));
+    for (int64_t probes=0;probes<cap;++probes) {
+      auto entry=table+bucket*entry_width;
+      if (!entry[0]) {
+        if (*size >= cap - cap/4) return false;
+        entry[0]=*size+1;
+        used[*size]=bucket;
+        ++*size;
+        for (int64_t j=0;j<width;++j) entry[j+1]=row[fields[2*j]];
+        break;
+      }
+      bool same=true;
+      for (int64_t j=0;j<width;++j)
+        if (!equal(entry[j+1],row[fields[2*j]],fields[2*j+1]!=0)) {same=false;break;}
+      if (same) break;
+      bucket=(bucket+1)&(cap-1);
+      if (probes==cap-1) return false;
+    }
+  }
+  return true;
+}
+inline bool before(int64_t const *left, int64_t const *right,
+                   int64_t const *order, int64_t keys) {
+  for (int64_t i=0;i<keys;++i) {
+    auto slot=order[3*i], l=left[slot+1], r=right[slot+1];
+    auto cmp=order[3*i+2] ? compare_text(l,r) : l<r ? -1 : l>r ? 1 : 0;
+    if (cmp) return order[3*i+1] ? cmp>0 : cmp<0;
+  }
+  return left[0]<right[0];
+}
+// Keep only the best capacity entries. Scratch and the heap belong to the
+// caller, and all borrowed string values remain under its read lease.
+inline bool topk(int64_t const *batch, int64_t rows, int64_t stride,
+                 int64_t const *fields, int64_t width, int64_t *table,
+                 int64_t capacity, int64_t *used, int64_t *state,
+                 int64_t *candidate, int64_t const *order, int64_t keys) {
+  auto ew=width+1;
+  auto less=[=](int64_t a,int64_t b) {return before(table+a*ew,table+b*ew,order,keys);};
+  for (int64_t i=0;i<rows;++i) {
+    if (state[1]==INT64_MAX) return false;
+    candidate[0]=++state[1];
+    for (int64_t j=0;j<width;++j) candidate[j+1]=batch[i*stride+fields[2*j]];
+    auto n=state[0];
+    if (n<capacity) {
+      auto dest=table+n*ew;
+      std::memcpy(dest,candidate,size_t(ew)*8);
+      used[n]=n;
+      std::push_heap(used,used+n+1,less);
+      state[0]=n+1;
+    } else if (before(candidate,table+used[0]*ew,order,keys)) {
+      std::pop_heap(used,used+n,less);
+      std::memcpy(table+used[n-1]*ew,candidate,size_t(ew)*8);
+      std::push_heap(used,used+n,less);
+    }
+  }
+  return true;
+}
+inline void rank(int64_t const *table, int64_t width, int64_t *used,
+                 int64_t size, int64_t const *order, int64_t keys, int64_t capacity) {
+  auto less=[=](int64_t a,int64_t b) {
+    return before(table+a*(width+1),table+b*(width+1),order,keys);
+  };
+  if (capacity<0 || capacity>=size) std::sort(used,used+size,less);
+  else if (capacity>0) std::partial_sort(used,used+capacity,used+size,less);
+}
+}
+")
+
+(defn- retry! []
+  (throw (ex-info "Fused projection requires ordinary evaluation"
+                  {:javelin.query.fusion/retry true})))
+
+(defn- window-number [v]
+  (if (sequential? v) (first v) v))
+
+(defn plan
+  "Compile metadata for a typed projection. Nil retains the ordinary path."
+  [source {:keys [query unique? with?] :as sink}]
+  (let [variables (:variables source)
+        types (:types source)
+        find (:find query)
+        basis (vec (distinct (concat find (:with query))))
+        order (query/window-order query find)
+        ordered-vars (set (map #(nth find (first %)) order))
+        limit (window-number (:limit query))
+        raw-offset (window-number (:offset query))
+        offset (if (nil? raw-offset) 0 raw-offset)
+        small-cap (min 1024 (quot (:budget-bytes (spill/limits)) 256))]
+    (when (and (seq basis) (<= (count basis) 32)
+               (every? #(contains? #{"l" "r" "s"} (get types %)) basis)
+               (or (nil? limit) (and (integer? limit) (or (pos? limit) (= -1 limit))))
+               (integer? offset) (not (neg? offset))
+               (or (empty? order) (nil? limit) (= -1 limit)
+                   (<= (+' offset limit) small-cap))
+               (or (empty? order) (set/subset? (set find) ordered-vars)
+                   (set/subset? (:basis source) ordered-vars)))
+      (when-let [scan (rows/plan nil source)]
+        (let [slots (zipmap variables (range))
+              indexes (zipmap basis (range))
+              fields (mapv #(vector (get slots %) (if (= "s" (get types %)) 1 0)) basis)
+              output (mapv indexes find)
+              ranking (mapv (fn [[i desc?]]
+                              (let [v (nth find i)]
+                                [(indexes v) (if desc? 1 0) (if (= "s" (get types v)) 1 0)]))
+                            order)]
+          {:scan scan :sink sink :fields fields :output output :ranking ranking
+           :top? (and unique? (seq ranking) (integer? limit) (pos? limit))
+           :stream? (and unique? (empty? order) (or (nil? limit) (= -1 limit)) (zero? offset))
+           :limit limit :offset offset})))))
+
+(defn describe [{:keys [stream? top?]}]
+  {:kernel :fused-projection :batch-rows blocks/block-rows :materialization :late
+   :projection-strategy (cond stream? :stream-owned top? :bounded-top-k :else :bounded-distinct)
+   :runtime-fallback :checked})
+
+(defn- owned-value [p base slot text?]
+  (let [value (cpp/aget (cpp/unbox (:* int64_t) p) (cpp/int64_t (+ base slot)))]
+    (if text?
+      (bytes/owned (cpp/javelin_projection.text value) (cpp/javelin_projection.length value))
+      (long value))))
+
+(defn- output-reader [fields output]
+  (let [spec (mapv #(nth fields %) output)
+        reader (fn [[slot text?]]
+                 (fn [p base] (owned-value p base slot (= 1 text?))))
+        rs (mapv reader spec)
+        a (nth rs 0 nil) b (nth rs 1 nil) c (nth rs 2 nil) d (nth rs 3 nil)]
+    (case (count rs)
+      1 (fn [p i] [(a p i)])
+      2 (fn [p i] [(a p i) (b p i)])
+      3 (fn [p i] [(a p i) (b p i) (c p i)])
+      4 (fn [p i] [(a p i) (b p i) (c p i) (d p i)])
+      (fn [p i] (mapv #(% p i) rs)))))
+
+(defn- labels [q]
+  (when-let [[k names] (first (filter (fn [[k _]] (contains? q k))
+                                     [[:keys (:keys q)] [:strs (:strs q)] [:syms (:syms q)]]))]
+    (case k :keys (mapv keyword names) :strs (mapv str names) names)))
+
+(defn- emit-result [q read! visit!]
+  ;; visit! synchronously supplies a buffer and its row offset.
+  (let [names (labels q)
+        vector? (or names (seq (:with q)) (seq (:order-by q)))
+        out (volatile! (transient (if vector? [] #{})))]
+    (visit! (fn [ptr base]
+              (let [row (read! ptr base)
+                    row (if names (zipmap names row) row)]
+                (vreset! out (conj! @out row)))))
+    (let [result (persistent! @out)
+          limit (window-number (:limit q))
+          offset (window-number (:offset q))]
+      (if (and (empty? result) (not (seq (:with q))) (not names)
+               (not (and limit (pos? limit))) (not (and offset (pos? offset))))
+        #{} result))))
+
+(defn- stream-result [db {:keys [scan sink fields output]}]
+  (let [read! (output-reader fields output)
+        q (:query sink)]
+    (emit-result q read!
+      (fn [accept!]
+        (rows/produce! db scan
+          (fn [buffer n]
+            (let [p (cpp/unbox (:* int64_t) buffer)
+                  stride (cpp/int64_t (count (:variables (:source sink))))
+                  i (cpp/int64_t 0)]
+              (loop []
+                (when (cpp/< i (cpp/int64_t n))
+                  (accept! buffer (* (long i) (long stride)))
+                  (cpp/= i (cpp/+ i 1))
+                  (recur))))))))))
+
+(defn- capacity [available entry-bytes]
+  (let [maximum (min 1073741824 (quot available entry-bytes))]
+    (when (pos? maximum)
+      (loop [n 1] (if (<= n (quot maximum 2)) (recur (* n 2)) n)))))
+
+(defn- set-slot! [ptr slot value]
+  (cpp/= (cpp/aget (cpp/unbox (:* int64_t) ptr) (cpp/int64_t slot)) (cpp/int64_t value))
+  nil)
+
+(defn- get-slot [ptr slot]
+  (long (cpp/aget (cpp/unbox (:* int64_t) ptr) (cpp/int64_t slot))))
+
+(defn- table-result [db {:keys [scan sink fields output ranking limit offset top?]}]
+  (let [width (count fields)
+        nfields (* 2 width)
+        norder (* 3 (count ranking))
+        budget (:budget-bytes (spill/limits))
+        fixed (+ 2 nfields norder (inc width))
+        available (- budget (* 8 fixed))
+        top-cap (when top? (+' offset limit))
+        cap (if top? (when (and (pos? top-cap)
+                                (<= (*' top-cap 8 (+ width 2)) available))
+                       top-cap)
+              (capacity available (* 8 (+ width 2))))]
+    (when (and cap (>= cap (if top? 1 4)))
+      (let [slots (+' fixed (*' cap (+ width 2)))
+            ptr (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t slots) 8))]
+        (when (cpp/!= ptr cpp/nullptr)
+          (try
+            (let [memory (cpp/box ptr)
+                  field-meta (cpp/box (cpp/+ ptr 2))
+                  order-meta (cpp/box (cpp/+ ptr (cpp/int64_t (+ 2 nfields))))
+                  candidate (cpp/box (cpp/+ ptr (cpp/int64_t (+ 2 nfields norder))))
+                  table (cpp/box (cpp/+ ptr (cpp/int64_t fixed)))
+                  used (cpp/box (cpp/+ (cpp/unbox (:* int64_t) table)
+                                        (cpp/int64_t (* cap (inc width)))))]
+              (doseq [[i v] (map-indexed vector (mapcat identity fields))]
+                (set-slot! field-meta i v))
+              (doseq [[i v] (map-indexed vector (mapcat identity ranking))]
+                (set-slot! order-meta i v))
+              (rows/produce! db scan
+                (fn [buffer n]
+                  (when-not (and (<= 1 n blocks/block-rows)
+                                 (if top?
+                                   (cpp/javelin_projection.topk
+                                     (cpp/unbox (:* int64_t) buffer) (cpp/int64_t n)
+                                     (cpp/int64_t (count (:variables (:source sink))))
+                                     (cpp/unbox (:* int64_t) field-meta) (cpp/int64_t width)
+                                     (cpp/unbox (:* int64_t) table) (cpp/int64_t cap)
+                                     (cpp/unbox (:* int64_t) used) ptr
+                                     (cpp/unbox (:* int64_t) candidate)
+                                     (cpp/unbox (:* int64_t) order-meta) (cpp/int64_t (count ranking)))
+                                   (cpp/javelin_projection.insert
+                                     (cpp/unbox (:* int64_t) buffer) (cpp/int64_t n)
+                                     (cpp/int64_t (count (:variables (:source sink))))
+                                     (cpp/unbox (:* int64_t) field-meta) (cpp/int64_t width)
+                                     (cpp/unbox (:* int64_t) table) (cpp/int64_t cap)
+                                     (cpp/unbox (:* int64_t) used) ptr)))
+                    (retry!))))
+              (let [size (get-slot memory 0)
+                    bound (if (and limit (pos? limit)) (min size (+' offset limit)) size)]
+                (when (seq ranking)
+                  (cpp/javelin_projection.rank (cpp/unbox (:* int64_t) table) (cpp/int64_t width)
+                    (cpp/unbox (:* int64_t) used) (cpp/int64_t size)
+                    (cpp/unbox (:* int64_t) order-meta) (cpp/int64_t (count ranking))
+                    (cpp/int64_t bound)))
+                (let [basis-fields (mapv (fn [i [_ text?]] [i text?]) (range) fields)
+                      read! (output-reader basis-fields output)
+                      q (:query sink)]
+                  (emit-result q read!
+                    (fn [accept!]
+                      (doseq [i (range (min offset bound) bound)]
+                        (let [bucket (get-slot used i)
+                              base (+ 1 (* bucket (inc width)))]
+                          (accept! table base))))))))
+            (finally (cpp/free ptr))))))))
+
+(defn- retry-or-throw [ex]
+  (when-not (:javelin.query.fusion/retry (ex-data ex)) (throw ex)))
+
+(defn- checked [f]
+  (try (f)
+       (catch cpp/jank.runtime.object_ref ex (retry-or-throw ex))))
+
+(defn execute
+  "Return owned results or nil to retry through the ordinary projection."
+  [db {:keys [stream?] :as plan}]
+  (columns/with-read db
+    #(checked (fn [] (if stream? (stream-result db plan) (table-result db plan))))))

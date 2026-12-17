@@ -21,6 +21,7 @@ spec.loader.exec_module(bounded)
 
 def metadata(log):
     found = {}
+    allocations = {}
     with log.open() as stream:
         for line in stream:
             tag, _, rest = line.rstrip("\n").partition(",")
@@ -28,9 +29,15 @@ def metadata(log):
                 if tag in found:
                     raise ValueError(f"Repeated {tag} record in {log}")
                 found[tag] = rest
-    method, fallback, source = found["plan"].split(",")
-    return dict(prepare_ns=int(found["prepare"]), method=method, fallback=fallback,
-                typed_source=source, route=found["route"])
+            elif tag == "allocation":
+                run, size, collections = map(int, rest.split(","))
+                if run in allocations or size < 0 or collections < 0:
+                    raise ValueError(f"Invalid allocation record in {log}: {line!r}")
+                allocations[run] = dict(allocated_bytes=size, collections=collections)
+    method, fallback, source, *kernel = found["plan"].split(",")
+    info = dict(prepare_ns=int(found["prepare"]), method=method, fallback=fallback,
+                typed_source=source, kernel=kernel[0] if kernel else "none", route=found["route"])
+    return info, allocations
 
 
 def trial(args, engine, case, mode, repeat):
@@ -41,21 +48,30 @@ def trial(args, engine, case, mode, repeat):
             command = ["clojure", "-M:dev", HERE / "datalevin.clj", *argv]
             cwd = args.datalevin
         else:
-            command = [args.baseline if engine == "m17" else args.candidate, *argv]
+            command = [args.baseline if engine == args.baseline_label else args.candidate, *argv]
+            if args.allocation:
+                command.append("allocation")
             cwd = ROOT
         rows, _ = bounded.read_trial(command, cwd, log, args.iterations, Path(folder))
-        info = metadata(log / "stdout.log")
+        info, allocations = metadata(log / "stdout.log")
+    if args.allocation and set(allocations) != {row["run"] for row in rows}:
+        raise ValueError(f"Missing per-invocation allocations: {log}")
     if engine == "m18" and case in COMPILED:
         if not (info["method"] == "compiled-projection" and
                 info["route"] == "compiled-projection"):
             raise ValueError(f"M18 observed an unexpected path for {mode}/{case}: {info}")
-    if engine in {"m17", "m18"} and case == "indexed-point":
+    if engine == "m19" and case in COMPILED:
+        if not (info["method"] == "compiled-projection" and
+                info["kernel"] == info["route"] == "fused-projection"):
+            raise ValueError(f"M19 observed an unexpected path for {mode}/{case}: {info}")
+    if engine != "datalevin" and case == "indexed-point":
         if not (info["method"] == "unique-lookup" and info["route"] == f"{mode}-index"):
             raise ValueError(f"Point query left its indexed path for {mode}: {info}")
-    if engine in {"m17", "m18"} and case == "negation-control":
+    if engine != "datalevin" and case == "negation-control":
         if not (info["route"] == "general" and info["method"] != "compiled-projection"):
             raise ValueError(f"Negation control failed to use the general route: {info}")
-    return [{**r, **info, "engine": engine, "trial": repeat, "case": case, "mode": mode}
+    return [{**r, **info, **allocations.get(r["run"], {}), "engine": engine, "trial": repeat,
+             "case": case, "mode": mode, "scale": args.scale}
             for r in rows]
 
 
@@ -72,19 +88,34 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=ALL, default=ALL)
     parser.add_argument("--modes", nargs="+", choices=("direct", "prepared"),
                         default=("direct", "prepared"))
-    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "datalevin"),
-                        default=("m17", "m18", "datalevin"))
+    parser.add_argument("--baseline-label", choices=("m17", "m18"), default="m17")
+    parser.add_argument("--candidate-label", choices=("m18", "m19"), default="m18")
+    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "m19", "datalevin"))
+    parser.add_argument("--scale", type=int, default=32768, help="Number of input readings")
+    parser.add_argument("--allocation", action="store_true",
+                        help="Separate native-only BDWGC diagnostic run")
     args = parser.parse_args()
-    if args.trials < 1 or args.iterations < 1:
-        parser.error("at least one trial and measured pass are required")
+    if args.trials < 1 or args.iterations < 1 or args.scale < 1:
+        parser.error("positive trials, iterations and scale are required")
+    size_record = args.data / "readings.txt"
+    if size_record.exists() and int(size_record.read_text()) != args.scale:
+        parser.error("--scale differs from the generated fixture's reading count")
+    labels = (args.baseline_label, args.candidate_label)
+    if len(set(labels)) != 2:
+        parser.error("baseline and candidate labels must differ")
+    allowed = labels if args.allocation else (*labels, "datalevin")
+    if args.arms is None:
+        args.arms = allowed
+    elif set(args.arms) - set(allowed):
+        parser.error(f"--arms may only select from {', '.join(allowed)}")
     for name in ("cases", "modes", "arms"):
         values = getattr(args, name)
         if len(values) != len(set(values)):
             parser.error(f"--{name} contains duplicate names")
     args.output.mkdir(parents=True, exist_ok=True)
-    names = ("case", "mode", "trial", "engine", "run", "rows", "elapsed_ns",
+    names = ("scale", "case", "mode", "trial", "engine", "run", "rows", "elapsed_ns",
              "samples", "peak_footprint_bytes", "prepare_ns", "method", "fallback",
-             "typed_source", "route")
+             "typed_source", "kernel", "route", "allocated_bytes", "collections")
     with (args.output / "runs.csv").open("x", newline="") as file:
         writer = csv.DictWriter(file, names, lineterminator="\n")
         writer.writeheader()

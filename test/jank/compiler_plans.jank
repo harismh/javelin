@@ -8,6 +8,7 @@
             [javelin.query.count-tree :as count-tree]
             [javelin.query.external-sort :as sort-runs]
             [javelin.query.fused-aggregate :as fused]
+            [javelin.query.fused-projection :as fused-projection]
             [javelin.query.minimum :as minimum]
             [javelin.query.project-rows :as project-rows]
             [javelin.query.projection :as projection]
@@ -52,6 +53,14 @@
     :where [?post :post/owner ?owner] [?owner :person/name ?name]
            [?post :post/rank ?rank] [(>= ?rank ?floor)]
     :order-by [?rank :desc ?name :asc] :limit 2])
+(def fused-window
+  '[:find ?post ?rank ?name :in $ ?floor
+    :where [?post :post/owner ?owner] [?owner :person/name ?name]
+           [?post :post/rank ?rank] [(>= ?rank ?floor)]
+    :order-by [?rank :desc ?post :asc] :limit 1])
+(def fused-stream
+  '[:find ?post ?rank :where [?post :post/rank ?rank]])
+(def large-window (conj (pop fused-window) 4096))
 (def distinct-projection
   '[:find ?name :where [?post :post/owner ?owner] [?owner :person/name ?name]])
 (def with-projection
@@ -84,7 +93,8 @@
       (cond-> (merge {:access-path-selected? (:access-path-selected? report)}
                      (select-keys report [:typed-fallback-reason])
                      (select-keys selected [:method :strategy :attribute :root :empty? :first-clause
-                                            :limit :direction :distinct-basis? :basis-stage :slots]))
+                                            :limit :direction :distinct-basis? :basis-stage :slots
+                                            :materialization :projection-strategy :runtime-fallback]))
         (some? basis) (assoc :basis (if (set? basis) (vec (sort basis)) basis))
         (:fallback-on selected) (assoc :fallback-on (vec (sort (:fallback-on selected))))
         stages (assoc :stages (mapv #(fields % [:method :keys :clause]) stages))
@@ -97,6 +107,7 @@
         kernel (assoc :kernel (if (map? kernel)
                                (fields kernel [:op :implementation :shape :filter-attr :output-attr])
                                kernel))
+        (= :fused-projection kernel) (assoc :batch-rows (:batch-rows selected))
         window (assoc :window (fields window [:method :limit :offset :capacity]))
         projection (assoc :projection (fields projection [:method :limit :offset :distinct? :ordered-distinct-fusion]))
         source (assoc :source (fields source [:method :strategy :order :root :anchor :variables]))))))
@@ -165,6 +176,7 @@
                   minimum/filtered (observed events :minimum-kernel minimum/filtered)
                   count-tree/run (observed events :count-tree count-tree/run)
                   fused/execute (observed events :fused-batch fused/execute)
+                  fused-projection/execute (observed events :fused-projection fused-projection/execute)
                   project-rows/execute (observed events :compiled-projection project-rows/execute)
                   projection/execute (observed events :direct-index projection/execute)
                   projection/compile-current
@@ -221,6 +233,9 @@
         (record! :generated-minimum {} filtered-minimum db 5)
         (record! :fused-aggregate {} charges db)
         (record! :compiled-projection {} joined-projection db 3)
+        (record! :fused-window {} fused-window db 3)
+        (record! :fused-stream {} fused-stream db)
+        (record! :projection-large-window {} large-window db 3)
         (record! :distinct-projection {} distinct-projection db)
         (record! :with-projection {} with-projection db)
         (record! :minima-tree {} minima db)
@@ -235,14 +250,24 @@
         (execute! :minima-tree [["Ada" 3]] [[:minima-tree :ran]] #(d/q minima db))
         (execute! :selective-probe [[3]] [[:generic-rows :ran]] #(d/q selective db))
         (execute! :unsupported-shape #{[3]} [[:generic-rows :ran]] #(d/q unsupported db))
-        (execute! :projection-direct [[8 "Nils"] [3 "Ada"]] [[:top-k :ran] [:compiled-projection :ran]]
+        (execute! :projection-direct [[8 "Nils"] [3 "Ada"]] [[:fused-projection :ran]]
           #(d/q joined-projection db 3))
-        (execute! :projection-prepared [[8 "Nils"] [3 "Ada"]] [[:top-k :ran] [:compiled-projection :ran]]
+        (execute! :projection-prepared [[8 "Nils"] [3 "Ada"]] [[:fused-projection :ran]]
           #(d/execute-prepared (d/prepare-q db joined-projection) [3]))
-        (execute! :distinct-projection #{["Ada"] ["Nils"]} [[:compiled-projection :ran]]
+        (execute! :fused-window [[21 8 "Nils"]] [[:fused-projection :ran]]
+          #(d/q fused-window db 3))
+        (execute! :fused-stream #{[20 3] [21 8]} [[:fused-projection :ran]]
+          #(d/q fused-stream db))
+        (execute! :projection-large-window [[21 8 "Nils"] [20 3 "Ada"]] [[:compiled-projection :ran]]
+          #(d/q large-window db 3))
+        (execute! :distinct-projection #{["Ada"] ["Nils"]} [[:fused-projection :ran]]
           #(d/q distinct-projection db))
-        (execute! :with-projection [["Ada"] ["Nils"]] [[:compiled-projection :ran]]
+        (execute! :with-projection [["Ada"] ["Nils"]] [[:fused-projection :ran]]
           #(d/q with-projection db))
+        (with-redefs [fused-projection/execute (constantly nil)]
+          (execute! :projection-decline [[8 "Nils"] [3 "Ada"]]
+            [[:fused-projection :declined] [:top-k :ran] [:compiled-projection :ran]]
+            #(d/q joined-projection db 3)))
         (execute! :unique-direct ["Ada"] [[:direct-index :ran]] #(d/q point db "Ada"))
         (execute! :unique-prepared ["Ada"] [[:unique-lookup :ran]]
           #(d/execute-prepared (d/prepare-q db point) ["Ada"]))
