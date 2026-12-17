@@ -1,0 +1,58 @@
+(ns spill-codec-test
+  (:include "unistd.h")
+  (:require [javelin.columns.io :as io]
+            [javelin.query.external-sort :as sort-run]
+            [javelin.query.spill-io :as files]))
+
+(files/with-stage {}
+  (fn [dir]
+    (let [low (parse-long "-9223372036854775808")
+          high (parse-long "9223372036854775807")
+          records [[low [] [high -1]]
+                   [0 -0.0 "æ🙂\u0000"]
+                   (vec (range 17))
+                   [1 [[2 [3]]]]
+                   [false {:a [1 '(:b)]}]
+                   [high]]
+          path (str dir "/rows")
+          writer (io/open-file path "wbx")
+          bytes (try (mapv #(files/write-row! writer %) records)
+                     (finally (io/close-file writer)))]
+      (assert (= (mapv files/row-bytes records) (mapv files/record-bytes records)))
+      (assert (= 35 (first bytes)))
+      (files/with-readers [path]
+        (fn [[reader]]
+          (let [decoded (mapv (fn [_] (files/read-row! reader)) records)
+                first-row (first decoded)
+                edited (persistent! (assoc! (transient first-row) 0 42))]
+            (assert (= records decoded))
+            (assert (= low (first first-row)))
+            (assert (= 42 (first edited)))
+            (assert (= [high -1 7] (conj (last first-row) 7))))
+          (assert (nil? (files/read-row! reader)))))
+      (let [cut (dec (reduce + bytes))]
+        (assert (zero? (cpp/truncate path (cpp/off_t cut))))
+        (assert (try
+                  (files/with-readers [path]
+                    (fn [[reader]] (doseq [_ records] (files/read-row! reader))))
+                  false
+                  (catch :default _ true))))
+      (let [rows (mapv (fn [i] [(mod i 11) (- 300 i)]) (range 300))
+            order0 (fn [a b] (compare a b))
+            result (sort-run/reduce-rows {:directory dir :budget-bytes 8192 :fan-in 3}
+                     order0 false (fn [rf init] (reduce rf init rows)) conj [])]
+        (assert (= (vec (sort order0 rows)) result))))))
+
+(let [ascending [[0 false] [1 false]]
+      descending [[1 true] [0 false]]
+      low (parse-long "-9223372036854775808")
+      high (parse-long "9223372036854775807")
+      edge [[low high] [-1 -1] [-1 0] [0 0] [1 0] [high low]]]
+  (assert (= edge (vec (sort #(files/compare-long-records ascending [0 %1] [0 %2])
+                             (reverse edge)))))
+  (assert (= [[low high] [-1 0] [0 0] [1 0] [-1 -1] [high low]]
+             (vec (sort #(files/compare-long-records descending [0 %1] [0 %2]) edge))))
+  (assert (= -1 (files/compare-long-records ascending [3 [0 0]] [4 [0 0]])))
+  (assert (nil? (files/compare-long-records ascending [0 [0 0]] [1 [0 "a"]]))))
+
+(println "spill codec passed")

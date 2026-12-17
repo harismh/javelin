@@ -65,7 +65,7 @@
   (d/with-transactional-columns path
     (fn [view]
       (assert (= (d/datoms reference :eav) (d/datoms view :eav)))
-      (assert (= expected-count (count-tree/run query view) (d/count-query query view)))
+      (assert (= expected-count (count-tree/run query view) ((d/prepare-q view query {:result :count}) view [])))
       (check-presence! view :link/owner 75 171)
       (check-presence! view :link/owner 200 220)
       (check-presence! view :link/owner 335599 335610)

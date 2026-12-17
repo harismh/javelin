@@ -9,6 +9,7 @@
              :owner {:db/valueType :db.type/ref}
              :score {:db/valueType :db.type/long}})
 (def form '[:find ?name ?n :where [?e :name ?name] [?e :score ?n]])
+(def count-form '[:find (count ?e) . :where [?e :score ?s]])
 (defn rows [conn] (d/q form (d/db conn)))
 
 (assert (= :remote/auth (failure #(d/get-conn (uri "reader:wrong" "people")))))
@@ -26,8 +27,9 @@
     (assert (= {:test true} (:tx-meta report)))
     (assert (and (= 2 (count (:tx-data report))) (every? d/datom? (:tx-data report))))
     (assert (= #{["真" 1]} (d/execute-prepared prepared [])))
-    (assert (= 1 (d/count-query form old)))
-    (assert (= 1 (d/execute-prepared (d/prepare-q old form {:result :count}) [])))
+    (assert (= 1 (d/q count-form old)
+               (d/execute-prepared (d/prepare-q old count-form) [])))
+    (assert (nil? (d/q count-form (:db-before report))))
     (assert (contains? (d/explain {} form old) :preferred-access-plan))
     (assert (= 2 (d/count-datoms old nil nil nil)))
     (assert (= 7 (d/entid old [:name "真"])))

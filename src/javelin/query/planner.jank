@@ -84,10 +84,25 @@
       {::template template ::binder binder}
       binder)))
 
+(defn scalar-count-form
+  "Translate a scalar count into a count of its distinct Datalog basis."
+  [form]
+  (let [head (cond
+               (map? form) (first (:find form))
+               (= :find (first form)) (second form)
+               :else (first (:find (query/sections form))))]
+    (when (and (seq? head) (= 'count (first head)))
+      (let [{:keys [find with] :as query} (query/sections form)
+            [_ variable] head]
+        (when (and (= [head '.] find) (= 2 (count head)) (expr/variable? variable)
+                   (every? expr/variable? with)
+                   (every? #{:find :in :where :with} (keys query)))
+          (assoc (dissoc query :with) :find (vec (distinct (cons variable with)))))))))
+
 (defn- generic-query [mode count? form inputs source reason]
   (let [inputs (query/map-sources form source inputs)]
     (case mode
-      :explain (with-fallback (apply query/explain {} form inputs) reason)
+      :explain (with-fallback (apply query/explain (if count? {:result :count} {}) form inputs) reason)
       :execute (apply (if count? query/count-query query/q) form inputs))))
 
 (defn- dispatch-other [mode count? form inputs binder source]
@@ -141,20 +156,23 @@
         (let [report (projection/describe indexed)]
           {:access-path-selected? true
            :preferred-access-plan report :selected-plan-alternative report}))
-      (let [template (if (= :auto binder) :auto (::template binder))
-            binder (if (::template binder) (::binder binder) binder)
-            specialized (or (cyclic/dispatch mode count? form inputs)
-                            (filtered-sum/dispatch mode count? form inputs)
-                            (group-count/dispatch mode count? form inputs binder source))
-            ;; A single-count reducer can reject a valid mixed aggregate.
-            ;; Keep successful kernels and try composition before falling back.
-            [status result] (if (= :result (first specialized)) specialized
-                              (or (pipeline/dispatch mode count? form inputs template)
-                                  specialized))]
-        (cond
-          (= status :result) result
-          (= status :fallback) (generic-query mode count? form inputs source result)
-          :else (if-let [plan (hybrid/plan database form inputs source)]
-                  (hybrid/run mode count? database plan
-                    #(generic-query mode count? form inputs source %))
-                  (dispatch-other mode count? form inputs (when-not (map? binder) binder) source)))))))
+      (if-let [basis (when-not count? (scalar-count-form form))]
+        (let [result (dispatch mode true basis inputs :auto source)]
+          (if (= mode :explain) result (when (pos? result) result)))
+        (let [template (if (= :auto binder) :auto (::template binder))
+              binder (if (::template binder) (::binder binder) binder)
+              specialized (or (cyclic/dispatch mode count? form inputs)
+                              (filtered-sum/dispatch mode count? form inputs)
+                              (group-count/dispatch mode count? form inputs binder source))
+              ;; A single-count reducer can reject a valid mixed aggregate.
+              ;; Keep successful kernels and try composition before falling back.
+              [status result] (if (= :result (first specialized)) specialized
+                                (or (pipeline/dispatch mode count? form inputs template)
+                                    specialized))]
+          (cond
+            (= status :result) result
+            (= status :fallback) (generic-query mode count? form inputs source result)
+            :else (if-let [plan (hybrid/plan database form inputs source)]
+                    (hybrid/run mode count? database plan
+                      #(generic-query mode count? form inputs source %))
+                    (dispatch-other mode count? form inputs (when-not (map? binder) binder) source))))))))

@@ -205,14 +205,18 @@ two names. Both snapshots remain readable after closing the connection.
 ### Reuse a query or try a change
 
 Prepare a query once, then pass a snapshot and a vector of inputs to each
-execution. `d/count-query` counts result rows. `d/explain` shows the plan.
+execution. Use a scalar count when only the number of results is needed.
+`d/explain` shows the plan.
 
 ```clojure
 (def lookup-cast (d/prepare-q after cast-of))
 (d/execute-prepared lookup-cast before ["Night Train"])  ;; (["Jo"])
 (d/execute-prepared lookup-cast after  ["Night Train"])  ;; (["Jo"] ["Kai"])
 
-(d/count-query cast-of after "Night Train")  ;; 2
+(d/q '[:find (count ?actor) .
+       :in $ ?title
+       :where [?film :film/title ?title] [?actor :actor/film ?film]]
+     after "Night Train")  ;; 2
 (get-in (d/explain {} cast-of after "Night Train")
         [:selected-plan-alternative :method])  ;; :indexed-probe
 ```
@@ -364,6 +368,11 @@ on, the [general evaluator](src/javelin/query.jank) can read the retained
 rows. `d/explain` reports the chosen plan and, when applicable, a
 `:typed-fallback-reason`.
 
+For eligible large general joins, the evaluator can use
+[bounded disk spools](doc/adr/0028-bounded-general-joins.md).
+`d/explain` reports `:bounded-join` when this path is selected.
+The result returned by `d/q` still occupies memory.
+
 ### Grouped counts across blocks
 
 How many actor–director pairs does each title have? Keep `?director` in
@@ -378,10 +387,10 @@ How many actor–director pairs does each title have? Keep `?director` in
     :order-by [?title]])
 
 (d/q pairs-by-title after)            ;; (["Night Train" 2])
-(d/count-query pairs-by-title after)  ;; 1
+(count (d/q pairs-by-title after))  ;; 1
 ```
 
-The aggregate counts pairs. `d/count-query` counts the rows in the answer.
+The aggregate counts pairs. The outer `count` counts the rows in the answer.
 *Night Train* has two actors and one director. *Daybreak* has no director
 credit, so it contributes no pairs and produces no row.
 
@@ -433,7 +442,7 @@ and badges belonging to the same user. The cutoff limits the badge date.
 
 ```clojure
 (def pairs
-  '[:find ?comment ?badge
+  '[:find (count ?comment) . :with ?badge
     :in $ ?cutoff
     :where [?comment :comments/Id _]
            [?comment :comments/UserId ?user]
@@ -445,7 +454,7 @@ and badges belonging to the same user. The cutoff limits the badge date.
 
 (let [db (d/open-column-db "target/jank/stats-ceb/columns")]
   (try
-    (let [prepared (d/prepare-q db pairs {:result :count})]
+    (let [prepared (d/prepare-q db pairs)]
       (d/execute-prepared prepared [1410445986]))
     (finally (d/close-db db))))
 ;; 10220614
@@ -617,7 +626,7 @@ Credentials travel in clear text. Use it only on a trusted local machine.
 | --- | --- |
 | [Secondary indexes](doc/adr/0022-persistent-search-indexes.md) | Saving indexes and scheduling deferred graph rebuilds are manual. Phrase positions, automatic embeddings and a durable queue for index updates are missing. |
 | Documents | `idoc-match` scans documents. There is no persistent index of nested paths and values. |
-| Large queries | Grouped counts can spill to disk. General joins, unbounded sorting and large returned relations can still exhaust memory. |
+| Large queries | Eligible joins, grouped counts and ordering can spill to disk. Unsupported shapes and large returned relations can still exhaust memory. |
 | Deployment | Replication is local and caller-driven. Network replication, promotion and automatic failover remain open. |
 
 The [analytics pilot](benchmarks/analytics/README.md) covers selected

@@ -39,7 +39,7 @@
       (assert (= (:revision db) (:index-revision (apply plan form db args))))
       (assert (= :missing-index (:search-fallback-reason (apply plan form scan args))))
       (assert (= (apply d/q form scan args) (apply d/q form db args)))
-      (assert (= (count (apply d/q form scan args)) (apply d/count-query form db args))))
+      (assert (= (count (apply d/q form scan args)) ((d/prepare-q db form {:result :count}) db args))))
     (doseq [[op attr spec options]
             [['fulltext :body "the" {}]
              ['fulltext :body "fox fox" {:top 2 :offset 1 :display :refs+scores}]

@@ -4,6 +4,7 @@
             [javelin.int64 :as int64]
             [javelin.query.masks :as masks]
             [javelin.query.minimum :as minimum-kernel]
+            [javelin.query :as query]
             [javelin.core :as d]))
 
 (def schema {:person/name {:db/valueType :db.type/string}
@@ -31,6 +32,9 @@
 (def point
   '[:find (min ?rank) :where [?post :post/rank ?rank] [?post :post/owner 10]])
 (def options {:result :count})
+(defn- scalar-count [form]
+  (let [{:keys [find with] :as q} (query/sections form)]
+    (assoc q :find [(list 'count (first find)) '.] :with (vec (concat (rest find) with)))))
 (defn- method [report] (get-in report [:selected-plan-alternative :method]))
 
 (defn- check-minima! [db]
@@ -92,7 +96,7 @@
         (assert (= :semijoin-minima (method (d/explain {} parameterized-minimum old 5))))
         (assert (= [[3]] (d/q parameterized-minimum old 5)
                     (d/execute-prepared (d/prepare-q old parameterized-minimum) [5])))
-        (assert (= 1 (d/count-query counts old 5) (d/execute-prepared count-rows [5])))
+        (assert (= 1 (or (d/q (scalar-count counts) old 5) 0) (d/execute-prepared count-rows [5])))
         (let [report (d/explain {} point old)]
           (assert (= :indexed-probe (method report)))
           (assert (= :selective-indexed-probe (:typed-fallback-reason report))))
@@ -107,7 +111,7 @@
           (assert (= :unpublished-snapshot (:typed-fallback-reason (d/explain {} minimum simulated)))))
         (d/with-transaction [pending writer]
           (let [uncommitted (:db-after (d/transact! pending [[:db/add 20 :post/rank 9]]))]
-            (assert (= 0 (d/count-query counts uncommitted 5)))
+            (assert (= 0 (or (d/q (scalar-count counts) uncommitted 5) 0)))
             (assert (= :unpublished-snapshot
                        (:typed-fallback-reason (d/explain options counts uncommitted 5)))))
           (d/abort-transact pending))
@@ -118,7 +122,7 @@
               (assert (get-in view [:columns :post/rank :pages]))
               (doseq [[low high expected] [[8 8 1] [8 9 2] [9 8 0]
                                             [int64/minimum int64/maximum 2]]]
-                (assert (= expected (d/count-query bounded-ranks view low high)
+                (assert (= expected (or (d/q (scalar-count bounded-ranks) view low high) 0)
                             (count (d/q bounded-ranks view low high)))))))
           (assert (= [[2000]] (d/execute-prepared ranked [9])))
           (assert (empty? (d/execute-prepared ranked old [9])))
@@ -126,8 +130,8 @@
           (assert (= :snapshot-not-current (:typed-fallback-reason (d/explain {} minimum old))))
           (assert (= [["Ada" 3]] (d/q minimum old) (d/execute-prepared rows old [])))
           (assert (= [["Ada" 8]] (d/q minimum current) (d/execute-prepared rows [])))
-          (assert (= 1 (d/count-query counts old 5) (d/execute-prepared count-rows old [5])))
-          (assert (= 0 (d/count-query counts current 5) (d/execute-prepared count-rows [5]))))
+          (assert (= 1 (or (d/q (scalar-count counts) old 5) 0) (d/execute-prepared count-rows old [5])))
+          (assert (= 0 (or (d/q (scalar-count counts) current 5) 0) (d/execute-prepared count-rows [5]))))
         (d/transact! writer [[:db/add 11 :person/name "Odin"]])
         (assert (= :semijoin-minima (method (d/explain {} minimum (d/db writer)))))
         (assert (= [["Ada" 8]] (d/execute-prepared rows [])))
@@ -138,7 +142,7 @@
           ;; exceeds the execution budget, so use the general evaluator.
           (assert (= :unsupported-column-domain (:typed-fallback-reason (d/explain {} minimum current))))
           (assert (= [["Ada" -5]] (d/q minimum current)))
-          (assert (= 1 (d/count-query counts current 5))))))
+          (assert (= 1 (or (d/q (scalar-count counts) current 5) 0))))))
     (finally
       (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string temp))))))
 

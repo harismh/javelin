@@ -53,7 +53,7 @@
         plan (:selected-plan-alternative (apply d/explain {} form db args))]
     (assert (= :packed-many (:strategy plan)) [form plan])
     (assert (= expected (apply d/q form db args)) [form args expected])
-    (assert (= (count expected) (apply d/count-query form db args)))
+    (assert (= (count expected) ((d/prepare-q db form {:result :count}) db args)))
     (assert (= expected ((d/prepare-q db form) db args)))))
 
 (defn- check-view [db ref]
@@ -75,7 +75,7 @@
                 '[:find ?f ?c :where [?c :credit/films ?f] [?f :film/tag "B"]]
                 '[:find ?e ?tag :where [?e :film/tag ?tag] [(like ?tag "A%")]]]]
     (assert (= (set (d/q form ref)) (set (d/q form db))) form)
-    (assert (= (d/count-query form ref) (d/count-query form db)) form)))
+    (assert (= (count (d/q form ref)) (count (d/q form db))) form)))
 
 (def edits [[:db/retract 1 :film/tag "A"] [:db/add 1 :film/tag "B"]
             [:db/add 1 :film/tag "🎬"] [:db/add 1 :film/year 2020]

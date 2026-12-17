@@ -67,7 +67,7 @@
     (assert (= :typed-row-source (get-in plan [:source :method])))
     (with-redefs [query/q (fn [& _] (throw (ex-info "Unexpected general execution" {})))]
       (assert (= expected (apply d/q form db args)) [form expected])
-      (assert (= (count expected) (apply d/count-query form db args)))
+      (assert (= (count expected) ((d/prepare-q db form {:result :count}) db args)))
       (with-redefs [pipeline/prepare (fn [_] (throw (ex-info "Reparsed a prepared query" {})))]
         (assert (= expected (prepared db args)))))))
 

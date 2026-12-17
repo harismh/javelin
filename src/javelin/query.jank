@@ -4,6 +4,9 @@
             [javelin.generation :as generation]
             [javelin.index :as index]
             [javelin.query.expression :as expr]
+            [javelin.query.external-sort :as external-sort]
+            [javelin.query.join-spill :as join-spill]
+            [javelin.query.spill :as spill]
             [javelin.query.top-k :as top-k]))
 
 (def register-function! expr/register-function!)
@@ -93,6 +96,39 @@
     (let [db (assoc database ::value-plan (delay (value-plan database)))]
       {:scan (or (:scan db) (partial facts db))
        :schema (:schema db)
+       :bounded-safe? (boolean (and (nil? (:scan db)) (or (:entities db) (:row-root db))))
+       :size-hint (if (:entities db)
+                    (count (:entities db))
+                    (when-let [root (:row-root db)]
+                      (fn []
+                        (+' (count (:changes root))
+                            (reduce-kv (fn [n _ block] (+' n (count (:ids block))))
+                                       0 (get-in root [:base :blocks]))))))
+       :value-width (fn [a]
+                      (if (= :db.cardinality/many (get-in db [:schema a :db/cardinality]))
+                        (when (and (:ave db) (not (get-in db [:schema a :db/noindex])))
+                          (count (get-in db [:ave a])))
+                        1))
+       :probe-width (when (:entities db)
+                      (fn [e a]
+                        (let [row (get (:entities db) e)]
+                          (if (keyword? a)
+                            (count (get row a))
+                            (reduce (fn [n values] (+' n (count values))) 0 (vals row))))))
+       :attribute-width (fn []
+                          (let [attrs (set/union (set (keys (:schema db))) (set (keys (:ave db))))]
+                            (reduce (fn [n a]
+                                      (if (nil? n) (reduced nil)
+                                        (if (= :db.cardinality/many (get-in db [:schema a :db/cardinality]))
+                                          (if (and (:ave db) (not (get-in db [:schema a :db/noindex])))
+                                            (+' n (count (get-in db [:ave a]))) (reduced nil))
+                                          (inc' n))))
+                                    0 attrs)))
+       :value-count (when (:ave db)
+                      (fn [a v]
+                        (when (and (contains? (:ave db) a)
+                                   (not (get-in db [:schema a :db/noindex])))
+                          (count (get-in db [:ave a v])))))
        :pull (:pull db)
        :relation (:relation db)
        :relation-plan (:relation-plan db)
@@ -101,7 +137,10 @@
        :value-access (partial value-access db)
        :estimate (or (:estimate db) (partial estimate-facts db))})
     (if (sequential? database)
-      {:scan (fn [e a v]
+      {:bounded-safe? (vector? database)
+       :facts-source? true
+       :size-hint (when (vector? database) (count database))
+       :scan (fn [e a v]
                (filter (fn [[id attr value]]
                          (and (or (nil? e) (= id e))
                               (or (nil? a) (= attr a))
@@ -165,7 +204,7 @@
     (when-let [result (bind-value row binding value)]
       [result])))
 
-(defn- context [query inputs]
+(defn- context [query inputs streaming?]
   (let [bindings (input-bindings query inputs)]
     (when-not (= (count bindings) (count inputs))
       (throw (ex-info "Query input arity mismatch" {:expected (count bindings) :actual (count inputs)})))
@@ -175,7 +214,8 @@
                 (= '% binding) (assoc ctx :rules value)
                 :else (cond-> (-> ctx
                                   (update :input-vars set/union (expr/variables binding))
-                                  (update :rows #(vec (mapcat (fn [row] (bind row binding value)) %))))
+                                  (update :rows #(let [rows (mapcat (fn [row] (bind row binding value)) %)]
+                                                   (if streaming? rows (vec rows)))))
                         (expr/variable? binding) (assoc-in [:scalars binding] value))))
             {:rows [{}] :sources {} :input-vars #{} :scalars {}}
             (map vector bindings inputs))))
@@ -459,10 +499,12 @@
            (if (= grown known) grown (recur grown (inc rounds))))))
      (zipmap (keys levels) (repeat #{})) (sort (keys strata)))))
 
-(defn prepare [form inputs]
+(defn prepare
+  ([form inputs] (prepare form inputs false))
+  ([form inputs streaming?]
   (let [query (sections form)
         clauses (compile-body (:where query))
-        ctx (context query inputs)
+        ctx (context query inputs streaming?)
         ctx (assoc ctx :scans (into {} (map (fn [[source db]] [source (:scan db)])) (:sources ctx)))
         available (validate-body clauses (:input-vars ctx) (:input-vars ctx))
         program (rule-program (:rules ctx))
@@ -471,7 +513,7 @@
       (when-not (= arity (get arities name))
         (throw (ex-info "Unknown rule or invalid rule arity" {:rule name :arity arity}))))
     {:query query :clauses clauses :context ctx :available available
-     :program program :levels levels}))
+     :program program :levels levels})))
 
 (defn- query-rows [{:keys [clauses context program levels]}]
   (if (empty? clauses)
@@ -720,6 +762,206 @@
     (let [labels (case key :keys (mapv keyword names) :strs (mapv str names) names)]
       (fn [row] (zipmap labels row)))))
 
+(declare reduce-relation describe-reduction)
+
+(defn- ordered-fusion? [query distinct?]
+  (let [columns (:find query)
+        order (window-order query columns)]
+    (and distinct? (empty? (:with query)) (seq order)
+         (= (set (range (count columns))) (set (map first order))))))
+
+(defn- input-estimate [query inputs cap]
+  (reduce (fn [n [binding value]]
+            (if (and (vector? binding) (= '... (peek binding)))
+              (min cap (*' n (if (or (vector? value) (set? value) (map? value))
+                               (count value) cap)))
+              n))
+          1 (map vector (input-bindings query inputs) inputs)))
+
+(defn- prepare-automatic [form inputs]
+  (let [query (sections form)
+        candidate? (or (< 1 (count (:where query))) (:order-by query)
+                       (some #(and (vector? %) (= '... (peek %))) (:in query)))]
+    (if candidate?
+      (let [cap (inc (quot (:budget-bytes (spill/limits)) 256))]
+        (assoc (prepare form inputs true) :input-estimate (input-estimate query inputs cap)))
+      (prepare form inputs))))
+
+(defn row-estimate
+  "A capped planning estimate of joined rows. It does not scan facts."
+  [{:keys [context input-estimate]} {:keys [stages settings]}]
+  (let [cap (inc (quot (:budget-bytes settings) 256))]
+    (reduce
+     (fn [n {:keys [kind clause]}]
+       (if (= kind :filter) n
+         (let [{:keys [source terms]} clause
+               [e a] terms
+               a (if (expr/variable? a) (get (:scalars context) a) a)
+               v (nth terms 2)
+               v (if (expr/variable? v) (get (:scalars context) v) v)
+               {:keys [size-hint schema value-count value-width attribute-width probe-width facts-source?]}
+               (get-in context [:sources source])
+               entity (if (expr/variable? e) (get (:scalars context) e) e)
+               probe (when (and (= kind :probe) probe-width (some? entity) (not= '_ entity))
+                       (probe-width entity a))
+               selected (when (and value-count (keyword? a) (some? v) (not= '_ v))
+                          (value-count a v))
+               width (cond
+                       (some? selected) 1
+                       facts-source? (or size-hint cap)
+                       (and (keyword? a) value-width) (or (value-width a) cap)
+                       attribute-width (or (attribute-width) cap)
+                       :else (or size-hint cap))
+               size (when-not (or (some? selected) (= kind :probe))
+                      (max 1 (or (if (fn? size-hint) (size-hint) size-hint) cap)))
+               factor (cond
+                        (some? probe) probe
+                        (and (= kind :probe) (some? selected)) 1
+                        (= kind :probe) width
+                        (some? selected) selected
+                        facts-source? size
+                        :else (*' size width))]
+           (min cap (*' n factor)))))
+     (or input-estimate 1) stages)))
+
+(defn bounded-plan
+  "Plan the automatic bounded evaluator for ordinary positive joins. Returns
+   nil for small or unsupported queries, leaving the regular path unchanged."
+  [{:keys [query context available input-estimate] :as prepared}]
+  (let [settings (spill/limits)
+        supported-keys #{:find :where :in :with :order-by :limit :offset :keys :strs :syms}
+        has-find? (contains? query :find)
+        columns (when has-find? (second (find-shape query)))
+        small-window? (when (and (:order-by query) (:limit query) (empty? (:with query)))
+                        (let [{:keys [capacity]} (window-plan query columns (:scalars context))]
+                          (and capacity (<= capacity (min 1024 (quot (:budget-bytes settings) 256))))))]
+    (when (and (every? supported-keys (keys query))
+               (or has-find? (empty? (:with query)))
+               (every? expr/variable? columns)
+               (every? expr/variable? (:with query))
+               (set/subset? (set (concat columns (:with query))) available)
+               (every? :bounded-safe? (vals (:sources context)))
+               (not small-window?)
+               (or (< 1 (count (:clauses prepared))) (:order-by query) (< 1 (or input-estimate 1))))
+      (when-let [plan (join-spill/plan prepared settings)]
+        (let [estimate (row-estimate prepared plan)]
+          (when (>= estimate (inc (quot (:budget-bytes settings) 256)))
+            (assoc plan :estimate estimate :single-input? (= 1 (or input-estimate 1)))))))))
+
+(defn ^:no-doc reduce-bounded
+  "Internal synchronous projection fold over a validated bounded plan."
+  [{:keys [query context available]} plan rf init]
+  (let [has-find? (contains? query :find)
+        columns (when has-find? (second (find-shape query)))
+        basis (vec (sort-by str (set (concat columns (:with query)))))
+        produce (fn [emit!]
+                  (join-spill/produce! plan context clause-rows emit!))]
+    (if-not has-find?
+      (let [acc (volatile! init)]
+        (produce (fn [row]
+                   (let [next (rf @acc row)]
+                     (if (reduced? next)
+                       (do (vreset! acc @next) next)
+                       (do (vreset! acc next) next)))))
+        @acc)
+      (let [fold (fn [step start]
+                   (if (seq (:with query))
+                     (external-sort/reduce-rows spill/*options* nil true
+                       (fn [accept init]
+                         (let [acc (volatile! init)]
+                           (produce (fn [row]
+                                      (let [next (accept @acc (mapv row basis))]
+                                        (if (reduced? next)
+                                          (do (vreset! acc @next) next)
+                                          (do (vreset! acc next) next)))))
+                           @acc))
+                       (fn [acc values]
+                         (let [row (zipmap basis values)]
+                           (step acc (mapv row columns))))
+                       start)
+                     (let [acc (volatile! start)]
+                       (produce (fn [row]
+                                  (let [next (step @acc (mapv row columns))]
+                                    (if (reduced? next)
+                                      (do (vreset! acc @next) next)
+                                      (do (vreset! acc next) next)))))
+                       @acc)))]
+        (let [query (assoc query :find columns)
+              distinct? (empty? (:with query))
+              delivered? (volatile! false)
+              deliver (fn [acc row] (vreset! delivered? true) (rf acc row))
+              run (fn [fuse?]
+                    (reduce-relation query (:scalars context) distinct? fold deliver init fuse?))]
+          (try
+            (run true)
+            (catch cpp/jank.runtime.object_ref e
+              ;; The checked fusion fails while filling runs, before rf is
+              ;; called. The local bounded source can be safely replayed.
+              (if (and (not @delivered?) (external-sort/fusion-unsupported? e))
+                (run false)
+                (throw e)))))))))
+
+(defn- bounded-result [prepared plan count?]
+  (let [query (:query prepared)
+        has-find? (contains? query :find)
+        [shape columns] (when has-find? (find-shape query))]
+    (if count?
+      (if (not has-find?)
+        (reduce-bounded prepared plan (fn [n _] (inc' n)) 0)
+        (let [n (reduce-bounded prepared plan (fn [n _] (inc' n)) 0)]
+          (if (contains? #{:scalar :tuple} shape) (min 1 n) n)))
+      (let [_ (return-maps query columns)
+            prepared (if (contains? #{:scalar :collection} shape)
+                       (update prepared :query dissoc :keys :strs :syms) prepared)
+            {:keys [limit offset order]} (window-plan query columns (get-in prepared [:context :scalars]))
+            unordered-set? (and (= shape :relation) (empty? (:with query))
+                                (nil? order) (not (and limit (pos? limit)))
+                                (zero? offset)
+                                (not (some #(contains? query %) [:keys :strs :syms])))]
+        (case shape
+          :scalar (first (reduce-bounded prepared plan (fn [_ row] (reduced row)) nil))
+          :tuple (reduce-bounded prepared plan (fn [_ row] (reduced row)) nil)
+          :collection (mapv first (reduce-bounded prepared plan conj []))
+          (reduce-bounded prepared plan conj (if unordered-set? #{} [])))))))
+
+(defn- maybe-bounded [prepared count?]
+  (when-let [plan (when (or count? (contains? (:query prepared) :find))
+                   (bounded-plan prepared))]
+    (try
+      {:value (bounded-result prepared plan count?)}
+      (catch cpp/jank.runtime.object_ref e
+        (if (contains? #{:unsupported-spill-value :record-too-large :spill-record-limit}
+                       (:reason (ex-data e)))
+          nil
+          (throw e))))))
+
+(defn describe-reduction
+  "Describe a bounded final relation reduction without opening scratch files."
+  [query inputs distinct?]
+  (let [{:keys [order limit offset]} (window-plan query (:find query) inputs)]
+    (cond-> (merge (select-keys (spill/limits) [:budget-bytes :fan-in])
+                   {:method (cond order :external-sort distinct? :external-distinct :stream)
+                    :distinct? distinct? :limit limit :offset offset})
+      (ordered-fusion? query distinct?) (assoc :ordered-distinct-fusion :checked-at-runtime))))
+
+(defn reduce-relation
+  "Apply the bounded window and labels to a synchronous projected row fold."
+  ([query inputs distinct? fold rf init]
+   (reduce-relation query inputs distinct? fold rf init false))
+  ([query inputs distinct? fold rf init fuse?]
+   (let [columns (:find query)
+         {:keys [order limit offset]} (window-plan query columns inputs)
+         as-map (return-maps query columns)
+         skipped (volatile! offset)
+         remaining (volatile! (when (and limit (pos? limit)) limit))]
+     (external-sort/reduce-rows (assoc spill/*options* :order-keys (window-order query columns)) order distinct? fold
+       (fn [acc row]
+         (if (pos? @skipped)
+           (do (vswap! skipped dec) acc)
+           (let [out (rf acc (if as-map (as-map row) row))]
+             (if (and @remaining (zero? (vswap! remaining dec))) (ensure-reduced out) out))))
+       init (boolean (and fuse? (ordered-fusion? query distinct?)))))))
+
 (defn finish-relation
   "Fold a physical relation after projection. Ordered limits consume the
    producer directly. Counts measure the requested window, before labels."
@@ -756,7 +998,10 @@
    :estimate callbacks taking EAV values with nil wildcards. Search clauses
    use an optional :relation callback taking operator, attribute, spec, and options."
   [form & inputs]
-  (execute (prepare form inputs)))
+  (let [prepared (prepare-automatic form inputs)]
+    (if-let [result (maybe-bounded prepared false)]
+      (:value result)
+      (execute prepared))))
 
 (defn- countable-clause? [{:keys [kind binding form]}]
   (or (= :pattern kind)
@@ -850,7 +1095,13 @@
 (defn count-query
   "Count the query's projected relation, or joined assignments for a :where-only form."
   [form & inputs]
-  (execute-count (prepare form inputs)))
+  (let [{:keys [query clauses context] :as prepared} (prepare-automatic form inputs)
+        fast-count? (and (every? countable-clause? clauses)
+                         (or (not (contains? query :find))
+                             (full-subject-projection? prepared)))]
+    (if-let [result (when-not fast-count? (maybe-bounded prepared true))]
+      (:value result)
+      (execute-count prepared))))
 
 (defn execute-candidates
   "Run the remaining clauses and ordinary Datalog projection, grouping
@@ -859,7 +1110,7 @@
   ((if count? execute-count execute)
    (-> prepared (assoc :clauses remaining) (assoc-in [:context :rows] rows))))
 
-(defn explain
+(defn- explain-legacy
   "Report the initial access estimate for the input row without scanning facts."
   [options form & inputs]
   (when-not (= {} options)
@@ -891,3 +1142,26 @@
     {:access-path-selected? (boolean (and method (not= method :scan)))
      :preferred-access-plan report
      :selected-plan-alternative report}))
+
+(defn explain
+  "Describe the selected ordinary query access path without scanning facts."
+  [options form & inputs]
+  (when-not (contains? #{#{} #{:result}} (set (keys options)))
+    (throw (ex-info "Unsupported explain options" {:options options})))
+  (when (and (seq options) (not= :count (:result options)))
+    (throw (ex-info "Unsupported explain options" {:options options})))
+  (let [prepared (prepare-automatic form inputs)]
+    (if-let [plan (when-not (and (= :count (:result options))
+                                (every? countable-clause? (:clauses prepared))
+                                (or (not (contains? (:query prepared) :find))
+                                    (full-subject-projection? prepared)))
+                   (bounded-plan prepared))]
+      (let [{:keys [query context]} prepared
+            columns (when (contains? query :find) (second (find-shape query)))
+            report (cond-> (assoc (join-spill/describe plan) :estimated-rows (:estimate plan))
+                     (seq (:with query)) (assoc :basis :external-distinct)
+                     columns (assoc :projection
+                                    (describe-reduction (assoc query :find columns) (:scalars context)
+                                                        (empty? (:with query)))))]
+        {:access-path-selected? true :preferred-access-plan report :selected-plan-alternative report})
+      (apply explain-legacy {} form inputs))))

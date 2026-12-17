@@ -1,7 +1,8 @@
 (ns stats-bench
-  "Time the public count API against a read-only STATS-CEB snapshot."
+  "Time scalar Datalog counts against a read-only STATS-CEB snapshot."
   (:include "time.h" "cstdio")
-  (:require [javelin.core :as d]
+  (:require [count-workload :as workload]
+            [javelin.core :as d]
             [javelin.edn :as edn]))
 
 (defn- nanos []
@@ -23,8 +24,9 @@
       (doseq [{:keys [id query expected-count]} forms :when (>= id resume)]
         ;; The driver starts its deadline here and can resume at the next id.
         (emit! (str "start " id))
-        (let [start (nanos)
-              actual (d/count-query query db)
+        (let [form (workload/scalar-count query)
+              start (nanos)
+              actual (or (d/q form db) 0)
               elapsed (long (cpp/- (cpp/int64_t (nanos)) (cpp/int64_t start)))]
           (when-not (= expected-count actual)
             (throw (ex-info "Incorrect STATS-CEB count"

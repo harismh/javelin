@@ -1,0 +1,200 @@
+(ns external-sort-test
+  (:include "filesystem" "unistd.h")
+  (:require [javelin.columns.io :as io]
+            [javelin.query :as q]
+            [javelin.query.expression :as expr]
+            [javelin.query.external-sort :as ext]
+            [javelin.query.spill :as spill]
+            [javelin.query.spill-io :as files]))
+
+(defn fold [rows]
+  (fn [rf init] (reduce rf init rows)))
+
+(defn scores [a b]
+  (compare (first a) (first b)))
+
+(defn empty-directory? [path]
+  (cpp/std.filesystem.is_empty (cpp/std.filesystem.path path)))
+
+(defn fails [f]
+  (try (f) false (catch :default _ true)))
+
+(files/with-stage {}
+  (fn [dir]
+    (let [events (atom [])
+          opts {:directory dir :fan-in 2 :budget-bytes 16384
+                :on-stage #(swap! events conj %)}
+          rows (mapv (fn [i] [(mod i 9) (mod i 391)]) (range 1600))
+          ordered (vec (sort scores rows))
+          unique (vec (sort scores (distinct rows)))]
+      (assert (= ordered (ext/reduce-rows opts scores false (fold rows) conj [])))
+      (assert (= unique (ext/reduce-rows opts scores true (fold rows) conj [])))
+      (assert (every? (fn [{:keys [peak-buffer-bytes peak-merge-bytes max-open-runs]}]
+                        (and (<= peak-buffer-bytes (:budget-bytes opts))
+                             (<= peak-merge-bytes (:budget-bytes opts))
+                             (<= max-open-runs (:fan-in opts)))) @events))
+      (assert (= #{:sort :distinct} (set (map :phase @events))))
+      (assert (every? #(and (> (:merge-runs %) 1) (pos? (:bytes-written %))) @events))
+      (assert (empty-directory? dir))
+      (let [calls (atom 0)
+            query {:find '[?score ?eid] :keys '[score id] :order-by '[?score :desc]
+                   :limit '[?l] :offset '[?o]}]
+        (binding [spill/*options* opts]
+          (let [expected (vec (take 3 (drop 7 (sort (fn [a b] (scores b a)) (distinct rows)))))
+                answer (q/reduce-relation query {'?l 20 '?o 7} true (fold rows)
+                         (fn [acc row]
+                           (let [out (conj acc [(:score row) (:id row)])]
+                             (if (= 3 (swap! calls inc)) (reduced out) out))) [])]
+            (assert (= expected answer))
+            (assert (= 3 @calls)))))
+      (assert (empty-directory? dir))
+      (assert (fails #(ext/reduce-rows opts scores false (fold rows)
+                        (fn [_ _] (throw (ex-info "consumer cancelled" {}))) [])))
+      (assert (empty-directory? dir))
+      (assert (fails #(ext/reduce-rows opts scores true
+                        (fn [rf init]
+                          (reduce rf init rows)
+                          (throw (ex-info "producer cancelled" {})))
+                        conj [])))
+      (assert (empty-directory? dir))
+      (assert (fails #(ext/reduce-rows opts scores true
+                        (fold (conj rows [10 (apply str (repeat 20000 "X"))])) conj [])))
+      (assert (empty-directory? dir))
+      (assert (= [[1 2] [2 1]] (ext/reduce-rows (assoc opts :directory (str dir "/missing"))
+                                scores true (fold [[2 1] [1 2] [2 1]]) conj []))))))
+
+(files/with-stage {}
+  (fn [dir]
+    (let [row [nil false true "😀\u0000abc" "literal\\u0000" \newline
+               10 10N (parse-long "-9223372036854775808") (parse-long "9223372036854775807")
+               9223372036854775808N -0.0 1.50000000001
+               :x :a/b 'sym 'z/w [1 2] '(1 2) #{:a :b} {:a 1}
+               #uuid "dfd16160-52a6-4453-b6dc-c6d45a826664"]
+          path (str dir "/row")
+          out (io/open-file path "wbx")
+          n (try (files/write-row! out row) (finally (io/close-file out)))]
+      (assert (pos? n))
+      (files/with-readers [path]
+        (fn [[in]]
+          (let [actual (files/read-row! in)]
+            (assert (= row actual))
+            (assert (= (mapv type row) (mapv type actual)))
+            (assert (= (hash row) (hash actual)))
+            (assert (nil? (files/read-row! in))))))
+      (assert (cpp/== 0 (cpp/truncate path (cpp/off_t (dec n)))))
+      (assert (fails #(files/with-readers [path] (fn [[in]] (files/read-row! in))))))))
+
+(let [edge-values [0 0N 0.0 -0.0 [3] '(3) {:a [0.0]} {:a [-0.0]} "x\u0000" "x" "😀"]
+      small (mapv #(vector 0 %) edge-values)
+      rows (vec (concat small (map #(vector 1 %) (range 300)) small))
+      options {:budget-bytes 16384 :fan-in 2}
+      actual (ext/reduce-rows options scores true (fold rows) conj [])]
+  ;; Compare by the native printed representation to detect a signed-zero
+  ;; substitution even though arithmetic equality treats both zeroes alike.
+  (assert (= (mapv pr-str (sort scores (distinct rows))) (mapv pr-str actual))))
+
+;; Full-column ordered fusion must retain the same representatives and order
+;; across initial runs and multiple merge levels.
+(files/with-stage {}
+  (fn [dir]
+    (let [events (atom [])
+          opts {:directory dir :fan-in 3 :budget-bytes 16384
+                :on-stage #(swap! events conj %)}
+          low (parse-long "-9223372036854775808")
+          high (parse-long "9223372036854775807")
+          values [low -1 0 1 high]
+          texts ["a" "a\u0000" "😀" "\uE000" ""]
+          rows (vec (for [i (range 1200)]
+                      [(nth values (mod i 5)) (nth texts (mod (quot i 5) 5))]))
+          cmp (fn [a b]
+                (let [n (compare (nth a 0) (nth b 0))]
+                  (if (zero? n)
+                    (expr/ordered-compare (nth a 1) (nth b 1))
+                    (- n))))
+          fused (ext/reduce-rows opts cmp true (fold rows) conj [] true)
+          separate (ext/reduce-rows opts cmp true (fold rows) conj [] false)]
+      (assert (= separate fused))
+      (assert (= 25 (count fused)))
+      (assert (some #(and (= :ordered-distinct (:phase %))
+                          (> (:merge-runs %) 1)) @events))
+      (assert (empty-directory? dir))
+      ;; A consumer exception is outside the retry boundary and still cleans up.
+      (assert (fails #(ext/reduce-rows opts cmp true (fold rows)
+                        (fn [_ _] (throw (ex-info "consumer failed" {}))) [] true)))
+      (assert (empty-directory? dir)))))
+
+(files/with-stage {}
+  (fn [dir]
+    (let [events (atom [])
+          opts {:directory dir :fan-in 3 :budget-bytes 16384
+                :on-stage #(swap! events conj %)}
+          facts (mapv (fn [i] [i :score (mod i 31)]) (range 1200))
+          form '[:find ?score :where [?e :score ?score] :order-by [?score :desc]]
+          with-form '[:find ?score :with ?e :where [?e :score ?score] :order-by [?score :desc]]
+          window (assoc (q/sections form) :offset 4 :limit 65)
+          result (fn [form] (binding [spill/*options* opts] (q/q form facts)))
+          legacy (fn [form] (binding [spill/*options* {:budget-bytes 1073741824}]
+                              (q/q form facts)))]
+      (assert (= (legacy form) (result form)))
+      (assert (some #(= :ordered-distinct (:phase %)) @events))
+      (reset! events [])
+      (assert (= (legacy window) (result window)))
+      (assert (some #(= :ordered-distinct (:phase %)) @events))
+      (reset! events [])
+      (assert (= (legacy with-form) (result with-form)))
+      (assert (= 1200 (count (result with-form))))
+      (assert (not-any? #(= :ordered-distinct (:phase %)) @events))
+      ;; Partial ordering can leave distinct rows interleaved at a tie.
+      (let [partial '[:find ?e ?score :where [?e :score ?score] :order-by [?score]]]
+        (reset! events [])
+        (assert (= (set (legacy partial)) (set (result partial))))
+        (assert (not-any? #(= :ordered-distinct (:phase %)) @events)))
+      (let [repeated '[:find ?e ?score :where [?e :score ?score]
+                      :order-by [?score :desc ?e :asc ?score :asc]]]
+        (reset! events [])
+        (assert (= (legacy repeated) (result repeated)))
+        (assert (some #(= :ordered-distinct (:phase %)) @events)))
+      ;; A late non-scalar forces a clean retry before the consumer runs.
+      (let [mixed (conj facts [1200 :score 0.5])
+            prepared (q/prepare form [mixed] true)
+            plan (binding [spill/*options* opts] (q/bounded-plan prepared))
+            calls (atom 0)]
+        (assert plan)
+        (reset! events [])
+        (binding [spill/*options* opts]
+          (let [actual (q/reduce-bounded prepared plan
+                         (fn [acc row] (swap! calls inc) (conj acc row)) [])
+                expected (binding [spill/*options* {:budget-bytes 1073741824}]
+                           (q/q form mixed))]
+            (assert (= expected actual))
+            (assert (= (count expected) @calls))))
+        (assert (some #(= :sort (:phase %)) @events))
+        (assert (not-any? #(= :ordered-distinct (:phase %)) @events)))
+      (let [values [0 0N 0.0 -0.0 1 1N "x\u0000" "😀" "\uE000"]
+            mixed (mapv (fn [i] [i :score (nth values (mod i (count values)))]) (range 1200))]
+        (reset! events [])
+        ;; Equal ordering keys can have different representations. The
+        ;; existing bounded and in-memory paths may order such ties differently.
+        (assert (= (frequencies (map pr-str (binding [spill/*options* {:budget-bytes 1073741824}]
+                                             (q/q form mixed))))
+                   (frequencies (map pr-str (binding [spill/*options* opts] (q/q form mixed))))))
+        (assert (= #{:distinct :sort} (set (filter #{:distinct :sort :ordered-distinct}
+                                                   (map :phase @events)))))
+        (let [scores (mapv first
+                           (binding [spill/*options* opts] (q/q form mixed)))]
+          (assert (every? (fn [[a b]] (not (neg? (expr/ordered-compare a b))))
+                          (partition 2 1 scores)))))
+      ;; Numeric and string rows exercise both the native comparator and
+      ;; its fallback. Both stages receive the same producer order.
+      (let [rows (mapv (fn [i]
+                         [(nth [0 1 -1 "a" "a\u0000" "😀"] (mod i 6))
+                          (mod (quot i 6) 8)])
+                       (range 1200))
+            query {:find '[?a ?b] :order-by '[?b :desc ?a :asc]}
+            run (fn [fuse?]
+                  (binding [spill/*options* opts]
+                    (q/reduce-relation query {} true (fold rows) conj [] fuse?)))]
+        (assert (= (mapv pr-str (run false)) (mapv pr-str (run true)))))
+      (assert (empty-directory? dir)))))
+
+(println "external sort passed")

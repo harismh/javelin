@@ -89,7 +89,7 @@
                        (d/with-transactional-columns dir
                          (fn [view]
                            (check (= revision (:revision view)))
-                           (check (= 2 (d/count-query '[:find ?e :where [?e :score ?v]] view)))
+                           (check (= 2 (count (d/q '[:find ?e :where [?e :score ?v]] view))))
                            (doseq [row expected] (check (= row (d/entity view (:db/id row)))))
                            [(vec (d/datoms view :eav)) (vec (d/datoms view :ave))]))
                        (finally (d/close-column-writer! writer)))))]
@@ -129,7 +129,7 @@
             (check (= (d/datoms db :eav) (d/datoms view :eav)))
             (check (= (d/datoms db :ave) (d/datoms view :ave)))
             (check (= (count expected)
-                      (d/count-query '[:find ?e :where [?e :score ?s]] view)))
+                      (count (d/q '[:find ?e :where [?e :score ?s]] view))))
             (doseq [row expected] (check (= row (d/entity view (:db/id row)))))))))))
 
 (defn- check-batch-replica! [dir lsn]

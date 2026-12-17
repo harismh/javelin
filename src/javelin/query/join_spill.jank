@@ -1,0 +1,252 @@
+(ns javelin.query.join-spill
+  "Bounded block-hash joins over replayable private spools."
+  (:require [clojure.set :as set]
+            [javelin.columns.io :as io]
+            [javelin.query.expression :as expr]
+            [javelin.query.spill :as spill]
+            [javelin.query.spill-io :as records]))
+
+(def ^:private comparisons '#{= == not= != < <= > >=})
+
+(defn- predicate? [{:keys [kind binding form]}]
+  (and (= kind :expression) (nil? binding)
+       (let [[call] form]
+         (and (seq? call) (contains? comparisons (first call))
+              (every? #(or (expr/variable? %) (number? %) (string? %)
+                           (keyword? %) (boolean? %) (nil? %)) (rest call))))))
+
+(defn- entity-bound? [bound {:keys [terms]}]
+  (let [e (first terms)]
+    (or (contains? bound e)
+        (and (not= '_ e) (not (expr/variable? e)) (some? e)))))
+
+(defn- noindex? [context {:keys [source terms]}]
+  (let [a (second terms)
+        a (if (expr/variable? a) (get (:scalars context) a) a)]
+    (and (keyword? a) (get-in context [:sources source :schema a :db/noindex]))))
+
+(defn- safe-attribute? [context bound clause]
+  (let [a (second (:terms clause))]
+    ;; A dynamically bound attribute may resolve to :db/noindex. Probe it
+    ;; only after the entity is bound, or leave it to the ordinary evaluator.
+    (or (entity-bound? bound clause)
+        (not (and (expr/variable? a) (contains? bound a)
+                  (not (contains? (:scalars context) a)))))))
+
+(defn plan
+  "Plan positive patterns and scalar comparisons. Nil means the bounded
+   executor cannot preserve the query's semantics."
+  [{:keys [clauses context]} opts]
+  (let [settings (spill/limits opts)
+        bound (:input-vars context)]
+    (when (every? #(or (and (= :pattern (:kind %))
+                           (contains? (:sources context) (:source %)))
+                      (predicate? %)) clauses)
+      (loop [pending (vec clauses) bound bound stages []]
+        (if (empty? pending)
+          {:stages stages :settings settings :initial-vars (vec (sort-by str (:input-vars context)))}
+          (let [eligible
+                (keep-indexed
+                 (fn [i {:keys [kind requires binds] :as clause}]
+                   (when (and (set/subset? requires bound)
+                              (or (not= kind :pattern) (safe-attribute? context bound clause))
+                              (or (not= kind :pattern)
+                                  (not (noindex? context clause))
+                                  (entity-bound? bound clause)))
+                     (let [shared (set/intersection bound binds)
+                           probe? (and (= kind :pattern) (entity-bound? bound clause))
+                           score (cond (= kind :expression) 0
+                                       probe? 1
+                                       (seq shared) 2
+                                       :else 3)]
+                       [score i (cond-> {:kind (cond (= kind :expression) :filter
+                                                   probe? :probe
+                                                   :else :hash)
+                                         :clause clause
+                                         :keys (vec (sort-by str shared))}
+                                  (= kind :pattern) (assoc :right-vars (vec (sort-by str binds))))])))
+                 pending)
+                best (reduce (fn [best candidate]
+                               (if (or (nil? best) (< (first candidate) (first best)))
+                                 candidate best)) nil eligible)]
+            (when best
+              (let [[_ i stage] best
+                    clause (nth pending i)
+                    vars (set/union bound (:binds clause))
+                    stage (assoc stage :vars (vec (sort-by str vars)))]
+                (recur (into (subvec pending 0 i) (subvec pending (inc i)))
+                       vars (conj stages stage))))))))))
+
+(defn describe [plan]
+  {:method :bounded-join
+   :strategy (if (or (empty? (:stages plan))
+                     (and (:single-input? plan) (= 1 (count (:stages plan)))))
+               :stream :block-hash-spill)
+   :budget-bytes (get-in plan [:settings :budget-bytes])
+   :stages (mapv (fn [{:keys [kind keys clause]}]
+                   {:method kind :keys keys :clause (:form clause)})
+                 (:stages plan))})
+
+(defn- row-vector [vars row] (mapv #(get row %) vars))
+(defn- row-map [vars values] (zipmap vars values))
+
+(defn- check-size! [budget bytes]
+  (io/check (<= bytes budget) "Join record exceeds its byte budget"
+            {:reason :record-too-large :record-bytes bytes :budget-bytes budget}))
+
+(defn- write-checked! [out budget row]
+  (check-size! budget (+' 96 (records/row-bytes row)))
+  (records/write-row! out row))
+
+(defn- with-output [path f]
+  (let [out (io/open-file path "wbx")]
+    (try (f out) (finally (io/close-file out)))))
+
+
+(defn- consume! [rows stopped f]
+  (reduce (fn [_ row]
+            (if @stopped
+              (reduced nil)
+              (do (f row) (if @stopped (reduced nil) nil))))
+          nil rows))
+
+(defn- replay! [path stopped f]
+  (records/with-readers [path]
+    (fn [[in]]
+      (loop []
+        (when-not @stopped
+          (when-let [row (records/read-row! in)]
+            (f row)
+            (recur)))))))
+
+(defn- spool-right! [path budget context clause-rows clause vars stats]
+  (with-output path
+    (fn [out]
+      (reduce (fn [_ row]
+                (let [n (write-checked! out budget (row-vector vars row))]
+                  (vswap! stats update :bytes-written +' n))
+                nil)
+              nil (clause-rows context (:scalars context) clause)))))
+
+(defn- emit-block! [table left-vars right-path right-vars keys out-vars sink stopped stats]
+  (when (and (seq table) (not @stopped))
+    (vswap! stats update :right-replays inc)
+    (replay! right-path stopped
+      (fn [values]
+        (let [right (row-map right-vars values)
+              k (records/equality-key (row-vector keys right))]
+          (consume! (get table k) stopped
+            (fn [left]
+              (let [left (row-map left-vars left)]
+                (when (every? #(= (get left %) (get right %)) keys)
+                  (sink (row-vector out-vars (merge right left))))))))))))
+
+(defn- hash-stage! [input right-path left-vars {:keys [right-vars keys vars]} sink stopped budget stats]
+  (records/with-readers [input]
+    (fn [[in]]
+      (loop [table (transient {}) used 0 values (records/read-row! in)]
+        (cond
+          @stopped nil
+          (nil? values) (when (pos? used)
+                          (vswap! stats update :hash-blocks inc)
+                          (vswap! stats update :peak-buffer-bytes max used)
+                          (emit-block! (persistent! table) left-vars right-path right-vars keys vars sink stopped stats))
+          :else
+          (let [left (row-map left-vars values)
+                key (records/equality-key (row-vector keys left))
+                bytes (+' 192 (records/row-bytes values) (records/row-bytes key))]
+            (check-size! budget bytes)
+            (if (> (+' used bytes) budget)
+              (do
+                (vswap! stats update :hash-blocks inc)
+                (vswap! stats update :peak-buffer-bytes max used)
+                (emit-block! (persistent! table) left-vars right-path right-vars keys vars sink stopped stats)
+                (recur (assoc! (transient {}) key [values]) bytes
+                       (when-not @stopped (records/read-row! in))))
+              (recur (assoc! table key (conj (get table key []) values))
+                     (+' used bytes) (records/read-row! in)))))))))
+
+(defn produce!
+  "Synchronously emit binding maps. Private spools are removed on return,
+   early reduction or exception. The budget estimates per-stage hash storage
+   and bounds individual records. A single over-budget record is rejected."
+  [{:keys [stages settings initial-vars single-input?]} context clause-rows emit!]
+  (let [budget (:budget-bytes settings)
+        stopped (volatile! false)
+        report (:on-stage settings)]
+    (if (or (empty? stages) (and single-input? (= 1 (count stages))))
+      (do
+        (consume! (:rows context) stopped
+          (fn [row]
+            (let [rows (if-let [stage (first stages)]
+                         (clause-rows context row (:clause stage))
+                         [row])]
+              (consume! rows stopped
+                (fn [binding]
+                  (when (reduced? (emit! binding)) (vreset! stopped true)))))))
+        (when report
+          (report {:stage :join :method :stream :index 0 :bytes-written 0
+                   :hash-blocks 0 :right-replays 0 :peak-buffer-bytes 0})))
+    (records/with-stage settings
+      (fn [root]
+        (letfn [(stage-stats [] (volatile! {:bytes-written 0 :hash-blocks 0
+                                            :right-replays 0 :peak-buffer-bytes 0}))
+                (notify! [stats kind i]
+                  (when report (report (assoc @stats :stage :join :method kind :index i))))
+                (deliver! [values vars]
+                  (when-not @stopped
+                    (when (reduced? (emit! (row-map vars values)))
+                      (vreset! stopped true))))]
+          (if (empty? stages)
+            (consume! (:rows context) stopped #(deliver! (row-vector initial-vars %) initial-vars))
+            (let [initial (when-not single-input? (str root "/initial"))]
+              (when initial
+                (let [stats (stage-stats)]
+                  (with-output initial
+                    (fn [out]
+                      (consume! (:rows context) stopped
+                        (fn [row]
+                          (let [n (write-checked! out budget (row-vector initial-vars row))]
+                            (vswap! stats update :bytes-written +' n))))))
+                  (notify! stats :input -1)))
+            (loop [pending (seq stages) input initial vars initial-vars i 0]
+              (when (and pending (not @stopped))
+                (let [{:keys [kind clause right-vars] :as stage} (first pending)
+                      last? (nil? (next pending))
+                      seed? (and (zero? i) single-input?)
+                      output (str root "/stage-" i)
+                      right (str root "/right-" i)
+                      stats (stage-stats)
+                      run! (fn [sink]
+                             (cond
+                               seed?
+                               (consume! (:rows context) stopped
+                                 (fn [row]
+                                   (consume! (clause-rows context row clause) stopped
+                                     #(sink (row-vector (:vars stage) %)))))
+                               (= :filter kind)
+                               (replay! input stopped
+                                 (fn [values]
+                                   (when (seq (clause-rows context (row-map vars values) clause))
+                                     (sink values))))
+                               (= :probe kind)
+                               (replay! input stopped
+                                 (fn [values]
+                                   (consume! (clause-rows context (row-map vars values) clause) stopped
+                                     #(sink (row-vector (:vars stage) %)))))
+                               :else
+                               (do
+                                 (spool-right! right budget context clause-rows clause right-vars stats)
+                                 (hash-stage! input right vars stage sink stopped budget stats)
+                                 (io/remove-file! right))))]
+                  (if last?
+                    (run! #(deliver! % (:vars stage)))
+                    (with-output output
+                      (fn [out]
+                        (run! (fn [values]
+                                (let [n (write-checked! out budget values)]
+                                  (vswap! stats update :bytes-written +' n)))))))
+                  (when input (io/remove-file! input))
+                  (notify! stats kind i)
+                  (when-not last?
+                    (recur (next pending) output (:vars stage) (inc i))))))))))))))

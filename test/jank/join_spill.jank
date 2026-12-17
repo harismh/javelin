@@ -1,0 +1,127 @@
+(ns join-spill-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as q]
+            [javelin.query.spill :as spill]))
+
+(def root (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-join-test")))
+(def opts {:budget-bytes 4096 :fan-in 2 :directory root})
+(def large {:budget-bytes 1073741824 :fan-in 8 :directory root})
+(defn result [opts form & inputs]
+  (binding [spill/*options* opts] (apply q/q form inputs)))
+(defn plan [opts form & inputs]
+  (binding [spill/*options* opts] (apply q/explain {} form inputs)))
+
+(try
+  (let [facts (vec (concat (for [i (range 1 31)] [i :a/key (rem i 3)])
+                           (for [i (range 31 71)] [i :b/key (rem i 3)])
+                           (for [i (range 31 71)] [i :b/flag (even? i)])))
+        joined '[:find ?a ?b :where [?a :a/key ?k] [?b :b/key ?k] [?b :b/flag true]]
+        multikey '[:find ?a ?b :where [?a :a/key ?k] [?b :b/key ?k]
+                                      [?b :b/flag ?flag] [(= ?flag true)]]
+        ordered '[:find ?a ?b :where [?a :a/key ?k] [?b :b/key ?k]
+                                  [?b :b/flag true] :order-by ?a :asc ?b :desc :offset 3 :limit 15]
+        with-form '[:find ?k :with ?a ?b :where [?a :a/key ?k] [?b :b/key ?k]]
+        filtered '[:find ?a ?b :in $ ?k :where [?a :a/key ?k] [?b :b/key ?k]]
+        events (atom [])]
+    (doseq [form [joined multikey ordered with-form]]
+      (assert (= (result large form facts)
+                 (result (assoc opts :on-stage #(swap! events conj %)) form facts))))
+    (assert (= :bounded-join (get-in (plan opts joined facts) [:selected-plan-alternative :method])))
+    (assert (some #(and (= :join (:stage %)) (pos? (:hash-blocks %))) @events))
+    (assert (every? #(<= (:peak-buffer-bytes %) 4096) @events))
+    (assert (= (result large filtered facts 2) (result opts filtered facts 2)))
+    ;; Collection inputs can contain duplicates and arrive in any order.
+    (let [form '[:find ?a ?b :in $ [?k ...]
+                 :where [?a :a/key ?k] [?b :b/key ?k]]]
+      (doseq [ks [[0 1 2 1] '(2 1 0 2) []]]
+        (assert (= (result large form facts ks) (result opts form facts ks)))))
+    ;; Map-form windows accept scalar numbers, and labeled relations are
+    ;; vectors of maps even without an explicit ordering.
+    (let [base {:find '[?a ?b] :where '[[?a :a/key ?k] [?b :b/key ?k]] :keys '[a b]}
+          window (assoc base :order-by '[?a ?b] :offset 2 :limit 23)]
+      (assert (vector? (result opts base facts)))
+      (assert (= (set (result large base facts)) (set (result opts base facts))))
+      (assert (= (result large window facts) (result opts window facts))))
+    (let [base {:find '[?a ?b] :where '[[?a :a/key ?k] [?b :b/key ?k]]}]
+      (doseq [form [(assoc base :offset 0) (assoc base :limit -1)
+                    (assoc base :offset 0 :limit -1)]]
+        (assert (set? (result opts form facts)))
+        (assert (= (result large form facts) (result opts form facts)))))
+    (let [scalar '[:find ?a . :where [?a :a/key ?k] [?b :b/key ?k] :order-by [?a]]
+          tuple '[:find [?a ?b] :where [?a :a/key ?k] [?b :b/key ?k] :order-by [?a ?b]]]
+      (assert (= (result large scalar facts) (result opts scalar facts)))
+      (assert (= (result large tuple facts) (result opts tuple facts))))
+    (assert (try (result opts '[:where [?a :a/key ?k] [?b :b/key ?k]] facts) false
+                 (catch :default _ true)))
+    (doseq [f [q/q #(q/explain {} %1 %2)]]
+      (assert (try (binding [spill/*options* opts]
+                     (f '[:find ?a :where [$missing ?a :a/key ?k] [?b :b/key ?k]] facts))
+                   false (catch :default _ true))))
+    (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path root))))
+  (let [facts [[1 :x 1] [2 :x 2] [3 :x 3] [4 :x 4]]
+        form '[:find ?x ?y ?z :in $ ?lo
+               :where [(< ?a ?b ?c)] [(<= ?lo ?a)]
+                      [?z :x ?c] [?y :x ?b] [?x :x ?a]]]
+    (doseq [lo [-1 2 4 8]]
+      (assert (= (result large form facts lo) (result opts form facts lo)))))
+  ;; The common key has many duplicates on each side. The hash table must
+  ;; remain bounded even when every row has the same key.
+  (let [left (vec (for [i (range 40)] [i :l 1]))
+        right (vec (for [i (range 40 80)] [i :r 1]))
+        form '[:find ?x ?y :in $ $r :where [?x :l ?k] [$r ?y :r ?k]]]
+    (assert (= (result large form left right) (result opts form left right)))
+    (assert (= 1600 (count (result opts form left right)))))
+  ;; Equal values may have distinct runtime hashes. Join unification uses
+  ;; equality and keeps the left binding, including its representation.
+  (doseq [[a b] [[0.0 -0.0] [1 1N]]]
+    (let [left (vec (for [i (range 1 25)] [i :l a]))
+          right (vec (for [i (range 25 49)] [i :r b]))
+          form '[:find ?x ?y ?v :in $ $r :where [?x :l ?v] [$r ?y :r ?v]]]
+      (assert (= (result large form left right) (result opts form left right)))))
+  ;; Cleanup after a stage callback fails.
+  (let [facts (vec (concat (for [i (range 30)] [i :l 1])
+                           (for [i (range 30 60)] [i :r 1])))
+        form '[:find ?x ?y :where [?x :l ?k] [?y :r ?k]]
+        failed? (try (result (assoc opts :on-stage (fn [_] (throw (ex-info "test failure" {})))) form facts)
+                     false (catch :default _ true))]
+    (assert failed?)
+    (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path root))))
+  ;; Old snapshots remain valid after later transactions.
+  (d/with-conn [conn (d/create-conn nil {:a/key {:db/valueType :db.type/long}
+                                       :b/key {:db/valueType :db.type/long}})]
+    (d/transact! conn (vec (concat (for [i (range 1 31)] {:db/id i :a/key 1})
+                                  (for [i (range 31 61)] {:db/id i :b/key 1}))))
+    (let [before (d/db conn)
+          form '[:find ?a ?b :where [?a :a/key ?k] [?b :b/key ?k]]
+          old (binding [spill/*options* opts] (d/q form before))]
+      (d/transact! conn [[:db/retract 1 :a/key 1]])
+      (assert (= 900 (count old)))
+      (assert (= old (binding [spill/*options* opts] (d/q form before))))
+      (assert (= 870 (count (binding [spill/*options* opts] (d/q form (d/db conn))))))))
+  ;; A single entity can have large fanout. Sparse IDs alone must not
+  ;; trigger a spool, while real many-valued fanout must be recognized.
+  (d/with-conn [conn (d/create-conn nil {:tag {:db/valueType :db.type/long
+                                              :db/cardinality :db.cardinality/many}
+                                       :rank {:db/valueType :db.type/long}
+                                       :secret {:db/valueType :db.type/string :db/noindex true}})]
+    (d/transact! conn [{:db/id 4294967299 :tag (vec (range 25)) :rank 7 :secret "hidden"}])
+    (let [db (d/db conn)
+          fanout '[:find ?a ?b :where [4294967299 :tag ?a] [4294967299 :tag ?b]
+                                     [(< ?a ?b)]]
+          point '[:find ?v :where [4294967299 :rank ?v] [?e :rank 7]]
+          hidden '[:find ?a ?s :in $ ?attr :where [4294967299 ?attr ?s] [4294967299 :tag ?a]]
+          unbound '[:find ?s :in $ [?attr ...] :where [?e ?attr ?s] [?x :rank 7]]]
+      (assert (= :bounded-join (get-in (plan opts fanout db) [:selected-plan-alternative :method])))
+      (assert (not= :bounded-join (get-in (plan opts point db) [:selected-plan-alternative :method])))
+      (assert (= 300 (count (result opts fanout db))))
+      (assert (= (result large fanout db) (result opts fanout db)))
+      (assert (= (result large hidden db :secret) (result opts hidden db :secret)))
+      (assert (not= :bounded-join (get-in (plan opts unbound db [:secret])
+                                          [:selected-plan-alternative :method])))
+      (assert (try (result opts unbound db [:secret]) false (catch :default _ true)))
+      (assert (try (result opts '[:find ?s :where [?e :secret ?s] [?x :rank 7]] db)
+                   false (catch :default _ true)))))
+  (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path root))))
+(println :jank-join-spill-passed)

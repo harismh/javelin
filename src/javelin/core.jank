@@ -449,16 +449,12 @@
       rows)
     (plan-query :execute false form inputs :auto)))
 
-(defn count-query [form & inputs]
-  (if (remote/view? (first inputs))
-    (remote/call! (first inputs) :count-query form (vec (rest inputs)))
-    (plan-query :execute true form inputs :auto)))
-
 (defn- count-compiler [form options]
   (cond
     (= {:result :count} options) count-tree/*compiler*
     (or (= {:result :count :compile :jit} options)
-        (and (= {:compile :jit} options) (group-plan/candidate? form)))
+        (and (= {:compile :jit} options)
+             (or (planner/scalar-count-form form) (group-plan/candidate? form))))
     (or count-tree/jit-compiler
         (throw (ex-info "Runtime compilation requires a dynamic jank runtime" {})))
     :else (throw (ex-info "Unsupported prepared query options" {:options options}))))
@@ -488,18 +484,22 @@
   (checked database)
   (let [conn (store/connection database)
         compiler (when (seq options) (count-compiler form options))
-        binder (planner/prepare-inputs form)
-        current (when (and conn (empty? options) (not (neg? (:revision database))))
+        basis (when-not (= :count (:result options)) (planner/scalar-count-form form))
+        query-form (or basis form)
+        count? (or (some? basis) (= :count (:result options)))
+        binder (planner/prepare-inputs query-form)
+        current (when (and conn (not basis) (empty? options) (not (neg? (:revision database))))
                   (planner/prepare-current database form))
         point? (and current (vector? (first (:find (query/sections form)))))
         [conn saved guard] (prepared-source database conn point?)
         execute (fn [view inputs]
                   (checked view)
                   (when-not (vector? inputs) (throw (ex-info "Expected a vector of query inputs" {})))
-                  (if (seq options)
-                    (binding [count-tree/*compiler* compiler]
-                      (plan-query :execute (= :count (:result options)) form (cons view inputs) binder))
-                    (plan-query :execute false form (cons view inputs) binder)))]
+                  (let [result (if (seq options)
+                                 (binding [count-tree/*compiler* compiler]
+                                   (plan-query :execute count? query-form (cons view inputs) binder))
+                                 (plan-query :execute count? query-form (cons view inputs) binder))]
+                    (if basis (when (pos? result) result) result)))]
     (fn
       ([inputs]
        (when guard (store/check-view guard))
@@ -528,7 +528,7 @@
       ([view inputs] (execute (checked view) inputs)))))
 
 (defn prepare-q
-  "Prepare a row query, or use {:result :count} for count-query semantics.
+  "Prepare a Datalog query, including scalar count queries.
    A prepared count or grouped count can use :compile :jit on a dynamic jank runtime.
    For local unique point tuples of 1–10 fields, {:consume f} passes the
    fields to f as positional arguments in find order and returns its result.

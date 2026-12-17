@@ -38,7 +38,7 @@
                               (if (= clause '[(< ?commit ?receipt)]) [(list op '?commit '?receipt)] clause))
                             (:where (query/sections q))))]
       (assert (= (d/q form reference) (d/q form db)))
-      (assert (= (count (d/q form reference)) (d/count-query form db)))
+      (assert (= (count (d/q form reference)) ((d/prepare-q db form {:result :count}) db [])))
       (assert (= :cross-column-exists
                  (get-in (d/explain {} form db) [:preferred-access-plan :strategy])))))
   (assert (= :root-mask (get-in (d/explain {} q db) [:preferred-access-plan :existence])))

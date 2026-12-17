@@ -33,7 +33,7 @@
     (let [expected (d/q form ref) prepared (d/prepare-q db form)]
       (with-redefs [query/q (fn [& _] (throw (ex-info "Unexpected fallback" {})))]
         (assert (= expected (d/q form db) (prepared db [])) [form expected])
-        (assert (= (count expected) (d/count-query form db))))))
+        (assert (= (count expected) ((d/prepare-q db form {:result :count}) db []))))))
   (doseq [form [(dissoc ordered :with)
                 (assoc ordered :find '[?a (count-distinct ?b)])
                 (assoc all :where (conj edges '[(not= ?a ?c)]))]]

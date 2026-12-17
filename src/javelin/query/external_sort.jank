@@ -1,0 +1,240 @@
+(ns javelin.query.external-sort
+  "Stable external ordering and exact projected distinct over replay-free row producers."
+  (:require [javelin.columns.io :as io]
+            [javelin.query.spill :as spill]
+            [javelin.query.spill-io :as files]))
+
+(defn- merge-rows [paths order0 rf init]
+  (files/with-readers paths
+    (fn [readers]
+      (let [n (count readers)
+            base (loop [size 1] (if (< size n) (recur (* 2 size)) size))
+            heads (identity (object-array base))
+            winners (identity (object-array (* 2 base)))]
+        (letfn [(update-winner! [node]
+                  (let [left (aget winners (* 2 node))
+                        right (aget winners (inc (* 2 node)))]
+                    (aset winners node
+                          (cond
+                            (nil? left) right
+                            (nil? right) left
+                            (neg? (order0 (aget heads right) (aget heads left))) right
+                            :else left))))]
+          (dotimes [i n]
+            (when-let [head (files/read-row! (nth readers i))]
+              (aset heads i head)
+              (aset winners (+ base i) i)))
+          (loop [node (dec base)]
+            (when (pos? node)
+              (update-winner! node)
+              (recur (dec node))))
+          (loop [acc init]
+            (if-some [least (aget winners 1)]
+              (let [out (rf acc (aget heads least))]
+                (if (reduced? out)
+                  @out
+                  (let [head (files/read-row! (nth readers least))
+                        leaf (+ base least)]
+                    (aset heads least head)
+                    (aset winners leaf (when head least))
+                    (loop [node (quot leaf 2)]
+                      (when (pos? node)
+                        (update-winner! node)
+                        (recur (quot node 2))))
+                    (recur out))))
+              acc)))))))
+
+(defn- distinct-step [step]
+  (let [previous-hash (volatile! nil)
+        previous-key (volatile! nil)]
+    (fn [acc [h key :as row]]
+      (if (and (= @previous-hash h) (= @previous-key key))
+        acc
+        (do (vreset! previous-hash h)
+            (vreset! previous-key key)
+            (step acc row))))))
+
+(defn- ordered-distinct-record-step [step]
+  (let [previous (volatile! nil)]
+    (fn [acc record]
+      (let [row (nth record 1)
+            prior @previous
+            same? (and prior (let [other (nth prior 1)]
+                               (and (= other row) (= (hash other) (hash row)))))]
+       (if same?
+        acc
+        (do (vreset! previous record) (step acc record)))))))
+
+(defn- ordered-stage [opts phase order0 fold rf init]
+  (let [{:keys [budget-bytes fan-in on-stage] :as opts} (spill/limits opts)
+        ;; A merge holds one head per input and can also encode/decode a head.
+        ;; Charge a conservative estimate for every resident record.
+        max-record (quot budget-bytes (+ fan-in 2))
+        ;; Shorter sorted runs keep the working set cheaper to compare and
+        ;; reclaim. Merge admission still uses the full per-stage estimate.
+        run-buffer-bytes (min budget-bytes (* 256 1024))
+        levels (volatile! [])
+        buffer (volatile! (transient []))
+        buffered (volatile! 0)
+        largest (volatile! 0)
+        stats (volatile! {:phase phase :runs 0 :merge-runs 0 :bytes-written 0
+                          :peak-buffer-bytes 0 :peak-merge-bytes 0 :max-open-runs 0})
+        root (volatile! nil)]
+    (letfn [(new-run! [produce!]
+              (when-not @root
+                (vreset! root (files/open-stage! opts)))
+              (let [path (str @root "/" (:runs @stats))
+                    out (io/open-file path "wbx")]
+                (try
+                  (let [step (fn [n row] (+' n (files/write-row! out row)))
+                        step (case phase
+                               :distinct (distinct-step step)
+                               :ordered-distinct (ordered-distinct-record-step step)
+                               step)
+                        bytes (produce! step 0)]
+                    (vswap! stats update :bytes-written +' bytes)
+                    (vswap! stats update :runs inc)
+                    path)
+                  (finally (io/close-file out)))))
+            (merge! [paths]
+              (vswap! stats update :merge-runs inc)
+              (let [merged (new-run! #(merge!rf paths %1 %2))]
+                (doseq [path paths] (io/remove-file! path))
+                merged))
+            (merge!rf [runs step out]
+              (let [n (count runs)]
+                (vswap! stats update :peak-merge-bytes max (*' (+ n 2) @largest))
+                (vswap! stats update :max-open-runs max n)
+                (merge-rows runs order0 step out)))
+            (remember! [path]
+              (loop [level 0 path path]
+                (let [runs (conj (get @levels level []) path)]
+                  (if (= (count runs) fan-in)
+                    (do (vswap! levels assoc level [])
+                        (recur (inc level) (merge! runs)))
+                    (vswap! levels assoc level runs)))))
+            (drain-buffer! [step out]
+              (let [rows (persistent! @buffer)]
+                (vswap! stats update :peak-buffer-bytes max @buffered)
+                (vreset! buffer (transient []))
+                (vreset! buffered 0)
+                (reduce step out (sort order0 rows))))
+            (flush! []
+              (when (pos? @buffered)
+                (remember! (new-run! drain-buffer!))))
+            (append! [record bytes]
+              (when (and (pos? @buffered) (> (+' @buffered bytes) run-buffer-bytes))
+                (flush!))
+              (vswap! largest max bytes)
+              (vswap! buffer conj! record)
+              (vswap! buffered +' bytes))
+            (finish! []
+              (if (empty? @levels)
+                (drain-buffer! rf init)
+                (do
+                  (flush!)
+                  (loop [runs (into [] cat @levels)]
+                    (if (<= (count runs) fan-in)
+                      (merge!rf runs rf init)
+                      (recur (mapv (fn [part]
+                                     (if (= 1 (count part)) (first part) (merge! part)))
+                                   (partition-all fan-in runs))))))))]
+      (let [result (try
+                     (fold (fn [acc record]
+                             (let [bytes (files/record-bytes record)]
+                               (io/check (<= bytes max-record)
+                                         "Row exceeds bounded query spill record budget"
+                                         {:reason :spill-record-limit :phase phase :row-bytes bytes
+                                          :maximum max-record :budget-bytes budget-bytes})
+                               (append! record bytes))
+                             acc)
+                           nil)
+                     (finish!)
+                     (finally (when @root (files/remove-stage! @root))))]
+        (when on-stage (on-stage @stats))
+        result))))
+
+(defn- row-order [order0]
+  (fn [a b]
+    (let [c (if order0 (order0 (nth a 1) (nth b 1)) 0)]
+      (if (zero? c) (compare (nth a 0) (nth b 0)) c))))
+
+(defn- fused-row-order [order0 keys]
+  (fn [a b]
+    (or (when keys (files/compare-long-records keys a b))
+        (let [c (order0 (nth a 1) (nth b 1))]
+          (if (zero? c) (compare (nth a 0) (nth b 0)) c)))))
+
+(defn- distinct-order [a b]
+  (let [c (compare (nth a 0) (nth b 0))]
+    (if (zero? c)
+      (let [c (compare (nth a 1) (nth b 1))]
+        (if (zero? c) (compare (nth a 2) (nth b 2)) c))
+      c)))
+
+(def ^:private fusion-failure (atom nil))
+
+(defn fusion-unsupported?
+  "Recognize the private signal emitted before an ordered fusion produces output."
+  [error]
+  (identical? fusion-failure (:token (ex-data error))))
+
+(defn- fusion-scalar? [x]
+  (or (nil? x) (boolean? x) (char? x) (int? x)
+      (string? x) (keyword? x) (symbol? x)))
+
+(defn- ordered-distinct-step [rf]
+  (ordered-distinct-record-step (fn [acc [_ row]] (rf acc row))))
+
+(defn reduce-rows
+  "Reduce rows synchronously, accepting a producer (fn [step init]).
+   An ordered result breaks ties by encounter order. A distinct unordered
+   result has unspecified order. Early reduction closes and removes all runs."
+  ([opts order0 distinct? fold rf init]
+   (reduce-rows opts order0 distinct? fold rf init false))
+  ([opts order0 distinct? fold rf init fuse?]
+   (if-not (or order0 distinct?)
+     (fold rf init)
+     (let [{:keys [budget-bytes fan-in] :as opts} (spill/limits opts)
+           max-record (quot budget-bytes (+ fan-in 2))
+           serial (volatile! 0)
+           enumerate (fn [distinct?]
+                       (fn [step out]
+                         (fold (fn [acc row]
+                                 (let [i (vswap! serial inc')
+                                       record
+                                       (if distinct?
+                                         (let [bytes (files/row-bytes row)]
+                                           (io/check (<= bytes max-record)
+                                                     "Row exceeds bounded query spill record budget"
+                                                     {:reason :spill-record-limit :phase :distinct
+                                                      :row-bytes bytes :maximum max-record
+                                                      :budget-bytes budget-bytes})
+                                           [(hash row) (files/equality-key row) i row])
+                                         [i row])]
+                                   (step acc record)))
+                               out)))
+           distinct-fold (fn [step out]
+                           (ordered-stage opts :distinct distinct-order (enumerate true)
+                             (distinct-step (fn [acc [_ _ i row]] (step acc [i row])))
+                             out))]
+       (cond
+         (and fuse? order0 distinct?)
+         (ordered-stage opts :ordered-distinct (fused-row-order order0 (:order-keys opts))
+           (fn [step out]
+             (fold (fn [acc row]
+                     ;; Full-column ordering makes equal rows adjacent for
+                     ;; these scalar types. Validate before finish! emits.
+                     (when-not (and (vector? row) (every? fusion-scalar? row))
+                       (throw (ex-info "Ordered distinct requires scalar rows"
+                                       {:token fusion-failure})))
+                     (step acc [(vswap! serial inc') row]))
+                   out))
+           (ordered-distinct-step rf) init)
+
+         (or order0 (not distinct?))
+         (ordered-stage opts :sort (row-order order0)
+           (if distinct? distinct-fold (enumerate false))
+           (fn [acc [_ row]] (rf acc row))
+           init)
+         :else (distinct-fold (fn [acc [_ row]] (rf acc row)) init))))))

@@ -1,7 +1,8 @@
 (ns measure-automatic-columns
   "Compare automatic and explicit typed queries on a compacted STATS-CEB store."
   (:include "time.h" "cstdio")
-  (:require [javelin.core :as d]
+  (:require [count-workload :as workload]
+            [javelin.core :as d]
             [javelin.edn :as edn]))
 
 (defn nanos []
@@ -23,9 +24,8 @@
   (emit {:phase :opening :queries (count forms)})
   (d/with-conn [conn (d/create-conn path)]
     (let [snap (d/db conn)
-          options {:result :count}
-          auto (fn [q] (d/count-query q snap))
-          explicit (fn [q] (d/with-transactional-columns path #(d/count-query q %)))
+          auto (fn [q] (d/q q snap))
+          explicit (fn [q] (d/with-transactional-columns path #(d/q q %)))
           method (fn [report] (or (:typed-fallback-reason report)
                                  (get-in report [:selected-plan-alternative :method])))]
       (emit {:phase :classifying :revision (:revision snap) :base (:transactional-base snap)
@@ -35,9 +35,10 @@
             (d/with-transactional-columns path
               (fn [view]
                 (mapv (fn [{:keys [id query]}]
-                        {:id id :query query
-                         :explicit (method (d/explain options query view))
-                         :auto (method (d/explain options query snap))})
+                        (let [query (workload/scalar-count query)]
+                          {:id id :query query
+                           :explicit (method (d/explain {} query view))
+                           :auto (method (d/explain {} query snap))}))
                       forms)))
             fast (filterv #(and (= :weighted-tree (:auto %))
                                 (= :weighted-tree (:explicit %))) labels)

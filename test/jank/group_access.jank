@@ -64,7 +64,7 @@
     (assert (= expected actual) [args expected actual])
     (assert (= expected (binding [access/*strategy* :scan] (run db args))))
     (assert (= expected (binding [access/*strategy* :probe] (run db args))))
-    (assert (= (count actual) (apply d/count-query form db args)))
+    (assert (= (count actual) ((d/prepare-q db form {:result :count}) db args)))
     @trace))
 
 (def both {:link/user :index-probe :vote/user :index-probe})

@@ -3,6 +3,7 @@
   (:require [javelin.columns :as columns]
             [javelin.columns.io :as io]
             [javelin.core :as d]
+            [javelin.query :as query]
             [javelin.query.branch :as branch]
             [javelin.query.count-kernel :as kernel]
             [javelin.query.count-tree :as count-tree]))
@@ -14,8 +15,12 @@
         (.push_back bytes (cpp/cast cpp/char octet))))
     bytes))
 
+(defn- scalar-count [form]
+  (let [{:keys [find with] :as q} (query/sections form)]
+    (assoc q :find [(list 'count (first find)) '.] :with (vec (concat (rest find) with)))))
+
 (defn- equivalent! [db expected form]
-  (assert (= expected (count (d/q form db)) (d/count-query form db))))
+  (assert (= expected (count (d/q form db)) (or (d/q (scalar-count form) db) 0))))
 
 (defn- fast! [db expected form]
   (assert (= expected (count-tree/run form db)))
@@ -43,7 +48,7 @@
         ;; The post at -3 references a user outside the parent domain.
         (doseq [[cutoff expected] [[-3 0] [0 1] [9 3]]]
           (assert (= expected (count (d/q filtered-posts db cutoff))
-                     (d/count-query filtered-posts db cutoff)
+                     (or (d/q (scalar-count filtered-posts) db cutoff) 0)
                      (d/execute-prepared prepared [cutoff]))))
         (assert (:cached? (describe 9)))
         (assert (= {:compiles 1 :hits 5}
@@ -100,7 +105,7 @@
         (fast! db 0 '[:find ?p ?u :where [?p :post/user ?u] [?u :user/id _] [?p :post/absent _]])
         (fast! db 0 '[:find ?p ?u :where [?p :post/user ?u] [?u :user/id _]
                                        [?p :post/score ?score] [(< ?score 0)]])
-        (assert (= 9 (d/count-query '[:where [?p :post/user ?shared] [?c :comment/user ?shared]] db)))
+        (assert (= 9 (d/q '[:find (count ?p) . :with ?c :where [?p :post/user ?shared] [?c :comment/user ?shared]] db)))
         (doseq [[expected form] [[3 '[:find ?p :where [?p :post/user ?u] [?u :user/id _]
                                                     [?c :comment/user ?u]]]
                                  [5 '[:find ?p ?c ?u
@@ -119,8 +124,14 @@
                        :where (into '[[?u :user/id 1]] (map (fn [a] [a :post/user '?u])) posts)}
               sum {:find bucket-posts
                    :where (mapv (fn [a] [a :post/bucket '?k]) bucket-posts)}]
-          (assert (= 18446744073709551616N (d/count-query product db)))
-          (assert (= 9223372036854775808N (d/count-query sum db))))
+          (let [product-count (assoc product :find '[(count ?u) .] :with posts)
+                sum-count (assoc sum :find [(list 'count (first bucket-posts)) '.]
+                                 :with (vec (rest bucket-posts)))]
+            (doseq [form [product-count sum-count]]
+              (assert (= :weighted-tree (get-in (d/explain {} form db)
+                                                [:selected-plan-alternative :method]))))
+            (assert (= 18446744073709551616N (d/q product-count db)))
+            (assert (= 9223372036854775808N (d/q sum-count db)))))
         (let [directory (str path "/transactional")
               prepared (compiled! db)
               form '[:find ?p ?c ?u

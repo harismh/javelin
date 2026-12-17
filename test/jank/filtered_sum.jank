@@ -39,12 +39,12 @@
   (fn [db path]
     (check db q6 [[1000]])
     (assert (= :compiled-filtered-sum (:method (:preferred-access-plan (d/explain {} q6 db)))))
-    (assert (= 1 (d/count-query q6 db)))
+    (assert (= 1 ((d/prepare-q db q6 {:result :count}) db [])))
     (let [distinct (vec (concat (take 2 q6) (drop 4 q6)))]
       (check db distinct [[500]]))
     (let [empty-query (conj q6 '[(< ?quantity -100)])]
       (check db empty-query [])
-      (assert (zero? (d/count-query empty-query db))))
+      (assert (zero? ((d/prepare-q db empty-query {:result :count}) db []))))
     (let [root (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/sum-test"))]
       (try
         (d/with-conn [conn (d/create-conn (str root "/db") schema)]
@@ -66,12 +66,12 @@
               (check @conn q6 [[1950]])
               (doseq [[db answer] [[before 1000] [after 1450]]]
                 (check db q6 [[answer]])
-                (assert (= 1 (d/count-query q6 db)))
+                (assert (= 1 ((d/prepare-q db q6 {:result :count}) db [])))
                 (assert (= :immutable-row-arithmetic
                            (get-in (d/explain {} q6 db) [:preferred-access-plan :kernel])))
                 (let [empty-query (conj q6 '[(< ?quantity -100)])]
                   (check db empty-query [])
-                  (assert (zero? (d/count-query empty-query db)))))
+                  (assert (zero? ((d/prepare-q db empty-query {:result :count}) db [])))))
               (check before sum-form [[2400]])
               (check after sum-form [[-1794964446]]))))
         (finally (cpp/std.filesystem.remove_all

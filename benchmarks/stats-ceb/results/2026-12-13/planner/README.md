@@ -23,7 +23,7 @@ planner_store=/absolute/path/to/compacted/javelin-db
 planner_scratch=$(mktemp -d "$PWD/target/jank/planner.XXXXXX")
 mkdir "$planner_scratch/store"
 cp -c "$planner_store/data.mdb" "$planner_scratch/store/data.mdb"
-script/jank -O 3 run benchmarks/stats-ceb/planner.jank -- \
+JANK_MODULE_PATH="$PWD/benchmarks/stats-ceb" script/jank -O 3 run benchmarks/stats-ceb/planner.jank -- \
   "$planner_scratch/store" "$PWD/target/jank/stats-ceb/queries.edn" \
   > "$planner_scratch/paired.ednl"
 ```

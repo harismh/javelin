@@ -359,8 +359,9 @@ For query 2, a user with three qualifying comments and two qualifying
 badges contributes six rows. This is the translated query.
 
 ```clojure
-(d/count-query
- '[:find ?row_c ?row_b
+(d/q
+ '[:find (count ?row_c) .
+   :with ?row_b
    :where [?row_c :comments/Id ?pk_c]
           [?row_b :badges/Id ?pk_b]
           [?row_c :comments/UserId ?join_c_UserId]
@@ -407,7 +408,9 @@ Datalevin files is the warm-up. All medians exclude warm-ups.
 The [saved Javelin runs](results/2026-12-12/weighted/summary.json) used
 jank 0.1-alpha compiled ahead of time at `-O 3`. Each pass started a fresh
 [native process](stats_bench.jank), opened the memory-mapped columns once
-and timed each public `d/count-query` call with a monotonic clock.
+and timed each join count through the then-public `d/count-query` function
+with a monotonic clock. The current driver expresses the same distinct
+join basis with scalar `count` and `:with` in `d/q`.
 
 The default limit is eight seconds per query. After a timeout the runner
 stops its child process, reopens the snapshot and resumes at the next query.

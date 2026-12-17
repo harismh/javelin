@@ -2,6 +2,7 @@
   "Measure public transactions and fresh typed snapshots of STATS-CEB."
   (:include "time.h" "cstdio" "filesystem")
   (:require [clojure.string :as str]
+            [count-workload :as workload]
             [javelin.core :as d]
             [javelin.columns :as columns]
             [javelin.columns.overlay :as overlay]
@@ -32,7 +33,7 @@
                    (= (set (range 1 147)) (set (map :id queries)))
                    (every? #(and (sequential? (:query %)) (nat-int? (:expected-count %))) queries))
               "Unexpected STATS-CEB query corpus" {:directory directory})
-    queries))
+    (mapv #(update % :query workload/scalar-count) queries)))
 
 (defn- steps [directory]
   (let [steps (read-edn (str directory "/steps.edn"))]
@@ -115,7 +116,7 @@
           (require! typed? "Transactional benchmark exceeded the typed overlay budget" {:step step :run run})
           (mapv (fn [{:keys [id query expected-count]}]
                   (let [start (nanos)
-                        actual (d/count-query query view)
+                        actual (or (d/q query view) 0)
                         elapsed (- (nanos) start)
                         expected (if (zero? step) expected-count (get expected-counts id))]
                     (require! (and (integer? actual) (not (neg? actual))

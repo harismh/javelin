@@ -57,8 +57,7 @@
     (assert (= :grouped-count (:method report)) [form report])
     (assert (= expected actual) [form args expected actual])
     (assert (= actual ((d/prepare-q db form) db args)))
-    (assert (= (count actual) (apply d/count-query form db args)
-               ((d/prepare-q db form {:result :count}) db args)))
+    (assert (= (count actual) ((d/prepare-q db form {:result :count}) db args)))
     actual))
 
 (defn- verify-base [db ref]

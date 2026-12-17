@@ -167,7 +167,8 @@ Datalevin used Clojure 1.12.6 and GraalVM Community JDK 25.0.2.
   dereferences its open connection. Datalevin maintains its indexes on
   writes and may do further work inside the query call.
 - **Queries.** Each pass opens one fresh view, then runs 146 counts in
-  published order. Javelin calls `d/count-query`. Datalevin uses its own
+  published order. The archived Javelin runs called `d/count-query`. The current
+  driver uses scalar `count` in `d/q`. Datalevin uses its own
   STATS-CEB count executor with result caching disabled, plan reuse enabled,
   background sampling disabled and reservoir seed 396. The JVM uses a
   5 GiB maximum heap. Drivers check results outside the query timers.

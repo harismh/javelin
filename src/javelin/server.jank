@@ -296,10 +296,6 @@
                  (apply d/q query (db-view session view) inputs))]
       {:rows rows :events (when events @events)})
 
-    (and (= :datalog kind) (= op :count-query))
-    (let [[form inputs] args]
-      (apply d/count-query form (db-view session view) inputs))
-
     (and (= :datalog kind) (= op :explain))
     (let [[options form inputs] args]
       (apply d/explain options form (db-view session view) inputs))

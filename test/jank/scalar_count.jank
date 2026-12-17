@@ -1,0 +1,50 @@
+(ns scalar-count-test
+  (:require [javelin.core :as d]
+            [javelin.query :as query]))
+
+(def facts [[1 :kind :match] [2 :kind :match] [3 :kind :miss]
+            [1 :tag :a] [1 :tag :b] [2 :tag :a] [3 :tag :a]])
+
+(let [one '[:find (count ?e) . :where [?e :kind :match] [?e :tag ?tag]]
+      basis '[:find (count ?e) . :with ?tag ?tag ?e
+              :where [?e :kind :match] [?e :tag ?tag]]
+      parameter '[:find (count ?e) . :with ?tag :in $ ?kind
+                  :where [?e :kind ?kind] [?e :tag ?tag]]
+      shaped {:find '[(count ?e) .] :with '[?tag]
+              :where '[[?e :kind :match] [?e :tag ?tag]]}]
+  (assert (= 2 (d/q one facts)))
+  (assert (= 3 (d/q basis facts) (d/q shaped facts)))
+  (assert (= 3 (d/q parameter facts :match)))
+  (assert (nil? (d/q parameter facts :missing)))
+  (assert (= 1 (d/q parameter facts :miss)))
+  (assert (= 3 (query/q basis facts)))
+  (assert (map? (d/explain {} basis facts))))
+
+(let [database (d/init-db (mapv #(apply d/datom %) facts) nil {:kind {:db/valueType :db.type/keyword}
+                                 :tag {:db/valueType :db.type/keyword
+                                       :db/cardinality :db.cardinality/many}})
+      form '[:find (count ?e) . :with ?tag :in $ ?kind
+             :where [?e :kind ?kind] [?e :tag ?tag]]]
+  (try
+    (let [prepared (d/prepare-q database form)
+          jit (d/prepare-q database form {:compile :jit})
+          count-rows (d/prepare-q database form {:result :count})]
+      (assert (= 3 (d/execute-prepared prepared [:match])))
+      (assert (= 3 (d/execute-prepared prepared database [:match])))
+      (assert (nil? (d/execute-prepared prepared [:none])))
+      (assert (= 3 (d/execute-prepared jit [:match])))
+      (assert (nil? (d/execute-prepared jit [:none])))
+      (assert (= 1 (d/execute-prepared count-rows [:match])))
+      (assert (= 0 (d/execute-prepared count-rows [:none]))))
+    (finally (d/close-db database))))
+
+(let [form '[:find (count ?e) . :with ?unbound :where [?e :kind :match]]]
+  (assert (try (d/q form facts) false
+               (catch :default _ true))))
+
+(assert (= 2 (d/q '[:find (count-distinct ?e) .
+                     :with ?tag :where [?e :kind :match] [?e :tag ?tag]] facts)))
+(assert (= 3 (d/q '[:find (count ?e) . :with ?tag
+                     :where [?e :kind :match] [?e :tag ?tag] :limit 1] facts)))
+
+(println "scalar count passed")

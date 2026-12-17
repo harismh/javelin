@@ -1,0 +1,18 @@
+(ns reduce-demo
+  (:include "filesystem")
+  (:require [javelin.query :as query]
+            [javelin.query.spill :as spill]
+            [workload :as workload]))
+
+(let [[n directory] *command-line-args*
+      n (parse-long n)
+      [form inputs] (workload/parameters "ordered" n 0)]
+  (binding [spill/*options* {:directory directory :budget-bytes 65536 :fan-in 4 :on-stage prn}]
+    (let [prepared (query/prepare form inputs true)
+          plan (query/bounded-plan prepared)
+          [rows] (query/reduce-bounded prepared plan
+                   (partial workload/verify-row "ordered" n 0) [0 nil nil])]
+      (assert plan)
+      (assert (= n rows))
+      (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path directory)))
+      (println "Verified streamed rows" rows))))

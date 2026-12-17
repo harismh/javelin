@@ -77,6 +77,7 @@ M12 persists [incremental vector repairs](#m12-persist-incremental-vector-repair
 M13 reduces [graph repair and replay work](#m13-reduce-graph-repair-and-replay-work).
 M14 refreshes [replica vector graphs](#m14-incremental-replica-vector-refresh) from verified repairs.
 M15 reduces [vector repair traversal cost](#m15-reduce-vector-repair-traversal-cost).
+M16 bounds [general query intermediates](#m16-bound-general-query-intermediates).
 
 ## M0 Measure contention
 
@@ -499,6 +500,24 @@ M15 admitted all 64/s writes in both trials at both graph sizes.
 At 128/s it admitted 2,521–2,560 of 2,560 writes with 1,024 vectors,
 and 2,481–2,558 with 4,096. One larger trial ended 47 served commits
 behind after a full rollover and drained in 12.42 ms.
+
+## M16 Bound general query intermediates
+
+[ADR-0028](doc/adr/0028-bounded-general-joins.md) adds an automatic
+bounded path for eligible general joins and projected ordering. Hash blocks
+are bounded by estimated bytes, and private spools allow skewed and
+multiway joins to stream. Existing typed and selective plans retain
+priority. Unsupported forms keep the general evaluator. Returned results
+still occupy memory. The [bounded-query experiment](benchmarks/bounded/README.md)
+records the measured tradeoffs. On the skewed join, peak footprint fell
+57% and elapsed time fell 7% against M15. The 100,000-row sort reduced
+footprint by 42% and took 3.7 times as long.
+
+The [optimized follow-up](benchmarks/bounded/optimization.md) combines
+full-column ordered distinct into one sort stage, with bounded merge passes.
+At 100,000 rows it took 1.442 s and 193.2 MiB versus M15's 1.576 s and
+354.7 MiB. Original Datalevin took 0.102 s and 773.9 MiB. Duplicate-heavy
+inputs still lag M15. All 144 passes verified output and cleanup.
 
 ## How to evaluate a change
 

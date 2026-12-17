@@ -593,26 +593,23 @@ transaction reports.
 
 ### Inspecting query plans
 
-For an ordinary snapshot of imported columns, `d/q`, `d/count-query` and
+For an ordinary snapshot of imported columns, `d/q` and
 prepared queries can use the same typed execution paths as a borrowed
-view. Check the selected method with `d/explain`. Use `{}` for a row query
-and `{:result :count}` for a count. The explanation can include a
+view. Check the selected method with `d/explain`. The explanation can include a
 `:typed-fallback-reason` such as `:snapshot-not-current`. Passing an older
 snapshot to `d/execute-prepared` preserves its results across writes.
 
 ## Prepared counts
 
 Use the [comment and badge query](../../README.md#compiling-more-datalog-directly-to-jank)
-as `pairs` with a typed STATS-CEB snapshot `db`. The two-argument
-`d/prepare-q` returns rows as before. Pass `{:result :count}` for the
-same result as `d/count-query`.
+as `pairs` with a typed STATS-CEB snapshot `db`. The scalar count includes
+`?badge` in `:with` so each comment–badge pair contributes separately.
 
 ```clojure
-(def opts {:result :count})
-(def prepared (d/prepare-q db pairs opts))
+(def prepared (d/prepare-q db pairs))
 (d/execute-prepared prepared [1410445986])    ;; 10220614
 
-(def report (d/explain opts pairs db 1410445986))
+(def report (d/explain {} pairs db 1410445986))
 (def leaf (first (get-in report [:preferred-access-plan :branches])))
 (select-keys leaf [:columns :cutoff :shape :implementation :cached?])
 (:jank leaf)  ;; inspect the generated function form
@@ -626,7 +623,7 @@ its read callback. A closed view cannot supply data to a cached function.
 
 The default `:generated` implementation selects a native loop emitted when
 jank compiled the namespace. On the dynamic runtime, pass
-`{:result :count :compile :jit}` to both calls to compile the same form
+`{:compile :jit}` to both calls to compile the same form
 on the first cache miss. Standalone executables reject this option.
 `d/explain` shows the selected branches without populating the cache.
 Only the checked operation and reference width determine emitted code.
@@ -640,7 +637,7 @@ the general evaluator.
 | --- | --- |
 | Import | [Ingestion](../../src/javelin/columns/ingest.jank) encodes datoms as a fact stream. [`javelin.columns`](../../src/javelin/columns.jank) defines the layout, imports the stream in two passes and opens immutable snapshots. |
 | Column access | The [query source](../../src/javelin/columns/source.jank) provides scans, postings and cardinality estimates. [Transactional reads](../../src/javelin/columns/transactional.jank) borrow column groups from DLMDB and apply [overlays](../../src/javelin/columns/overlay.jank) for later writes. |
-| Datalog | The [general evaluator](../../src/javelin/query.jank) handles input bindings, rules, expressions, joins, aggregates, ordering, windows, pull and projected counts. On typed columns the [tree planner](../../src/javelin/query/semijoin.jank) can compute [minima](../../src/javelin/query/reduce_tree.jank) and [join counts](../../src/javelin/query/count_tree.jank) without producing the full join. |
+| Datalog | The [general evaluator](../../src/javelin/query.jank) handles input bindings, rules, expressions, joins, aggregates, ordering, windows, pull and projected counts. [Eligible joins and ordering](../../doc/adr/0028-bounded-general-joins.md) can use private disk spools. On typed columns the [tree planner](../../src/javelin/query/semijoin.jank) can compute [minima](../../src/javelin/query/reduce_tree.jank) and [join counts](../../src/javelin/query/count_tree.jank) without producing the full join. |
 | Search | [Datalog search](../../src/javelin/search.jank) uses snapshot text indexes and scans documents. Vector search defaults to exact float32 squared L2. Set `:approximate? true` to request [HNSW](../../src/javelin/search/vector_index.jank). The [standalone lexical engine](../../src/javelin/search/lexical.jank) persists term postings in named KV databases. |
 | Data operations | [Transactions](../../src/javelin/transaction.jank), [pull](../../src/javelin/pull.jank), [document operations](../../src/javelin/idoc.jank) and [text ranking](../../src/javelin/search/ranked_text.jank) run directly in jank. |
 | Native interop | [DLMDB](../../src/javelin/lmdb.jank), [file mapping](../../src/javelin/columns/io.jank) and [journal I/O](../../src/javelin/wal_file.jank) use jank's C and C++ interop. The small raw adapters expose platform constants, errno and atomic publication. |

@@ -29,7 +29,7 @@
       (let [expected (d/q incoming rows v)
             matches (filter #(= v (last %)) refs)]
         (assert (= expected (d/q incoming db v)))
-        (assert (= (count expected) (d/count-query incoming db v)
+        (assert (= (count expected) ((d/prepare-q db incoming {:result :count}) db [v])
                    (d/count-datoms db nil nil v)))
         (assert (= (d/q ordered rows v) (d/q ordered db v)))
         (assert (= (set matches) (set (triples (d/datoms db :vae v)))))

@@ -43,7 +43,7 @@
     (assert (= (d/entity expected id) (d/entity db id))))
   (doseq [form [minima joined]]
     (assert (= (d/q form expected) (d/q form db)))
-    (assert (= (d/count-query form expected) (d/count-query form db))))
+    (assert (= (count (d/q form expected)) ((d/prepare-q db form {:result :count}) db []))))
   (doseq [g [2 5 8 far-id]]
     (assert (= (d/datoms expected :vae g) (d/datoms db :vae g)))
     (let [incoming '[:find ?e ?a :in $ ?g :where [?e ?a ?g]]]

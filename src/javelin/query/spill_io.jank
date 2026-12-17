@@ -1,0 +1,404 @@
+(ns javelin.query.spill-io
+  "Private spill files and lossless records shared by bounded query stages."
+  (:include "bit" "cstdint" "cstdio" "cstdlib" "filesystem" "string" "cmath" "cstring"
+            "memory" "type_traits"
+            "jank/runtime/obj/number.hpp" "jank/runtime/obj/persistent_string.hpp"
+            "jank/runtime/obj/persistent_vector.hpp"
+            "jank/runtime/core/make_box.hpp" "jank/runtime/rtti.hpp")
+  (:require [javelin.columns.io :as io]
+            [javelin.edn :as edn]
+            [javelin.int64 :as int64]))
+
+(cpp/raw "
+namespace javelin_spill_io {
+int64_t bits(double value) { return std::bit_cast<int64_t>(value); }
+double real(int64_t value) { return std::bit_cast<double>(value); }
+bool write_word(FILE *file, int tag, int64_t value) {
+  unsigned char bytes[1 + sizeof(value)];
+  bytes[0] = static_cast<unsigned char>(tag);
+  std::memcpy(bytes + 1, &value, sizeof(value));
+  return fwrite(bytes, 1, sizeof(bytes), file) == sizeof(bytes);
+}
+bool read_word(FILE *file, int64_t *value) {
+  return fread(value, sizeof(*value), 1, file) == 1;
+}
+std::string read_text(FILE *file, size_t remaining) {
+  std::string result;
+  while (remaining) {
+    char block[4096];
+    size_t n = remaining < sizeof(block) ? remaining : sizeof(block);
+    if (fread(block, 1, n, file) != n) break;
+    result.append(block, n);
+    remaining -= n;
+  }
+  return result;
+}
+
+// Encode small integer/string records in one stdio call. Other shapes retain
+// the generic codec, including wide vectors and mixed scalar types.
+constexpr size_t compact_capacity = 255;
+int64_t compact_estimate(jank::runtime::object_ref value, unsigned depth) {
+  using namespace jank::runtime;
+  switch (value.get_type()) {
+    case object_type::integer:
+    case object_type::small_integer:
+      return 32;
+    case object_type::persistent_string: {
+      auto const size = expect_object<obj::persistent_string>(value)->data.size();
+      return size <= UINT32_MAX ? 64 + 6 * static_cast<int64_t>(size) : 0;
+    }
+    case object_type::persistent_vector: {
+      auto const &fields = expect_object<obj::persistent_vector>(value)->data;
+      if (depth == 4 || fields.size() > 16) return 0;
+      int64_t size = 96 + 72 * fields.size();
+      for (auto const field : fields) {
+        auto const item = compact_estimate(field, depth + 1);
+        if (!item) return 0;
+        size += item;
+      }
+      return size;
+    }
+    default: return 0;
+  }
+}
+
+jank::runtime::object_ref small_vector(jank::runtime::object_ref *fields, size_t n) {
+  using namespace jank::runtime;
+  using vector = obj::persistent_vector::value_type;
+  using tree = std::remove_cvref_t<decltype(std::declval<vector>().impl())>;
+  if constexpr (16 <= (size_t{1} << vector::bits_leaf)
+                && !vector::memory_policy::use_transient_rvalues) {
+    if (n == 0) return make_box<obj::persistent_vector>(vector{});
+    // This immutable leaf has no transient owner, as in point projection.
+    auto *tail = tree::node_t::make_leaf_n(n);
+    std::uninitialized_copy(fields, fields + n, tail->leaf());
+    return make_box<obj::persistent_vector>(
+      vector{tree{n, vector::bits_leaf, tree::empty_root(), tail}});
+  } else {
+    return make_box<obj::persistent_vector>(vector(fields, fields + n));
+  }
+}
+
+bool encode_compact(jank::runtime::object_ref value, unsigned char *&out,
+                    unsigned char const *end, unsigned depth) {
+  using namespace jank::runtime;
+  switch (value.get_type()) {
+    case object_type::small_integer:
+    case object_type::integer: {
+      if (end - out < 9) return false;
+      *out++ = 1;
+      int64_t const number = value.to_integer();
+      std::memcpy(out, &number, sizeof(number));
+      out += sizeof(number);
+      return true;
+    }
+    case object_type::persistent_string: {
+      auto const &text = expect_object<obj::persistent_string>(value)->data;
+      if (end - out < 2 || text.size() > static_cast<size_t>(end - out - 2)) return false;
+      *out++ = 2;
+      *out++ = static_cast<unsigned char>(text.size());
+      if (!text.empty()) std::memcpy(out, text.data(), text.size());
+      out += text.size();
+      return true;
+    }
+    case object_type::persistent_vector: {
+      auto const &fields = expect_object<obj::persistent_vector>(value)->data;
+      if (depth == 4 || fields.size() > 16 || end - out < 2) return false;
+      *out++ = 3;
+      *out++ = static_cast<unsigned char>(fields.size());
+      for (auto const field : fields) {
+        if (!encode_compact(field, out, end, depth + 1)) return false;
+      }
+      return true;
+    }
+    default: return false;
+  }
+}
+
+int64_t write_compact(FILE *file, jank::runtime::object_ref row) {
+  unsigned char bytes[2 + compact_capacity];
+  auto out = bytes + 2;
+  if (!encode_compact(row, out, bytes + sizeof(bytes), 0)) return 0;
+  auto const size = static_cast<size_t>(out - bytes);
+  bytes[0] = 6;
+  bytes[1] = static_cast<unsigned char>(size - 2);
+  return fwrite(bytes, 1, size, file) == size ? static_cast<int64_t>(size) : -1;
+}
+
+jank::runtime::object_ref decode_compact(unsigned char const *&in,
+                                        unsigned char const *end, unsigned depth) {
+  using namespace jank::runtime;
+  if (in == end) return jank_nil;
+  switch (*in++) {
+    case 1: {
+      if (end - in < 8) return jank_nil;
+      int64_t value;
+      std::memcpy(&value, in, sizeof(value));
+      in += sizeof(value);
+      return make_box(value);
+    }
+    case 2: {
+      if (in == end) return jank_nil;
+      size_t const n = *in++;
+      if (n > static_cast<size_t>(end - in)) return jank_nil;
+      auto const text = make_box(jtl::immutable_string_view{
+        reinterpret_cast<char const *>(in), n});
+      in += n;
+      return text;
+    }
+    case 3: {
+      if (depth == 4 || in == end) return jank_nil;
+      size_t const n = *in++;
+      if (n > 16 || n > static_cast<size_t>(end - in)) return jank_nil;
+      object_ref fields[16];
+      for (size_t i = 0; i < n; ++i) {
+        auto const field = decode_compact(in, end, depth + 1);
+        if (field.get_type() == object_type::nil) return jank_nil;
+        fields[i] = field;
+      }
+      return small_vector(fields, n);
+    }
+    default: return jank_nil;
+  }
+}
+
+jank::runtime::object_ref read_compact(FILE *file) {
+  using namespace jank::runtime;
+  auto const size = fgetc(file);
+  unsigned char bytes[compact_capacity];
+  if (size <= 0 ||
+      fread(bytes, 1, size, file) != static_cast<size_t>(size)) return jank_nil;
+  unsigned char const *in = bytes;
+  auto const value = decode_compact(in, bytes + size, 0);
+  if (in != bytes + size) return jank_nil;
+  return value;
+}
+
+jank::runtime::object_ref compare_long_records(jank::runtime::object_ref keys,
+                                              jank::runtime::object_ref left,
+                                              jank::runtime::object_ref right) {
+  using namespace jank::runtime;
+  auto const &a = expect_object<obj::persistent_vector>(left)->data;
+  auto const &b = expect_object<obj::persistent_vector>(right)->data;
+  if (a.size() != 2 || b.size() != 2) return jank_nil;
+  auto const &ar = expect_object<obj::persistent_vector>(a[1])->data;
+  auto const &br = expect_object<obj::persistent_vector>(b[1])->data;
+  auto const &order = expect_object<obj::persistent_vector>(keys)->data;
+  auto const is_long = [](object_ref x) {
+    auto const type = x.get_type();
+    return type == object_type::integer || type == object_type::small_integer;
+  };
+  for (auto const spec : order) {
+    auto const &pair = expect_object<obj::persistent_vector>(spec)->data;
+    auto const index = static_cast<size_t>(pair[0].to_integer());
+    if (index >= ar.size() || index >= br.size()) return jank_nil;
+    auto const av = ar[index];
+    auto const bv = br[index];
+    if (!is_long(av) || !is_long(bv)) return jank_nil;
+    auto const x = av.to_integer();
+    auto const y = bv.to_integer();
+    if (x != y) {
+      auto const cmp = x < y ? -1 : 1;
+      return make_box(pair[1].to_integer() != 0 ? -cmp : cmp);
+    }
+  }
+  if (!is_long(a[0]) || !is_long(b[0])) return jank_nil;
+  auto const x = a[0].to_integer();
+  auto const y = b[0].to_integer();
+  return make_box((x > y) - (x < y));
+}
+
+
+}")
+
+(defn open-stage! [{:keys [directory]}]
+  (let [parent (or directory (.string (cpp/std.filesystem.temp_directory_path)))
+        root (io/create-staging! (str parent "/javelin-query"))]
+    root))
+
+(defn remove-stage! [root]
+  (cpp/std.filesystem.remove_all (cpp/std.filesystem.path root))
+  nil)
+
+(defn with-stage [opts f]
+  (let [root (open-stage! opts)]
+    (try (f root)
+         (finally (remove-stage! root)))))
+
+(defn with-readers [paths f]
+  (letfn [(open [remaining handles]
+            (if-let [path (first remaining)]
+              (let [file (io/open-file path "rb")]
+                (try (open (next remaining) (conj handles file))
+                     (finally (io/close-file file))))
+              (f handles)))]
+    (open paths [])))
+
+(defn- unsupported [x]
+  (throw (ex-info "Value cannot be represented in a bounded query"
+                  {:reason :unsupported-spill-value :type (type x)})))
+
+(defn row-bytes [x]
+  (cond
+    (int? x) 32
+    (string? x) (let [s (cpp/cast cpp/jtl.immutable_string x)]
+                  (+' 64 (*' 6 (long (.size s)))))
+    (or (keyword? x) (symbol? x))
+    (+' 64 (row-bytes (name x)) (row-bytes (namespace x)))
+    (map? x) (reduce-kv (fn [n k v] (+' n 112 (row-bytes k) (row-bytes v))) 128 x)
+    (or (vector? x) (list? x) (set? x))
+    (reduce (fn [n v] (+' n 72 (row-bytes v))) 96 x)
+    (integer? x) (+' 64 (*' 4 (count (str x))))
+    (double? x) (if (cpp/std.isnan (cpp/double x)) (unsupported x) 64)
+    (or (nil? x) (boolean? x) (char? x) (uuid? x)) 64
+    :else (unsupported x)))
+
+(defn record-bytes
+  "Use the same estimate as row-bytes for compact shapes."
+  [row]
+  (let [bytes (cpp/javelin_spill_io.compact_estimate row 0)]
+    (if (cpp/== bytes 0) (row-bytes row) (long bytes))))
+
+(declare encode-value decode-value)
+
+(defn- encode-value [x canonical?]
+  (let [encode #(encode-value % canonical?)]
+    (cond
+      (int? x) x
+      (string? x) x
+      (or (keyword? x) (symbol? x))
+      [(if (keyword? x) :keyword :symbol) (namespace x) (name x)]
+      (double? x)
+      (let [v (cpp/double x)]
+        (when (cpp/std.isnan v) (unsupported x))
+        [:double (if (and canonical? (zero? x)) 0 (long (cpp/javelin_spill_io.bits v)))])
+      (integer? x) (if (and canonical? (int64/fits? x)) (long x) [:integer (str x)])
+      (char? x) [:char (int x)]
+      (uuid? x) [:uuid (str x)]
+      (map? x)
+      (let [pairs (mapv (fn [[k v]] [(encode k) (encode v)]) x)]
+        [:map (if canonical? (vec (sort-by edn/encode pairs)) pairs)])
+      (set? x)
+      (let [values (mapv encode x)]
+        [:set (if canonical? (vec (sort-by edn/encode values)) values)])
+      (or (vector? x) (list? x))
+      [(if (or canonical? (vector? x)) :vector :list) (mapv encode x)]
+      (or (nil? x) (boolean? x)) x
+      :else (unsupported x))))
+
+(defn- decode-value [x]
+  (if (vector? x)
+    (let [[tag data extra] x]
+      (case tag
+        :double (cpp/javelin_spill_io.real (cpp/int64_t data))
+        :integer (bigint data)
+        :keyword (keyword data extra)
+        :symbol (symbol data extra)
+        :char (char data)
+        :uuid (edn/read-string (str "#uuid " (pr-str data)))
+        :vector (mapv decode-value data)
+        :list (apply list (mapv decode-value data))
+        :set (into #{} (map decode-value) data)
+        :map (into {} (map (fn [[k v]] [(decode-value k) (decode-value v)])) data)
+        (throw (ex-info "Invalid bounded query spill record" {:tag tag}))))
+    x))
+
+(defn equality-key
+  "A canonical key for equality of supported values in projection distinct."
+  [row]
+  (edn/encode (encode-value row true)))
+
+(defn compare-long-records
+  "Compare [serial row] sort records in configured order over fixed longs."
+  [keys a b]
+  (cpp/javelin_spill_io.compare_long_records keys a b))
+
+(defn- write-text! [handle tag text]
+  (let [data (cpp/cast cpp/jtl.immutable_string text)
+        file (cpp/unbox (:* FILE) handle)
+        size (.size data)]
+    (io/check (and (cpp/javelin_spill_io.write_word file (cpp/int tag) (cpp/int64_t size))
+                   (cpp/== size (cpp/fwrite (.data data) 1 size file)))
+              "Cannot write bounded query spill text" {})
+    (+' 9 (long size))))
+
+(defn- write-word! [handle tag value]
+  (let [file (cpp/unbox (:* FILE) handle)]
+    (io/check (cpp/javelin_spill_io.write_word file (cpp/int tag) (cpp/int64_t value))
+              "Cannot write bounded query spill word" {}))
+  9)
+
+(defn- write-value! [handle value]
+  ;; Runs are private to this execution, so fixed-width words use host byte
+  ;; order. Only uncommon leaf types need the EDN reader.
+  (cond
+    (int? value) (write-word! handle 1 value)
+    (string? value) (write-text! handle 2 value)
+    (vector? value) (reduce (fn [n cell] (+' n (write-value! handle cell)))
+                            (write-word! handle 3 (count value)) value)
+    (double? value) (do (when (cpp/std.isnan (cpp/double value)) (unsupported value))
+                        (write-word! handle 4 (long (cpp/javelin_spill_io.bits (cpp/double value)))))
+    :else (write-text! handle 5 (edn/encode (encode-value value false)))))
+
+(defn write-row! [handle row]
+  (let [file (cpp/unbox (:* FILE) handle)
+        written (cpp/javelin_spill_io.write_compact file row)]
+    (io/check (cpp/>= written 0) "Cannot write compact bounded query spill row" {})
+    (if (cpp/== written 0)
+      (write-value! handle row)
+      (long written))))
+
+(defn- read-word! [handle]
+  (let [file (cpp/unbox (:* FILE) handle)
+        word (cpp/int64_t)]
+    (io/check (cpp/javelin_spill_io.read_word file (cpp/& word))
+              "Incomplete bounded query spill word" {})
+    (long word)))
+
+(defn- read-length! [handle]
+  (let [n (read-word! handle)]
+    (io/check (not (neg? n)) "Invalid bounded query spill length" {})
+    n))
+
+(defn- read-text! [handle]
+  (let [n (read-length! handle)
+        file (cpp/unbox (:* FILE) handle)
+        text (cpp/javelin_spill_io.read_text file (cpp/size_t n))]
+    (io/check (cpp/== (.size text) (cpp/size_t n)) "Incomplete bounded query spill text" {})
+    text))
+
+(defn- read-tag! [handle]
+  (let [file (cpp/unbox (:* FILE) handle)
+        tag (cpp/fgetc file)]
+    (when (cpp/< tag 0)
+      (io/check (and (zero? (cpp/ferror file)) (not (zero? (cpp/feof file))))
+                "Cannot read bounded query spill record" {}))
+    tag))
+
+(declare read-value!)
+
+(defn- read-vector! [handle]
+  (let [n (read-length! handle)]
+    (loop [i (identity 0) out (transient [])]
+      (if (= i n) (persistent! out)
+        (recur (inc i) (conj! out (read-value! handle (read-tag! handle))))))))
+
+(defn- read-value! [handle tag]
+  (case tag
+    1 (read-word! handle)
+    2 (read-text! handle)
+    3 (read-vector! handle)
+    4 (cpp/javelin_spill_io.real (cpp/int64_t (read-word! handle)))
+    5 (decode-value (edn/read-string (read-text! handle)))
+    (throw (ex-info "Invalid bounded query spill tag" {:tag tag}))))
+
+(defn read-row! [handle]
+  (let [tag (read-tag! handle)]
+    (when-not (neg? tag)
+      (case tag
+        3 (read-vector! handle)
+        6 (let [file (cpp/unbox (:* FILE) handle)
+                row (cpp/javelin_spill_io.read_compact file)]
+            (io/check (vector? row) "Invalid compact bounded query spill row" {})
+            row)
+        (throw (ex-info "Invalid bounded query spill row" {:tag tag}))))))

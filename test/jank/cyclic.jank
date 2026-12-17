@@ -38,8 +38,8 @@
                     query/count-query (fn [& _] (throw (ex-info "Fell back to count" {:form form})))]
         (assert (= expected (apply d/q form db args)) [form args expected])
         (assert (= expected (prepared db args)) [form args])
-        (assert (= (count expected) (apply d/count-query form db args))))))
-  (assert (= (count (d/q all ref)) (d/count-query {:where ring} db)))
+        (assert (= (count expected) ((d/prepare-q db form {:result :count}) db args))))))
+  (assert (= (count (d/q all ref)) (d/q {:find '[(count ?a) .] :with '[?b ?c] :where ring} db)))
   (let [stats (atom [])]
     (binding [spill/*options* {:budget-bytes 768 :fan-in 2 :directory root}
               grouped/*observe-spill* #(swap! stats conj %)]

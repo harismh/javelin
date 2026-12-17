@@ -1,0 +1,38 @@
+(ns bounded-bench
+  (:include "filesystem" "time.h" "cstdint" "cstdio")
+  (:require [javelin.core :as d]
+            [javelin.query.spill :as spill]
+            [workload :as w]))
+
+(defn ns-now []
+  (let [t (cpp/timespec)]
+    (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& t))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec t)) (cpp/int64_t 1000000000))
+                  (cpp/int64_t (.-tv_nsec t))))))
+
+(defn line! [& fields]
+  (println (w/csv-line fields))
+  (cpp/fflush cpp/nullptr))
+
+(defn stage! [s]
+  (line! "stage" (name (or (:phase s) (:stage s))) (get s :runs 0) (get s :merge-runs 0)
+           (get s :bytes-written 0) (get s :peak-buffer-bytes 0)
+           (get s :peak-merge-bytes 0) (get s :max-open-runs 0)
+           (get s :hash-blocks 0) (get s :right-replays 0)))
+
+(defn -main [& [_ workload n skew iterations budget directory-name]]
+  (let [[n skew iterations budget] (mapv parse-long [n skew iterations budget])
+        [form args expected] (w/parameters workload n skew)
+        opts (cond-> {:directory directory-name :on-stage stage!}
+               (pos? budget) (assoc :budget-bytes budget :fan-in 4))]
+    (line! "ready")
+    (dotimes [pass (inc iterations)]
+      (line! "begin" pass)
+      (let [started (ns-now)
+            rows (binding [spill/*options* opts] (apply d/q form args))
+            elapsed (- (ns-now) started)
+            _ (line! "measured" pass)
+            observed (w/verify-result workload n skew expected rows)]
+        (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path directory-name)))
+        (line! "end" pass observed elapsed)))
+    (line! "done")))

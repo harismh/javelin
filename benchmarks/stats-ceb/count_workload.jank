@@ -1,0 +1,7 @@
+(ns count-workload
+  "Express the published STATS join basis as an ordinary scalar Datalog count."
+  (:require [javelin.query :as query]))
+
+(defn scalar-count [form]
+  (let [{[first-id & more] :find :as parsed} (query/sections form)]
+    (assoc parsed :find [(list 'count first-id) '.] :with (vec more))))

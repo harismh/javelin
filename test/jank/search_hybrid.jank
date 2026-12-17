@@ -49,7 +49,7 @@
     (assert (= (:revision db) (:index-revision plan)))
     (assert (= expected (apply d/q form db args)))
     (assert (= expected ((d/prepare-q db form) db args)))
-    (assert (= (apply d/count-query form scan args) (apply d/count-query form db args)))
+    (assert (= (count (apply d/q form scan args)) ((d/prepare-q db form {:result :count}) db args)))
     (assert (= :hybrid (get-in (apply d/explain {:result :count} form db args)
                                [:selected-plan-alternative :method])))
     expected))
@@ -62,8 +62,8 @@
                   :where [(fulltext $ :body ?word) [[?e _ _]]] [?e :rank ?r] [(>= ?r ?min)]]]]
     (verify db form ["red" 10]))
   (verify db words ["missing" 0])
-  (let [form '[:where [(fulltext $ :body "red") [[?e _ _]]] [?e :team 10]]]
-    (assert (= (d/count-query form (dissoc db :search-indexes)) (d/count-query form db)))))
+  (let [form '[:find (count ?e) . :where [(fulltext $ :body "red") [[?e _ _]]] [?e :team 10]]]
+    (assert (= (d/q form (dissoc db :search-indexes)) (d/q form db)))))
 
 (defn verify-mixed [db]
   (verify-words db)
