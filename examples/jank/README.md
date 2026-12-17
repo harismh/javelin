@@ -223,6 +223,13 @@ Small insertion and replacement windows repair the graph incrementally.
 Deletions or windows exceeding half the base node count (with a minimum
 threshold of 64) trigger a full rebuild. Maintenance runs on the calling
 thread outside the writer. Approximate rankings may change after repair.
+For saved indexes, small repairs can be stored as node records and
+replayed on reopen. Full rebuilds and periodic checkpoints replace the
+saved base. The chain is capped at 32 patches and 16 MiB of patch
+payload, and each patch must be smaller than the full base. A published
+receipt reports `:persistence :patch` or `:base`, `:graph-bytes` and
+`:patch-depth`. See [ADR-0025](../../doc/adr/0025-incremental-vector-persistence.md)
+and the [persistence benchmark](../../benchmarks/search/vector-persistence.md).
 
 ## Loopback service
 

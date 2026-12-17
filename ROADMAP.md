@@ -73,6 +73,7 @@ to the same schedule. M8 tests [replica replay on small maps](#m8-pause-replica-
 M9 measures [saving and reopening Datalog search indexes](#m9-persist-datalog-search-indexes).
 M10 moves [vector graph construction outside the writer](#m10-rebuild-vector-graphs-outside-the-writer).
 M11 adds [bounded vector maintenance](#m11-bounded-vector-maintenance).
+M12 persists [incremental vector repairs](#m12-persist-incremental-vector-repairs).
 
 ## M0 Measure contention
 
@@ -420,6 +421,25 @@ checkpoints scored 1.00 in all eight M11 trials across 16 probes each.
 These checkpoints do not measure recall during active updates.
 
 [ADR-0024 · Bounded vector maintenance](doc/adr/0024-bounded-vector-maintenance.md)
+
+## M12 Persist incremental vector repairs
+
+Persist changed HNSW nodes and their rewired neighbors as repair records
+under a saved base. Restore the exact topology before applying later
+logical edits. Full rebuilds and bounded-chain checkpoints retain the
+full-generation path.
+
+[Codec tests](test/jank/vector_patch.jank) exercise existing deltas,
+neighbor-only changes, reversions and invalid records.
+[ADR-0025 · Persist incremental vector graph repairs](doc/adr/0025-incremental-vector-persistence.md)
+
+In the [fixed-edit experiment](benchmarks/search/vector-persistence.md),
+40 repairs reduced combined edit and publication WAL growth by 65%.
+Median preparation rose from 63.05 to 81.53 ms, while publication
+remained about 0.72 ms. Reopening after 32 patches took 60.18 ms versus
+16.76 ms for a full base. The mixed run also showed lower acceptance
+and higher ANN latency at 512 offered writes/s. The savings favor
+write volume at the expense of preparation and reopen time.
 
 ## How to evaluate a change
 

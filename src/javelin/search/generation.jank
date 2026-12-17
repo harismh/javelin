@@ -2,7 +2,8 @@
   "Opt-in immutable search generations in the same native transaction as
    the Datalog header. A marker names a changed entity, never its old value."
   (:include "jtl/immutable_string.hpp" "zlib.h")
-  (:require [javelin.lmdb :as lmdb]
+  (:require [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
             [javelin.query :as query]
             [javelin.search.fulltext :as text]
             [javelin.search.snapshot :as snapshot]
@@ -10,6 +11,11 @@
 
 (def ^:private prefix "javelin/search/")
 (defn- blob-key [id] (str prefix "base/" id))
+(defn- patch-key [id] (str prefix "patch/" id))
+(defn- link-key [id] (str prefix "link/" id))
+(def ^:private max-patches 32)
+(def ^:private max-patch-bytes (* 16 1024 1024))
+
 (defn- edits-prefix [id] (str prefix "edit/" id "/"))
 
 (defn- fingerprint [data]
@@ -62,8 +68,47 @@
       :attributes (set (keys entries))}
      (assoc db :search-generation {:version 1 :through (:revision db) :entries entries})]))
 
-(defn- retire! [txn id]
-  (lmdb/store! txn (blob-key id) nil)
+(defn- require-valid [condition]
+  (when-not condition
+    (throw (ex-info "Invalid derived search generation" {:op :search-generation}))))
+
+(defn- generation-id? [value]
+  (and (string? value)
+       (re-matches #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" value)))
+
+(defn- stamp? [stamp]
+  (and (vector? stamp) (= 2 (count stamp)) (every? nat-int? stamp)))
+
+(defn- head-stamps? [stamps]
+  (and (vector? stamps) (= 2 (count stamps)) (every? stamp? stamps)))
+
+(defn- read-chain [txn {:keys [id root-id patch-depth patch-bytes head-stamps]}]
+  ;; Only the capped chain is traversed. Ordinary row writes and small
+  ;; publications keep a constant-size descriptor in the Datalog header.
+  (when root-id
+    (require-valid (and (generation-id? root-id) (nat-int? patch-depth)
+                        (<= 1 patch-depth max-patches)
+                        (nat-int? patch-bytes) (<= patch-bytes max-patch-bytes)))
+    (loop [id id stamps head-stamps left patch-depth bytes patch-bytes seen #{} ordered ()]
+      (if (zero? left)
+        (do (require-valid (and (= id root-id) (nil? stamps) (zero? bytes))) ordered)
+        (do
+          (require-valid (and (generation-id? id) (not= id root-id)
+                              (not (contains? seen id)) (head-stamps? stamps)))
+          (let [[stamp link-stamp] stamps
+                raw (lmdb/lookup txn (link-key id))]
+            (require-valid (and raw (= link-stamp (fingerprint raw))
+                                (<= 1 (first stamp) bytes)))
+            (let [link (edn/read-string raw)]
+              (require-valid (and (vector? link) (= 2 (count link))))
+              (recur (first link) (second link) (dec left) (-' bytes (first stamp))
+                     (conj seen id) (conj ordered [id stamp])))))))))
+
+(defn- retire! [txn {:keys [id root-id] :as descriptor}]
+  (doseq [[patch _] (read-chain txn descriptor)]
+    (lmdb/store! txn (patch-key patch) nil)
+    (lmdb/store! txn (link-key patch) nil))
+  (lmdb/store! txn (blob-key (or root-id id)) nil)
   (lmdb/delete-prefix! txn (edits-prefix id)))
 
 (defn- mark-ids! [txn descriptor ids]
@@ -78,28 +123,53 @@
     (assoc descriptor :edits n)))
 
 (defn prepare-vector
-  "Encode a replacement base for a saved vector generation without a writer.
-   The descriptor records the source revision, before any rebased edits."
+  "Prepare a bounded graph repair or a complete replacement outside the writer."
   [db attr replacement]
-  (when-let [saved (get-in db [:search-generation :entries attr])]
+  (when-let [{:keys [id root-id stamp patch-depth patch-bytes head-stamps] :as saved}
+             (get-in db [:search-generation :entries attr])]
     (when (seq (:delta replacement))
       (throw (ex-info "Expected a compact vector generation" {:attr attr})))
-    (assoc (encode db attr 'vec-neighbors replacement) :replaces (:id saved))))
+    (let [depth (or patch-depth 0)
+          used (or patch-bytes 0)
+          blob (when (and (< depth max-patches) (< used max-patch-bytes))
+                 (vectors/freeze-patch (get-in db [:search-indexes attr :index]) replacement))
+          patch-stamp (when blob (fingerprint blob))]
+      (assoc
+        (if (and patch-stamp (< (first patch-stamp) (first stamp))
+                 (<= (+' used (first patch-stamp)) max-patch-bytes))
+          (let [next-id (str (random-uuid))
+                link (edn/encode [id head-stamps])]
+            {:blob blob :link link
+             :descriptor (assoc saved :id next-id :root-id (or root-id id)
+                                :base (:revision db) :edits 0 :patch-depth (inc depth)
+                                :patch-bytes (+' used (first patch-stamp))
+                                :head-stamps [patch-stamp (fingerprint link)])})
+          (encode db attr 'vec-neighbors replacement))
+        :replaces id))))
+
+(defn publication-stats [{:keys [link descriptor] :as prepared}]
+  (when prepared
+    {:persistence (if link :patch :base)
+     :graph-bytes (first (if link (first (:head-stamps descriptor)) (:stamp descriptor)))
+     :patch-depth (:patch-depth descriptor 0)}))
 
 (defn publish-vector!
-  "Install the prepared base and mark the rebased index's exact delta.
-   The caller guards graph and saved generation identity and publishes the
-   resulting header and in-memory index with this transaction."
-  [txn db attr rebased prepared]
+  "Install a prepared generation and record the rebased index's exact delta."
+  [txn db attr rebased {:keys [link blob descriptor replaces] :as prepared}]
   (let [saved (get-in db [:search-generation :entries attr])]
     (if (and saved prepared)
       (do
-        (when-not (= (:id saved) (:replaces prepared))
+        (when-not (= (:id saved) replaces)
           (throw (ex-info "Saved vector generation changed" {:op :search-generation :attr attr})))
-        (let [descriptor (mark-ids! txn (install! txn prepared) (keys (:delta rebased)))]
-          (retire! txn (:id saved))
+        (if link
+          (do (lmdb/store! txn (patch-key (:id descriptor)) blob)
+              (lmdb/store! txn (link-key (:id descriptor)) link)
+              (lmdb/delete-prefix! txn (edits-prefix replaces)))
+          (do (install! txn prepared)
+              (retire! txn saved)))
+        (let [next (mark-ids! txn descriptor (keys (:delta rebased)))]
           (-> db
-              (assoc-in [:search-generation :entries attr] descriptor)
+              (assoc-in [:search-generation :entries attr] next)
               (assoc-in [:search-generation :through] (:revision db)))))
       db)))
 
@@ -114,11 +184,11 @@
                   old (get-in before [:search-indexes attr :index])]
               (cond
                 (nil? index)
-                (do (retire! txn (:id descriptor)) (dissoc out attr))
+                (do (retire! txn descriptor) (dissoc out attr))
                 ;; A new graph has a different topology and suppression set.
                 ;; Persist that generation once, leaving other attributes alone.
                 (and (= operator 'vec-neighbors) (not (identical? (:graph old) (:graph index))))
-                (do (retire! txn (:id descriptor))
+                (do (retire! txn descriptor)
                     (assoc out attr (encode! txn after attr entry)))
                 (get edits attr)
                 (assoc out attr (mark-ids! txn descriptor (into #{} (map :e) (get edits attr))))
@@ -127,10 +197,6 @@
     (if (seq changed)
       (assoc after :search-generation (assoc manifest :entries changed :through (:revision after)))
       (dissoc after :search-generation))))
-
-(defn- require-valid [condition]
-  (when-not condition
-    (throw (ex-info "Invalid derived search generation" {:op :search-generation}))))
 
 (defn- read-edits [txn db {:keys [id edits]}]
   (let [base (edits-prefix id)
@@ -143,11 +209,21 @@
     (require-valid (= edits (count ids)))
     ids))
 
-(defn- restore [txn db attr op {:keys [id base stamp spec] :as descriptor}]
-  (require-valid (and (string? id) (= 36 (count id))
+(defn- restore-vector [txn db attr blob descriptor]
+  (let [dimensions (get-in db [:opts :vector-opts :dimensions] 128)]
+    (reduce (fn [index [id stamp]]
+              (let [body (lmdb/lookup txn (patch-key id))]
+                (require-valid (and body (= stamp (fingerprint body))))
+                (vectors/apply-patch index body attr dimensions)))
+            (vectors/thaw blob attr dimensions) (read-chain txn descriptor))))
+
+(defn- restore [txn db attr op {:keys [id base stamp spec root-id patch-depth patch-bytes head-stamps] :as descriptor}]
+  (require-valid (and (generation-id? id) (stamp? stamp)
+                      (if root-id (= op 'vec-neighbors)
+                        (not (or patch-depth patch-bytes head-stamps)))
                       (= attr (:attr descriptor)) (= spec (get-in db [:schema attr]))
                       (nat-int? base) (<= base (:revision db))))
-  (let [blob (lmdb/lookup txn (blob-key id))]
+  (let [blob (lmdb/lookup txn (blob-key (or root-id id)))]
     (require-valid (and blob (= stamp (fingerprint blob))))
     (let [ids (read-edits txn db descriptor)
           index
@@ -157,7 +233,7 @@
               (if (empty? ids) saved
                 (text/apply-updates saved db attr (map (fn [e] {:e e :a attr}) ids))))
             vec-neighbors
-            (let [saved (vectors/thaw blob attr (get-in db [:opts :vector-opts :dimensions] 128))]
+            (let [saved (restore-vector txn db attr blob descriptor)]
               (if (empty? ids) saved
                 (vectors/apply-updates saved db attr
                   (map (fn [e]

@@ -119,7 +119,13 @@ int level(uint64_t id) {
             (recur (next remaining) (conj selected candidate) rejected)
             (recur (next remaining) selected (conj rejected candidate))))))))
 
-(defn- insert-node [{:keys [vectors links entry level] :as graph} eid]
+(defn- touch! [touched eid]
+  (when touched (vswap! touched conj eid)))
+
+(defn- insert-node
+  ([graph eid] (insert-node graph eid nil))
+  ([{:keys [vectors links entry level] :as graph} eid touched]
+  (touch! touched eid)
   (let [new-level (level-for eid)
         links (assoc links eid (vec (repeat (inc new-level) #{})))]
     (if (nil? entry)
@@ -137,6 +143,7 @@ int level(uint64_t id) {
                       links (assoc-in links [eid layer] selected)
                       links (reduce
                               (fn [out neighbor]
+                                (touch! touched neighbor)
                                 (let [adjacent (conj (get-in out [neighbor layer] #{}) eid)]
                                   (assoc-in out [neighbor layer]
                                             (if (> (count adjacent) (layer-degree layer))
@@ -146,7 +153,7 @@ int level(uint64_t id) {
                   (recur (dec layer) (second (first near)) links))))]
         (assoc graph :links links
                      :entry (if (> new-level level) eid entry)
-                     :level (max new-level level))))))
+                     :level (max new-level level)))))))
 
 (defn- graph [vectors]
   (reduce insert-node {:vectors vectors :links {} :entry nil :level -1}
@@ -154,7 +161,8 @@ int level(uint64_t id) {
 
 (defn- repair-node
   "Rewire a moved node while retaining incoming edges for navigation."
-  [{:keys [vectors links] :as graph} eid]
+  [{:keys [vectors links] :as graph} eid touched]
+  (touch! touched eid)
   (let [q (get vectors eid)
         old (get links eid)
         links
@@ -167,6 +175,7 @@ int level(uint64_t id) {
                   links (assoc-in links [eid layer] selected)
                   links (reduce
                           (fn [out neighbor]
+                            (touch! touched neighbor)
                             (let [adjacent (conj (get-in out [neighbor layer] #{}) eid)]
                               (assoc-in out [neighbor layer]
                                 (if (> (count adjacent) (layer-degree layer))
@@ -227,16 +236,18 @@ int level(uint64_t id) {
     :none index
     :full (compact index)
     :incremental
-    (let [{:keys [values graph]}
+    (let [touched (volatile! #{})
+          {:keys [values graph]}
           (reduce
             (fn [{:keys [values graph]} [eid value]]
               (let [existing? (contains? values eid)
                     graph (assoc-in graph [:vectors eid] (mapv as-float value))
-                    graph (if existing? (repair-node graph eid) (insert-node graph eid))]
+                    graph (if existing? (repair-node graph eid touched) (insert-node graph eid touched))]
                 {:values (assoc values eid value) :graph graph}))
             {:values (:values index) :graph (:graph index)}
             (sort-by key (:delta index)))]
-      (assoc index :values values :graph graph :delta {}))))
+      (with-meta (assoc index :values values :graph graph :delta {})
+        {::patch {:source-graph (:graph index) :touched @touched}}))))
 
 (defn rebuild-needed?
   "Whether the exact overlay has crossed the automatic graph rebuild threshold."
@@ -257,6 +268,9 @@ int level(uint64_t id) {
              (= (:attr source) (:attr replacement) (:attr current))
              (= (:dimensions source) (:dimensions replacement) (:dimensions current))
              (map? (:delta replacement)) (empty? (:delta replacement)))
+    (let [replacement (if (::patch (meta replacement))
+                        (with-meta replacement (dissoc (meta replacement) ::patch))
+                        replacement)]
     (if (identical? (:delta source) (:delta current))
       replacement
       (let [before (:delta source)
@@ -272,7 +286,7 @@ int level(uint64_t id) {
                     (fn [out eid _] (if (contains? before eid) out (add-change out eid)))
                     (reduce-kv (fn [out eid _] (add-change out eid)) (transient {}) before)
                     after))]
-        (if (empty? delta) replacement (assoc replacement :delta delta))))))
+        (if (empty? delta) replacement (assoc replacement :delta delta)))))))
 
 (defn apply-updates
   "Apply normalized datoms in order. Deferred mode leaves rebuilding to the caller."
@@ -392,12 +406,18 @@ inline void real(std::string *out, double n) {
   uint64_t b; std::memcpy(&b, &n, sizeof b); bits(out, b);
 }
 inline void text(std::string *out, const char *data, size_t size) { out->append(data, size); }
+inline constexpr char patch_magic[] = {'J', 'V', 'P', '1'};
+inline void patch_start(std::string *out) { out->append(patch_magic, sizeof patch_magic); }
 struct reader {
   const char *data;
   size_t size;
   size_t at{};
   bool good{true};
   reader(const char *p, size_t n) : data(p), size(n) {}
+  bool patch_start() {
+    if (size < sizeof patch_magic || std::memcmp(data, patch_magic, sizeof patch_magic)) return good = false;
+    at = 4; return true;
+  }
   bool start() {
     if (size < sizeof magic || std::memcmp(data, magic, sizeof magic)) return good = false;
     at = sizeof magic; return true;
@@ -599,3 +619,97 @@ struct reader {
           (when-not (and (.-good r) (cpp/== 0 (.remaining r))) (invalid!))
           {:attr attr :dimensions dimensions :values values
            :graph {:vectors vectors :links links :entry entry :level level} :delta delta})))))
+
+(defn freeze-patch
+  "Encode only nodes touched by maintain. Nil requests a full generation."
+  [source replacement]
+  (let [{:keys [source-graph touched]} (::patch (meta replacement))]
+    (when (and source-graph (identical? source-graph (:graph source))
+               (= (:attr source) (:attr replacement))
+               (= (:dimensions source) (:dimensions replacement))
+               (empty? (:delta replacement)))
+      (let [out (cpp/std.string)
+            entry (get-in replacement [:graph :entry])
+            changed (filter (fn [eid]
+                              (or (contains? (:delta source) eid)
+                                  (not= (get-in source [:graph :links eid])
+                                        (get-in replacement [:graph :links eid]))))
+                            touched)]
+        (cpp/javelin_vector_codec.patch_start (cpp/& out))
+        (put-number! out (:dimensions replacement))
+        (cpp/javelin_vector_codec.byte (cpp/& out) (cpp/uint8_t (if (nil? entry) 0 1)))
+        (when (some? entry) (cpp/javelin_vector_codec.integer (cpp/& out) (cpp/int64_t entry)))
+        (put-number! out (count changed))
+        (doseq [eid (sort changed)]
+          (cpp/javelin_vector_codec.integer (cpp/& out) (cpp/int64_t eid))
+          (let [value? (contains? (:delta source) eid)]
+            (cpp/javelin_vector_codec.byte (cpp/& out) (cpp/uint8_t (if value? 0 1)))
+            (when value? (put-vector! out (get (:values replacement) eid))))
+          (doseq [neighbors (get-in replacement [:graph :links eid])]
+            (put-number! out (count neighbors))
+            (doseq [neighbor (sort neighbors)]
+              (cpp/javelin_vector_codec.integer (cpp/& out) (cpp/int64_t neighbor)))))
+        (native-string/owned (.data out) (.size out))))))
+
+(defn- patch-neighbors! [cursor eid layer]
+  (let [n (read-count! cursor)]
+    (when (> n (layer-degree layer)) (invalid!))
+    (loop [i (identity 0) previous nil out (transient #{})]
+      (if (= i n) (persistent! out)
+        (let [neighbor (read-id! cursor)]
+          (when (or (= eid neighbor) (and (some? previous) (<= neighbor previous))) (invalid!))
+          (recur (inc i) neighbor (conj! out neighbor)))))))
+
+(defn- patch-links! [cursor eid]
+  (loop [layer (identity 0) out (transient [])]
+    (if (> layer (level-for eid)) (persistent! out)
+      (recur (inc layer) (conj! out (patch-neighbors! cursor eid layer))))))
+
+(defn- patch-nodes! [cursor n dimensions base]
+  (loop [i (identity 0) previous nil values (:values base)
+         graph (:graph base) touched (transient #{})]
+    (if (= i n) [values graph (persistent! touched)]
+      (let [eid (read-id! cursor)]
+        (when (and (some? previous) (<= eid previous)) (invalid!))
+        (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
+              tag (long (.byte r))
+              _ (when-not (or (= tag 0) (and (= tag 1) (contains? values eid))) (invalid!))
+              value (if (zero? tag) (read-vector! cursor dimensions) (get values eid))
+              links (patch-links! cursor eid)]
+          (recur (inc i) eid (if (zero? tag) (assoc values eid value) values)
+                 (assoc-in (if (zero? tag)
+                             (assoc-in graph [:vectors eid] (mapv as-float value))
+                             graph)
+                           [:links eid] links)
+                 (conj! touched eid)))))))
+
+(defn apply-patch
+  "Apply an owned repair to the matching base graph. The caller verifies
+   generation-chain identity. The base's exact delta is folded into the
+   repair and is not carried into the new generation."
+  [base encoded attr dimensions]
+  (when-not (and (map? base) (string? encoded) (= attr (:attr base))
+                 (= dimensions (:dimensions base)) (pos-int? dimensions)) (invalid!))
+  (let [bytes (cpp/cast cpp/jtl.immutable_string encoded)
+        r (cpp/javelin_vector_codec.reader (.data bytes) (.size bytes))
+        cursor (cpp/box (cpp/& r))]
+    (when-not (and (.patch_start r) (= dimensions (read-number! cursor))) (invalid!))
+    (let [tag (long (.byte r))
+          entry (case tag 0 nil 1 (read-id! cursor) (invalid!))
+          n (read-count! cursor)
+          [values graph touched] (patch-nodes! cursor n dimensions base)
+          old-entry (get-in base [:graph :entry])
+          old-level (get-in base [:graph :level])
+          level (reduce (fn [v eid] (max v (level-for eid))) old-level touched)]
+      (when-not (and (.-good r) (cpp/== 0 (.remaining r))
+                     (if (= level old-level) (= entry old-entry)
+                       (and (contains? touched entry) (= level (level-for entry)))))
+        (invalid!))
+      (doseq [eid touched
+              [layer neighbors] (map-indexed vector (get-in graph [:links eid]))
+              neighbor neighbors]
+        (when-not (and (contains? values neighbor)
+                       (< layer (count (get-in graph [:links neighbor]))))
+          (invalid!)))
+      {:attr attr :dimensions dimensions :values values :delta {}
+       :graph (assoc graph :entry entry :level level)})))

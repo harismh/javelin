@@ -1028,7 +1028,8 @@
                   (let [next-db (assoc-in current [:search-indexes attr :index] rebased)
                       after (search-generation/publish-vector! txn next-db attr rebased prepared)]
                   (when prepared (write-header! txn after))
-                  [(assoc result :status :published :delta-count (count (:delta rebased))) after]))
+                  [(merge (assoc result :status :published :delta-count (count (:delta rebased)))
+                          (search-generation/publication-stats prepared)) after]))
                 [(assoc result :status :stale) current]))))))))
 
 (defn vector-maintenance-status [conn attr]

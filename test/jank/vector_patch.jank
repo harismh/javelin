@@ -1,0 +1,89 @@
+(ns vector-patch-checks
+  (:require [javelin.search.vector-index :as vi]))
+
+(def attr :v)
+(def db {:schema {attr {:db/valueType :db.type/vec}}
+         :opts {:vector-opts {:dimensions 2 :rebuild :bounded}}
+         :entities (into {} (map (fn [i] [i {attr #{[i (mod (* i 73) 101)]}}])
+                                 (range 256)))})
+(defn- put [e v] {:e e :a attr :v v :added true})
+(defn- del [e] {:e e :a attr :added false})
+(defn- edit [idx updates] (vi/apply-updates idx db attr updates))
+(defn- exact [idx] (vi/hits idx [3 4] {:top 30}))
+(defn- approx [idx] (vi/hits idx [3 4] {:top 30 :approximate? true :ef-search 64}))
+(defn- rejected? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(def base (vi/build db attr))
+;; The saved base already has a logical delta when maintenance starts.
+(def source (edit base [(put 1 [9 8]) (put 300 [3 4])]))
+(def replacement (vi/maintain source))
+(def patch (vi/freeze-patch source replacement))
+(assert (string? patch))
+(def restored (vi/apply-patch source patch attr 2))
+(assert (= replacement restored))
+(assert (= (exact source) (exact restored)))
+(assert (= (approx replacement) (approx restored)))
+;; A neighbor's links change even when its own vector did not.
+(assert (some (fn [[e links]]
+                (and (= (get (:values base) e) (get (:values replacement) e))
+                     (not= links (get-in replacement [:graph :links e]))))
+              (get-in base [:graph :links])))
+(assert (= (:graph replacement) (:graph restored)))
+(assert (= base (vi/thaw (vi/freeze base) attr 2)))
+
+;; Insert a new highest-level entry and replay a second repair on the
+;; already repaired base. The old graph remains unchanged.
+(let [old-level (get-in restored [:graph :level])
+      eid (first (filter #(> (vi/level-for %) old-level) (range 1000 1000000)))
+      source2 (edit restored [(put eid [0 0]) (put 2 [8 7])])
+      replacement2 (vi/maintain source2)
+      patch2 (vi/freeze-patch source2 replacement2)
+      restored2 (vi/apply-patch restored patch2 attr 2)]
+  (assert (some? eid))
+  (assert (= eid (get-in restored2 [:graph :entry])))
+  (assert (= replacement2 restored2))
+  (assert (= (exact source2) (exact restored2)))
+  (assert (= (approx replacement2) (approx restored2)))
+  (assert (= replacement restored)))
+
+;; Reversing an edit and deleting a newly inserted ID while the builder
+;; runs must remain visible after rebasing and replaying the patch.
+(let [current (edit source [(put 1 [1 73]) (del 300) (put 400 [0 0])])
+      rebased (vi/rebase source replacement current)
+      replayed (vi/apply-updates restored db attr
+                 [{:e 1 :a attr :v [1 73] :added true}
+                  (del 300) (put 400 [0 0])])]
+  (assert (= (exact current) (exact rebased) (exact replayed)))
+  (assert (= (approx rebased) (approx replayed)))
+  (assert (nil? (vi/freeze-patch source rebased))))
+
+(assert (nil? (vi/freeze-patch (edit source [(del 2)]) (vi/maintain (edit source [(del 2)])))))
+(assert (rejected? #(vi/apply-patch base patch attr 3)))
+(assert (rejected? #(vi/apply-patch base (subs patch 0 (dec (count patch))) attr 2)))
+(assert (rejected? #(vi/apply-patch base (str patch "x") attr 2)))
+(assert (rejected? #(vi/apply-patch base "BAD!" attr 2)))
+(assert (rejected? #(vi/apply-patch (vi/build (assoc db :entities {}) attr) patch attr 2)))
+(let [zero (char 0) one (char 1)
+      empty-base (vi/build (assoc db :entities {}) attr)
+      header (str "JVP1" (char 2) zero one (apply str (repeat 8 zero)))]
+  (assert (rejected? #(vi/apply-patch empty-base (str header (char 2)) attr 2)))
+  (assert (rejected? #(vi/apply-patch empty-base (str header one) attr 2))))
+
+;; Rewiring a wide vector stores neighbor links without duplicating their
+;; component arrays. Replaying retains those immutable vectors by identity.
+(let [wide (mapv double (range 128))
+      wide-db {:schema {attr {:db/valueType :db.type/vec}}
+               :opts {:vector-opts {:dimensions 128 :rebuild :bounded}}
+               :entities (into {} (map (fn [i] [i {attr #{(mapv #(+ % i) wide)}}])
+                                       (range 24)))}
+      original (vi/build wide-db attr)
+      source (vi/apply-updates original wide-db attr [(put 0 (mapv #(+ % 50) wide))])
+      next (vi/maintain source)
+      encoded (vi/freeze-patch source next)
+      replayed (vi/apply-patch original encoded attr 128)]
+  (assert (< (count encoded) 12000))
+  (assert (= next replayed))
+  (assert (identical? (get (:values original) 1) (get (:values replayed) 1))))
+
+(println :jank-vector-patch-passed)

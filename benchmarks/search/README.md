@@ -8,6 +8,7 @@ The clearest use case is reopening an existing vector collection.
 The expensive part of maintaining it still falls on the writer in
 this build. [M10 measures deferred rebuilds](rebuild.md).
 [M11 measures bounded maintenance under sustained ANN reads and writes](sustained-vector.md).
+[M12 measures incremental graph publication and its reopen cost](vector-persistence.md).
 
 ## Fresh process results
 

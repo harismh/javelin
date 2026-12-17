@@ -1,0 +1,62 @@
+(ns vector-patch-bench
+  (:include "filesystem" "jtl/immutable_string.hpp")
+  (:require [javelin.core :as d]
+            [javelin.search.generation :as generation]
+            [sustained-vector :as w]))
+
+(defn- wal-size [dir]
+  (long (cpp/std.filesystem.file_size
+          (cpp/std.filesystem.path (cpp/cast cpp/std.string (str dir "/javelin.wal"))))))
+
+(defn- stored [conn] (get-in @conn [:search-generation :entries :embedding]))
+
+(defn -main [path rows-text repairs-text width-text]
+  (let [rows (parse-long rows-text) repairs (parse-long repairs-text) width (parse-long width-text)
+        schema {:embedding {:db/valueType :db.type/vec :db/noindex true}}
+        c (d/create-conn path schema {:wal? true :vector-opts {:dimensions 8 :rebuild :bounded
+                                                              :max-pending-edits 64}})
+        answers
+        (try
+          (doseq [batch (partition-all 32 (range 1 (inc rows)))]
+            (d/transact! c (mapv (fn [eid] {:db/id eid :embedding (w/vector-at eid)}) batch))
+            (d/rebuild-vector-index! c :embedding))
+          (d/persist-search-indexes! c)
+          (let [prepare generation/prepare-vector
+                tick (volatile! 0)
+                graph-bytes (volatile! 0)
+                encode-ns (volatile! 0)]
+            (with-redefs [generation/prepare-vector
+                          (fn [db attr index]
+                            (let [start (w/ns-now)
+                                  candidate (prepare db attr index)
+                                  bytes (cpp/cast cpp/jtl.immutable_string (:blob candidate))]
+                              (vreset! graph-bytes (long (.size bytes)))
+                              (vreset! tick (w/ns-now))
+                              (vreset! encode-ns (-' @tick start))
+                              candidate))]
+              (doseq [i (range repairs)]
+                (let [initial (wal-size path)]
+                  (doseq [j (range width)]
+                    (let [edit (+' (*' i width) j)
+                          eid (inc (mod edit rows))]
+                      (d/transact! c [[:db/add eid :embedding (w/vector-at (+' rows edit 1))]])))
+                  (let [edited (wal-size path)
+                        at (w/ns-now)
+                        receipt (d/rebuild-vector-index! c :embedding)
+                        end (w/ns-now)
+                        final (wal-size path)]
+                    (assert (= :published (:status receipt)))
+                    (assert (pos? @graph-bytes))
+                    (w/emit "repair" (inc i) (name (:persistence receipt :base))
+                            (:patch-depth receipt 0) @graph-bytes (-' edited initial)
+                            (-' final edited) (-' @tick at) (-' end @tick) @encode-ns)))))
+          (mapv #(w/query c (w/vector-at %)) (range 1000000 1000016)))
+          (finally (d/close c)))
+        start (w/ns-now)
+        reopened (d/get-conn path)
+        elapsed (-' (w/ns-now) start)]
+    (try
+      (assert (= :generation (get-in @reopened [:search-indexes :embedding :origin])))
+      (assert (= answers (mapv #(w/query reopened (w/vector-at %)) (range 1000000 1000016))))
+      (w/emit "reopened" elapsed (:patch-depth (stored reopened) 0) (wal-size path))
+      (finally (d/close reopened)))))

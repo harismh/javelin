@@ -74,7 +74,7 @@ to return an error immediately when a write requires remapping.
 
 ## What survived a restart
 
-The [crash harness](../../test/jank/recovery.py) runs 92 process exit
+The [crash harness](../../test/jank/recovery.py) runs 94 process exit
 cases. It stops a compiled [child](../../test/jank/recovery_driver.jank)
 with `_exit` during import, edits, compaction, checkpoint publication,
 rotation, archive retirement, journal export and restore. Both the
@@ -96,6 +96,10 @@ after journal sync and after native commit. Reopening must recover the
 replacement graph with both vectors, an empty delta and the original
 Datalog revision. Replaying that frame a second time must leave the
 same graph and LSN.
+
+Two additional exits interrupt [incremental vector repair publication](../../doc/adr/0025-incremental-vector-persistence.md)
+after journal sync and native commit. Reopening checks the repaired graph,
+its patch depth and the recovered vector results.
 
 Twenty-eight cases exercise the [local replica](../../examples/jank/README.md#local-read-replicas).
 Ten interrupt bootstrap of the two checkpoint formats before and after

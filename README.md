@@ -495,6 +495,8 @@ For a bounded pending overlay, set `:rebuild :bounded` and
 `:max-pending-edits` in `:vector-opts`. Writes exceeding the cap are
 rejected until you schedule maintenance. [Bounded vector maintenance](examples/jank/README.md#bounded-vector-maintenance)
 can repair small insertion and replacement windows incrementally.
+Saved indexes can persist those repairs as a bounded chain of changed
+nodes and their rewired neighbors. See [ADR-0025](doc/adr/0025-incremental-vector-persistence.md).
 
 ### Hybrid queries
 

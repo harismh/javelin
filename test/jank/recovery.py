@@ -104,6 +104,13 @@ def exercise(binary, tmp):
         replacement = clone(saved, f"rebuilt-{event}")
         run(replacement, "rows-rebuild", event, stop=True)
         restart(replacement / "live", 2, action="check-rebuilt")
+    patch = tmp / "patch"
+    patch.mkdir()
+    run(patch, "patch-init")
+    for event in ("after-flush", "after-commit"):
+        replica = clone(patch, f"patch-{event}")
+        run(replica, "patch-rebuild", event, stop=True)
+        run(replica, "check-patch")
     run(rows, "copy")
     exercise_commit(rows, "rows-edit", 1, 2, action="check-rows")
     run(rows, "export")

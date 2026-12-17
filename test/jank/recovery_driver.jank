@@ -178,6 +178,26 @@
       (d/with-conn [c (d/create-conn dir row-schema {:wal? true :vector-opts {:dimensions 2}})]
         (d/transact! c [{:db/id 1 :code "a" :note "old" :embedding [0 0]}
                         {:db/id 2 :code "b" :note "same" :embedding [1 1]}]))
+      "patch-init"
+      (d/with-conn [c (d/create-conn dir row-schema {:wal? true :vector-opts {:dimensions 2 :rebuild :bounded
+                                                              :max-pending-edits 128}})]
+        (d/transact! c (mapv (fn [eid] {:db/id eid :embedding [eid eid]}) (range 1 129)))
+        (check (= :published (:status (d/rebuild-vector-index! c :embedding))))
+        (d/persist-search-indexes! c)
+        (d/transact! c [[:db/add 10 :embedding [2 3]]]))
+      "patch-rebuild"
+      (d/with-conn [c (d/get-conn dir)]
+        (let [receipt (d/rebuild-vector-index! c :embedding)]
+          (check (= :patch (:persistence receipt)))
+          (ack!)))
+      "check-patch"
+      (d/with-conn [c (d/get-conn dir)]
+        (let [root @c]
+          (check (= 2 (:revision root)))
+          (check (= 1 (get-in root [:search-generation :entries :embedding :patch-depth])))
+          (check (= :generation (get-in root [:search-indexes :embedding :origin])))
+          (check (empty? (get-in root [:search-indexes :embedding :index :delta])))
+          (check (= [2 3] (mapv long (get-in root [:search-indexes :embedding :index :values 10]))))))
       ("init" "bounded-init")
       (let [spec (if (= action "init") schema bounded-schema)]
         (d/with-conn [c (d/create-conn nil spec)]

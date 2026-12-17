@@ -30,8 +30,8 @@ def summarize(output, mode, rate, seconds, rows, trial, size, process_peak):
     peak_delta = int(fields("peak")[0][0])
     if mode != "datalevin" and int(after) != 0:
         raise ValueError(f"{mode} left pending edits after maintenance drain")
-    if mode in ("m11", "m11-reject") and peak_delta > 64:
-        raise ValueError(f"M11 exceeded the configured delta cap: {peak_delta}")
+    if mode in ("m11", "m11-reject", "m12") and peak_delta > 64:
+        raise ValueError(f"{mode} exceeded the configured delta cap: {peak_delta}")
     builds = fields("build")
     if mode == "m11-reject" and (builds or not reads or len(accepted) == len(writes)):
         raise ValueError("Refusal stress must include reads and refusals with live maintenance disabled")
@@ -96,7 +96,8 @@ def main():
     p.add_argument("--rows", type=int, default=1024)
     p.add_argument("--trials", type=int, default=2)
     p.add_argument("--trial-offset", type=int, default=0, help="Resume numbering and arm rotation")
-    p.add_argument("--modes", nargs="+", choices=["m11", "m10", "datalevin", "m11-reject"],
+    p.add_argument("--m12", type=Path, help="Binary for the incremental-persistence arm")
+    p.add_argument("--modes", nargs="+", choices=["m12", "m11", "m10", "datalevin", "m11-reject"],
                    default=["m11", "m10", "datalevin"])
     p.add_argument("--continue-on-error", action="store_true", help="Record failed arms separately")
     args = p.parse_args()
@@ -107,6 +108,10 @@ def main():
     arms = [("m11", [args.m11.resolve()], None), ("m10", [args.m10.resolve()], None),
             ("datalevin", ["clojure", "-M:dev", HERE / "sustained_vector_datalevin.clj"], args.datalevin),
             ("m11-reject", [args.m11.resolve()], None)]
+    if "m12" in args.modes:
+        if args.m12 is None:
+            p.error("Supply --m12 for the M12 comparison")
+        arms.insert(0, ("m12", [args.m12.resolve()], None))
     arms = [arm for arm in arms if arm[0] in set(args.modes)]
     args.output.mkdir(parents=True)
     failed = False
@@ -127,7 +132,7 @@ def main():
                         print(f"Unverified {mode} at {rate}/s; see trial log", flush=True)
                         continue
                     if writer is None:
-                        writer = csv.DictWriter(f, fieldnames=row.keys())
+                        writer = csv.DictWriter(f, fieldnames=row.keys(), lineterminator="\n")
                         writer.writeheader()
                     writer.writerow(row)
                     f.flush()

@@ -40,6 +40,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M9 | [0022 · Persist Datalog search indexes](0022-persistent-search-indexes.md) | 0011, 0014–0016, 0018, 0020 |
 | M10 | [0023 · Rebuild vector graphs outside the writer](0023-vector-rebuilds.md) | 0003, 0016, 0022 |
 | M11 | [0024 · Bounded vector maintenance](0024-bounded-vector-maintenance.md) | 0022, 0023 |
+| M12 | [0025 · Persist incremental vector graph repairs](0025-incremental-vector-persistence.md) | 0022–0024 |
 
 ## Reviewing a proposal
 

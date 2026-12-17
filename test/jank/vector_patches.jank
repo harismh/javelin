@@ -1,0 +1,102 @@
+(ns vector-patches
+  (:require [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.search.generation :as generation]
+            [javelin.store :as store]
+            [javelin.wal :as wal]))
+
+(def root (first *command-line-args*))
+(defn path [name] (str root "/" name))
+(def schema {:v {:db/valueType :db.type/vec}})
+(def opts {:wal? true :vector-opts {:dimensions 4 :rebuild :bounded :max-pending-edits 64}})
+(defn idx [db] (get-in db [:search-indexes :v :index]))
+(defn desc [db] (get-in db [:search-generation :entries :v]))
+(defn write! [c e n] (d/transact! c [[:db/add e :v [n e n e]]]))
+(defn rebuild! [c] (d/rebuild-vector-index! c :v))
+(defn seed! [c]
+  (doseq [batch (partition-all 32 (range 1 129))]
+    (d/transact! c (mapv (fn [e] {:db/id e :v [e 0 e 0]}) batch))
+    (rebuild! c)))
+
+(d/with-conn [primary (d/create-conn (path "primary") schema opts)]
+  (seed! primary)
+  (write! primary 1 201)
+  ;; The pre-M12 root format may itself contain a pending delta.
+  (d/persist-search-indexes! primary)
+  (d/checkpoint! primary (path "checkpoint"))
+  (d/bootstrap-replica! (path "checkpoint") (path "follower"))
+  (d/with-conn [reader (d/open-replica (path "follower"))]
+    (let [old @reader
+          original (desc old)
+          prepare generation/prepare-vector
+          first (with-redefs [generation/prepare-vector
+                              (fn [db a replacement]
+                                (let [result (prepare db a replacement)]
+                                  (write! primary 2 202)
+                                  result))]
+                  (rebuild! primary))]
+      (assert (= :patch (:persistence first)))
+      (assert (= (:id original) (:root-id (desc @primary))))
+      (assert (= 1 (:edits (desc @primary))))
+      (assert (:caught-up? (d/sync-replica! reader primary)))
+      (assert (= (idx @primary) (idx @reader)))
+      (assert (= original (desc old)))
+      ;; Repairs are interleaved with ordinary edits, through rollover.
+      (doseq [i (range 2 34)]
+        (write! primary 1 (+ 291 i))
+        (let [receipt (rebuild! primary)]
+          (assert (= (if (< i 33) :patch :base) (:persistence receipt)) (str i))
+          (assert (= (if (< i 33) i 0) (:patch-depth receipt)))))
+      (assert (nil? (:root-id (desc @primary))))
+      (lmdb/transact (store/checkpoint-handle primary) false
+        (fn [txn]
+          (assert (= 1 (lmdb/reduce-prefix txn "javelin/search/" (fn [n _ _] (inc n)) 0)))))
+      (assert (:caught-up? (d/sync-replica! reader primary)))
+      (assert (= (idx @primary) (idx @reader)))
+      (write! primary 3 480)
+      (let [before (desc @primary)
+            revision (:revision @primary)
+            result (with-redefs [generation/prepare-vector
+                                 (fn [db attr replacement]
+                                   (let [candidate (prepare db attr replacement)]
+                                     (assert (:link candidate))
+                                     (d/persist-search-indexes! primary)
+                                     candidate))]
+                     (rebuild! primary))]
+        (assert (= :stale (:status result)))
+        (assert (= revision (:revision @primary)))
+        (assert (not= (:id before) (:id (desc @primary))))
+        (assert (:caught-up? (d/sync-replica! reader primary)))
+        (assert (= (desc @primary) (desc @reader)))
+        (assert (= revision (:revision @reader)))
+        (assert (= (idx @primary) (idx @reader))))))
+  ;; Recovery must install the patch after a durable append, even when
+  ;; the originating native transaction aborts before publication.
+  (write! primary 4 499)
+  (let [prior @primary]
+    (assert (= :injected
+               (try (binding [wal/*commit-hook*
+                              #(when (= % :after-flush)
+                                 (throw (ex-info "Stop after durable WAL append" {:op :injected})))]
+                      (rebuild! primary))
+                    (catch cpp/jank.runtime.object_ref error (:op (ex-data error))))))
+    (assert (identical? prior @primary))))
+
+(d/with-conn [primary (d/create-conn (path "primary") nil {})]
+  (assert (= :generation (get-in @primary [:search-indexes :v :origin])))
+  (assert (= 1 (:patch-depth (desc @primary))))
+  (assert (= [499.0 4.0 499.0 4.0] (get-in (idx @primary) [:values 4])))
+  (let [middle (volatile! nil)]
+    (doseq [e [5 6]]
+      (write! primary e (+ 499 e))
+      (assert (= :patch (:persistence (rebuild! primary))))
+      (when (= e 5) (vreset! middle (:id (desc @primary)))))
+    (lmdb/transact (store/checkpoint-handle primary) true
+      #(lmdb/store! % (str "javelin/search/patch/" @middle) nil))))
+
+(d/with-conn [primary (d/create-conn (path "primary") nil {})]
+  (assert (nil? (desc @primary)))
+  (assert (= [505.0 6.0 505.0 6.0] (get-in (idx @primary) [:values 6])))
+  (assert (= 128 (count (:values (idx @primary))))))
+
+(println :vector-patches-passed)
