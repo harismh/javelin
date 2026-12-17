@@ -1,11 +1,13 @@
 (ns vector-replica-bench
-  (:include "filesystem")
+  (:include "filesystem" "time.h")
   (:require [clojure.string :as str]
             [javelin.checkpoint :as checkpoint]
             [javelin.columns.io :as io]
             [javelin.core :as d]
             [javelin.edn :as edn]
             [javelin.search.vector-index :as vi]
+            [javelin.search.generation :as generation]
+            [javelin.store :as store]
             [javelin.wal-log :as log]
             [sustained-vector :as w]))
 
@@ -69,16 +71,52 @@
         (when (= next served) (w/pause! 1000))
         (recur (identity next) (conj samples trace))))))
 
-(defn- maintain-loop [primary start stop done]
+(def ^:dynamic *repair-stages* nil)
+
+(defn- thread-cpu []
+  (let [t (cpp/timespec)]
+    (cpp/clock_gettime cpp/CLOCK_THREAD_CPUTIME_ID (cpp/& t))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec t)) 1000000000) (.-tv_nsec t)))))
+
+(defn- instrument [phase f]
+  (fn [& args]
+    (if *repair-stages*
+      (let [a (w/ns-now) cpu (thread-cpu)
+            value (apply f args)]
+        (vswap! *repair-stages* assoc phase
+                [a (w/ns-now) (-' (thread-cpu) cpu)
+                 (if (= phase :graph) (count (:delta (first args))) -1)])
+        value)
+      (apply f args))))
+
+(defn- with-repair-profile [profile? f]
+  (if profile?
+    (with-redefs [vi/maintain (instrument :graph vi/maintain)
+                  generation/prepare-vector (instrument :encode generation/prepare-vector)
+                  generation/publish-vector! (instrument :install generation/publish-vector!)
+                  store/write! (instrument :write store/write!)]
+      (f))
+    (f)))
+
+(defn- repair! [primary profile?]
+  (if profile?
+    (let [stages (volatile! {})]
+      (binding [*repair-stages* stages]
+        [(d/rebuild-vector-index! primary :embedding) @stages]))
+    [(d/rebuild-vector-index! primary :embedding) nil]))
+
+(defn- maintain-loop [primary start stop done trigger profile?]
   (loop [measurements []]
     (if (or @done (>= (w/ns-now) stop))
       measurements
-      (if (>= (pending primary) 24)
+      (let [pending-edits (pending primary)]
+        (if (>= pending-edits trigger)
         (let [a (w/ns-now)
-              receipt (d/rebuild-vector-index! primary :embedding)]
+              [receipt stages] (repair! primary profile?)]
           (recur (conj measurements [(-' a start) (-' (w/ns-now) start)
-                                     (name (:status receipt)) (name (:persistence receipt :none))])))
-        (do (w/pause! 1000) (recur measurements))))))
+                                     (name (:status receipt)) (name (:persistence receipt :none))
+                                     pending-edits (:delta-count receipt -1) stages])))
+        (do (w/pause! 1000) (recur measurements)))))))
 
 (defn- updates! [primary seed rows rate seconds start]
   (let [offered (*' rate seconds)]
@@ -132,7 +170,7 @@
   (long (cpp/std.filesystem.file_size
           (cpp/std.filesystem.path (cpp/cast cpp/std.string path)))))
 
-(defn- run-mixed! [primary follower primary-path follower-path base seed rows rate seconds]
+(defn- run-mixed! [primary follower primary-path follower-path base seed rows rate seconds [trigger profile?]]
   (let [pinned (d/db follower)
         pinned-index (lookup-index pinned)
         expected (mapv #(membership pinned %) queries)
@@ -146,7 +184,7 @@
         pinned-reader (future (w/guarded "pinned-reader" #(read-loop pinned stop expected)))
         receiver (future (w/guarded "sync" #(sync-loop primary follower initial start done)))
         observer (future (w/guarded "samples" #(sample! primary follower start stop)))
-        builder (future (w/guarded "repair" #(maintain-loop primary start stop done)))]
+        builder (future (w/guarded "repair" #(maintain-loop primary start stop done trigger profile?)))]
     (try
       (let [[final writes peak] (w/guarded "writes" #(updates! primary seed rows rate seconds start))
             _ (reset! done true)
@@ -180,7 +218,12 @@
           (assert (= (membership current v) (membership actual v))))
         (recall! actual final)
         (doseq [line writes] (apply w/emit "write" line))
-        (doseq [line repairs] (apply w/emit "repair" line))
+        (doseq [[a b status kind started remain stages] repairs]
+          (w/emit "repair" a b status kind)
+          (when stages
+            (w/emit "repair-input" a started remain)
+            (doseq [[phase [left right cpu edit-count]] stages]
+              (w/emit "phase-time" a (name phase) (-' left start) (-' right start) cpu edit-count))))
         (doseq [n reads] (w/emit "live" n))
         (doseq [n retained] (w/emit "pinned" n))
         (doseq [line observations] (apply w/emit "watermark" line))
@@ -193,21 +236,37 @@
                 (path-size (str follower-path "/javelin.wal")) primary-wal-base follower-wal-base))
       (finally (reset! done true) @live-reader @pinned-reader @observer @builder @receiver))))
 
-(defn -main [path rows-text rate-text seconds-text]
+(defn -main [path rows-text rate-text seconds-text & [trigger-text profile-text]]
   (let [rows (parse-long rows-text) rate (parse-long rate-text) seconds (parse-long seconds-text)
         primary-path (str path "/primary") follower-path (str path "/replica")
         base-path (str path "/checkpoint")
+        trigger (if trigger-text (parse-long trigger-text) 24)
+        profile? (= profile-text "profile")
         seed (into {} (map (fn [e] [e (w/vector-at e)])) (range 1 (inc rows)))]
     (io/ensure-directory! path)
     (d/with-conn [primary (d/create-conn primary-path schema options)]
       (w/phase! "phase" "seed")
-      (doseq [batch (partition-all 32 (sort-by key seed))]
-        (d/transact! primary (mapv (fn [[eid v]] {:db/id eid :embedding v}) batch))
+      (doseq [lo (range 1 (inc rows) 32)]
+        (let [hi (min (inc rows) (+ lo 32))]
+          (d/transact! primary
+            (mapv (fn [eid] {:db/id eid :embedding (get seed eid)}) (range lo hi))))
         (assert (= :published (:status (d/rebuild-vector-index! primary :embedding)))))
+      ;; Derive the inputs again by ascending ID, independently of the seed
+      ;; map used to write the rows. Check the graph and row view before timing.
+      (let [snapshot (d/db primary)
+            index (lookup-index snapshot)
+            values (:values index)]
+        (assert (= rows (count values)))
+        (assert (empty? (:delta index)))
+        (doseq [eid (range 1 (inc rows))]
+          (let [expected (w/vector-at eid)]
+            (assert (= expected (get values eid) (:embedding (d/entity snapshot eid)))))))
+      (w/phase! "seed-verified" rows)
       (d/persist-search-indexes! primary)
       (d/checkpoint! primary base-path)
       (d/bootstrap-replica! base-path follower-path)
       (d/with-conn [follower (d/open-replica follower-path)]
         (w/phase! "phase" "live")
-        (run-mixed! primary follower primary-path follower-path
-              (checkpoint/metadata base-path) seed rows rate seconds)))))
+        (with-repair-profile profile?
+          #(run-mixed! primary follower primary-path follower-path
+                       (checkpoint/metadata base-path) seed rows rate seconds [trigger profile?]))))))

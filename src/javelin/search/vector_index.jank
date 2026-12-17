@@ -1,6 +1,6 @@
 (ns javelin.search.vector-index
   "Immutable HNSW generations with an exact, revision-local vector overlay."
-  (:include "cstdint" "cstring" "string" "jtl/immutable_string.hpp"
+  (:include "cstdint" "cstring" "string" "vector" "algorithm" "unordered_set" "jtl/immutable_string.hpp"
             "jank/runtime/obj/persistent_vector.hpp" "jank/runtime/obj/number.hpp"
             "jank/runtime/rtti.hpp")
   (:require [javelin.query :as query]
@@ -57,6 +57,44 @@ inline double squared(jank::runtime::object_ref x, jank::runtime::object_ref y) 
 ;; order, process hash seeds and the runtime's random number generator.
 (cpp/raw "
 namespace javelin_vector_index {
+// Temporary search state. No graph or vector storage is owned or mutated here.
+struct ranked_id { double distance; int64_t id; };
+inline bool before(ranked_id a, ranked_id b) {
+  return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
+}
+struct frontier {
+  std::vector<ranked_id> pending, best;
+  std::unordered_set<int64_t> seen;
+  size_t limit;
+  explicit frontier(size_t n) : limit(n) {
+    size_t const initial = n < 64 ? n : 64;
+    best.reserve(initial); pending.reserve(initial);
+  }
+  void seed(double d, int64_t id) {
+    ranked_id v{d,id}; pending.push_back(v); best.push_back(v); seen.insert(id);
+  }
+  bool empty() const { return pending.empty(); }
+  bool done() const { return best.size() >= limit && before(best.front(), pending.front()); }
+  int64_t next_id() const { return pending.front().id; }
+  void pop() {
+    auto farther = [](ranked_id a, ranked_id b) { return before(b,a); };
+    std::pop_heap(pending.begin(), pending.end(), farther); pending.pop_back();
+  }
+  bool visit(int64_t id) { return seen.insert(id).second; }
+  void offer(double d, int64_t id) {
+    ranked_id v{d,id};
+    if (best.size() >= limit && !before(v,best.front())) return;
+    auto farther = [](ranked_id a, ranked_id b) { return before(b,a); };
+    pending.push_back(v); std::push_heap(pending.begin(), pending.end(), farther);
+    if (best.size() >= limit) {
+      std::pop_heap(best.begin(), best.end(), before); best.pop_back();
+    }
+    best.push_back(v); std::push_heap(best.begin(), best.end(), before);
+  }
+  size_t count() const { return best.size(); }
+  double distance_at(size_t i) const { return best[i].distance; }
+  int64_t id_at(size_t i) const { return best[i].id; }
+};
 int level(uint64_t id) {
   uint64_t x = id + 0x9e3779b97f4a7c15ULL;
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -80,11 +118,17 @@ int level(uint64_t id) {
 (defn- ranked [vectors query eid]
   [(graph-distance query (get vectors eid)) eid])
 
+(defn- rank-before? [a b]
+  ;; Distances and IDs determine order. The third field of an exact hit
+  ;; is payload and cannot differ for the same ID.
+  (let [x (nth a 0) y (nth b 0)]
+    (or (< x y) (and (= x y) (< (nth a 1) (nth b 1))))))
+
 (defn- heap-push [heap item]
   (loop [heap (conj heap item) i (dec (count heap))]
     (if (zero? i) heap
       (let [parent (quot (dec i) 2)]
-        (if (pos? (compare (nth heap i) (nth heap parent)))
+        (if (rank-before? (nth heap parent) (nth heap i))
           (recur (assoc heap i (nth heap parent) parent (nth heap i)) parent)
           heap)))))
 
@@ -95,40 +139,44 @@ int level(uint64_t id) {
       (loop [heap (assoc heap 0 tail) i 0]
         (let [left (inc (* 2 i)) right (inc left) n (count heap)]
           (if (>= left n) heap
-            (let [child (if (and (< right n) (pos? (compare (nth heap right) (nth heap left))))
+            (let [child (if (and (< right n) (rank-before? (nth heap left) (nth heap right)))
                           right left)]
-              (if (pos? (compare (nth heap child) (nth heap i)))
+              (if (rank-before? (nth heap i) (nth heap child))
                 (recur (assoc heap i (nth heap child) child (nth heap i)) child)
                 heap))))))))
 
 (defn- heap-add [heap item capacity]
   (cond
     (< (count heap) capacity) (heap-push heap item)
-    (neg? (compare item (first heap))) (heap-push (heap-pop heap) item)
+    (rank-before? item (first heap)) (heap-push (heap-pop heap) item)
     :else heap))
 
 (defn- search-layer
   "Return at most ef nearest reachable nodes at one layer, in stable order."
   [vectors links query entry layer ef]
-  (let [initial (ranked vectors query entry)]
-    (loop [candidates (sorted-set initial) best [initial] seen #{entry}]
-      (if-let [[distance eid :as candidate] (first candidates)]
-        (if (and (>= (count best) ef) (pos? (compare candidate (first best))))
-          (sort best)
-          (let [[pending nearest visited]
-                (reduce
-                  (fn [[pending nearest visited] neighbor]
-                    (if (contains? visited neighbor)
-                      [pending nearest visited]
-                      (let [visited (conj visited neighbor)
-                            item (ranked vectors query neighbor)]
-                        (if (or (< (count nearest) ef) (neg? (compare item (first nearest))))
-                          [(conj pending item) (heap-add nearest item ef) visited]
-                          [pending nearest visited]))))
-                  [(disj candidates candidate) best seen]
-                  (get-in links [eid layer] #{}))]
-            (recur pending nearest visited)))
-        (sort best)))))
+  (let [workspace (cpp/javelin_vector_index.frontier (cpp/size_t ef))
+        handle (cpp/box (cpp/& workspace))]
+    (.seed workspace (cpp/javelin_vector_distance.squared query (get vectors entry))
+           (cpp/int64_t entry))
+    (loop []
+      (let [f (cpp/unbox (:* javelin_vector_index.frontier) handle)]
+        (if (or (.empty f) (.done f))
+          (let [n (.count f)]
+            (loop [i (cpp/size_t 0) out (transient [])]
+              (if (cpp/< i n)
+                (recur (cpp/+ i (cpp/size_t 1))
+                       (conj! out [(double (.distance_at f i)) (long (.id_at f i))]))
+                (sort (persistent! out)))))
+          (let [eid (long (.next_id f))]
+            (.pop f)
+            (loop [neighbors (seq (get-in links [eid layer] #{}))]
+              (when neighbors
+                (let [neighbor (first neighbors)]
+                  (when (.visit f (cpp/int64_t neighbor))
+                    (.offer f (cpp/javelin_vector_distance.squared query (get vectors neighbor))
+                            (cpp/int64_t neighbor)))
+                  (recur (next neighbors)))))
+            (recur)))))))
 
 (defn- select-ranked-links [vectors ordered limit]
   ;; HNSW diversity selection consumes distances already computed by search.

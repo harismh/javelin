@@ -4,6 +4,7 @@ import argparse
 import csv
 import math
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -21,8 +22,11 @@ def summarize(text, rows, rate, seconds):
     def fields(key):
         return [line[1:] for line in raw if line and line[0] == key]
 
+    endpoint_rows = fields("verified")
+    if len(endpoint_rows) != 1:
+        raise ValueError("Incomplete replica trace: expected one verified endpoint")
     [[verified, initial, endpoint, primary_wal_bytes, replica_wal_bytes,
-      primary_wal_base, replica_wal_base]] = fields("verified")
+      primary_wal_base, replica_wal_base]] = endpoint_rows
     initial, endpoint = int(initial), int(endpoint)
     duration = seconds * 10**9
     writes = [(int(a), int(b), event) for a, b, event in fields("write")]
@@ -113,10 +117,11 @@ def summarize(text, rows, rate, seconds):
     ), watermarks
 
 
-def run(binary, output, rows, rate, seconds, mode, trial):
+def run(binary, output, rows, rate, seconds, mode, trial, trigger=24, profile=False):
     path = output / f"{trial}-{rate}-{mode}.log"
     with tempfile.TemporaryDirectory(dir=output, prefix="vector-replica-") as work, path.open("w") as stream:
-        with subprocess.Popen([binary, work, str(rows), str(rate), str(seconds)],
+        with subprocess.Popen([binary, work, str(rows), str(rate), str(seconds), str(trigger),
+                               "profile" if profile else "score"],
                               stdout=stream, stderr=subprocess.STDOUT) as proc:
             until = time.monotonic() + 600
             peak = None
@@ -144,20 +149,32 @@ def run(binary, output, rows, rate, seconds, mode, trial):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("m13", type=Path)
-    p.add_argument("m14", type=Path)
+    p.add_argument("baseline", type=Path)
+    p.add_argument("candidate", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--rows", type=int, default=1024)
     p.add_argument("--rates", type=int, nargs="+", default=[128, 512])
     p.add_argument("--seconds", type=int, default=20)
     p.add_argument("--trials", type=int, default=2)
+    p.add_argument("--trigger", type=int, default=24)
+    p.add_argument("--profile", action="store_true")
+    p.add_argument("--labels", nargs=2, default=["m13", "m14"])
+    p.add_argument("--continue-on-error", action="store_true")
     args = p.parse_args()
     if min(args.seconds, args.trials, *args.rates) <= 0 or args.rows < 32:
         p.error("Use positive trials, rates and duration, and at least 32 vectors")
+    if not 1 <= args.trigger <= 64:
+        p.error("Maintenance trigger must be between 1 and the 64-edit cap")
     if args.rows + max(args.rates) * args.seconds >= 1000000:
         p.error("Workload seed range would reach held-out queries")
+    if (not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", label) for label in args.labels)
+            or len({label.casefold() for label in args.labels}) != 2):
+        p.error("Use two distinct filename-safe labels (1–32 ASCII letters, digits, underscores or hyphens)")
+    if len(set(args.rates)) != len(args.rates):
+        p.error("Use distinct offered rates so trial logs have unique names")
     args.output.mkdir(parents=True, exist_ok=False)
-    arms = [("m13", args.m13.resolve()), ("m14", args.m14.resolve())]
+    arms = list(zip(args.labels, (args.baseline.resolve(), args.candidate.resolve())))
+    failed = False
     with (args.output / "runs.csv").open("x", newline="") as out, (
         args.output / "watermarks.csv"
     ).open("x", newline="") as samples:
@@ -169,7 +186,18 @@ def main():
             for trial in range(1, args.trials + 1):
                 for mode, binary in arms if trial % 2 else reversed(arms):
                     print(f"{rate}/s trial {trial}, {mode}", flush=True)
-                    summary, watermarks = run(binary, args.output, args.rows, rate, args.seconds, mode, trial)
+                    try:
+                        summary, watermarks = run(binary, args.output, args.rows, rate, args.seconds, mode,
+                                                  trial, args.trigger, args.profile)
+                    except (AssertionError, ValueError, RuntimeError, TimeoutError) as error:
+                        if not args.continue_on_error:
+                            raise
+                        failed = True
+                        with (args.output / "failures.csv").open("a", newline="") as failures:
+                            csv.writer(failures, lineterminator="\n").writerow(
+                                (mode, rate, trial, type(error).__name__, str(error))
+                            )
+                        continue
                     if table is None:
                         table = csv.DictWriter(out, fieldnames=summary, lineterminator="\n")
                         table.writeheader()
@@ -177,6 +205,8 @@ def main():
                     timeline.writerows([mode, rate, trial, *sample] for sample in watermarks)
                     out.flush()
                     samples.flush()
+    if failed:
+        raise SystemExit(f"Unverified runs are listed in {args.output / 'failures.csv'}")
 
 
 if __name__ == "__main__":

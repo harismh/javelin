@@ -76,6 +76,7 @@ M11 adds [bounded vector maintenance](#m11-bounded-vector-maintenance).
 M12 persists [incremental vector repairs](#m12-persist-incremental-vector-repairs).
 M13 reduces [graph repair and replay work](#m13-reduce-graph-repair-and-replay-work).
 M14 refreshes [replica vector graphs](#m14-incremental-replica-vector-refresh) from verified repairs.
+M15 reduces [vector repair traversal cost](#m15-reduce-vector-repair-traversal-cost).
 
 ## M0 Measure contention
 
@@ -480,6 +481,24 @@ all 350 patch-only batches refreshed incrementally and six rollover
 batches used full refresh. At 32 offered writes/s both versions accepted
 every write, with write-to-serve p99 falling from 268–290 ms to
 11–16 ms. At 128/s M14 accepted 1,716–1,768 of 2,560 offered writes.
+
+## M15 Reduce vector repair traversal cost
+
+Use a private, stack-scoped native workspace for the layer search heaps
+and visited IDs. The graph and published snapshots remain immutable.
+Search widths, link selection and the stored format stay unchanged.
+The workspace reserves at most 64 entries initially and grows as needed.
+
+[Focused tests](test/jank/vector_incremental.jank) compare layer results
+with an independent reference, including ties and sparse IDs.
+[ADR-0027 · Use a private workspace for graph search](doc/adr/0027-vector-search-workspace.md)
+and the [maintenance experiment](benchmarks/search/vector-maintenance.md)
+describe the tradeoffs.
+
+M15 admitted all 64/s writes in both trials at both graph sizes.
+At 128/s it admitted 2,521–2,560 of 2,560 writes with 1,024 vectors,
+and 2,481–2,558 with 4,096. One larger trial ended 47 served commits
+behind after a full rollover and drained in 12.42 ms.
 
 ## How to evaluate a change
 

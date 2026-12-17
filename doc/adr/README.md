@@ -43,6 +43,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M12 | [0025 · Persist incremental vector graph repairs](0025-incremental-vector-persistence.md) | 0022–0024 |
 | M13 | [0025 · Reduce graph repair and replay work](0025-incremental-vector-persistence.md#m13--reduce-repair-and-replay-work) | 0025 |
 | M14 | [0026 · Refresh replica vector graphs incrementally](0026-replica-vector-refresh.md) | 0018, 0020, 0025 |
+| M15 | [0027 · Use a private workspace for graph search](0027-vector-search-workspace.md) | 0023–0026 |
 
 ## Reviewing a proposal
 

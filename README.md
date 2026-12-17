@@ -500,6 +500,8 @@ nodes and their rewired neighbors. See [ADR-0025](doc/adr/0025-incremental-vecto
 Graph maintenance reuses layer-search distances, and reopening a patch chain
 materializes the final links for each changed node. The
 [replay experiment](benchmarks/search/vector-replay.md) measures both paths.
+Layer search uses a [private native workspace](doc/adr/0027-vector-search-workspace.md)
+for its heaps and visited IDs. Published graphs remain immutable.
 
 ### Hybrid queries
 

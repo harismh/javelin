@@ -53,20 +53,26 @@
              (approx edited [0 0 0] 1 1)))
   (assert (empty? (exact empty-index [0 0 0] 1))))
 
-;; Count distance evaluations to establish that the approximate path actually
-;; traverses the graph. Recall uses the exact result as the reference.
+;; Exact search scores every document. Approximate search traverses native
+;; layer workspaces without calling the scalar scan scorer on this empty delta.
+;; Recall uses the exact result as the reference.
 (let [calls (atom 0)
+      layers (atom 0)
       distance vi/graph-distance
+      search-layer vi/search-layer
       exact-calls (volatile! 0)
       approximate-calls (volatile! 0)]
-  (with-redefs [vi/graph-distance (fn [a b] (swap! calls inc) (distance a b))]
+  (with-redefs [vi/graph-distance (fn [a b] (swap! calls inc) (distance a b))
+                vi/search-layer (fn [& args] (swap! layers inc) (apply search-layer args))]
     (exact index [333 222 111] 10)
     (vreset! exact-calls @calls)
+    (assert (zero? @layers))
     (reset! calls 0)
     (approx index [333 222 111] 10 16)
     (vreset! approximate-calls @calls))
   (assert (= 194 @exact-calls))
-  (assert (< 0 @approximate-calls @exact-calls)))
+  (assert (zero? @approximate-calls))
+  (assert (pos? @layers)))
 
 (let [recalls (mapv (fn [i]
                       (let [q (value i)

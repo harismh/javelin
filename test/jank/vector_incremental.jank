@@ -25,6 +25,70 @@
                            (map-indexed vector layers)))
                  links))))
 
+;; An independent sorted-list frontier checks the search heap's tie order,
+;; stopping rule and handling of sparse IDs without relying on its heap code.
+(defn- reference-layer [vectors links query entry layer ef]
+  (let [rank (fn [e] [(vi/distance query (get vectors e)) e])
+        initial (rank entry)]
+    (loop [pending [initial] best [initial] seen #{entry}]
+      (if (empty? pending) (sort best)
+        (let [[candidate & rest] (sort pending)
+              eid (second candidate)]
+          (if (and (>= (count best) ef) (pos? (compare candidate (last (sort best)))))
+            (sort best)
+            (let [[pending best seen]
+                  (reduce
+                    (fn [[pending best seen] neighbor]
+                      (if (contains? seen neighbor) [pending best seen]
+                        (let [seen (conj seen neighbor)
+                              item (rank neighbor)]
+                          (if (or (< (count best) ef)
+                                  (neg? (compare item (last (sort best)))))
+                            [(conj (vec pending) item) (take ef (sort (conj (vec best) item))) seen]
+                            [pending best seen]))))
+                    [(vec rest) best seen] (get-in links [eid layer] #{}))]
+              (recur pending best seen))))))))
+
+(let [large 9223372036854775807
+      vectors {0 (vi/components [0 0 0] 3)
+               7 (vi/components [1 0 0] 3)
+               4294967311 (vi/components [-1 0 0] 3)
+               large (vi/components [0 1 0] 3)}
+      links {0 [#{7 4294967311 large} #{7}]
+             7 [#{0 4294967311} #{0}]
+             4294967311 [#{0 7 large}]
+             large [#{0 4294967311}]}
+      singleton {0 [#{}]}]
+  (assert (= [[0.0 0]] (vi/search-layer {0 (get vectors 0)} singleton (get vectors 0) 0 0 1)))
+  (doseq [query [(vi/components [0 0 0] 3) (vi/components [0 1 0] 3)]
+          ef [1 2 8 2147483647] layer [0 1]]
+    (assert (= (reference-layer vectors links query 0 layer ef)
+               (vi/search-layer vectors links query 0 layer ef)))))
+
+;; A closer node behind a rejected far neighbor is absent at ef=1 and
+;; reachable with a wider beam. This guards against an exhaustive scan.
+(let [vectors {0 [10.0] 1 [1.0] 2 [100.0] 3 [0.0]}
+      links {0 [#{1 2}] 1 [#{}] 2 [#{3}] 3 [#{}]}
+      narrow (vi/search-layer vectors links [0.0] 0 0 1)
+      wide (vi/search-layer vectors links [0.0] 0 0 4)]
+  (assert (= [[1.0 1]] narrow))
+  (assert (= [0.0 3] (first wide))))
+
+;; Grow both the visited set and the result heap beyond their initial
+;; reservation on a sparse-ID layer, without constructing a large HNSW graph.
+(let [ids (mapv #(+ 4294967296 %) (range 4096))
+      vectors (into {} (map-indexed (fn [i e] [e [(double i)]]) ids))
+      links (into {}
+              (map-indexed
+                (fn [i e]
+                  [e [(cond-> #{}
+                        (pos? i) (conj (nth ids (dec i)))
+                        (< i (dec (count ids))) (conj (nth ids (inc i))))]])
+                ids))
+      found (vi/search-layer vectors links [0.0] (first ids) 0 4096)]
+  (assert (= ids (mapv second found)))
+  (assert (= [16769025.0 (peek ids)] (last found))))
+
 (def changed
   (edit initial
     (concat (map (fn [i] (put i (value (+ i 700)))) (range 32))
