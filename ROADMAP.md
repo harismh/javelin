@@ -72,6 +72,7 @@ M7 adds [column compaction and retained readers](#m7-replicate-during-column-com
 to the same schedule. M8 tests [replica replay on small maps](#m8-pause-replica-replay-under-map-pressure).
 M9 measures [saving and reopening Datalog search indexes](#m9-persist-datalog-search-indexes).
 M10 moves [vector graph construction outside the writer](#m10-rebuild-vector-graphs-outside-the-writer).
+M11 adds [bounded vector maintenance](#m11-bounded-vector-maintenance).
 
 ## M0 Measure contention
 
@@ -392,11 +393,33 @@ a second builder, row compaction and close.
 In [four rounds](benchmarks/search/rebuild.md), the median slowest
 competing write fell from 1,481.50 ms to 2.60 ms. The graph still
 took about 1.5 seconds to maintain. The two commits added 15.3% more
-journal bytes than synchronous replacement. Next, measure how fast
-pending edits accumulate during sustained vector writes and how they
-affect query latency and recall while the old graph is in use.
+journal bytes than synchronous replacement. M11 measures sustained
+vector writes and bounded maintenance.
 
 [ADR-0023 · Rebuild vector graphs outside the writer](doc/adr/0023-vector-rebuilds.md)
+
+## M11 Bounded vector maintenance
+
+Opt into a cap on distinct pending vector edits. Callers schedule
+maintenance explicitly and retry writes rejected by the cap. Small
+insertion and replacement windows use incremental HNSW repair. Deletions
+and larger windows fall back to a full rebuild. Publication rebases
+intervening edits and rejects a replacement that would exceed the cap.
+
+[Incremental graph tests](test/jank/vector_incremental.jank) check
+topology, exact results, serialization and held-out recall.
+[Bounded integration tests](test/jank/vector_bounded.jank) check
+coalescing, overflow, recovery and replication.
+
+In the [sustained experiment](benchmarks/search/sustained-vector.md), both
+64/s trials accepted all 640 writes with peaks of 36 and 39 pending IDs.
+At 128/s the trials refused 11 and 51 writes. At 512/s only 1,226–1,295 of
+5,120 offered writes were accepted. Bounded admission trades acceptance
+under pressure for a bounded exact overlay. Both quiescent recall@10
+checkpoints scored 1.00 in all eight M11 trials across 16 probes each.
+These checkpoints do not measure recall during active updates.
+
+[ADR-0024 · Bounded vector maintenance](doc/adr/0024-bounded-vector-maintenance.md)
 
 ## How to evaluate a change
 

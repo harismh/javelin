@@ -1,0 +1,71 @@
+(ns vector-incremental-checks
+  (:require [javelin.search.vector-index :as vi]))
+
+(def attr :embedding)
+(defn- value [i]
+  [(double (mod (* i 73) 997)) (double (mod (* i 137) 991)) (double (mod (* i 211) 983))])
+(def db {:schema {attr {:db/valueType :db.type/vec}}
+         :opts {:vector-opts {:dimensions 3 :rebuild :bounded}}
+         :entities (into {} (map (fn [i] [i {attr #{(value i)}}]) (range 256)))})
+(def initial (vi/build db attr))
+(defn- put [e v] {:e e :a attr :v v :added true})
+(defn- delete [e] {:e e :a attr :added false})
+(defn- edit [idx updates] (vi/apply-updates idx db attr updates))
+(defn- hits [idx q approx?] (vi/hits idx q {:top 10 :approximate? approx? :ef-search 64}))
+
+(defn- valid-links? [idx]
+  (let [{:keys [vectors links entry level]} (:graph idx)]
+    (and (= (set (keys vectors)) (set (keys links)))
+         (or (nil? entry) (= level (dec (count (get links entry)))))
+         (every? (fn [[eid layers]]
+                   (every? (fn [[layer neighbors]]
+                             (and (<= (count neighbors) (if (zero? layer) 16 8))
+                                  (every? #(and (not= eid %) (contains? vectors %)
+                                                (< layer (count (get links %)))) neighbors)))
+                           (map-indexed vector layers)))
+                 links))))
+
+(def changed
+  (edit initial
+    (concat (map (fn [i] (put i (value (+ i 700)))) (range 32))
+            (map (fn [i] (put i (value i))) (range 300 320)))))
+(assert (= :incremental (vi/maintenance-strategy changed)))
+(def maintained (vi/maintain changed))
+(assert (zero? (:delta-count (vi/describe maintained {}))))
+(assert (valid-links? maintained))
+(assert (= 276 (:documents (vi/describe maintained {}))))
+(assert (= 256 (:documents (vi/describe initial {}))))
+(assert (identical? (:graph initial) (:graph changed)))
+(assert (not (identical? (:graph initial) (:graph maintained))))
+
+;; Exact results and serialized topology survive incremental repair.
+(def restored (vi/thaw (vi/freeze maintained) attr 3))
+(assert (= maintained restored))
+(doseq [q (map value (range 0 320 11))]
+  (assert (= (hits changed q false) (hits maintained q false) (hits restored q false)))
+  (assert (= (hits maintained q true) (hits restored q true))))
+
+;; Measure recall against exact results on held-out vectors.
+(let [recall (/ (double (reduce + (map (fn [q]
+                                        (let [truth (set (map #(get-in % [1 0]) (hits changed q false)))]
+                                          (count (filter truth (map #(get-in % [1 0]) (hits maintained q true))))))
+                                      (map value (range 400 500 3)))))
+                (* 10 (count (range 400 500 3))))]
+  (println :incremental-recall recall)
+  (assert (>= recall 0.9)))
+
+;; Deletions and large windows use the safe full-build fallback.
+(let [deleted (edit maintained [(delete 1)])
+      large (edit initial (map (fn [i] (put i (value (+ i 900)))) (range 150)))]
+  (assert (= :full (vi/maintenance-strategy deleted)))
+  (assert (= :full (vi/maintenance-strategy large)))
+  (assert (= (hits deleted [0 0 0] false) (hits (vi/maintain deleted) [0 0 0] false))))
+
+;; A write after the builder's snapshot must survive publication.
+(let [current (edit changed [(put 0 (value 0)) (delete 301) (put 999 [0 0 0])])
+      rebased (vi/rebase changed maintained current)]
+  (assert (some? rebased))
+  (assert (= (hits current [0 0 0] false) (hits rebased [0 0 0] false)))
+  (assert (nil? (vi/rebase changed maintained (vi/maintain current)))))
+
+(println :jank-vector-incremental-passed)

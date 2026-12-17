@@ -491,6 +491,11 @@ Queries see those edits immediately. In a [two-writer test](benchmarks/search/re
 the slowest competing write fell from 1.48 s to 2.60 ms at the median
 across four runs. Building the graph still took about 1.5 s.
 
+For a bounded pending overlay, set `:rebuild :bounded` and
+`:max-pending-edits` in `:vector-opts`. Writes exceeding the cap are
+rejected until you schedule maintenance. [Bounded vector maintenance](examples/jank/README.md#bounded-vector-maintenance)
+can repair small insertion and replacement windows incrementally.
+
 ### Hybrid queries
 
 Which of the two nearest films have “night” in the title? Bind the same

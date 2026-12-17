@@ -1,0 +1,150 @@
+(ns vector-bounded-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]
+            [javelin.search.vector-index :as vi]))
+
+(def root (first *command-line-args*))
+(def schema {:v {:db/valueType :db.type/vec} :w {:db/valueType :db.type/vec}
+             :tag {:db/valueType :db.type/long}})
+(def opts {:wal? true :vector-opts {:dimensions 2 :rebuild :bounded :max-pending-edits 3}})
+(defn- adds [pairs] (mapv (fn [[e x]] [:db/add e :v [x 0]]) pairs))
+(defn- index [db] (get-in db [:search-indexes :v :index]))
+(defn- answer [db] (vi/hits (index db) [0 0] {:top 20 :approximate? true}))
+(defn- await! [p]
+  (loop [n 2000]
+    (if (realized? p) @p
+      (do (assert (pos? n) "Maintenance timed out") (cpp/usleep 5000) (recur (dec n))))))
+(defn- error-data [f]
+  (try (f) nil (catch cpp/jank.runtime.object_ref e (ex-data e))))
+
+(defn- lsn [conn]
+  (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv conn))))
+
+(defn- await-queue! [ready?]
+  (loop [n 1000]
+    (when-not (ready?)
+      (assert (pos? n) "Batch did not arrive")
+      (cpp/usleep 10000)
+      (recur (dec n)))))
+
+(defn- grouped! [conn operations]
+  (let [queue (:batch (::store/store (meta conn)))]
+    (lmdb/locked (:env (store/datalog-kv conn))
+      (fn []
+        (let [leader (future ((first operations)))]
+          (await-queue! #(some? @queue))
+          (into [leader]
+                (mapv (fn [i operation]
+                        (let [job (future (operation))]
+                          (await-queue! #(= i (count @queue)))
+                          job))
+                      (range 1 (count operations)) (rest operations))))))))
+
+(let [path (str root "/primary") checkpoint (str root "/checkpoint") follower (str root "/follower")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (d/transact! c (adds [[1 1] [2 2] [3 3]]))
+    (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+    (d/transact! c (adds [[4 4] [5 5] [6 6]]))
+    (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+    (d/transact! c (adds [[1 11] [2 12] [3 13]]))
+    (let [old @c old-answer (answer old)
+          err (error-data #(d/transact! c (adds [[4 14]])))]
+      (assert (= :vector-backlog (:op err)))
+      (assert (= 3 (:pending-edits (d/vector-maintenance-status c :v))))
+      (assert (= old-answer (answer @c)))
+      (let [entered (promise) release (promise) maintain vi/maintain]
+        (with-redefs [vi/maintain (fn [source] (deliver entered true) (await! release) (maintain source))]
+          (let [builder (future (d/rebuild-vector-index! c :v))]
+            (try
+              (await! entered)
+              (assert (= :coalesced (:status (d/rebuild-vector-index! c :v))))
+              (assert (= :busy (:status (d/rebuild-vector-index! c :w))))
+              (assert (= :v (:building-attribute (d/vector-maintenance-status c :w))))
+              ;; Revert the source delta and fill the freed budget with other edits.
+              (d/transact! c (adds [[1 1] [2 2] [3 3] [4 14] [5 15] [6 16]]))
+              (finally (deliver release true)))
+            (let [result (await! builder)]
+              (assert (= :stale (:status result)))
+              (assert (= :vector-backlog (:reason result)))))))
+      (assert (= old-answer (answer old)))
+      (assert (= 3 (:pending-edits (d/vector-maintenance-status c :v))))
+      (with-redefs [vi/maintain (fn [_] (throw (ex-info "Injected build failure" {})))]
+        (assert (some? (error-data #(d/rebuild-vector-index! c :v)))))
+      (assert (nil? (:building-attribute (d/vector-maintenance-status c :v))))
+      (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+      (d/persist-search-indexes! c)
+      (d/checkpoint! c checkpoint)
+      (d/bootstrap-replica! checkpoint follower)
+      (d/transact! c [[:db/retractEntity 2]])
+      (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+      (d/persist-search-indexes! c)
+      (d/with-conn [r (d/open-replica follower)]
+        (assert (:caught-up? (d/sync-replica! r c)))
+        (assert (= (answer @c) (answer @r))))))
+  (d/with-conn [c (d/create-conn path nil {})]
+    (assert (= 0 (:pending-edits (d/vector-maintenance-status c :v))))
+    (assert (= 5 (count (answer @c))))))
+
+;; Unsaved primary maintenance has no journal frame. A follower retaining
+;; its earlier graph can accumulate more pending IDs than the configured cap.
+(let [path (str root "/unsaved-primary")
+      base (str root "/unsaved-checkpoint")
+      follower (str root "/unsaved-follower")
+      exact (fn [db] (vi/hits (index db) [0 0] {:top 20}))]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (d/transact! c (adds [[1 1] [2 2] [3 3]]))
+    (d/rebuild-vector-index! c :v)
+    (d/transact! c (adds [[4 4] [5 5] [6 6]]))
+    (d/rebuild-vector-index! c :v)
+    (d/checkpoint! c base)
+    (d/bootstrap-replica! base follower)
+    (d/with-conn [r (d/open-replica follower)]
+      (let [old @r old-result (exact old)]
+        (d/transact! c (adds [[1 11] [2 12] [3 13]]))
+        (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+        (d/transact! c (adds [[4 14] [5 15] [6 16]]))
+        (assert (= :published (:status (d/rebuild-vector-index! c :v))))
+        (let [receipt (d/sync-replica! r c)]
+          (assert (:caught-up? receipt))
+          (assert (= :full (:refresh receipt)))
+          (assert (zero? (:pending-edits (d/vector-maintenance-status r :v))))
+          (assert (= (exact @c) (exact @r)))
+          (assert (= old-result (exact old))))))))
+
+;; Refusals must leave no partial rows, revision or WAL changes, including
+;; inside an explicit transaction and among independently grouped writes.
+(let [path (str root "/refusals")]
+  (d/with-conn [c (d/create-conn path schema opts)]
+    (d/transact! c (adds [[1 1] [2 2] [3 3]]))
+    (let [before @c start (lsn c)
+          err (error-data #(d/transact! c [[:db/add 4 :v [4 0]] [:db/add 4 :tag 44]]))]
+      (assert (= :vector-backlog (:op err)))
+      (assert (identical? before @c))
+      (assert (= start (lsn c)))
+      (assert (nil? (:tag (d/entity @c 4)))))
+    ;; Updating an already pending ID does not consume another slot.
+    (d/transact! c (adds [[1 9]]))
+    (assert (= 3 (:pending-edits (d/vector-maintenance-status c :v))))
+    (let [before @c start (lsn c)
+          err (error-data #(d/with-transaction [tx c {}]
+                             (d/transact! tx [[:db/add 9 :tag 99]])
+                             (d/transact! tx [[:db/add 4 :v [4 0]]])))]
+      (assert (= :vector-backlog (:op err)))
+      (assert (= (:revision before) (:revision @c)))
+      (assert (= start (lsn c)))
+      (assert (nil? (:tag (d/entity @c 9)))))
+    (let [attempt (fn [f] (try (f) :ok (catch cpp/jank.runtime.object_ref e (:op (ex-data e)))))
+          before @c
+          jobs (grouped! c
+                 [#(attempt (fn [] (d/transact! c [[:db/add 10 :tag 10]])))
+                  #(attempt (fn [] (d/transact! c [[:db/add 4 :v [4 0]] [:db/add 4 :tag 44]])))
+                  #(attempt (fn [] (d/transact! c [[:db/add 11 :tag 11]])))])]
+      (assert (= [:ok :vector-backlog :ok] (mapv deref jobs)))
+      (assert (= (+ 2 (:revision before)) (:revision @c)))
+      (assert (= [10 11] (mapv #(:tag (d/entity @c %)) [10 11])))
+      (assert (nil? (:tag (d/entity @c 4))))
+      (assert (= 3 (:pending-edits (d/vector-maintenance-status c :v)))))))
+
+(println :jank-vector-bounded-passed)

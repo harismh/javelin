@@ -6,7 +6,8 @@ time by the saved open time in each round and took the median of those
 four ratios.
 The clearest use case is reopening an existing vector collection.
 The expensive part of maintaining it still falls on the writer in
-this build. [M10](rebuild.md) measures a deferred alternative.
+this build. [M10 measures deferred rebuilds](rebuild.md).
+[M11 measures bounded maintenance under sustained ANN reads and writes](sustained-vector.md).
 
 ## Fresh process results
 

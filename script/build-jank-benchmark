@@ -24,6 +24,7 @@ case "${1:-}" in
   replication-base) module=replication-base; bench="$root/benchmarks/replication" ;;
   column-backup) module=column-backup-bench; bench="$root/benchmarks/recovery" ;;
   vector-rebuild) module=rebuild-bench; bench="$root/benchmarks/search" ;;
+  sustained-vector) module=sustained-vector-bench; bench="$root/benchmarks/search" ;;
   vector-rebuild-base) module=rebuild-base; bench="$root/benchmarks/search" ;;
   search-base) module=reopen-base; bench="$root/benchmarks/search" ;;
   search) module=reopen-bench; bench="$root/benchmarks/search" ;;
@@ -31,7 +32,7 @@ case "${1:-}" in
   lookup) module=allocator.lookup-probe; bench="$root/benchmarks/ycsb" ;;
   point-costs) module=allocator.point-costs; bench=${JAVELIN_YCSB_BENCH:-"$root/benchmarks/ycsb"} ;;
   allocator) module=allocator.allocator-probe; bench="$root/benchmarks/ycsb" ;;
-  *) echo "Usage: $0 job|analytics|composition|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|revisions|checkpoints|replication|mixed|retention|pressure|reuse-pressure|replication-base|column-backup|search|search-base|vector-rebuild|vector-rebuild-base|recovery|lookup|point-costs|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
+  *) echo "Usage: $0 job|analytics|composition|stats-ceb|branches|minima|transactions|ycsb|steady|snapshots|revisions|checkpoints|replication|mixed|retention|pressure|reuse-pressure|replication-base|column-backup|search|search-base|sustained-vector|vector-rebuild|vector-rebuild-base|recovery|lookup|point-costs|allocator [source-directory [target-directory]]" >&2; exit 2 ;;
 esac
 src=${2:-"$root/src"}
 suite=$1

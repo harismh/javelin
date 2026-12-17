@@ -194,6 +194,36 @@ base, publishing a replacement also updates that base in DLMDB. See
 [the benchmark](../../benchmarks/search/rebuild.md) for write pauses,
 total time and journal growth.
 
+### Bounded vector maintenance
+
+Use `:rebuild :bounded` with a positive `:max-pending-edits` to cap
+distinct pending IDs per vector attribute.
+
+```clojure
+(d/with-conn [c (d/create-conn "bounded-vectors" {:v {:db/valueType :db.type/vec}}
+                  {:wal? true :vector-opts {:dimensions 2 :rebuild :bounded
+                                            :max-pending-edits 100}})]
+  (d/transact! c [{:db/id 1 :v [1 0]}])
+  (d/vector-maintenance-status c :v)
+  (d/rebuild-vector-index! c :v))
+```
+
+Inspect `:pending-edits` and `:building-attribute` with
+`d/vector-maintenance-status`. A write exceeding the cap fails with
+`:op :vector-backlog`; schedule maintenance and retry the transaction.
+A transaction with more distinct new IDs than the cap must be split or
+the cap increased. On the same open store, requests for the active
+attribute return `:coalesced`. Requests
+for another attribute return `:busy`. Neither queues follow-up work.
+A failed build releases the gate for retry. A publication exceeding the
+cap after rebasing returns `:stale` with `:reason :vector-backlog`.
+Check the status again before retrying.
+
+Small insertion and replacement windows repair the graph incrementally.
+Deletions or windows exceeding half the base node count (with a minimum
+threshold of 64) trigger a full rebuild. Maintenance runs on the calling
+thread outside the writer. Approximate rankings may change after repair.
+
 ## Loopback service
 
 The [server](../../src/javelin/server.jank) binds to `127.0.0.1` and

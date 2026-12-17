@@ -137,6 +137,11 @@
     (throw (ex-info "Vector rebuilds require a local store" {})))
   (store/rebuild-vector-index! conn attr))
 
+(defn vector-maintenance-status [conn attr]
+  (when (remote/handle? conn)
+    (throw (ex-info "Vector maintenance requires a local store" {})))
+  (store/vector-maintenance-status conn attr))
+
 (defn- checkpoint-handle [db]
   (when (remote/handle? db)
     (throw (ex-info "Checkpoints require a local store" {})))

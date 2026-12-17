@@ -71,7 +71,7 @@
           (if (= revision (:revision before))
             (assoc out a (cond-> (assoc entry :revision (:revision after))
                            (and (= operator 'vec-neighbors) index
-                                (not= :deferred (get-in before [:opts :vector-opts :rebuild])))
+                                (not (#{:deferred :bounded} (get-in before [:opts :vector-opts :rebuild]))))
                            (assoc :index (vectors/compact index))))
             out))
         {} indexes))

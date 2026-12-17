@@ -152,6 +152,30 @@ int level(uint64_t id) {
   (reduce insert-node {:vectors vectors :links {} :entry nil :level -1}
           (sort (keys vectors))))
 
+(defn- repair-node
+  "Rewire a moved node while retaining incoming edges for navigation."
+  [{:keys [vectors links] :as graph} eid]
+  (let [q (get vectors eid)
+        old (get links eid)
+        links
+        (loop [layer 0 links links]
+          (if (= layer (count old)) links
+            (let [entry (:entry graph)
+                  near (search-layer vectors links q entry layer construction-width)
+                  candidates (disj (into (get old layer) (map second near)) eid)
+                  selected (select-links vectors eid candidates (layer-degree layer))
+                  links (assoc-in links [eid layer] selected)
+                  links (reduce
+                          (fn [out neighbor]
+                            (let [adjacent (conj (get-in out [neighbor layer] #{}) eid)]
+                              (assoc-in out [neighbor layer]
+                                (if (> (count adjacent) (layer-degree layer))
+                                  (select-links vectors neighbor adjacent (layer-degree layer))
+                                  adjacent))))
+                          links selected)]
+              (recur (inc layer) links))))]
+    (assoc graph :links links)))
+
 (defn- make-index [attr dimensions vectors]
   {:attr attr :dimensions dimensions :values vectors
    :graph (graph (reduce-kv (fn [out eid value] (assoc out eid (mapv as-float value)))
@@ -185,6 +209,34 @@ int level(uint64_t id) {
   (when index
     (if (empty? (:delta index)) index
       (make-index (:attr index) (:dimensions index) (live-vectors index)))))
+
+(defn maintenance-strategy
+  "Choose incremental repair for small insert/replacement windows. Deletions
+   require a full rebuild to remove all incoming links safely."
+  [index]
+  (cond
+    (or (nil? index) (empty? (:delta index))) :none
+    (or (some nil? (vals (:delta index)))
+        (> (count (:delta index)) (max 64 (quot (count (:values index)) 2)))) :full
+    :else :incremental))
+
+(defn maintain
+  "Build a replacement generation outside the writer. The input stays valid."
+  [index]
+  (case (maintenance-strategy index)
+    :none index
+    :full (compact index)
+    :incremental
+    (let [{:keys [values graph]}
+          (reduce
+            (fn [{:keys [values graph]} [eid value]]
+              (let [existing? (contains? values eid)
+                    graph (assoc-in graph [:vectors eid] (mapv as-float value))
+                    graph (if existing? (repair-node graph eid) (insert-node graph eid))]
+                {:values (assoc values eid value) :graph graph}))
+            {:values (:values index) :graph (:graph index)}
+            (sort-by key (:delta index)))]
+      (assoc index :values values :graph graph :delta {}))))
 
 (defn rebuild-needed?
   "Whether the exact overlay has crossed the automatic graph rebuild threshold."
@@ -242,8 +294,8 @@ int level(uint64_t id) {
             (:delta index) updates)]
       (when (some? delta)
         (let [next (if (identical? delta (:delta index)) index (assoc index :delta delta))]
-          ;; Bound overlay growth relative to the immutable generation.
-          (if (and (not= :deferred (get-in db-after [:opts :vector-opts :rebuild]))
+          ;; Caller-driven modes leave graph work outside the writer.
+          (if (and (not (#{:deferred :bounded} (get-in db-after [:opts :vector-opts :rebuild])))
                    (rebuild-needed? next))
             (compact next)
             next))))))
