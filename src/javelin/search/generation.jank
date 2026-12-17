@@ -244,6 +244,105 @@
       (require-valid (some? index))
       {:operator op :index index :revision (:revision db) :origin :generation})))
 
+(defn- same-head? [a b]
+  ;; Marker counts can grow while the immutable generation stays the same.
+  (and (map? a) (map? b) (nat-int? (:edits a)) (nat-int? (:edits b))
+       (<= (:edits a) (:edits b))
+       (= (dissoc a :edits) (dissoc b :edits))))
+
+(defn- verified-patch [txn db attr previous evidence]
+  (let [{:keys [previous-id previous-head-stamps descriptor]} evidence
+        {:keys [id root-id stamp base spec patch-depth patch-bytes head-stamps edits]} descriptor
+        [patch-stamp link-stamp] head-stamps]
+    (require-valid
+      (and (= previous-id (:id previous))
+           (= previous-head-stamps (:head-stamps previous))
+           (generation-id? id) (not= id previous-id)
+           (= attr (:attr descriptor)) (= spec (get-in db [:schema attr]))
+           (= root-id (or (:root-id previous) previous-id))
+           (= stamp (:stamp previous)) (nat-int? base)
+           (<= (:base previous) base (:revision db))
+           (= patch-depth (inc (:patch-depth previous 0)))
+           (<= 1 patch-depth max-patches)
+           (head-stamps? head-stamps)
+           (= patch-bytes (+' (:patch-bytes previous 0) (first patch-stamp)))
+           (<= patch-bytes max-patch-bytes)
+           (nat-int? edits) (<= (dec edits) (:high-id db))))
+    (let [link (lmdb/lookup txn (link-key id))
+          blob (lmdb/lookup txn (patch-key id))]
+      (require-valid (and link blob
+                          (= link-stamp (fingerprint link))
+                          (= patch-stamp (fingerprint blob))
+                          (= [previous-id previous-head-stamps] (edn/read-string link))))
+      [descriptor blob])))
+
+(defn- advance-vector-replica [txn before after attr evidence]
+  (let [previous (get-in before [:search-generation :entries attr])
+        final (get-in after [:search-generation :entries attr])
+        entry (get-in before [:search-indexes attr])
+        index (:index entry)]
+    (require-valid (and previous final index (= 'vec-neighbors (:operator entry))
+                        (= (:revision before) (:revision entry))))
+    (let [[head blobs]
+          (reduce (fn [[head blobs] patch]
+                    (let [[next blob] (verified-patch txn after attr head patch)]
+                      [next (conj blobs blob)]))
+                  [previous []] evidence)]
+      (require-valid (same-head? head final))
+      (let [saved (vectors/apply-patches index blobs identity attr (:dimensions index))
+            ids (read-edits txn after final)
+            updated (if (empty? ids) saved
+                      (vectors/apply-updates saved after attr
+                        (map (fn [e]
+                               (let [v (first (get (query/row after e) attr))]
+                                 {:e e :a attr :v v :added (some? v)})) ids)))]
+        (require-valid (some? updated))
+        (assoc entry :index updated :revision (:revision after))))))
+
+(defn- refresh-replica* [txn before after updates patches]
+  (let [old (:search-generation before)
+          new (:search-generation after)
+          by-attr (group-by :attr patches)
+          old-entries (:entries old)
+          new-entries (:entries new)]
+      (require-valid
+        (and (or (and (nil? old) (nil? new))
+                 (and (= 1 (:version old) (:version new))
+                      (= (:revision before) (:through old))
+                      (= (:revision after) (:through new))
+                      (map? old-entries) (map? new-entries)
+                      (= (set (keys old-entries)) (set (keys new-entries)))))
+             (or (vector? patches) (and (nil? old) (nil? new)))
+             (every? #(contains? old-entries %) (keys by-attr))
+             (every? (fn [[attr descriptor]]
+                       (or (contains? by-attr attr)
+                           (same-head? descriptor (get new-entries attr))))
+                     old-entries)))
+      (if-not (:search-indexes before) after
+        (let [ordinary (apply dissoc (:search-indexes before) (keys by-attr))
+              advanced (snapshot/advance (assoc before :search-indexes ordinary) after updates)
+              indexes (reduce-kv
+                        (fn [out attr evidence]
+                          (assoc out attr (advance-vector-replica txn before after attr evidence)))
+                        (:search-indexes advanced) by-attr)]
+          (assoc advanced :search-indexes indexes)))))
+
+(defn- derived-generation-fallback [error]
+  (when (:code (ex-data error)) (throw error))
+  nil)
+
+(defn- checked-refresh [refresh]
+  (try
+    (refresh)
+    (catch cpp/jank.runtime.object_ref error
+      (derived-generation-fallback error))))
+
+(defn refresh-replica
+  "Advance immutable search indexes using verified, ordered patch evidence.
+   Return nil when the saved generation cannot be matched to the final head."
+  [txn before after updates patches]
+  (checked-refresh #(refresh-replica* txn before after updates patches)))
+
 (defn open [txn db]
   (let [{:keys [version through entries] :as manifest} (:search-generation db)]
     (if-not (and (= version 1) (= through (:revision db)) (map? entries))

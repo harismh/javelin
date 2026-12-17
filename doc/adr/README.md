@@ -42,6 +42,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M11 | [0024 · Bounded vector maintenance](0024-bounded-vector-maintenance.md) | 0022, 0023 |
 | M12 | [0025 · Persist incremental vector graph repairs](0025-incremental-vector-persistence.md) | 0022–0024 |
 | M13 | [0025 · Reduce graph repair and replay work](0025-incremental-vector-persistence.md#m13--reduce-repair-and-replay-work) | 0025 |
+| M14 | [0026 · Refresh replica vector graphs incrementally](0026-replica-vector-refresh.md) | 0018, 0020, 0025 |
 
 ## Reviewing a proposal
 

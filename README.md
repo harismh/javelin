@@ -576,6 +576,10 @@ batch. Readers keep seeing the previous snapshot until replay and index
 updates finish. `(d/replica-db reader revision)` reports lag if the replica
 has yet to publish the requested revision.
 
+Verified [vector graph repairs](doc/adr/0026-replica-vector-refresh.md)
+can refresh the follower's immutable indexes incrementally. A full graph
+replacement still takes the full-refresh path.
+
 A [verified cursor](doc/adr/0018-replicas-and-transport.md#local-implementation)
 lets the next sync resume where the last one ended. Each store has its
 own lifecycle lock. The replica syncs its journal before applying groups

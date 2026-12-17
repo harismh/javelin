@@ -1,0 +1,48 @@
+(ns vector-replay-shape
+  (:require [javelin.edn :as edn]
+            [javelin.wal :as wal]))
+
+(let [older "00000000-0000-0000-0000-000000000001"
+      newer "00000000-0000-0000-0000-000000000002"
+      patch-key (str "javelin/search/patch/" newer)
+      link-key (str "javelin/search/link/" newer)
+      old-markers (str "javelin/search/edit/" older "/")
+      marker (str "javelin/search/edit/" newer "/4")
+      link (edn/encode [older nil])
+      payload (str "JVP1" (char 0) (char 255))
+      stamp (wal/repair-fingerprint payload)
+      spec {:db/valueType :db.type/vec}
+      descriptor {:id newer :root-id older :stamp [128 0] :head-stamps [stamp (wal/repair-fingerprint link)]
+                  :attr :v :spec spec :base 3 :patch-depth 1 :patch-bytes (first stamp) :edits 1}
+      header {:schema {:v spec} :revision 4 :high-id 5
+              :search-generation {:version 1 :through 4 :entries {:v descriptor}}}
+      mutations [[:put nil patch-key payload]
+                 [:put nil link-key link]
+                 [:delete-prefix nil old-markers nil]
+                 [:put nil marker (str (second (wal/repair-fingerprint marker)))]
+                 [:put nil "javelin/header" (edn/encode header)]]
+      initial {:row-ids #{} :vector-patches []}
+      expected {:attr :v :previous-id older :previous-head-stamps nil :descriptor descriptor}
+      classify #(wal/replay-changes initial %)]
+  (assert (= {:row-ids #{} :vector-patches [expected]} (classify mutations)))
+  (assert (= {:row-ids #{4} :vector-patches []}
+             (classify [[:put nil "e/4" "{}"] (peek mutations)])))
+  (assert (= [expected] (:vector-patches
+                         (wal/replay-changes (classify mutations)
+                           [[:put nil "e/4" "{}"] (peek mutations)]))))
+  (doseq [invalid [(assoc-in mutations [0 1] "other")
+                   (assoc-in mutations [0 3] "JVI1")
+                   (assoc-in mutations [0 3] (str "JVP1" (char 0) (char 254)))
+                   (assoc-in mutations [1 2] "javelin/search/link/other")
+                   (assoc-in mutations [2 2] (str "javelin/search/edit/" newer "/"))
+                   (assoc-in mutations [3 2] (str "javelin/search/edit/" newer "/6"))
+                   (assoc-in mutations [3 3] "01")
+                   (assoc mutations 4 (nth mutations 3) 5 (peek mutations))
+                   (assoc-in mutations [4 3] (edn/encode (assoc header :revision 5)))
+                   (assoc-in mutations [4 3] (edn/encode
+                                               (assoc-in header [:search-generation :entries :v :patch-depth] 33)))
+                   [[:delete-prefix nil "javelin/search/" nil] (peek mutations)]]]
+    (assert (nil? (classify invalid))))
+  (assert (nil? (wal/replay-changes (assoc initial :vector-patches (vec (repeat 64 expected))) mutations))))
+
+(println :vector-replay-shape-passed)

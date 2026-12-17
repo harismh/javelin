@@ -416,7 +416,7 @@
           (:search-indexes db))))
 
 (defn- incremental-replica
-  [txn h prior {:keys [row-ids change-base first-compaction last-compaction]}]
+  [txn h prior {:keys [row-ids change-base first-compaction last-compaction vector-patches]}]
   (let [before (:snapshot prior)]
     (when (and (set? row-ids) (= (:position prior) change-base)
                (map? (:entities before)) (map? (:ave before)) (index/vae-current? before)
@@ -432,10 +432,12 @@
                             :vae (index/apply-vae (:vae before) schema updates)
                             :vae-revision (:revision h)
                             :identity-index (move-identities schema (:identity-index before) updates))]
-          (let [snapshot (if (:search-indexes before) (search/advance before data updates) data)]
+          (let [snapshot (if (or (:search-indexes before) (:search-generation data))
+                           (search-generation/refresh-replica txn before data updates vector-patches)
+                           data)]
             ;; An unsaved graph change is local to the primary. A follower
             ;; using an older graph can need to rebuild even within one suffix.
-            (when-not (vector-overload snapshot)
+            (when (and snapshot (not (vector-overload snapshot)))
               {:snapshot snapshot :refresh :incremental :changed-rows changed})))))))
 
 (defn- replica-root

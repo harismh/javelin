@@ -1,0 +1,213 @@
+(ns vector-replica-bench
+  (:include "filesystem")
+  (:require [clojure.string :as str]
+            [javelin.checkpoint :as checkpoint]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.search.vector-index :as vi]
+            [javelin.wal-log :as log]
+            [sustained-vector :as w]))
+
+(def schema {:embedding {:db/valueType :db.type/vec :db/noindex true}})
+(def options {:wal? true :vector-opts {:dimensions 8 :rebuild :bounded :max-pending-edits 64}})
+(def sync-options {:max-commits 8 :max-bytes (* 2 1024 1024)})
+(def nanos 1000000000)
+(def queries (mapv w/vector-at (range 1000000 1000016)))
+
+(defn- lookup-index [db] (get-in db [:search-indexes :embedding :index]))
+(defn- pending [c] (count (:delta (lookup-index (d/db c)))))
+(defn- ack-lsn [c] (:last-committed-lsn (d/txlog-watermarks (d/datalog-kv c))))
+(defn- membership [db v] (into #{} (map first) (d/q w/ann db v)))
+
+(defn- wait-until! [deadline]
+  (loop []
+    (let [left (-' deadline (w/ns-now))]
+      (when (pos? left)
+        (w/pause! (min 10000 (inc (quot left 1000))))
+        (recur)))))
+
+(defn- read-one [reader v]
+  (let [db (if (map? reader) reader (d/db reader))] (membership db v)))
+
+(defn- read-loop [reader stop expected]
+  (loop [i (identity 0) durations []]
+    (if (>= (w/ns-now) stop)
+      durations
+      (let [ordinal (mod i (count queries))
+            at (w/ns-now)
+            hits (read-one reader (nth queries ordinal))
+            elapsed (-' (w/ns-now) at)]
+        (assert (= 10 (count hits)))
+        (when expected (assert (= hits (nth expected ordinal))))
+        (recur (inc i) (conj durations elapsed))))))
+
+(defn- sample! [primary follower start stop]
+  (loop [at start samples []]
+    (wait-until! at)
+    (let [{:keys [applied-lsn served-lsn]} (d/replica-status follower)
+          acknowledged (ack-lsn primary)
+          now (w/ns-now)
+          rows (conj samples [(-' now start) acknowledged applied-lsn served-lsn])]
+      (if (>= at stop) rows (recur (min stop (+' at nanos)) rows)))))
+
+(defn- sync-once! [primary follower served start]
+  (let [a (w/ns-now)
+        result (d/sync-replica! follower primary sync-options)
+        b (w/ns-now)
+        next (:served-lsn result)]
+    (assert (= (:applied-lsn result) next))
+    (assert (<= served next (:captured-lsn result)))
+    [next [(-' a start) (-' b start) served next (:captured-lsn result)
+           (name (:refresh result)) (:bytes result 0)]]))
+
+(defn- sync-loop [primary follower served start done]
+  (loop [served (identity served) samples []]
+    (if @done
+      [served samples]
+      (let [[next trace] (sync-once! primary follower served start)]
+        (when (= next served) (w/pause! 1000))
+        (recur (identity next) (conj samples trace))))))
+
+(defn- maintain-loop [primary start stop done]
+  (loop [measurements []]
+    (if (or @done (>= (w/ns-now) stop))
+      measurements
+      (if (>= (pending primary) 24)
+        (let [a (w/ns-now)
+              receipt (d/rebuild-vector-index! primary :embedding)]
+          (recur (conj measurements [(-' a start) (-' (w/ns-now) start)
+                                     (name (:status receipt)) (name (:persistence receipt :none))])))
+        (do (w/pause! 1000) (recur measurements))))))
+
+(defn- updates! [primary seed rows rate seconds start]
+  (let [offered (*' rate seconds)]
+    (loop [i (identity 0) final seed timings [] peak 0]
+      (if (= i offered)
+        [final timings peak]
+        (let [deadline (+' start (quot (*' i nanos) rate))
+              _ (wait-until! deadline)
+              eid (inc (mod i rows))
+              v (w/vector-at (+' rows i 1))
+              a (w/ns-now)
+              status (try
+                       (d/transact! primary [[:db/add eid :embedding v]])
+                       :ok
+                       (catch cpp/jank.runtime.object_ref error
+                         (let [data (try (ex-data error) (catch :default _ nil))]
+                           (if (= :vector-backlog (:op data)) :overload (throw error)))))
+              b (w/ns-now)]
+          (recur (inc i) (if (= status :ok) (assoc final eid v) final)
+                 (conj timings [(-' a start) (-' b start) (name status)])
+                 (max peak (pending primary))))))))
+
+(defn- generations! [path base]
+  ;; Classify the actual primary frames outside the timing window, using the
+  ;; mutations present on disk rather than the follower's classified hint.
+  (let [bytes (io/read-map (str path "/javelin.wal"))
+        depth (volatile! 0)]
+    (try
+      (log/scan! bytes base
+        (fn [{:keys [lsn mutations]}]
+          (let [patch? (some (fn [[op db k]] (and (= op :put) (nil? db) (string? k)
+                                                  (str/starts-with? k "javelin/search/patch/"))) mutations)
+                base? (some (fn [[op db k]] (and (= op :put) (nil? db) (string? k)
+                                                 (str/starts-with? k "javelin/search/base/"))) mutations)]
+            (cond
+              patch? (do (vswap! depth inc) (w/emit "generation" lsn "patch"))
+              base? (do (w/emit "generation" lsn (if (= @depth 32) "rollover" "full"))
+                        (vreset! depth 0))))))
+      (:size bytes)
+      (finally (io/unmap! bytes)))))
+
+(defn- recall! [snapshot final]
+  (doseq [v queries]
+    (let [query (vi/components v 8)
+          ranks (mapv (fn [[eid vector]] [(vi/distance query (vi/components vector 8)) eid]) final)
+          expected (into #{} (map second) (take 10 (sort ranks)))
+          actual (membership snapshot v)]
+      (w/emit "recall" (count (filter expected actual))))))
+
+(defn- path-size [path]
+  (long (cpp/std.filesystem.file_size
+          (cpp/std.filesystem.path (cpp/cast cpp/std.string path)))))
+
+(defn- run-mixed! [primary follower primary-path follower-path base seed rows rate seconds]
+  (let [pinned (d/db follower)
+        pinned-index (lookup-index pinned)
+        expected (mapv #(membership pinned %) queries)
+        initial (:served-lsn (d/replica-status follower))
+        primary-wal-base (path-size (str primary-path "/javelin.wal"))
+        follower-wal-base (path-size (str follower-path "/javelin.wal"))
+        start (w/ns-now)
+        stop (+' start (*' seconds nanos))
+        done (atom false)
+        live-reader (future (w/guarded "live-reader" #(read-loop follower stop nil)))
+        pinned-reader (future (w/guarded "pinned-reader" #(read-loop pinned stop expected)))
+        receiver (future (w/guarded "sync" #(sync-loop primary follower initial start done)))
+        observer (future (w/guarded "samples" #(sample! primary follower start stop)))
+        builder (future (w/guarded "repair" #(maintain-loop primary start stop done)))]
+    (try
+      (let [[final writes peak] (w/guarded "writes" #(updates! primary seed rows rate seconds start))
+            _ (reset! done true)
+            reads @live-reader
+            retained @pinned-reader
+            observations @observer
+            repairs @builder
+            [served live-sync] @receiver
+            drain-start (w/ns-now)
+            remaining (pending primary)
+            built (d/rebuild-vector-index! primary :embedding)
+            primary-drained (w/ns-now)
+            endpoint (ack-lsn primary)
+            final-sync (loop [current (identity served) traces []]
+                         (if (= current endpoint)
+                           traces
+                           (let [[next trace] (sync-once! primary follower current start)]
+                             (assert (< current next))
+                             (recur (identity next) (conj traces trace)))))
+            drained (w/ns-now)
+            actual (d/db follower)
+            current (d/db primary)]
+        (assert (= 0 (pending primary)))
+        (assert (= (lookup-index current) (lookup-index actual)))
+        (assert (= (d/datoms current :eav) (d/datoms actual :eav)))
+        (assert (identical? pinned-index (lookup-index pinned)))
+        (doseq [[eid v] final]
+          (assert (= v (:embedding (d/entity actual eid)))))
+        (doseq [[v ids] (map vector queries expected)]
+          (assert (= ids (membership pinned v)))
+          (assert (= (membership current v) (membership actual v))))
+        (recall! actual final)
+        (doseq [line writes] (apply w/emit "write" line))
+        (doseq [line repairs] (apply w/emit "repair" line))
+        (doseq [n reads] (w/emit "live" n))
+        (doseq [n retained] (w/emit "pinned" n))
+        (doseq [line observations] (apply w/emit "watermark" line))
+        (doseq [line live-sync] (apply w/emit "sync" "live" line))
+        (doseq [line final-sync] (apply w/emit "sync" "drain" line))
+        (w/emit "peak" peak)
+        (w/emit "drain" remaining (name (:status built)) (name (:persistence built :none))
+                (-' primary-drained drain-start) (-' drained primary-drained))
+        (w/emit "verified" rows initial endpoint (generations! primary-path base)
+                (path-size (str follower-path "/javelin.wal")) primary-wal-base follower-wal-base))
+      (finally (reset! done true) @live-reader @pinned-reader @observer @builder @receiver))))
+
+(defn -main [path rows-text rate-text seconds-text]
+  (let [rows (parse-long rows-text) rate (parse-long rate-text) seconds (parse-long seconds-text)
+        primary-path (str path "/primary") follower-path (str path "/replica")
+        base-path (str path "/checkpoint")
+        seed (into {} (map (fn [e] [e (w/vector-at e)])) (range 1 (inc rows)))]
+    (io/ensure-directory! path)
+    (d/with-conn [primary (d/create-conn primary-path schema options)]
+      (w/phase! "phase" "seed")
+      (doseq [batch (partition-all 32 (sort-by key seed))]
+        (d/transact! primary (mapv (fn [[eid v]] {:db/id eid :embedding v}) batch))
+        (assert (= :published (:status (d/rebuild-vector-index! primary :embedding)))))
+      (d/persist-search-indexes! primary)
+      (d/checkpoint! primary base-path)
+      (d/bootstrap-replica! base-path follower-path)
+      (d/with-conn [follower (d/open-replica follower-path)]
+        (w/phase! "phase" "live")
+        (run-mixed! primary follower primary-path follower-path
+              (checkpoint/metadata base-path) seed rows rate seconds)))))

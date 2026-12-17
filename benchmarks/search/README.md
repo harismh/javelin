@@ -10,6 +10,7 @@ this build. [M10 measures deferred rebuilds](rebuild.md).
 [M11 measures bounded maintenance under sustained ANN reads and writes](sustained-vector.md).
 [M12 measures incremental graph publication and its reopen cost](vector-persistence.md).
 [M13 measures faster graph repair and deep-chain reopen](vector-replay.md).
+[M14 measures incremental vector repair under local replica traffic](vector-replication.md).
 
 ## Fresh process results
 

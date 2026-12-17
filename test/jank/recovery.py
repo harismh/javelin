@@ -111,6 +111,16 @@ def exercise(binary, tmp):
         replica = clone(patch, f"patch-{event}")
         run(replica, "patch-rebuild", event, stop=True)
         run(replica, "check-patch")
+    follow_patch = tmp / "follow-patch"
+    follow_patch.mkdir()
+    run(follow_patch, "patch-follow-init")
+    for event, native_lsn in (("after-replica-sync", 3), ("after-replica-batch-1", 5)):
+        fixture = clone(follow_patch, "vector-" + event)
+        run(fixture, "patch-follow", event, stop=True)
+        run(fixture / "replica", "check-native-marker", native_lsn)
+        run(fixture, "patch-follow")
+        run(fixture, "patch-follow")
+    run(follow_patch, "patch-follow")
     run(rows, "copy")
     exercise_commit(rows, "rows-edit", 1, 2, action="check-rows")
     run(rows, "export")

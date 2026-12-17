@@ -198,6 +198,24 @@
           (check (= :generation (get-in root [:search-indexes :embedding :origin])))
           (check (empty? (get-in root [:search-indexes :embedding :index :delta])))
           (check (= [2 3] (mapv long (get-in root [:search-indexes :embedding :index :values 10]))))))
+      "patch-follow-init"
+      (do
+        (exercise! root "patch-init" archive)
+        (d/with-conn [c (d/get-conn dir)]
+          (d/checkpoint! c base)
+          (d/bootstrap-replica! base (str root "/replica"))
+          (check (= :patch (:persistence (d/rebuild-vector-index! c :embedding))))
+          (d/transact! c [[:db/add 11 :embedding [8 9]]])))
+      "patch-follow"
+      (d/with-conn [primary (d/get-conn dir)]
+        (d/with-conn [follower (d/open-replica (str root "/replica"))]
+          (let [receipt (d/sync-replica! follower primary {:max-commits 8})]
+            (check (:caught-up? receipt))
+            (check (#{:incremental :unchanged} (:refresh receipt)))
+            (check (= (get-in @primary [:search-indexes :embedding :index])
+                      (get-in @follower [:search-indexes :embedding :index])))
+            (check (= (d/datoms @primary :eav) (d/datoms @follower :eav)))
+            (ack!))))
       ("init" "bounded-init")
       (let [spec (if (= action "init") schema bounded-schema)]
         (d/with-conn [c (d/create-conn nil spec)]

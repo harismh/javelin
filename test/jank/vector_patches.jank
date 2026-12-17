@@ -84,7 +84,9 @@
       (assert (= :patch (:persistence first)))
       (assert (= (:id original) (:root-id (desc @primary))))
       (assert (= 1 (:edits (desc @primary))))
-      (assert (:caught-up? (d/sync-replica! reader primary)))
+      (let [receipt (d/sync-replica! reader primary)]
+        (assert (:caught-up? receipt))
+        (assert (= :incremental (:refresh receipt))))
       (assert (= (idx @primary) (idx @reader)))
       (assert (= original (desc old)))
       ;; Repairs are interleaved with ordinary edits, through rollover.
@@ -144,5 +146,76 @@
   (assert (nil? (desc @primary)))
   (assert (= [505.0 6.0 505.0 6.0] (get-in (idx @primary) [:values 6])))
   (assert (= 128 (count (:values (idx @primary))))))
+
+;; A repair can publish at the same logical revision. Follow only the new
+;; graph heads, retaining unrelated indexes and earlier immutable snapshots.
+(let [schema {:v {:db/valueType :db.type/vec} :w {:db/valueType :db.type/vec}}
+      index-at (fn [db a] (get-in db [:search-indexes a :index]))
+      descriptor (fn [db a] (get-in db [:search-generation :entries a]))
+      compare-hits (fn [a b attr]
+                     (doseq [approx? [false true] q [[0 0 0 0] [9 2 9 2]]]
+                       (assert (= (vi/hits (index-at a attr) q {:top 8 :approximate? approx?})
+                                  (vi/hits (index-at b attr) q {:top 8 :approximate? approx?}))))) ]
+  (d/with-conn [primary (d/create-conn (path "multi-primary") schema opts)]
+    (d/transact! primary
+      (mapv (fn [e] {:db/id e :v [e 0 e 0] :w [0 e 0 e] :label (str e)}) (range 1 33)))
+    (d/rebuild-vector-index! primary :v)
+    (d/rebuild-vector-index! primary :w)
+    (d/persist-search-indexes! primary)
+    (d/checkpoint! primary (path "multi-checkpoint"))
+    (d/bootstrap-replica! (path "multi-checkpoint") (path "multi-follower"))
+    (d/with-conn [reader (d/open-replica (path "multi-follower"))]
+      (let [original @reader]
+        (d/transact! primary [[:db/add 1 :v [91 0 91 0]]])
+        (assert (= :incremental (:refresh (d/sync-replica! reader primary))))
+        (let [prior @reader
+              previous (descriptor prior :v)
+              rev (:revision prior)]
+          (assert (= :patch (:persistence (d/rebuild-vector-index! primary :v))))
+          (let [published @primary
+                next (descriptor published :v)
+                evidence [{:attr :v :previous-id (:id previous)
+                           :previous-head-stamps (:head-stamps previous) :descriptor next}]]
+            (assert (= rev (:revision published)))
+            ;; Missing or mismatched proof must decline without changing prior.
+            (lmdb/transact (store/checkpoint-handle primary) false
+              (fn [txn]
+                (assert (nil? (generation/refresh-replica txn prior published [] nil)))
+                (assert (nil? (generation/refresh-replica txn prior published []
+                                [(assoc (first evidence) :previous-id "wrong")])))
+                (let [lookup lmdb/lookup
+                      patch-key (str "javelin/search/patch/" (:id next))]
+                  (doseq [bad [nil "damaged"]]
+                    (with-redefs [lmdb/lookup (fn [tx key] (if (= key patch-key) bad (lookup tx key)))]
+                      (assert (nil? (generation/refresh-replica txn prior published [] evidence))))))))
+            (assert (= :incremental (:refresh (d/sync-replica! reader primary))))
+            (assert (= (index-at published :v) (index-at @reader :v)))
+            (assert (identical? (:graph (index-at prior :w)) (:graph (index-at @reader :w))))
+            (assert (identical? (get-in prior [:entities 20]) (get-in @reader [:entities 20])))
+            (compare-hits published @reader :v)
+            (compare-hits published @reader :w)))
+        ;; Several physical repairs and logical edits can share one transfer.
+        ;; The final edits include a reversion and a deletion after repair.
+        (d/transact! primary [[:db/add 2 :v [92 0 92 0]]])
+        (let [prepare generation/prepare-vector]
+          (with-redefs [generation/prepare-vector
+                        (fn [db attr replacement]
+                          (let [prepared (prepare db attr replacement)]
+                            (d/transact! primary [[:db/add 5 :v [95 0 95 0]]])
+                            prepared))]
+            (d/rebuild-vector-index! primary :v)))
+        (assert (= 1 (:edits (descriptor @primary :v))))
+        ;; This repair folds the preceding publication's rebased marker.
+        (d/rebuild-vector-index! primary :v)
+        (d/transact! primary [[:db/add 3 :w [0 93 0 93]]])
+        (d/rebuild-vector-index! primary :w)
+        (d/transact! primary [[:db/add 2 :v [2 0 2 0]]
+                              [:db/retract 4 :w [0 4 0 4]]])
+        (assert (= :incremental (:refresh (d/sync-replica! reader primary))))
+        (doseq [attr [:v :w]]
+          (assert (= (index-at @primary attr) (index-at @reader attr)))
+          (compare-hits @primary @reader attr))
+        (assert (= #{[1.0 0.0 1.0 0.0]} (get-in original [:entities 1 :v])))
+        (assert (= #{[0.0 4.0 0.0 4.0]} (get-in original [:entities 4 :w])))))))
 
 (println :vector-patches-passed)

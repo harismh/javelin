@@ -1,6 +1,6 @@
 (ns javelin.wal
   "Strict physical redo for local DLMDB stores."
-  (:include "dlmdb.h")
+  (:include "dlmdb.h" "jtl/immutable_string.hpp" "zlib.h")
   (:require [clojure.string :as str]
             [javelin.checkpoint-file :as disk]
             [javelin.columns.delta :as delta]
@@ -374,16 +374,110 @@
                 revision))
             (catch cpp/jank.runtime.object_ref _ nil)))))))
 
+(def ^:private max-vector-repairs 64)
+(def ^:private max-vector-patch-depth 32)
+(def ^:private max-vector-patch-bytes (* 16 1024 1024))
+
+(defn- generation-id? [id]
+  (and (string? id)
+       (re-matches #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" id)))
+
+(defn- fingerprint-shape? [stamp]
+  (and (vector? stamp) (= 2 (count stamp))
+       (pos-int? (first stamp)) (<= (first stamp) 2147483647)
+       (nat-int? (second stamp))
+       (<= (second stamp) 4294967295)))
+
+(defn- vector-head? [head]
+  (and (vector? head) (= 2 (count head)) (every? fingerprint-shape? head)))
+
+(defn- repair-fingerprint [raw]
+  (let [bytes (cpp/cast cpp/jtl.immutable_string raw)]
+    [(long (.size bytes))
+     (long (cpp/crc32 0 (cpp/unsafe-cast (:* (:const Bytef)) (.data bytes))
+                       (cpp/uInt (.size bytes))))]))
+
+(defn- repair-markers? [mutations id edits high-id]
+  (let [prefix (str "javelin/search/edit/" id "/")]
+    (and (= edits (count mutations))
+         (= edits
+            (count
+              (into #{}
+                (keep (fn [[op db k value]]
+                        (when (and (= :put op) (nil? db) (string? k)
+                                   (str/starts-with? k prefix) (string? value))
+                          (let [eid (parse-long (subs k (count prefix)))]
+                            (when (and (nat-int? eid) (<= eid high-id)
+                                       (= k (str prefix eid))
+                                       (= value (str (second (repair-fingerprint k)))))
+                              eid)))))
+                mutations))))))
+
+(defn- vector-repair [mutations]
+  (let [n (count mutations)]
+    (when (<= 4 n 32768)
+      (let [[op db k body] (nth mutations 0)
+            [_ _ _ raw-link :as link] (nth mutations 1)
+            marker-clear (nth mutations 2)
+            [write-op write-db write-key raw-header] (peek mutations)]
+        (when (and (= :put op) (nil? db) (string? k)
+                   (str/starts-with? k "javelin/search/patch/")
+                   (string? body) (str/starts-with? body "JVP1")
+                   (= :put write-op) (nil? write-db) (= write-key "javelin/header")
+                   (string? raw-header) (<= (count raw-header) (* 1024 1024))
+                   (string? raw-link) (<= (count raw-link) 256))
+          (try
+            (let [id (subs k (count "javelin/search/patch/"))
+                  size (long (.size (cpp/cast cpp/jtl.immutable_string body)))
+                  h (edn/read-string raw-header)
+                  {:keys [version through entries]} (:search-generation h)
+                  parents (edn/read-string raw-link)
+                  [previous old-head] parents
+                  matching (filter (fn [[_ entry]] (= id (:id entry))) entries)
+                  [attr {:keys [base root-id stamp head-stamps patch-depth patch-bytes edits]
+                         :as descriptor}] (first matching)]
+              (when (and (generation-id? id) (generation-id? previous)
+                         (= link [:put nil (str "javelin/search/link/" id) raw-link])
+                         (= marker-clear [:delete-prefix nil (str "javelin/search/edit/" previous "/") nil])
+                         (vector? parents) (= 2 (count parents))
+                         (= 1 version) (map? entries) (= 1 (count matching))
+                         (nat-int? through) (= through (:revision h))
+                         (= #{:id :attr :spec :base :stamp :edits :root-id :patch-depth
+                              :patch-bytes :head-stamps}
+                            (set (keys descriptor)))
+                         (keyword? attr) (= attr (:attr descriptor))
+                         (= :db.type/vec (get-in h [:schema attr :db/valueType]))
+                         (= (:spec descriptor) (get-in h [:schema attr]))
+                         (nat-int? base) (<= base through)
+                         (generation-id? root-id) (not= id previous) (not= id root-id)
+                         (fingerprint-shape? stamp) (vector-head? head-stamps)
+                         (pos-int? patch-depth) (<= patch-depth max-vector-patch-depth)
+                         (pos-int? patch-bytes)
+                         (<= size patch-bytes max-vector-patch-bytes)
+                         (< size (first stamp))
+                         (= head-stamps [(repair-fingerprint body) (repair-fingerprint raw-link)])
+                         (if (= 1 patch-depth)
+                           (and (= previous root-id) (nil? old-head) (= size patch-bytes))
+                           (and (not= previous root-id) (vector-head? old-head)))
+                         (nat-int? edits) (nat-int? (:high-id h))
+                         (repair-markers? (subvec mutations 3 (dec n)) id edits (:high-id h)))
+                {:attr attr :previous-id previous :previous-head-stamps old-head
+                 :descriptor descriptor}))
+            (catch cpp/jank.runtime.object_ref _ nil)))))))
+
 (defn- replay-changes [change mutations]
   ;; Only owned bounded evidence escapes replay. Reject the whole hint on
   ;; unfamiliar writes, even if a later frame happens to restore the header.
   (when change
     (if-let [ids (edit-row-ids (:row-ids change) mutations)]
       (assoc change :row-ids ids)
-      (when-let [revision (compaction-revision mutations)]
-        (when (> revision (:last-compaction change 0))
-          (assoc change :first-compaction (:first-compaction change revision)
-                        :last-compaction revision))))))
+      (if-let [repair (vector-repair mutations)]
+        (when (< (count (:vector-patches change)) max-vector-repairs)
+          (update change :vector-patches (fnil conj []) repair))
+        (when-let [revision (compaction-revision mutations)]
+          (when (> revision (:last-compaction change 0))
+            (assoc change :first-compaction (:first-compaction change revision)
+                          :last-compaction revision)))))))
 
 (defn- apply-replay-batch! [handle state batch changes]
   (when (seq batch)
@@ -492,7 +586,7 @@
                          ;; Overlapping segments must prove the local marker
                          ;; against their earlier origin before append.
                          (:offset (log/scan! mapping base nil)))
-                changes (volatile! {:row-ids #{}})]
+                changes (volatile! {:row-ids #{} :vector-patches []})]
             ;; Reject only unseen work, outside the recovery-required region.
             (check-map-headroom! handle minimum)
             ;; The staged segment was checked in full and meets our applied

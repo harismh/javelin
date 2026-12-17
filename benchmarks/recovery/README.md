@@ -74,7 +74,7 @@ to return an error immediately when a write requires remapping.
 
 ## What survived a restart
 
-The [crash harness](../../test/jank/recovery.py) runs 94 process exit
+The [crash harness](../../test/jank/recovery.py) runs 96 process exit
 cases. It stops a compiled [child](../../test/jank/recovery_driver.jank)
 with `_exit` during import, edits, compaction, checkpoint publication,
 rotation, archive retirement, journal export and restore. Both the
@@ -101,7 +101,7 @@ Two additional exits interrupt [incremental vector repair publication](../../doc
 after journal sync and native commit. Reopening checks the repaired graph,
 its patch depth and the recovered vector results.
 
-Twenty-eight cases exercise the [local replica](../../examples/jank/README.md#local-read-replicas).
+Thirty cases exercise the [local replica](../../examples/jank/README.md#local-read-replicas).
 Ten interrupt bootstrap of the two checkpoint formats before and after
 publication. Six interrupt transfer or replay of an import, a grouped
 transaction and compaction. One shortens an unflushed append to eight
@@ -109,6 +109,11 @@ bytes. Five interrupt a local journal trim. The follower must reopen
 with exactly the original journal or its complete replacement and the
 same served revision. The primary journal must remain byte-for-byte
 unchanged. Both the replay and trim cases also follow a later write.
+
+Two cases interrupt a transfer containing a vector repair. After journal
+sync the native marker remains at LSN 3. After the first native replay
+batch it is at LSN 5, before in-process publication. Recovery checks the
+marker, repaired graph and final rows against the primary.
 
 Three cases stop before, between and after the native replay batches
 of a 20-commit transfer. Four more stop with a column reader still

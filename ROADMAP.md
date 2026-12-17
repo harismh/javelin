@@ -75,6 +75,7 @@ M10 moves [vector graph construction outside the writer](#m10-rebuild-vector-gra
 M11 adds [bounded vector maintenance](#m11-bounded-vector-maintenance).
 M12 persists [incremental vector repairs](#m12-persist-incremental-vector-repairs).
 M13 reduces [graph repair and replay work](#m13-reduce-graph-repair-and-replay-work).
+M14 refreshes [replica vector graphs](#m14-incremental-replica-vector-refresh) from verified repairs.
 
 ## M0 Measure contention
 
@@ -461,6 +462,24 @@ preparation fell from 77.64 to 26.73 ms at 32 cycles and 32-patch reopen
 from 61.38 to 41.25 ms. Seven-patch reopen fell from 28.45 to 20.50 ms.
 At 512 offered writes/s, M13 accepted 1,960–2,048 by the deadline versus
 763–792 on M12. The matched M11 comparison retained lower ANN p99.
+
+## M14 Incremental replica vector refresh
+
+Apply verified unseen graph repairs to the follower's matching immutable
+generation, then restore its final exact delta from the current rows.
+Physical publications can share a logical revision. Missing proof and
+full-generation rollover retain the full-refresh fallback.
+
+[Replica regression tests](test/jank/vector_patches.jank) cover rebased
+markers, mixed edits and multiple graph heads.
+[ADR-0026 · Refresh replica vector graphs incrementally](doc/adr/0026-replica-vector-refresh.md)
+describes the checks and limitations.
+
+In the [scored experiment](benchmarks/search/vector-replication.md),
+all 350 patch-only batches refreshed incrementally and six rollover
+batches used full refresh. At 32 offered writes/s both versions accepted
+every write, with write-to-serve p99 falling from 268–290 ms to
+11–16 ms. At 128/s M14 accepted 1,716–1,768 of 2,560 offered writes.
 
 ## How to evaluate a change
 
