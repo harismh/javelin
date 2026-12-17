@@ -12,6 +12,8 @@ ALL = (
     "projection", "duplicates", "filtered-join", "join-window",
     "heldout-chain", "indexed-point", "negation-control",
 )
+NEGATION = ("exclude-literal", "exclude-input", "reference-anti", "unsupported-negation")
+ANTI = {"negation-control", *NEGATION[:-1]}
 PREPARED = {"projection", "filtered-join", "join-window"}
 COMPILED = set(ALL) - {"indexed-point", "negation-control"}
 spec = importlib.util.spec_from_file_location("bounded_runner", HERE.parent / "bounded" / "run.py")
@@ -34,16 +36,19 @@ def metadata(log):
                 if run in allocations or size < 0 or collections < 0:
                     raise ValueError(f"Invalid allocation record in {log}: {line!r}")
                 allocations[run] = dict(allocated_bytes=size, collections=collections)
-    method, fallback, source, *kernel = found["plan"].split(",")
+    method, fallback, source, *details = found["plan"].split(",")
+    kernel = details[0] if details else "none"
+    anti, anti_method = details[1:] if len(details) == 3 else ("0", "none")
     info = dict(prepare_ns=int(found["prepare"]), method=method, fallback=fallback,
-                typed_source=source, kernel=kernel[0] if kernel else "none", route=found["route"])
+                typed_source=source, kernel=kernel, route=found["route"],
+                anti_joins=int(anti), anti_method=anti_method)
     return info, allocations
 
 
 def trial(args, engine, case, mode, repeat):
     log = args.output / f"{repeat}-{mode}-{case}-{engine}"
     with tempfile.TemporaryDirectory(prefix="spill-", dir=args.output) as folder:
-        argv = [args.data, HERE / "workload.edn", case, mode, str(args.iterations), folder]
+        argv = [args.data, args.workload, case, mode, str(args.iterations), folder]
         if engine == "datalevin":
             command = ["clojure", "-M:dev", HERE / "datalevin.clj", *argv]
             cwd = args.datalevin
@@ -51,6 +56,8 @@ def trial(args, engine, case, mode, repeat):
             command = [args.baseline if engine == args.baseline_label else args.candidate, *argv]
             if args.allocation:
                 command.append("allocation")
+            if args.skip_route_replay:
+                command.append("no-route-replay")
             cwd = ROOT
         rows, _ = bounded.read_trial(command, cwd, log, args.iterations, Path(folder))
         info, allocations = metadata(log / "stdout.log")
@@ -64,17 +71,24 @@ def trial(args, engine, case, mode, repeat):
         if not (info["method"] == "compiled-projection" and
                 info["kernel"] == info["route"] == "fused-projection"):
             raise ValueError(f"{engine.upper()} observed an unexpected path for {mode}/{case}: {info}")
-    if engine == "m21" and case in COMPILED:
+    if engine in {"m21", "m22"} and case in COMPILED:
         large_stream = case in {"projection", "filtered-join", "heldout-chain"} and rows[0]["rows"] >= 4096
         route = "bulk-set+fused-projection" if large_stream else "fused-projection"
         if not (info["method"] == "compiled-projection" and
                 info["kernel"] == "fused-projection" and info["route"] == route):
-            raise ValueError(f"M21 observed an unexpected path for {mode}/{case}: {info}")
+            raise ValueError(f"{engine.upper()} observed an unexpected path for {mode}/{case}: {info}")
     if engine != "datalevin" and case == "indexed-point":
         if not (info["method"] == "unique-lookup" and info["route"] == f"{mode}-index"):
             raise ValueError(f"Point query left its indexed path for {mode}: {info}")
-    if engine != "datalevin" and case == "negation-control":
-        if not (info["route"] == "general" and info["method"] != "compiled-projection"):
+    if engine == "m22" and case in ANTI:
+        routes = {"fused-anti+fused-projection", "fused-anti+bulk-set+fused-projection"}
+        if not (info["method"] == "compiled-projection" and info["kernel"] == "fused-projection"
+                and info["anti_joins"] == 1 and info["anti_method"] == "pinned-probe"
+                and info["route"] in routes):
+            raise ValueError(f"M22 observed an unexpected anti-join path for {mode}/{case}: {info}")
+    if engine != "datalevin" and (case == "unsupported-negation" or (engine != "m22" and case in ANTI)):
+        route = "not-replayed" if args.skip_route_replay else "general"
+        if not (info["route"] == route and info["method"] != "compiled-projection"):
             raise ValueError(f"Negation control failed to use the general route: {info}")
     return [{**r, **info, **allocations.get(r["run"], {}), "engine": engine, "trial": repeat,
              "case": case, "mode": mode, "scale": args.scale}
@@ -91,17 +105,20 @@ def main():
         parser.add_argument(f"--{name}", required=True, type=abs_path)
     parser.add_argument("--trials", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=2)
-    parser.add_argument("--cases", nargs="+", choices=ALL, default=ALL)
+    parser.add_argument("--workload", type=abs_path, default=HERE / "workload.edn")
+    parser.add_argument("--cases", nargs="+", choices=ALL + NEGATION, default=ALL)
     parser.add_argument("--modes", nargs="+", choices=("direct", "prepared"),
                         default=("direct", "prepared"))
     parser.add_argument("--all-prepared", action="store_true",
                         help="Include prepared cases beyond the standard matrix")
-    parser.add_argument("--baseline-label", choices=("m17", "m18", "m19", "m20"), default="m17")
-    parser.add_argument("--candidate-label", choices=("m18", "m19", "m20", "m21"), default="m18")
-    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "m19", "m20", "m21", "datalevin"))
+    parser.add_argument("--baseline-label", choices=("m17", "m18", "m19", "m20", "m21"), default="m17")
+    parser.add_argument("--candidate-label", choices=("m18", "m19", "m20", "m21", "m22"), default="m18")
+    parser.add_argument("--arms", nargs="+", choices=("m17", "m18", "m19", "m20", "m21", "m22", "datalevin"))
     parser.add_argument("--scale", type=int, default=32768, help="Number of input readings")
     parser.add_argument("--allocation", action="store_true",
                         help="Separate native-only BDWGC diagnostic run")
+    parser.add_argument("--skip-route-replay", action="store_true",
+                        help="Skip only the extra untimed route invocation on the 1M M21 negation baseline")
     args = parser.parse_args()
     if args.trials < 1 or args.iterations < 1 or args.scale < 1:
         parser.error("positive trials, iterations and scale are required")
@@ -116,6 +133,9 @@ def main():
         args.arms = allowed
     elif set(args.arms) - set(allowed):
         parser.error(f"--arms may only select from {', '.join(allowed)}")
+    if args.skip_route_replay and (args.arms != ["m21"] or args.modes != ["direct"] or args.scale != 1000000
+                                   or args.allocation or set(args.cases) - ANTI):
+        parser.error("route replay can only be omitted on the direct 1M M21 anti-query baseline")
     for name in ("cases", "modes", "arms"):
         values = getattr(args, name)
         if len(values) != len(set(values)):
@@ -123,7 +143,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     names = ("scale", "case", "mode", "trial", "engine", "run", "rows", "elapsed_ns",
              "samples", "peak_footprint_bytes", "prepare_ns", "method", "fallback",
-             "typed_source", "kernel", "route", "allocated_bytes", "collections")
+             "typed_source", "kernel", "route", "anti_joins", "anti_method",
+             "allocated_bytes", "collections")
     with (args.output / "runs.csv").open("x", newline="") as file:
         writer = csv.DictWriter(file, names, lineterminator="\n")
         writer.writeheader()

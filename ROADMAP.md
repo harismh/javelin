@@ -582,6 +582,18 @@ records performance and limitations. At one million readings, warm
 projection improved 3.07× with 37.2% less managed allocation. Filtered
 join improved 1.44× and the held-out chain 1.90×.
 
+## M22 Compile typed negation and anti-joins
+
+[ADR-0034](doc/adr/0034-typed-negation.md) compiles connected negated
+fact patterns into pinned existence probes. Fused batches and the typed
+row source reject rows with a matching witness, including multivalued
+attributes and correlated reference chains. Unsupported forms retain
+the general evaluator. The [negation study](benchmarks/relations/negation.md)
+measured a 629.17 to 1.75 ms warm improvement for missing-attribute
+negation at 32,768 readings. At one million readings the eligible
+queries took 42.8–127.9 ms warm, compared with 41.0–59.5 seconds on M21.
+Nested logical negation remains a costly general-evaluator fallback.
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on

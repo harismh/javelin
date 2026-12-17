@@ -3,6 +3,7 @@
   (:require [clojure.set :as set]
             [javelin.columns :as columns]
             [javelin.int64 :as int64]
+            [javelin.query.anti-join :as anti]
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
             [javelin.query.masks :as masks]
@@ -150,10 +151,12 @@
                :schema (into {} (map (fn [[_ a _]]
                                        [a [(:type (get columns a)) (boolean (:many? (get columns a)))]])) patterns)})))))))
 
-(defn describe [{:keys [root anchor variables types basis selector pushes]}]
-  {:method :typed-row-source :root root :anchor anchor :variables variables :types types
-   :basis basis :pushed-predicates (count (mapcat val pushes))
-   :selective-anchor (when selector (first selector))})
+(defn describe [{:keys [root anchor variables types basis selector pushes] :as source}]
+  (cond-> {:method :typed-row-source :root root :anchor anchor :variables variables :types types
+           :basis basis :pushed-predicates (count (mapcat val pushes))
+           :selective-anchor (when selector (first selector))}
+    (:anti source) (assoc :anti-joins (count (get-in source [:anti :groups]))
+                          :anti-join-method :pinned-probe)))
 
 (defn- scan-scalar! [db col required filters visit!]
   (let [cols (into {} (map (fn [[a c]] [a (assoc c :pool (or (:pool c) (:pool db)))]) (:columns db)))]
@@ -222,7 +225,7 @@
   "Emit vectors aligned with :variables under a pinned read lease. The plan
    contains no mappings and is checked against the supplied schema."
   [{:keys [columns pool] :as db}
-   {:keys [variables root anchor root-fields steps pushes selector schema]} emit!]
+   {:keys [variables root anchor root-fields steps pushes selector schema] :as source} emit!]
   (columns/with-read db
     (fn []
       (when-not (every? (fn [[a [type many?]]]
@@ -231,7 +234,10 @@
                         schema)
         (throw (ex-info "Row source schema changed"
                         {:javelin.query.block-counts/fallback true :reason :row-source-schema})))
-      (let [slots (zipmap variables (range))
+      (let [emit! (if-let [probe (:anti source)]
+                    (fn [row] (when (anti/accepted? db probe row) (emit! row)))
+                    emit!)
+            slots (zipmap variables (range))
             [selected-e sel-forms sel-attr] selector
             selected (when selector
                        (let [ids (volatile! (transient #{}))]

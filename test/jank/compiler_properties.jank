@@ -8,6 +8,7 @@
             [javelin.query.count-kernel :as kernel]
             [javelin.query.count-tree :as tree]
             [javelin.query.fused-projection :as fused]
+            [javelin.query.fused-rows :as fused-rows]
             [javelin.query.project-rows :as projection]
             [javelin.query.spill :as spill]))
 
@@ -68,6 +69,30 @@
     :form '[:find ?kind (min ?score)
             :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/score ?score]
             :order-by [?kind]]
+    :args :none}
+   {:id :anti-plain
+    :form '[:find ?p ?kind
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   (not [?p :post/tag ?kind])]
+    :args :none}
+   {:id :anti-shadow
+    :form '[:find ?p ?kind
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   (not-join [?p] [?p :post/tag ?kind])]
+    :args :none}
+   {:id :anti-declared
+    :form '[:find ?p ?kind
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   (not-join [?p ?kind] [?p :post/tag ?kind])]
+    :args :none}
+   {:id :anti-input
+    :form '[:find ?p :in $ ?blocked
+            :where [?p :post/owner _] (not-join [?p] [?p :post/tag ?blocked])]
+    :args :excluded}
+   {:id :anti-reference
+    :form '[:find ?p ?score
+            :where [?p :post/score ?score]
+                   (not-join [?p] [?p :post/owner ?a] [?a :person/active 0])]
     :args :none}])
 
 (defn variables-in [form]
@@ -91,7 +116,7 @@
                 (attrs :score) {:db/valueType :db.type/long}
                 (attrs :tag) (cond-> {:db/valueType :db.type/string}
                                many? (assoc :db/cardinality :db.cardinality/many))}
-        people (mapv (fn [i] [i {:kind (nth ["A" "B" "C"] (draw 3))
+        people (mapv (fn [i] [i {:kind (nth ["A" "B" "x"] (draw 3))
                                   :active (if (zero? (draw 3)) 0 1)}])
                      (range 1 (+ 4 (draw 3))))
         posts (mapv (fn [i]
@@ -120,7 +145,7 @@
                       clauses (shuffled draw (:where form))
                       clauses (if (zero? (draw 2)) (conj clauses (first clauses)) clauses)]
                   {:id id :form (assoc form :where clauses)
-                   :args (if (= args :cutoff) [cutoff] [])}))
+                   :args (case args :cutoff [cutoff] :excluded ["x"] [])}))
               templates)]
     {:version 1 :seed seed :attrs attrs :schema schema :many? many?
      :base (into people posts) :edits edits :queries queries}))
@@ -179,6 +204,14 @@
                 (when (pos? n) n))
       :projection (->> pairs (map (fn [[kind _ tag]] [kind tag])) set sort vec)
       :projection-with (->> pairs distinct (map (fn [[kind _ tag]] [kind tag])) sort vec)
+      :anti-plain (set (for [{:keys [id kind tags]} posts :when (not (contains? tags kind))]
+                        [id kind]))
+      :anti-declared (set (for [{:keys [id kind tags]} posts :when (not (contains? tags kind))]
+                           [id kind]))
+      :anti-shadow (set (for [{:keys [id kind tags]} posts :when (empty? tags)] [id kind]))
+      :anti-input (set (for [{:keys [id tags]} posts :when (not (contains? tags (first args)))] [id]))
+      :anti-reference (set (for [{:keys [id score active]} posts
+                                 :when (and (some? score) (not= active 0))] [id score]))
       :minimum (->> posts
                     (keep (fn [{:keys [kind score]}] (when (and kind (some? score)) [kind score])))
                     (group-by first)
@@ -197,8 +230,10 @@
                     (observe! :checks [phase id path])
                     (try
                       (let [observed (volatile! nil)
+                            anti? (volatile! false)
                             execute projection/execute
                             execute-fused fused/execute
+                            produce! fused-rows/produce!
                             actual
                             (if (contains? #{:disk-before :disk-after :disk-compact :disk-held
                                              :disk-retained :disk-retained-current} phase)
@@ -211,6 +246,11 @@
                                             (fn [db plan]
                                               (let [result (execute-fused db plan)]
                                                 (when (some? result) (vreset! observed :fused))
+                                                result))
+                                            fused-rows/produce!
+                                            (fn [db plan emit!]
+                                              (let [result (produce! db plan emit!)]
+                                                (when (seq (:groups (:anti plan))) (vreset! anti? true))
                                                 result))]
                                 (f))
                               (f))
@@ -218,6 +258,7 @@
                                 (observe! :compiled-projections [phase id path])
                                 (when (= :fused @observed)
                                   (observe! :fused-projections [phase id path])
+                                  (when @anti? (observe! :fused-anti [phase id path]))
                                   (when (some? *case-seed*)
                                     (observe! :fused-seeds *case-seed*)))
                                 (when (some? *case-seed*)
@@ -457,7 +498,15 @@
         (check-jit! (generate 1701) root)
         (doseq [i (range n)]
           (let [sample (generate (+ seed i))
+                before (model-base sample)
+                plain (oracle sample before {:id :anti-plain})
+                shadow (oracle sample before {:id :anti-shadow})
+                all-posts (filter (fn [[_ fields]] (contains? fields :owner)) before)
+                matched (- (count all-posts) (count plain))
                 run #(run-case % root (or all-disk? (< i 2)) false)]
+            (when (pos? matched) (observe! :anti-scope :correlated-match))
+            (when (seq plain) (observe! :anti-scope :correlated-mismatch))
+            (when (not= plain shadow) (observe! :anti-scope :shadow-differs))
             (when-let [failure (if all-disk?
                                  (binding [*case-seed* (+ seed i)] (run sample))
                                  (run sample))]
@@ -476,13 +525,17 @@
       (assert (contains? (:stages @evidence) :ordered-distinct))
       (let [compiled (:compiled-projections @evidence)
             fused (:fused-projections @evidence)
+            anti (:fused-anti @evidence)
             phases (set (map first compiled))]
         ;; Individual seeds may repeat a clause and deliberately decline.
         (when (and (= seed 1701) (<= 2 n))
+          (assert (= #{:correlated-match :correlated-mismatch :shadow-differs} (:anti-scope @evidence)))
           (assert (contains? phases :disk-before))
           (assert (contains? phases :disk-compact))
           (assert (some #(= [:projection-with :prepared] (subvec % 1)) compiled))
-          (assert (some #(= :disk-compact (first %)) fused)))
+          (assert (some #(= :disk-compact (first %)) fused))
+          (assert (some #(and (= :disk-compact (first %)) (= :direct (peek %))) anti))
+          (assert (some #(and (= :disk-compact (first %)) (= :prepared (peek %))) anti)))
         (assert (not (contains? phases :disk-retained))))
       (let [checks (:checks @evidence)]
         (println "compiler properties passed"
@@ -490,6 +543,7 @@
                           :phases (set (map first checks)) :stages (:stages @evidence)
                           :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)
                           :large-bulk (:large-bulk @evidence)
+                          :fused-anti (:fused-anti @evidence)
                           :compiled-projections (:compiled-projections @evidence)
                           :fused-projections (:fused-projections @evidence)}
                    all-disk? (assoc :compiled-seed-count (count (:compiled-seeds @evidence))

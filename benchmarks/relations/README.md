@@ -10,7 +10,8 @@ pass checks it, including distinctness and the requested order.
 See the [M19 late-materialization comparison](late-materialization.md),
 the [M20 result-materialization comparison](result-materialization.md),
 and the [M21 bulk projection experiment](bulk-projection.md)
-for the same queries at three input sizes.
+for the same queries at three input sizes. The [M22 typed negation
+comparison](negation.md) reuses those fixtures to measure negative clauses.
 
 ## Workload
 

@@ -1,0 +1,119 @@
+(ns anti-join-checks
+  (:include "filesystem" "string")
+  (:require [clojure.set :as set]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.fused-rows :as fused-rows]
+            [javelin.query.fusion :as fusion]
+            [javelin.query.fused-projection :as fused]))
+
+(def schema
+  {:person/region {:db/valueType :db.type/string}
+   :post/rank {:db/valueType :db.type/long}
+   :post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+   :post/related {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :post/private {:db/valueType :db.type/long :db/noindex true}})
+
+(def cases
+  [['[:find ?p ?rank :where [?p :post/rank ?rank] (not [?p :post/tag _])] []]
+   ['[:find ?p ?rank :where [?p :post/rank ?rank] (not [?p :post/tag "blocked"])] []]
+   ['[:find ?p ?rank :in $ ?tag :where [?p :post/rank ?rank]
+      (not [?p :post/tag ?tag])] ["blocked"]]
+   ['[:find ?p ?rank :where [?p :post/rank ?rank]
+      (not-join [?p] [?p :post/related ?a] [?a :person/region "west"])] []]
+   ['[:find ?p ?a :where [?p :post/related ?a]
+      (not-join [?p] [?p :post/tag ?a] [?p :post/rank 3])] []]
+   ['[:find ?p ?a :where [?p :post/related ?a]
+      (not [?a :person/region "west"])] []]
+   ['[:find ?p ?rank :where [?p :post/rank ?rank]
+      (not [?p :post/tag "blocked"])
+      (not-join [?p] [?p :post/related ?a] [?a :person/region "west"])] []]
+   ['[:find ?rank (count ?p) :where [?p :post/rank ?rank]
+      (not [?p :post/tag "blocked"]) :order-by [?rank :asc]] []]
+   ['[:find ?p ?rank :where [?p :post/rank ?rank]
+      (not [?p :post/private -1])] []]])
+
+(defn- facts [db] (mapv (juxt :e :a :v) (d/datoms db :eav)))
+(defn- check! [db]
+  (let [fs (facts db)]
+    (doseq [[form args] cases]
+      (let [expected (with-redefs [query/bounded-plan (constantly nil)]
+                       (apply query/q form fs args))
+            actual (apply d/q form db args)
+            prepared (d/prepare-q db form)]
+        (when-not (= expected actual)
+          (throw (ex-info "Anti-join differential mismatch"
+                          {:form form :args args
+                           :missing (take 5 (set/difference (set expected) (set actual)))
+                           :extra (take 5 (set/difference (set actual) (set expected)))})))
+        (assert (= expected (d/execute-prepared prepared db args)))))))
+
+(defn- compiled! [db case-index expected-method]
+  (let [form (first (nth cases case-index))
+        report (:selected-plan-alternative (d/explain {} form db))
+        visits (atom 0)
+        produce fused-rows/produce!]
+    (assert (= expected-method (:method report)))
+    (assert (= :pinned-probe (get-in report [:source :anti-join-method])))
+    (with-redefs [fused-rows/produce!
+                  (fn [db plan accept!]
+                    (let [answer (produce db plan accept!)]
+                      (when (seq (get-in plan [:anti :groups])) (swap! visits inc))
+                      answer))]
+      (assert (= (with-redefs [query/bounded-plan (constantly nil)]
+                   (query/q form (facts db)))
+                 (d/q form db))))
+    (assert (= 1 @visits))))
+
+(defn- fallbacks! [db]
+  (doseq [i [3 6 7]]
+    (let [form (first (nth cases i))
+          expected (with-redefs [query/bounded-plan (constantly nil)]
+                     (query/q form (facts db)))]
+      (with-redefs [fused/execute (constantly nil) fusion/execute (constantly nil)]
+        (assert (= expected (d/q form db))))))
+  (doseq [form ['[:find ?p :where [?p :post/rank ?rank]
+                  [(+ ?rank 1) ?next] (not [?p :post/private ?next])]
+                '[:find ?p :where [?p :post/rank ?rank]
+                  (not (or [?p :post/tag "blocked"] [?p :post/tag "other"]))]]]
+    (assert (= (with-redefs [query/bounded-plan (constantly nil)]
+                 (query/q form (facts db)))
+               (d/q form db)))))
+
+(assert (seq (first *command-line-args*)))
+(let [root (io/create-staging! (str (first *command-line-args*) "/anti-join"))
+      base (str root "/base")
+      path (str root "/db")]
+  (try
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source
+        (into [{:db/id 1 :person/region "east"} {:db/id 2 :person/region "west"}
+               {:db/id 3 :person/region "north"}]
+              (map (fn [i]
+                     (cond-> {:db/id (+ 100 i) :post/rank (mod i 7)
+                              :post/related (if (even? i) [1 2] [1 3])}
+                       (zero? (mod i 3)) (assoc :post/tag ["other" "blocked"])
+                       (= 1 (mod i 3)) (assoc :post/tag ["other"])
+                       (zero? (mod i 4)) (assoc :post/private -1)))
+                   (range 40))))
+      (d/with-conn [conn (d/create-conn path schema)]
+        (d/fill-transactional-columns! conn base (d/export-columns! @source base))
+        (let [old (d/db conn)]
+          (check! old)
+          (compiled! old 3 :compiled-projection)
+          (compiled! old 6 :compiled-projection)
+          (compiled! old 7 :compiled-aggregate)
+          (fallbacks! old)
+          (d/transact! conn [[:db/retract 100 :post/tag "blocked"]
+                             [:db/add 101 :post/tag "blocked"]
+                             [:db/add 2 :person/region "north"]
+                             [:db/add 102 :post/related 3]])
+          (check! (d/db conn))
+          (compiled! (d/db conn) 3 :compiled-projection)
+          (check! old)
+          (d/compact-transactional-columns! conn)
+          (check! (d/db conn))
+          (check! old))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path root)))))
+(println "anti-join checks passed")

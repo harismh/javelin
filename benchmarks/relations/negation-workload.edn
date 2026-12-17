@@ -1,0 +1,49 @@
+;; Frozen before M22 tuning. Inputs and fact generation match the M21 fixture.
+[{:id :negation-control
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not [?r :reading/units _])]}
+ {:id :exclude-literal
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not [?r :reading/tag "tag-5"])]}
+ {:id :exclude-input
+  :source :columns
+  :ordered? false
+  :args [9 "tag-7"]
+  :form [:find ?r ?rank :in $ ?floor ?excluded
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not [?r :reading/tag ?excluded])]}
+ {:id :reference-anti
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not-join [?r] [?r :reading/owner ?p] [?p :person/region "west"])]}
+ {:id :unsupported-negation
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not (or [?r :reading/tag "tag-5"] [?r :reading/tag "tag-7"]))]}
+ {:id :projection
+  :source :columns
+  :ordered? false
+  :args [17 81]
+  :form [:find ?r ?rank :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [(<= ?lo ?rank ?hi)]]}
+ {:id :indexed-point
+  :source :rows
+  :ordered? true
+  :shape :tuple
+  :args ["person-19"]
+  :form [:find [?region ?key] :in $ ?key
+         :where [?p :person/key ?key] [?p :person/region ?region]]}]

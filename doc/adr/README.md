@@ -50,6 +50,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M19 | [0031 · Fuse typed projection batches](0031-late-materialized-projections.md) | 0017, 0028, 0030 |
 | M20 | [0032 · Construct owned projection results efficiently](0032-owned-projection-results.md) | 0028, 0030, 0031 |
 | M21 | [0033 · Bulk-build owned projection sets](0033-bulk-projection-sets.md) | 0031, 0032 |
+| M22 | [0034 · Compile typed negation](0034-typed-negation.md) | 0017, 0030, 0031 |
 
 ## Reviewing a proposal
 

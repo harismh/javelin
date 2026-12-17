@@ -1,0 +1,109 @@
+(ns javelin.query.anti-join
+  "Compile connected, correlated negation into revision-pinned column probes."
+  (:require [clojure.set :as set]
+            [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.query.expression :as expr]))
+
+(defn- pattern? [p]
+  (and (vector? p) (= 3 (count p))
+       (or (expr/variable? (first p)) (and (int64/fits? (first p)) (not (neg? (first p)))))
+       (keyword? (second p))))
+
+(defn- parts [form]
+  (when (and (seq? form) (contains? '#{not not-join} (first form)))
+    (let [explicit? (= 'not-join (first form))
+          declaration (when explicit? (second form))
+          patterns (vec (if explicit? (drop 2 form) (rest form)))]
+      (when (and (or (not explicit?)
+                     (and (vector? declaration) (seq declaration)
+                          (every? expr/variable? declaration)
+                          (= (count declaration) (count (set declaration)))))
+                 (<= 1 (count patterns) 24) (every? pattern? patterns))
+        {:declared (when explicit? (set declaration)) :patterns patterns}))))
+
+(defn attributes [forms]
+  (when (every? parts forms)
+    (into #{} (mapcat (fn [form] (map second (:patterns (parts form))))) forms)))
+
+(defn- literal-type [v]
+  (cond (string? v) "s" (int64/fits? v) "l" :else nil))
+
+(defn- compatible? [a b]
+  (or (= a b) (and (contains? #{"l" "r"} a) (contains? #{"l" "r"} b))))
+
+(defn- literal [v] [-1 v])
+
+(defn- compile-group [columns source globals form]
+  (when-let [{:keys [declared patterns]} (parts form)]
+    (let [slots (zipmap (:variables source) (range))
+          outer (set (keys slots))
+          used (into #{} (mapcat expr/variables) patterns)
+          shared (or declared (set/intersection used outer))
+          visible (set/union outer (set (keys globals)))
+          env (merge
+                (into {} (map (fn [v] [v [(get slots v) (get (:types source) v)]])) shared)
+                (into {} (map (fn [[v value]] [v [(literal value) (literal-type value)]])) globals))
+          ;; Every operand is [slot literal]. -1 denotes a literal and
+          ;; -2 onward denotes a group-local register.
+          env (into {} (map (fn [[v [slot type]]]
+                              [v [(if (vector? slot) slot [slot 0]) type]])) env)]
+      (when (and (seq (set/intersection (or declared used) visible))
+                 (or (nil? declared) (set/subset? declared visible))
+                 (every? #(some? (second %)) (vals env)))
+        (loop [pending patterns env env next-local 0 out []]
+          (if (seq pending)
+            (when-let [p (some (fn [[e :as p]]
+                                 (when (or (int64/fits? e) (contains? env e)) p)) pending)]
+              (let [[e a v] p
+                    col (get columns a)
+                    type (:type col)
+                    [owner owner-type] (if (expr/variable? e) (get env e) [(literal e) "l"])
+                    existing (when (expr/variable? v) (get env v))
+                    vt (cond (= '_ v) type existing (second existing)
+                             (expr/variable? v) type :else (literal-type v))]
+                (when (and (contains? #{"l" "r" "s"} type)
+                           (contains? #{"l" "r"} owner-type)
+                           (or (= '_ v) (and vt (compatible? type vt))))
+                  (let [bind? (and (expr/variable? v) (nil? existing))
+                        term (cond (= '_ v) nil existing (first existing)
+                                   bind? [(- -2 next-local) 0] :else (literal v))
+                        kind (cond (= '_ v) :wild bind? :bind existing :match :else :literal)
+                        env (if bind? (assoc env v [term type]) env)]
+                    (recur (vec (remove #{p} pending)) env (if bind? (inc next-local) next-local)
+                           (conj out {:attr a :owner owner :term term :kind kind :text? (= type "s")}))))))
+            out))))))
+
+(defn plan [columns source forms globals]
+  (when (seq forms)
+    (let [groups (mapv #(compile-group columns source globals %) forms)]
+      (when (every? some? groups)
+        {:groups groups
+         :schema (into {} (map (fn [a] [a [(:type (get columns a)) (boolean (:many? (get columns a)))]]))
+                       (attributes forms))}))))
+
+(defn- operand [row locals [slot value]]
+  (cond (>= slot 0) (nth row slot)
+        (= slot -1) value
+        :else (nth locals (- -2 slot))))
+
+(defn- exists-group? [db steps row]
+  (letfn [(visit [i locals]
+            (if (= i (count steps)) true
+              (let [{:keys [attr owner term kind]} (nth steps i)
+                    col (get-in db [:columns attr])
+                    eid (operand row locals owner)
+                    match (when (= kind :match) (operand row locals term))
+                    value? (fn [v]
+                             (and (or (not= kind :literal) (= v (second term)))
+                                  (or (not= kind :match) (= v match))
+                                  (visit (inc i) (if (= kind :bind)
+                                                   (assoc locals (- -2 (first term)) v) locals))))]
+                (if (:many? col)
+                  (boolean (columns/reduce-values-at (:pool db) col eid
+                             (fn [_ v] (when (value? v) (reduced true))) false))
+                  (when-some [v (columns/cell-at (:pool db) col eid)] (value? v))))))]
+    (visit 0 (vec (repeat 24 nil)))))
+
+(defn accepted? [db anti row]
+  (not-any? #(exists-group? db % row) (:groups anti)))

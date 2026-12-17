@@ -267,10 +267,11 @@ native binaries with the same current benchmark driver. [M20 setup](result-mater
 root="$PWD"
 fixtures="$root/target/jank/relations-m20"
 work="$root/target/jank/relations-m21-score"
-mkdir -p "$work/m20"
+mkdir -p "$work/m20" "$work/m21"
 git archive 400a4aea src | tar -xf - -C "$work/m20"
+git archive 57231f49 src | tar -xf - -C "$work/m21"
 script/build-jank-benchmark relations "$work/m20/src" "$work/m20-bin"
-script/build-jank-benchmark relations "$root/src" "$work/m21-bin"
+script/build-jank-benchmark relations "$work/m21/src" "$work/m21-bin"
 
 run_relation_comparison() {
   input_size=$1 label=$2 data_dir=$3

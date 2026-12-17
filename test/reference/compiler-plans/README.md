@@ -22,6 +22,12 @@ verifies that this ordinary route remains available at runtime. An outdated
 snapshot must decline borrowed columns.
 The JIT plan and execution checks require the dynamic jank runtime.
 
+The negation fixtures record the typed source strategy and verify that
+the fused probe actually completes for missing, literal, input and
+reference negation. They also check prepared execution, explicit
+`not-join` variable scope, unsupported nested forms and the ordinary
+compiled route after a forced late fused decline.
+
 The bulk collision fixture keeps two unequal projected tuples with the
 same runtime hash. It checks bulk completion through direct and prepared
 queries. Under a smaller staging budget the same query actually drains

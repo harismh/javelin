@@ -1,6 +1,6 @@
 (ns javelin.query.fused-rows
   "Borrowed typed row batches for compiled aggregate consumers."
-  (:include "cstdint" "cstring" "memory" "vector")
+  (:include "array" "cstdint" "cstring" "memory" "vector")
   (:require [javelin.columns :as columns]
             [javelin.int64 :as int64]
             [javelin.query.block-counts :as blocks]
@@ -26,9 +26,11 @@ struct step {
   int64_t literal{};
   std::vector<test> tests;
 };
+struct anti_step { int col; operand owner, term; int kind; };
 struct engine {
   std::vector<column> cols;
   std::vector<step> steps;
+  std::vector<std::vector<anti_step>> anti;
   std::vector<int64_t> row, batch;
   std::vector<cursor> frames;
   std::vector<std::unique_ptr<char[]>> strings;
@@ -100,6 +102,41 @@ inline int compare(int64_t a, int64_t b, bool text) {
   return c ? c : nx<ny ? -1 : nx>ny ? 1 : 0;
 }
 inline int64_t operand_value(engine const &e, operand o) { return o.slot<0 ? o.value : e.row[o.slot]; }
+inline int64_t anti_value(engine const &e, std::array<int64_t,24> const &locals, operand o) {
+  return o.slot>=0 ? e.row[o.slot] : o.slot==-1 ? o.value : locals[-2-o.slot];
+}
+// Return -1 for a malformed mapping, 0 for no match, 1 for an existing
+// witness. Local registers never escape this read lease.
+inline int anti_exists(engine const &e, std::vector<anti_step> const &steps, size_t i,
+                       std::array<int64_t,24> &locals) {
+  if (i==steps.size()) return 1;
+  auto const &s=steps[i];
+  cursor f;
+  auto opened=open(f,e.cols[s.col],anti_value(e,locals,s.owner));
+  if (opened<=0) return opened;
+  if (s.kind==0 && i+1==steps.size() && !f.p->text) {
+    return f.p->width==4 || f.p->width==8 ? 1 : -1;
+  }
+  while (f.at<f.end) {
+    int64_t v;
+    if (value(f.p,f.at++,v)<0) return -1;
+    if ((s.kind==1 || s.kind==2) &&
+        compare(v,anti_value(e,locals,s.term),f.p->text)!=0) continue;
+    if (s.kind==3) locals[-2-s.term.slot]=v;
+    auto found=anti_exists(e,steps,i+1,locals);
+    if (found!=0) return found;
+  }
+  return 0;
+}
+inline int anti_accept(engine const &e) {
+  std::array<int64_t,24> locals{};
+  for (auto const &group:e.anti) {
+    auto found=anti_exists(e,group,0,locals);
+    if (found<0) return -1;
+    if (found) return 0;
+  }
+  return 1;
+}
 inline bool matches(engine const &e, test const &t) {
   auto c=compare(operand_value(e,t.a),operand_value(e,t.b),t.text);
   switch(t.op) {
@@ -141,6 +178,10 @@ inline void step_init(void *p,int i,int col,int owner,int dest,int kind,int64_t 
 }
 inline void test_add(void *p,int step,int op,int a,int64_t av,int b,int64_t bv,bool text) {
   static_cast<engine *>(p)->steps[step].tests.push_back({op,{a,av},{b,bv},text});
+}
+inline void anti_init(void *p,int n) { static_cast<engine *>(p)->anti.resize(n); }
+inline void anti_add(void *p,int group,int col,int owner,int64_t ov,int term,int64_t tv,int kind) {
+  static_cast<engine *>(p)->anti[group].push_back({col,{owner,ov},{term,tv},kind});
 }
 inline int root_next(void *p,int col) {
   auto &e=*static_cast<engine *>(p);
@@ -188,9 +229,14 @@ inline int advance(void *p,int i) {
   }
   return 0;
 }
-inline void copy_row(void *p,int n) {
+inline int copy_row(void *p,int n) {
   auto &e=*static_cast<engine *>(p);
+  if (!e.anti.empty()) {
+    auto status=anti_accept(e);
+    if (status<=0) return status;
+  }
   std::memcpy(e.batch.data()+size_t(n)*e.row.size(),e.row.data(),e.row.size()*8);
+  return 1;
 }
 inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); }
 }")
@@ -217,7 +263,7 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
 
 (defn plan
   "Compile a row-source plan using only metadata. No mappings are retained."
-  [db {:keys [variables types root anchor steps schema] :as source}]
+  [db {:keys [variables types root anchor steps schema anti] :as source}]
   (when (and (seq variables) (= root (first variables)) (seq steps)
              (every? #(contains? #{"l" "r" "s"} %) (vals types)))
     (let [instructions
@@ -228,7 +274,7 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
                 steps)]
       (when (every? some? instructions)
         {:variables variables :types types :root root :anchor anchor :schema schema
-         :instructions instructions :source source}))))
+         :instructions instructions :anti anti :source source}))))
 
 (defn- native-literal [engine value]
   (if (string? value)
@@ -264,7 +310,10 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
     [(get slots v) 0]
     [-1 (native-literal engine v)]))
 
-(defn- configure! [engine db {:keys [variables types anchor instructions]} attrs]
+(defn- anti-operand [engine [slot value]]
+  [(or slot -1) (if (= slot -1) (native-literal engine value) 0)])
+
+(defn- configure! [engine db {:keys [variables types anchor instructions anti]} attrs]
   (let [slots (zipmap variables (range))
         cols (zipmap attrs (range))]
     (doseq [[ci attr] (map-indexed vector attrs)]
@@ -280,18 +329,28 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
                 [bi bv] (operand engine slots b)]
             (cpp/javelin_fused_rows.test_add (cpp/unbox (:* void) engine) (cpp/int i) (cpp/int op)
               (cpp/int ai) (cpp/int64_t av) (cpp/int bi) (cpp/int64_t bv) (cpp/bool text?))))))
+    (when anti
+      (cpp/javelin_fused_rows.anti_init (cpp/unbox (:* void) engine) (cpp/int (count (:groups anti))))
+      (doseq [[gi group] (map-indexed vector (:groups anti))
+              {:keys [attr owner term kind]} group]
+        (let [[oi ov] (anti-operand engine owner)
+              [ti tv] (anti-operand engine term)]
+          (cpp/javelin_fused_rows.anti_add (cpp/unbox (:* void) engine) (cpp/int gi) (cpp/int (get cols attr))
+            (cpp/int oi) (cpp/int64_t ov) (cpp/int ti) (cpp/int64_t tv)
+            (cpp/int (get {:wild 0 :literal 1 :match 2 :bind 3} kind))))))
     (get cols anchor)))
 
 (defn produce!
   "Under the caller's read lease, emit borrowed row-major int64 batches.
    String slots are addresses of checked length-prefixed pool entries."
-  [db {:keys [variables anchor instructions schema] :as plan} accept!]
+  [db {:keys [variables anchor instructions schema anti] :as plan} accept!]
   (when-not (every? (fn [[a [type many?]]]
                       (let [c (get-in db [:columns a])]
                         (and (= type (:type c)) (= many? (boolean (:many? c))))))
                     schema)
     (retry!))
-  (let [attrs (vec (distinct (cons anchor (map :attr instructions))))
+  (let [attrs (vec (distinct (concat [anchor] (map :attr instructions)
+                                     (map :attr (mapcat identity (:groups anti))))))
         ptr (cpp/box (cpp/javelin_fused_rows.create (cpp/int (count attrs))
                        (cpp/int (count instructions)) (cpp/int (count variables))
                        (cpp/int blocks/block-rows)))
@@ -321,12 +380,13 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
                   (if (cpp/== status 0)
                     (cpp/= depth (cpp/- depth 1))
                     (if (cpp/== depth (cpp/- total 1))
-                      (do
-                        (cpp/javelin_fused_rows.copy_row (cpp/unbox (:* void) engine) n)
-                        (cpp/= n (cpp/+ n 1))
-                        (when (cpp/== n batch-limit)
-                          (accept! (cpp/box (cpp/javelin_fused_rows.batch (cpp/unbox (:* void) engine))) (long n))
-                          (cpp/= n 0)))
+                      (let [copied (cpp/javelin_fused_rows.copy_row (cpp/unbox (:* void) engine) n)]
+                        (when (cpp/< copied 0) (retry!))
+                        (when (cpp/> copied 0)
+                          (cpp/= n (cpp/+ n 1))
+                          (when (cpp/== n batch-limit)
+                            (accept! (cpp/box (cpp/javelin_fused_rows.batch (cpp/unbox (:* void) engine))) (long n))
+                            (cpp/= n 0))))
                       (let [next (cpp/+ depth 1)
                             opened (cpp/javelin_fused_rows.begin_step (cpp/unbox (:* void) engine) next)]
                         (when (cpp/< opened 0) (retry!))

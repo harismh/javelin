@@ -5,6 +5,7 @@
   (:require [javelin.int64 :as int64]
             [javelin.query :as query]
             [javelin.query.aggregate :as aggregate]
+            [javelin.query.anti-join :as anti]
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
             [javelin.query.fusion :as fusion]
@@ -24,6 +25,8 @@
   (reduce
     (fn [parts clause]
       (cond
+        (and (seq? clause) (contains? '#{not not-join} (first clause)))
+        (update parts :negations conj clause)
         (not (vector? clause)) (reduced nil)
         (and (= 3 (count clause)) (expr/variable? (first clause))
              (not (params (first clause))) (keyword? (second clause)))
@@ -34,7 +37,7 @@
              (expr/variable? (second clause)) (not (params (second clause))))
         (update parts :bindings conj clause)
         :else (reduced nil)))
-    {:patterns [] :predicates [] :bindings []} where))
+    {:patterns [] :predicates [] :bindings [] :negations []} where))
 
 (defn prepare [form]
   (let [{:keys [find where with] :as q} (query/sections form)]
@@ -48,11 +51,16 @@
                    (= (count params) (count names)) (every? expr/variable? params)
                    (not-any? names (expr/variables [find with (:order-by q)]))
                    (not (every? #(and (seq? %) (= 'min (first %))) find)))
-          (when-let [{:keys [patterns] :as parts} (split-clauses where names)]
-            (when (seq patterns)
-              (assoc parts :query (assoc q :in '[$]) :params params
-                           :projection? (every? expr/variable? find)
-                           :attrs (set (map second patterns))))))))))
+          (when-let [{:keys [patterns negations bindings] :as parts} (split-clauses where names)]
+            (when-let [negative-attrs (if (seq negations) (anti/attributes negations) #{})]
+              (when (and (seq patterns)
+                         (or (empty? negations)
+                             (not-any? (expr/variables (map second bindings))
+                                       (expr/variables negations))))
+                (assoc parts :query (assoc q :in '[$]) :params params
+                             :globals {}
+                             :projection? (every? expr/variable? find)
+                             :attrs (into (set (map second patterns)) negative-attrs))))))))))
 
 (defn- bind-clause [values clause]
   ;; Substitution is restricted to value positions. Never turn a scalar
@@ -78,10 +86,16 @@
                            q)))]
           (when-let [q (some-> query (window :limit) (window :offset))]
             (assoc template :query q :patterns (bind patterns)
-                   :predicates (bind predicates) :bindings (bind bindings))))))))
+                   :predicates (bind predicates) :bindings (bind bindings) :globals values)))))))
 
-(defn- run [mode count? db {:keys [query patterns predicates bindings]}]
-  (when-let [source (rows/plan db patterns predicates)]
+(defn- run [mode count? db {:keys [query patterns predicates bindings negations globals]}]
+  (when-let [base (rows/plan db patterns predicates)]
+   (when-let [source (if (seq negations)
+                       (when-let [probe (anti/plan (:columns db) base negations globals)]
+                         (-> base
+                             (assoc :anti probe)
+                             (update :schema merge (:schema probe))))
+                       base)]
     (when-let [sink (or (aggregate/plan query bindings source)
                         (when (and (not count?) (empty? bindings))
                           (project/plan query source)))]
@@ -108,7 +122,7 @@
                          (project/execute sink false #(rows/produce! db source %)))]
             (when-some [answer (or (when batch (fusion/execute db batch count?))
                                    (aggregate/execute sink count? #(rows/produce! db source %)))]
-              [:result answer])))))))
+              [:result answer]))))))))
 
 (defn- handle-fallback [ex request]
   (cond

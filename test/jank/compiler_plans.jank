@@ -9,6 +9,7 @@
             [javelin.query.external-sort :as sort-runs]
             [javelin.query.fused-aggregate :as fused]
             [javelin.query.fused-projection :as fused-projection]
+            [javelin.query.fused-rows :as fused-rows]
             [javelin.query.minimum :as minimum]
             [javelin.query.project-rows :as project-rows]
             [javelin.query.projection :as projection]
@@ -22,12 +23,17 @@
              :post/owner {:db/valueType :db.type/ref}
              :post/rank {:db/valueType :db.type/long}
              :post/shared {:db/valueType :db.type/ref}
+             :post/mark {:db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/many}
+             :post/note {:db/valueType :db.type/string}
              :post/year {:db/valueType :db.type/long}})
 
 (def posts [{:db/id 10 :person/name "Ada"}
             {:db/id 11 :person/name "Nils"}
-            {:db/id 20 :post/owner 10 :post/rank 3 :post/shared 10 :post/year 2000}
-            {:db/id 21 :post/owner 11 :post/rank 8 :post/shared 10 :post/year 1999}])
+            {:db/id 20 :post/owner 10 :post/rank 3 :post/shared 10 :post/year 2000
+             :post/mark #{"Nils" "other"}}
+            {:db/id 21 :post/owner 11 :post/rank 8 :post/shared 10 :post/year 1999
+             :post/mark #{"Nils" "maybe"} :post/note "present"}])
 
 (def count-owners
   '[:find (count ?post) . :with ?owner :in $ ?cutoff
@@ -47,8 +53,31 @@
     :where [?post :post/rank ?rank] [(*' ?rank 2) ?charge]])
 
 (def selective '[:find (min ?rank) :where [?post :post/rank ?rank] [?post :post/owner 10]])
-(def unsupported
+(def anti-literal
   '[:find ?rank :where [?post :post/rank ?rank] (not [?post :post/year 1999])])
+(def anti-missing
+  '[:find ?post ?rank :where [?post :post/rank ?rank] (not [?post :post/note _])])
+(def anti-reference
+  '[:find ?post ?rank :where [?post :post/rank ?rank]
+    (not-join [?post] [?post :post/owner ?owner] [?owner :person/name "Nils"])])
+(def anti-input
+  '[:find ?post ?rank :in $ ?blocked
+    :where [?post :post/rank ?rank] (not-join [?post] [?post :post/mark ?blocked])])
+(def anti-plain
+  '[:find ?post ?label :where [?post :post/owner ?owner] [?owner :person/name ?label]
+    (not [?post :post/mark ?label])])
+(def anti-shadow
+  '[:find ?post ?label :where [?post :post/owner ?owner] [?owner :person/name ?label]
+    (not-join [?post] [?post :post/mark ?label])])
+(def anti-declared
+  '[:find ?post ?label :where [?post :post/owner ?owner] [?owner :person/name ?label]
+    (not-join [?post ?label] [?post :post/mark ?label])])
+(def anti-unsupported
+  '[:find ?post ?rank :where [?post :post/rank ?rank]
+    (not (or [?post :post/mark "maybe"] [?post :post/mark "absent"]))])
+(def anti-invalid
+  '[:find ?post :where [?post :post/rank _]
+    (not-join [?post ?unknown] [?post :post/mark ?unknown])])
 (def joined-projection
   '[:find ?rank ?name :in $ ?floor
     :where [?post :post/owner ?owner] [?owner :person/name ?name]
@@ -116,7 +145,8 @@
         (= :fused-projection kernel) (assoc :batch-rows (:batch-rows selected))
         window (assoc :window (fields window [:method :limit :offset :capacity]))
         projection (assoc :projection (fields projection [:method :limit :offset :distinct? :ordered-distinct-fusion]))
-        source (assoc :source (fields source [:method :strategy :order :root :anchor :variables]))))))
+        source (assoc :source (fields source [:method :strategy :order :root :anchor :variables
+                                             :anti-joins :anti-join-method]))))))
 
 (defn- difference [path expected actual]
   (cond
@@ -175,6 +205,7 @@
 
 (defn- run-observed [events f]
   (let [compile-current projection/compile-current
+        produce! fused-rows/produce!
         borrow-columns store/with-query-columns]
     (with-redefs [query/q (observed events :generic-rows query/q)
                   query/count-query (observed events :generic-count query/count-query)
@@ -183,6 +214,11 @@
                   count-tree/run (observed events :count-tree count-tree/run)
                   fused/execute (observed events :fused-batch fused/execute)
                   fused-projection/execute (observed events :fused-projection fused-projection/execute)
+                  fused-rows/produce!
+                  (fn [db plan emit!]
+                    (let [result (produce! db plan emit!)]
+                      (when (seq (:groups (:anti plan))) (swap! events conj [:fused-anti :ran]))
+                      result))
                   project-rows/execute (observed events :compiled-projection project-rows/execute)
                   projection/execute (observed events :direct-index projection/execute)
                   projection/compile-current
@@ -266,7 +302,10 @@
         (record! :with-projection {} with-projection db)
         (record! :minima-tree {} minima db)
         (record! :selective-probe {} selective db)
-        (record! :unsupported-shape {} unsupported db)
+        (record! :unsupported-shape {} anti-unsupported db)
+        (record! :anti-missing {} anti-missing db)
+        (record! :anti-reference {} anti-reference db)
+        (record! :anti-input {} anti-input db "other")
         (record! :unique-point {} point db "Ada")
         (execute! :generated-minimum [[1999]] [[:minimum-kernel :ran] [:minima-tree :ran]]
           #(d/q filtered-minimum db 5))
@@ -275,7 +314,28 @@
           #(d/execute-prepared (d/prepare-q db charges) []))
         (execute! :minima-tree [["Ada" 3]] [[:minima-tree :ran]] #(d/q minima db))
         (execute! :selective-probe [[3]] [[:generic-rows :ran]] #(d/q selective db))
-        (execute! :unsupported-shape #{[3]} [[:generic-rows :ran]] #(d/q unsupported db))
+        (execute! :unsupported-shape #{[20 3]} [[:generic-rows :ran]] #(d/q anti-unsupported db))
+        (let [anti-route [[:fused-anti :ran] [:fused-projection :ran]]]
+          (execute! :anti-literal #{[3]} anti-route #(d/q anti-literal db))
+          (execute! :anti-missing #{[20 3]} anti-route #(d/q anti-missing db))
+          (execute! :anti-reference #{[20 3]} anti-route #(d/q anti-reference db))
+          (execute! :anti-reference-prepared #{[20 3]} anti-route
+            #(d/execute-prepared (d/prepare-q db anti-reference) []))
+          (execute! :anti-input #{[21 8]} anti-route #(d/q anti-input db "other"))
+          (execute! :anti-input-prepared #{[21 8]} anti-route
+            #(d/execute-prepared (d/prepare-q db anti-input) ["other"]))
+          (execute! :anti-plain #{[20 "Ada"]} anti-route #(d/q anti-plain db))
+          (execute! :anti-shadow #{} anti-route #(d/q anti-shadow db))
+          (execute! :anti-declared #{[20 "Ada"]} anti-route #(d/q anti-declared db)))
+        (let [run fused-projection/execute]
+          (with-redefs [fused-projection/execute
+                        (fn [db plan] (run db plan) nil)]
+            (execute! :anti-late-fallback #{[20 3]}
+              [[:fused-anti :ran] [:fused-projection :declined] [:compiled-projection :ran]]
+              #(d/q anti-reference db))))
+        (let [message (try (d/q anti-invalid db) nil
+                           (catch cpp/jank.runtime.object_ref e (ex-message e)))]
+          (assert (= "Insufficient query bindings" message)))
         (execute! :projection-direct [[8 "Nils"] [3 "Ada"]] [[:fused-projection :ran]]
           #(d/q joined-projection db 3))
         (execute! :projection-prepared [[8 "Nils"] [3 "Ada"]] [[:fused-projection :ran]]

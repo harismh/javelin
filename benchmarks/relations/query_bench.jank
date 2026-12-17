@@ -3,6 +3,7 @@
   (:require [javelin.core :as d]
             [javelin.edn :as edn]
             [javelin.query :as query]
+            [javelin.query.fused-rows :as fused-rows]
             [javelin.query.projection :as index-projection]
             [javelin.query.spill :as spill]))
 
@@ -43,6 +44,7 @@
 (defn- trace-route! [db case prepared? expected]
   (let [events (atom [])
         compile-current index-projection/compile-current
+        produce! fused-rows/produce!
         project-var (when (find-ns 'javelin.query.project-rows)
                       (find-var 'javelin.query.project-rows/execute))
         fused-var (when (find-ns 'javelin.query.fused-projection)
@@ -50,6 +52,11 @@
         bulk-var (when fused-var (find-var 'javelin.query.fused-projection/bulk-finish))
         drain-var (when bulk-var (find-var 'javelin.query.fused-projection/bulk-drain))
         redefs (cond-> {#'query/q (event-wrapper events :general query/q)
+                       #'fused-rows/produce!
+                       (fn [db plan emit!]
+                         (let [result (produce! db plan emit!)]
+                           (when (seq (:groups (:anti plan))) (swap! events conj :fused-anti))
+                           result))
                        #'index-projection/execute (event-wrapper events :direct-index index-projection/execute)
                        #'index-projection/compile-current
                        (fn [plan] (event-wrapper events :prepared-index (compile-current plan)))}
@@ -65,9 +72,10 @@
       (fn [] (count-answer case expected ((operation db case prepared?)))))
     (line! "route" (apply str (interpose "+" (map name @events))))))
 
-(defn- measure! [db case expected prepared? iterations scratch allocation?]
+(defn- measure! [db case expected prepared? iterations scratch diagnostic]
   (binding [spill/*options* {:directory scratch}]
-    (let [preparing (nanos)
+    (let [allocation? (= diagnostic "allocation")
+          preparing (nanos)
           invoke (operation db case prepared?)
           preparation (if prepared? (-' (nanos) preparing) 0)]
       (line! "prepare" preparation)
@@ -84,13 +92,17 @@
           (when allocation? (line! "allocation" pass bytes collections))
           (line! "end" pass (count-answer case expected actual) elapsed)
           (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path scratch)))))
-      (trace-route! db case prepared? expected)
+      (if (= diagnostic "no-route-replay")
+        (line! "route" "not-replayed")
+        (trace-route! db case prepared? expected))
       (let [{:keys [typed-fallback-reason selected-plan-alternative]}
             (apply d/explain {} (:form case) db (:args case))]
         (line! "plan" (name (or (:method selected-plan-alternative) :none))
                (name (or typed-fallback-reason :none))
                (name (or (get-in selected-plan-alternative [:source :method]) :none))
-               (name (or (:kernel selected-plan-alternative) :none))))
+               (name (or (:kernel selected-plan-alternative) :none))
+               (or (get-in selected-plan-alternative [:source :anti-joins]) 0)
+               (name (or (get-in selected-plan-alternative [:source :anti-join-method]) :none))))
       (line! "done"))))
 
 (defn -main [data workload id mode iterations scratch & [diagnostic]]
@@ -104,8 +116,8 @@
         (d/with-conn [conn (d/create-conn nil schema)]
           (d/fill-db @conn (d/canonical-datoms (str data "/facts.bin")
                                               (str data "/schema.tsv") facts))
-          (measure! (d/db conn) case expected (= mode "prepared") iterations scratch (= diagnostic "allocation"))))
+          (measure! (d/db conn) case expected (= mode "prepared") iterations scratch diagnostic)))
       (let [db (d/open-column-db (str data "/columns"))]
         (try
-          (measure! db case expected (= mode "prepared") iterations scratch (= diagnostic "allocation"))
+          (measure! db case expected (= mode "prepared") iterations scratch diagnostic)
           (finally (d/close-db db)))))))
