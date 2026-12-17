@@ -2,6 +2,7 @@
   (:require [javelin.core :as d]
             [javelin.lmdb :as lmdb]
             [javelin.search.generation :as generation]
+            [javelin.search.vector-index :as vi]
             [javelin.store :as store]
             [javelin.wal :as wal]))
 
@@ -17,6 +18,51 @@
   (doseq [batch (partition-all 32 (range 1 129))]
     (d/transact! c (mapv (fn [e] {:db/id e :v [e 0 e 0]}) batch))
     (rebuild! c)))
+
+;; Bulk replay must check a superseded record before exposing the final graph.
+(let [spec {:schema schema :opts opts
+            :entities {1 {:v #{[1 2 3 4]}} 2 {:v #{[2 3 4 5]}}}}
+      base (vi/build spec :v)
+      edited (fn [index n]
+               (vi/apply-updates index spec :v
+                                 [{:e 1 :a :v :v [n 2 3 4] :added true}]))
+      source (edited base 10)
+      first-graph (vi/maintain source)
+      later (edited first-graph 20)
+      second-graph (vi/maintain later)
+      patches [(vi/freeze-patch source first-graph)
+               (vi/freeze-patch later second-graph)]
+      seen (volatile! [])]
+  (assert (= second-graph (vi/apply-patches base [0 1] #(nth patches %) :v 4)))
+  (assert (try
+            (vi/apply-patches base [0 1]
+              (fn [i]
+                (vswap! seen conj i)
+                (if (zero? i) (str (first patches) "invalid") (second patches)))
+              :v 4)
+            false
+            (catch cpp/jank.runtime.object_ref error (= :jvi1 (:format (ex-data error))))))
+  (assert (= [0] @seen)))
+
+;; A validly framed old edge cannot borrow a future repair's newly added ID.
+(let [[first-id other-id future-id] (take 3 (filter #(zero? (vi/level-for %)) (range 1 128)))
+      spec {:schema schema :opts opts
+            :entities {first-id {:v #{[1 2 3 4]}} other-id {:v #{[2 3 4 5]}}}}
+      base (vi/build spec :v)
+      entry (get-in base [:graph :entry])
+      byte-id (fn [eid] (str (apply str (repeat 7 (char 0))) (char eid)))
+      edge (str "JVP1" (char 4) (char 1) (byte-id entry) (char 1)
+                (byte-id first-id) (char 1) (char 1))
+      bad (str edge (byte-id future-id))
+      source (vi/apply-updates base spec :v
+                              [{:e future-id :a :v :v [5 6 7 8] :added true}])
+      later (vi/freeze-patch source (vi/maintain source))]
+  (assert (some? (vi/apply-patch base (str edge (byte-id other-id)) :v 4)))
+  (doseq [repairs [[bad later] (into [bad] (repeat 8 later))]]
+    (assert (try
+              (vi/apply-patches base repairs identity :v 4)
+              false
+              (catch cpp/jank.runtime.object_ref error (= :jvi1 (:format (ex-data error))))))))
 
 (d/with-conn [primary (d/create-conn (path "primary") schema opts)]
   (seed! primary)

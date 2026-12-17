@@ -74,6 +74,7 @@ M9 measures [saving and reopening Datalog search indexes](#m9-persist-datalog-se
 M10 moves [vector graph construction outside the writer](#m10-rebuild-vector-graphs-outside-the-writer).
 M11 adds [bounded vector maintenance](#m11-bounded-vector-maintenance).
 M12 persists [incremental vector repairs](#m12-persist-incremental-vector-repairs).
+M13 reduces [graph repair and replay work](#m13-reduce-graph-repair-and-replay-work).
 
 ## M0 Measure contention
 
@@ -440,6 +441,26 @@ remained about 0.72 ms. Reopening after 32 patches took 60.18 ms versus
 16.76 ms for a full base. The mixed run also showed lower acceptance
 and higher ANN latency at 512 offered writes/s. The savings favor
 write volume at the expense of preparation and reopen time.
+
+## M13 Reduce graph repair and replay work
+
+Graph maintenance reuses layer-search distances and traverses normalized
+immutable vectors in a native distance loop. Patch replay validates each
+record and materializes the final links for each changed node.
+Degree, search width, float32 results and persisted topology retain their
+existing contracts.
+
+[Distance and graph tests](test/jank/vector_incremental.jank) cover ties,
+multi-leaf vectors and restored results. The
+[replay experiment](benchmarks/search/vector-replay.md) measures the
+remaining preparation and reopen costs.
+[ADR-0025 · Reduce graph repair and replay work](doc/adr/0025-incremental-vector-persistence.md#m13--reduce-repair-and-replay-work)
+
+In the [matched experiment](benchmarks/search/vector-replay.md), median
+preparation fell from 77.64 to 26.73 ms at 32 cycles and 32-patch reopen
+from 61.38 to 41.25 ms. Seven-patch reopen fell from 28.45 to 20.50 ms.
+At 512 offered writes/s, M13 accepted 1,960–2,048 by the deadline versus
+763–792 on M12. The matched M11 comparison retained lower ANN p99.
 
 ## How to evaluate a change
 

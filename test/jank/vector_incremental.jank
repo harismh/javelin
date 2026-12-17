@@ -68,4 +68,56 @@
   (assert (= (hits current [0 0 0] false) (hits rebased [0 0 0] false)))
   (assert (nil? (vi/rebase changed maintained (vi/maintain current)))))
 
+;; The graph distance path must agree with the public scalar calculation,
+;; including ties and rounding after normalization.
+(let [values {0 [0 0 0] 2 [1 0 0] 5 [-1 0 0]
+              9 [0.1 0.2 0.3] 14 [0.100000001 0.2 0.3]}
+      database {:schema {attr {:db/valueType :db.type/vec}}
+                :opts {:vector-opts {:dimensions 3 :rebuild :bounded}}
+                :entities (into {} (map (fn [[e v]] [e {attr #{v}}]) values))}
+      index (vi/build database attr)
+      restored (vi/thaw (vi/freeze index) attr 3)]
+  (doseq [q [[0 0 0] [0.1 0.2 0.3] [2 -1 0]]]
+    (let [query (vi/components q 3)
+          expected (->> values
+                        (map (fn [[e v]] [(vi/distance query (vi/components v 3))
+                                          [e attr v]]))
+                        (sort-by (fn [[d [e]]] [d e]))
+                        vec)]
+      (assert (= expected (vi/hits index q {:top 5})))
+      (assert (= expected (vi/hits restored q {:top 5}))))))
+
+;; Cross a persistent-vector leaf boundary. Values close enough to round to
+;; the same float32 component must retain the same distance and ID tie order.
+(let [dimensions 65
+      wide (fn [i] (mapv (fn [j]
+                            (if (zero? (mod j 3))
+                              (+ (double (mod i 4)) (* 0.000000001 i))
+                              (/ (double (mod (* i (inc j)) 11)) 7.0)))
+                          (range dimensions)))
+      values (into {} (map (fn [i] [i (wide i)]) (range 18)))
+      database {:schema {attr {:db/valueType :db.type/vec}}
+                :opts {:vector-opts {:dimensions dimensions :rebuild :bounded}}
+                :entities (into {} (map (fn [[e v]] [e {attr #{v}}]) values))}
+      base (vi/build database attr)
+      updates [(put 2 (wide 23)) (put 30 (wide 3))]
+      maintained (vi/maintain (vi/apply-updates base database attr updates))
+      restored (vi/thaw (vi/freeze maintained) attr dimensions)
+      live (assoc values 2 (wide 23) 30 (wide 3))]
+  (assert (valid-links? maintained))
+  (assert (= maintained restored))
+  (doseq [q [(wide 0) (wide 3) (wide 23)]]
+    (let [query (vi/components q dimensions)
+          expected (->> live
+                        (map (fn [[e v]] [(vi/distance query (vi/components v dimensions))
+                                          [e attr v]]))
+                        (sort-by (fn [[d [e]]] [d e]))
+                        vec)]
+      (assert (= 19 (count expected)))
+      (doseq [top [18 19]]
+        (assert (= (vec (take top expected)) (vi/hits maintained q {:top top})))
+        (assert (= (vec (take top expected)) (vi/hits restored q {:top top}))))
+      (assert (= (vi/hits maintained q {:top 10 :approximate? true})
+                 (vi/hits restored q {:top 10 :approximate? true}))))))
+
 (println :jank-vector-incremental-passed)

@@ -1,6 +1,8 @@
 (ns javelin.search.vector-index
   "Immutable HNSW generations with an exact, revision-local vector overlay."
-  (:include "cstdint" "cstring" "string" "jtl/immutable_string.hpp")
+  (:include "cstdint" "cstring" "string" "jtl/immutable_string.hpp"
+            "jank/runtime/obj/persistent_vector.hpp" "jank/runtime/obj/number.hpp"
+            "jank/runtime/rtti.hpp")
   (:require [javelin.query :as query]
             [javelin.edn :as edn]
             [javelin.int64 :as int64]
@@ -27,6 +29,30 @@
   (as-float
     (reduce + 0.0 (map (fn [a b] (let [delta (- a b)] (* delta delta))) x y))))
 
+;; Graph vectors are normalized by components/as-float. Iterate their immutable
+;; numeric leaves directly so construction does not allocate a sequence and
+;; boxed intermediate arithmetic for every component of every edge.
+(cpp/raw "
+namespace javelin_vector_distance {
+inline double squared(jank::runtime::object_ref x, jank::runtime::object_ref y) {
+#pragma clang fp contract(off)
+  using namespace jank::runtime;
+  auto const &a = expect_object<obj::persistent_vector>(x)->data;
+  auto const &b = expect_object<obj::persistent_vector>(y)->data;
+  auto i = a.begin(), j = b.begin();
+  double sum = 0.0;
+  for (; i != a.end() && j != b.end(); ++i, ++j) {
+    double const d = (*i).to_real() - (*j).to_real();
+    sum += d * d;
+  }
+  return static_cast<double>(static_cast<float>(sum));
+}
+}
+")
+
+(defn- graph-distance [x y]
+  (double (cpp/javelin_vector_distance.squared x y)))
+
 ;; SplitMix64 gives each ID a stable geometric level, independent of insertion
 ;; order, process hash seeds and the runtime's random number generator.
 (cpp/raw "
@@ -52,7 +78,7 @@ int level(uint64_t id) {
 (defn- layer-degree [layer] (if (zero? layer) (* 2 degree) degree))
 
 (defn- ranked [vectors query eid]
-  [(distance query (get vectors eid)) eid])
+  [(graph-distance query (get vectors eid)) eid])
 
 (defn- heap-push [heap item]
   (loop [heap (conj heap item) i (dec (count heap))]
@@ -104,20 +130,22 @@ int level(uint64_t id) {
             (recur pending nearest visited)))
         (sort best)))))
 
+(defn- select-ranked-links [vectors ordered limit]
+  ;; HNSW diversity selection consumes distances already computed by search.
+  ;; Fill unused slots with nearest rejects, as for ordinary selection.
+  (loop [remaining (seq ordered) selected [] rejected []]
+    (if (or (= limit (count selected)) (nil? remaining))
+      (into #{} (take limit (concat selected rejected)))
+      (let [[d candidate] (first remaining)
+            v (get vectors candidate)
+            diverse? (every? #(>= (graph-distance v (get vectors %)) d) selected)]
+        (if diverse?
+          (recur (next remaining) (conj selected candidate) rejected)
+          (recur (next remaining) selected (conj rejected candidate)))))))
+
 (defn- select-links [vectors eid candidates limit]
-  ;; HNSW's diversity heuristic keeps neighbors that offer distinct
-  ;; directions toward the new node. Fill unused slots with nearest rejects.
-  (let [q (get vectors eid)
-        ordered (sort (map #(ranked vectors q %) candidates))]
-    (loop [remaining (seq ordered) selected [] rejected []]
-      (if (or (= limit (count selected)) (nil? remaining))
-        (into #{} (take limit (concat selected rejected)))
-        (let [[d candidate] (first remaining)
-              v (get vectors candidate)
-              diverse? (every? #(>= (distance v (get vectors %)) d) selected)]
-          (if diverse?
-            (recur (next remaining) (conj selected candidate) rejected)
-            (recur (next remaining) selected (conj rejected candidate))))))))
+  (let [q (get vectors eid)]
+    (select-ranked-links vectors (sort (map #(ranked vectors q %) candidates)) limit)))
 
 (defn- touch! [touched eid]
   (when touched (vswap! touched conj eid)))
@@ -139,7 +167,7 @@ int level(uint64_t id) {
             (loop [layer (min new-level level) ep start links links]
               (if (neg? layer) links
                 (let [near (search-layer vectors links q ep layer construction-width)
-                      selected (select-links vectors eid (map second near) degree)
+                      selected (select-ranked-links vectors near degree)
                       links (assoc-in links [eid layer] selected)
                       links (reduce
                               (fn [out neighbor]
@@ -170,8 +198,11 @@ int level(uint64_t id) {
           (if (= layer (count old)) links
             (let [entry (:entry graph)
                   near (search-layer vectors links q entry layer construction-width)
-                  candidates (disj (into (get old layer) (map second near)) eid)
-                  selected (select-links vectors eid candidates (layer-degree layer))
+                  near-ids (into #{} (map second near))
+                  extra (remove #(or (= eid %) (contains? near-ids %)) (get old layer))
+                  ordered (sort (concat (remove #(= eid (second %)) near)
+                                        (map #(ranked vectors q %) extra)))
+                  selected (select-ranked-links vectors ordered (layer-degree layer))
                   links (assoc-in links [eid layer] selected)
                   links (reduce
                           (fn [out neighbor]
@@ -315,13 +346,13 @@ int level(uint64_t id) {
             next))))))
 
 (defn- exact-ranked [vectors query]
-  (map (fn [[eid value]] [(distance query (mapv as-float value)) eid value]) vectors))
+  (map (fn [[eid value]] [(graph-distance query (mapv as-float value)) eid value]) vectors))
 
 (defn- all-ranked [{:keys [graph values delta]} query]
   (concat
     (keep (fn [[eid vector]]
             (when-not (contains? delta eid)
-              [(distance query vector) eid (get values eid)]))
+              [(graph-distance query vector) eid (get values eid)]))
           (:vectors graph))
     (exact-ranked (filter (fn [[_ value]] (some? value)) delta) query)))
 
@@ -423,6 +454,10 @@ struct reader {
     at = sizeof magic; return true;
   }
   size_t remaining() const { return size - at; }
+  bool seek(size_t offset) {
+    if (offset > size) return good = false;
+    at = offset; return true;
+  }
   int byte() {
     if (!remaining()) { good = false; return -1; }
     return static_cast<uint8_t>(data[at++]);
@@ -651,65 +686,120 @@ struct reader {
               (cpp/javelin_vector_codec.integer (cpp/& out) (cpp/int64_t neighbor)))))
         (native-string/owned (.data out) (.size out))))))
 
-(defn- patch-neighbors! [cursor eid layer]
-  (let [n (read-count! cursor)]
-    (when (> n (layer-degree layer)) (invalid!))
-    (loop [i (identity 0) previous nil out (transient #{})]
-      (if (= i n) (persistent! out)
-        (let [neighbor (read-id! cursor)]
-          (when (or (= eid neighbor) (and (some? previous) (<= neighbor previous))) (invalid!))
-          (recur (inc i) neighbor (conj! out neighbor)))))))
+(defn- skip-patch-links! [cursor level]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)]
+    (dotimes [layer (inc level)]
+      (let [n (read-count! cursor)]
+        (when (> n (layer-degree layer)) (invalid!))
+        (when (cpp/== (.field r (cpp/size_t (* 8 n))) cpp/nullptr)
+          (invalid!))))))
 
-(defn- patch-links! [cursor eid]
-  (loop [layer (identity 0) out (transient [])]
-    (if (> layer (level-for eid)) (persistent! out)
-      (recur (inc layer) (conj! out (patch-neighbors! cursor eid layer))))))
+(defn- patch-nodes! [cursor n dimensions values vectors old-level]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)]
+    (loop [i (identity 0) previous nil values values vectors vectors level old-level
+           changed (transient [])]
+      (if (= i n) [values vectors level (persistent! changed)]
+        (let [eid (read-id! cursor)]
+          (when (and (some? previous) (<= eid previous)) (invalid!))
+          (let [tag (long (.byte r))
+                _ (when-not (or (= tag 0) (and (= tag 1) (some? (get values eid)))) (invalid!))
+                value (when (zero? tag) (read-vector! cursor dimensions))
+                offset (long (.-at r))
+                node-level (level-for eid)]
+            (skip-patch-links! cursor node-level)
+            (recur (inc i) eid (if value (assoc! values eid value) values)
+                   (if value (assoc! vectors eid (mapv as-float value)) vectors)
+                   (max level node-level) (conj! changed [eid offset node-level]))))))))
 
-(defn- patch-nodes! [cursor n dimensions base]
-  (loop [i (identity 0) previous nil values (:values base)
-         graph (:graph base) touched (transient #{})]
-    (if (= i n) [values graph (persistent! touched)]
-      (let [eid (read-id! cursor)]
-        (when (and (some? previous) (<= eid previous)) (invalid!))
-        (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
-              tag (long (.byte r))
-              _ (when-not (or (= tag 0) (and (= tag 1) (contains? values eid))) (invalid!))
-              value (if (zero? tag) (read-vector! cursor dimensions) (get values eid))
-              links (patch-links! cursor eid)]
-          (recur (inc i) eid (if (zero? tag) (assoc values eid value) values)
-                 (assoc-in (if (zero? tag)
-                             (assoc-in graph [:vectors eid] (mapv as-float value))
-                             graph)
-                           [:links eid] links)
-                 (conj! touched eid)))))))
+(defn- scan-patch-layer! [cursor values eid layer collect?]
+  (let [r (cpp/unbox (:* javelin_vector_codec.reader) cursor)
+        node (cpp/int64_t eid)
+        layer-number (cpp/int layer)
+        n (.number r)]
+    ;; Every caller first checks the encoded count and extent in this layer.
+    (loop [i (cpp/int64_t 0) previous (cpp/int64_t 0)
+           neighbors (when collect? (transient #{}))]
+      (if (cpp/== i n)
+        (when collect? (persistent! neighbors))
+        (let [neighbor (.integer r)
+              id (long neighbor)]
+          (when (or (cpp/== node neighbor)
+                    (and (cpp/> i (cpp/int64_t 0)) (cpp/<= neighbor previous))
+                    (and values
+                         (or (nil? (get values id))
+                             (and (cpp/> layer-number (cpp/int 0))
+                                  (cpp/< (cpp/javelin_vector_index.level (cpp/uint64_t neighbor))
+                                         layer-number)))))
+            (invalid!))
+          (recur (cpp/+ i (cpp/int64_t 1)) neighbor
+                 (when collect? (conj! neighbors id))))))))
 
-(defn apply-patch
-  "Apply an owned repair to the matching base graph. The caller verifies
-   generation-chain identity. The base's exact delta is folded into the
-   repair and is not carried into the new generation."
-  [base encoded attr dimensions]
-  (when-not (and (map? base) (string? encoded) (= attr (:attr base))
-                 (= dimensions (:dimensions base)) (pos-int? dimensions)) (invalid!))
+(defn- scan-patch-links! [cursor values eid level collect?]
+  (loop [layer (identity 0) links (when collect? (transient []))]
+    (if (> layer level)
+      (when collect? (persistent! links))
+      (let [adjacent (scan-patch-layer! cursor values eid layer collect?)]
+        (recur (inc layer) (when collect? (conj! links adjacent)))))))
+
+(defn- replay-patch! [state encoded dimensions eager?]
+  (when-not (string? encoded) (invalid!))
   (let [bytes (cpp/cast cpp/jtl.immutable_string encoded)
         r (cpp/javelin_vector_codec.reader (.data bytes) (.size bytes))
         cursor (cpp/box (cpp/& r))]
     (when-not (and (.patch_start r) (= dimensions (read-number! cursor))) (invalid!))
-    (let [tag (long (.byte r))
+    (let [[values vectors pending old-entry old-level] state
+          tag (long (.byte r))
           entry (case tag 0 nil 1 (read-id! cursor) (invalid!))
           n (read-count! cursor)
-          [values graph touched] (patch-nodes! cursor n dimensions base)
-          old-entry (get-in base [:graph :entry])
-          old-level (get-in base [:graph :level])
-          level (reduce (fn [v eid] (max v (level-for eid))) old-level touched)]
+          [values vectors level changed] (patch-nodes! cursor n dimensions values vectors old-level)]
       (when-not (and (.-good r) (cpp/== 0 (.remaining r))
                      (if (= level old-level) (= entry old-entry)
-                       (and (contains? touched entry) (= level (level-for entry)))))
+                       (and (some? entry) (some? (get values entry))
+                            (= level (level-for entry)))))
         (invalid!))
-      (doseq [eid touched
-              [layer neighbors] (map-indexed vector (get-in graph [:links eid]))
-              neighbor neighbors]
-        (when-not (and (contains? values neighbor)
-                       (< layer (count (get-in graph [:links neighbor]))))
-          (invalid!)))
-      {:attr attr :dimensions dimensions :values values :delta {}
-       :graph (assoc graph :entry entry :level level)})))
+      ;; Check every intermediate edge before admitting subsequent nodes.
+      (let [pending (reduce (fn [pending [eid offset node-level]]
+                              (let [reader (cpp/unbox (:* javelin_vector_codec.reader) cursor)]
+                                (when-not (.seek reader (cpp/size_t offset)) (invalid!))
+                                (let [adjacent (scan-patch-links! cursor values eid node-level eager?)]
+                                  (assoc! pending eid
+                                    (if eager? adjacent [encoded offset node-level])))))
+                            pending changed)]
+        [values vectors pending entry level]))))
+
+(defn- materialize-patch-links [links spans]
+  (persistent!
+    (reduce-kv
+      (fn [links eid [encoded offset level]]
+        (let [bytes (cpp/cast cpp/jtl.immutable_string encoded)
+              r (cpp/javelin_vector_codec.reader (.data bytes) (.size bytes))
+              cursor (cpp/box (cpp/& r))]
+          (when-not (.seek r (cpp/size_t offset)) (invalid!))
+          (assoc! links eid (scan-patch-links! cursor nil eid level true))))
+      (transient links) spans)))
+
+(defn apply-patches
+  "Restore a chain with private transient maps and freeze only its final state.
+   load-patch returns the verified payload for each ordered repair."
+  [base repairs load-patch attr dimensions]
+  (when-not (and (map? base) (= attr (:attr base))
+                 (= dimensions (:dimensions base)) (pos-int? dimensions)) (invalid!))
+  (if (empty? repairs)
+    base
+    (let [{:keys [vectors links entry level]} (:graph base)
+          ;; A short chain avoids revisiting spans. On longer chains,
+          ;; materialize only the last version of each touched adjacency.
+          eager? (<= (count repairs) 8)
+          [values vectors pending entry level]
+          (reduce (fn [state repair] (replay-patch! state (load-patch repair) dimensions eager?))
+                  [(transient (:values base)) (transient vectors)
+                   (transient (if eager? links {})) entry level]
+                  repairs)]
+      {:attr attr :dimensions dimensions :values (persistent! values) :delta {}
+       :graph {:vectors (persistent! vectors) :links (if eager? (persistent! pending) (materialize-patch-links links (persistent! pending)))
+               :entry entry :level level}})))
+
+(defn apply-patch
+  "Apply one verified repair to the matching base and fold the exact delta."
+  [base encoded attr dimensions]
+  (apply-patches base [encoded] identity attr dimensions))

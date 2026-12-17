@@ -50,6 +50,7 @@ def main():
     cli.add_argument("m11", type=Path)
     cli.add_argument("m12", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument("--labels", nargs=2, default=["m11", "m12"])
     cli.add_argument("--rows", type=int, default=1024)
     cli.add_argument("--cycles", type=int, nargs="+", default=[32, 40])
     cli.add_argument("--width", type=int, default=16)
@@ -68,7 +69,7 @@ def main():
                          "physical_peak_bytes", "allocated_file_bytes"))
         for cycles in args.cycles:
             for trial in range(1, args.trials + 1):
-                arms = [("m11", args.m11), ("m12", args.m12)]
+                arms = list(zip(args.labels, (args.m11, args.m12)))
                 for mode, binary in arms if trial % 2 else reversed(arms):
                     print(f"{mode} {cycles} repairs trial {trial}", flush=True)
                     publications, opening = run(binary.resolve(), args.output,

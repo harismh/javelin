@@ -497,6 +497,9 @@ rejected until you schedule maintenance. [Bounded vector maintenance](examples/j
 can repair small insertion and replacement windows incrementally.
 Saved indexes can persist those repairs as a bounded chain of changed
 nodes and their rewired neighbors. See [ADR-0025](doc/adr/0025-incremental-vector-persistence.md).
+Graph maintenance reuses layer-search distances, and reopening a patch chain
+materializes the final links for each changed node. The
+[replay experiment](benchmarks/search/vector-replay.md) measures both paths.
 
 ### Hybrid queries
 

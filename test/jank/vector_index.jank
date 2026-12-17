@@ -56,10 +56,10 @@
 ;; Count distance evaluations to establish that the approximate path actually
 ;; traverses the graph. Recall uses the exact result as the reference.
 (let [calls (atom 0)
-      distance vi/distance
+      distance vi/graph-distance
       exact-calls (volatile! 0)
       approximate-calls (volatile! 0)]
-  (with-redefs [vi/distance (fn [a b] (swap! calls inc) (distance a b))]
+  (with-redefs [vi/graph-distance (fn [a b] (swap! calls inc) (distance a b))]
     (exact index [333 222 111] 10)
     (vreset! exact-calls @calls)
     (reset! calls 0)

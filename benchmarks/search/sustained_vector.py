@@ -30,7 +30,7 @@ def summarize(output, mode, rate, seconds, rows, trial, size, process_peak):
     peak_delta = int(fields("peak")[0][0])
     if mode != "datalevin" and int(after) != 0:
         raise ValueError(f"{mode} left pending edits after maintenance drain")
-    if mode in ("m11", "m11-reject", "m12") and peak_delta > 64:
+    if mode in ("m11", "m11-reject", "m12", "m13") and peak_delta > 64:
         raise ValueError(f"{mode} exceeded the configured delta cap: {peak_delta}")
     builds = fields("build")
     if mode == "m11-reject" and (builds or not reads or len(accepted) == len(writes)):
@@ -97,7 +97,8 @@ def main():
     p.add_argument("--trials", type=int, default=2)
     p.add_argument("--trial-offset", type=int, default=0, help="Resume numbering and arm rotation")
     p.add_argument("--m12", type=Path, help="Binary for the incremental-persistence arm")
-    p.add_argument("--modes", nargs="+", choices=["m12", "m11", "m10", "datalevin", "m11-reject"],
+    p.add_argument("--m13", type=Path, help="Binary for the optimized replay and repair arm")
+    p.add_argument("--modes", nargs="+", choices=["m13", "m12", "m11", "m10", "datalevin", "m11-reject"],
                    default=["m11", "m10", "datalevin"])
     p.add_argument("--continue-on-error", action="store_true", help="Record failed arms separately")
     args = p.parse_args()
@@ -112,6 +113,10 @@ def main():
         if args.m12 is None:
             p.error("Supply --m12 for the M12 comparison")
         arms.insert(0, ("m12", [args.m12.resolve()], None))
+    if "m13" in args.modes:
+        if args.m13 is None:
+            p.error("Supply --m13 for the M13 comparison")
+        arms.insert(0, ("m13", [args.m13.resolve()], None))
     arms = [arm for arm in arms if arm[0] in set(args.modes)]
     args.output.mkdir(parents=True)
     failed = False

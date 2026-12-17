@@ -34,7 +34,7 @@
 
 (defn -main [path rows-text rate-text seconds-text mode]
   (let [rows (parse-long rows-text) rate (parse-long rate-text) seconds (parse-long seconds-text)
-        bounded? (#{"m11" "m11-reject" "m12"} mode) native? (not= mode "datalevin")
+        bounded? (#{"m11" "m11-reject" "m12" "m13"} mode) native? (not= mode "datalevin")
         schema {:embedding {:db/valueType :db.type/vec :db/noindex true}}
         opts #?(:clj {:wal? true :wal-durability-profile :strict :background-sampling? false
                       :vector-opts {:dimensions 8 :metric-type :euclidean}}

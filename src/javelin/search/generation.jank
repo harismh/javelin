@@ -211,11 +211,13 @@
 
 (defn- restore-vector [txn db attr blob descriptor]
   (let [dimensions (get-in db [:opts :vector-opts :dimensions] 128)]
-    (reduce (fn [index [id stamp]]
-              (let [body (lmdb/lookup txn (patch-key id))]
-                (require-valid (and body (= stamp (fingerprint body))))
-                (vectors/apply-patch index body attr dimensions)))
-            (vectors/thaw blob attr dimensions) (read-chain txn descriptor))))
+    (vectors/apply-patches
+      (vectors/thaw blob attr dimensions) (read-chain txn descriptor)
+      (fn [[id stamp]]
+        (let [body (lmdb/lookup txn (patch-key id))]
+          (require-valid (and body (= stamp (fingerprint body))))
+          body))
+      attr dimensions)))
 
 (defn- restore [txn db attr op {:keys [id base stamp spec root-id patch-depth patch-bytes head-stamps] :as descriptor}]
   (require-valid (and (generation-id? id) (stamp? stamp)

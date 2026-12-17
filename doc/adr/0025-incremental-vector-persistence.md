@@ -54,3 +54,38 @@ for the full-base arm. In mixed traffic at 512 offered writes/s, M12
 accepted 775–801 of 5,120 writes versus 1,115–1,127 on M11 and had
 higher ANN p99. These results favor the patch format for write volume
 with a measurable preparation and recovery cost.
+
+## M13 · Reduce repair and replay work
+
+Graph construction and repair read normalized, immutable component vectors.
+A narrow native loop traverses their numeric leaves, accumulates squared
+differences in double precision with contraction disabled, and rounds the
+result to float32. The general public distance function remains available
+for ordinary sequences. Diversity selection reuses distances already
+computed by the layer search and ranks any remaining old neighbors normally.
+The degree, search width, tie order and selection rules remain unchanged.
+
+On reopen, the codec validates each repair and its links in chain order.
+For chains of up to eight repairs, it collects adjacency as it validates.
+For longer chains, it retains offsets into checked payloads and materializes
+only the final adjacency for each changed node. Unchanged graph data
+remains shared. Payloads and temporary maps are private to replay and are
+released after the immutable generation is constructed. The existing patch
+limits and full-generation fallback still apply.
+
+[Distance and graph tests](../../test/jank/vector_incremental.jank) and
+[patch tests](../../test/jank/vector_patches.jank) cover close values,
+ties, multi-leaf vectors, graph updates and replay. The
+[replay experiment](../../benchmarks/search/vector-replay.md) measures
+preparation and reopen costs.
+
+In the matched experiment, median preparation fell from 77.64 to
+26.73 ms at 32 cycles and from 85.57 to 28.21 ms at 40 cycles.
+Reopen fell from 61.38 to 41.25 ms at depth 32 and from 28.45 to
+20.50 ms at depth 7. A matched M11 full-base reopen remained faster
+at 17.84 ms versus 39.37 ms for M13.
+
+At 512 offered writes/s, M13 accepted 1,960–2,048 writes by the
+deadline versus 763–792 on M12. The matched M11 comparison still showed
+higher ANN p99 for M13. All scored runs verified their final values and
+both quiescent recall checkpoints.
