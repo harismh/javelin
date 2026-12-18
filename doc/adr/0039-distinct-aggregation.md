@@ -75,3 +75,5 @@ million readings, 923,076 distinct keys exceeded the table capacity.
 M27 fell back to the existing exact spill path and took 80.85 s versus
 0.98 s on Datalevin. This stress result uses one warm call per engine.
 The elapsed time includes the fallback and does not isolate retry overhead.
+
+[M28](0040-typed-spill.md) adds a typed external path for oversized bases.

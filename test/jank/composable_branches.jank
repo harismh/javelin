@@ -134,15 +134,15 @@
         (assert (= :compiled-aggregate (:method plan)))
         (assert (:distinct-basis? plan))
         (assert (= :fused-batch (:kernel plan)))
-        (assert (= :bounded-hash (:basis-stage plan)))
+        (assert (= :bounded-hash-or-typed-spill (:basis-stage plan)))
         (assert (= :row-extension (get-in plan [:source :logical-method])))
         (assert (= expected (d/q form db)))
         (let [run aggregate/execute
               accept-counts (atom [])
               retries (atom 0)
-              exact-fold spill/aggregate
               spillage (atom [])]
-          (binding [spill/*options* {:budget-bytes 524288 :fan-in 3}]
+          (binding [spill/*options* {:budget-bytes 524288 :fan-in 3}
+                    aggregate/*observe-spill* #(swap! spillage conj (:bytes-written %))]
             (with-redefs [aggregate/execute
                           (fn [plan count? produce!]
                             (try (run plan count?
@@ -155,10 +155,8 @@
                                      (swap! retries inc))
                                    (throw e))))
                           spill/aggregate
-                          (fn [& args]
-                            (let [result (apply exact-fold args)]
-                              (swap! spillage conj (get-in result [:stats :bytes-written]))
-                              result))]
+                          (fn [& _]
+                            (throw (ex-info "Boxed the exact basis" {})))]
               (assert (= expected (d/execute-prepared prepared [])))))
           (assert (= 1 @retries))
           (assert (>= (reduce + 0 @accept-counts) 4096))

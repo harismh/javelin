@@ -1,0 +1,14 @@
+2026-12-18 23:14:53 JST
+1 direct owner-witnesses m28
+Traceback (most recent call last):
+  File "$ROOT/benchmarks/relations/run.py", line 254, in <module>
+    main()
+    ~~~~^^
+  File "$ROOT/benchmarks/relations/run.py", line 245, in main
+    rows = trial(args, engine, case, mode, repeat)
+  File "$ROOT/benchmarks/relations/run.py", line 73, in trial
+    rows, _ = bounded.read_trial(command, cwd, log, args.iterations, Path(folder))
+              ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$ROOT/benchmarks/bounded/run.py", line 122, in read_trial
+    raise RuntimeError(f"Incomplete benchmark trial in {log_dir} (exit {proc.returncode})")
+RuntimeError: Incomplete benchmark trial in $ROOT/target/jank/m28/sol/m28-stress-1000000/1-direct-owner-witnesses-m28 (exit 0)

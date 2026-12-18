@@ -16,7 +16,17 @@
   [db {:keys [scan reducer]} count?]
   (columns/with-read db
     (fn []
-      (try
-        (aggregate/execute reducer count? #(rows/produce! db scan %))
-        (catch cpp/jank.runtime.object_ref ex
-          (when-not (::retry (ex-data ex)) (throw ex)))))))
+      (let [produce! #(rows/produce! db scan %)
+            retry (fn []
+                    (try
+                      (aggregate/execute-spill reducer count? produce!)
+                      (catch cpp/jank.runtime.object_ref ex
+                        (when-not (or (::retry (ex-data ex))
+                                      (= :unsupported-typed-spill (:reason (ex-data ex))))
+                          (throw ex)))))]
+        (try
+          (or (aggregate/execute reducer count? produce!) (retry))
+          (catch cpp/jank.runtime.object_ref ex
+            (if (::retry (ex-data ex))
+              (when (= :capacity (:reason (ex-data ex))) (retry))
+              (throw ex))))))))

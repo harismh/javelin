@@ -1,0 +1,96 @@
+(ns typed-spill-checks
+  (:include "cstdint" "filesystem")
+  (:require [javelin.query.typed-spill :as typed]
+            [javelin.native-string :as bytes]
+            [javelin.columns.io :as io]
+            [javelin.query.spill-io :as stage]))
+
+(cpp/raw "
+uint32_t typed_len(int64_t p) {
+  auto b = reinterpret_cast<unsigned char const *>(p);
+  return (uint32_t(b[0])<<24)|(uint32_t(b[1])<<16)|(uint32_t(b[2])<<8)|uint32_t(b[3]);
+}
+char const *typed_text(int64_t p) { return reinterpret_cast<char const *>(p) + 4; }
+int64_t typed_oversized() {
+  static unsigned char const data[8196] = {0,0,32,0};
+  return reinterpret_cast<int64_t>(data);
+}
+int64_t typed_fixture(int i) {
+  static const unsigned char a[] = {0,0,0,3,'a',0,'b'};
+  static const unsigned char b[] = {0,0,0,3,'a',0,'b'};
+  static const unsigned char c[] = {0,0,0,1,'z'};
+  static const unsigned char d[] = {0,0,0,0};
+  return reinterpret_cast<int64_t>(i == 0 ? a : i == 1 ? b : i == 2 ? c : d);
+}
+")
+
+(defn run-check [directory]
+  (let [p (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t 3) 8))
+        rows (volatile! [])
+        result
+        (try
+          (typed/reduce-batches {:directory directory :budget-bytes 16384 :fan-in 2}
+            [0 1 0]
+            (fn [emit]
+              (dotimes [i 5000]
+                (cpp/= (cpp/aget p 0) (cpp/int64_t (mod i 17)))
+                (cpp/= (cpp/aget p 1) (cpp/typed_fixture (cpp/int (mod i 4))))
+                (cpp/= (cpp/aget p 2) (cpp/int64_t (if (even? i) (dec -9223372036854775807) 9223372036854775807)))
+                (emit (cpp/box p) 1)))
+            (fn [buffer n]
+              (let [p (cpp/unbox (:* int64_t) buffer)]
+                (dotimes [i n]
+                  (let [j (* i 3)
+                        s (cpp/aget p (cpp/int64_t (inc j)))]
+                    (vswap! rows conj
+                      [(long (cpp/aget p (cpp/int64_t j)))
+                       (bytes/owned (cpp/typed_text s) (cpp/typed_len s))
+                       (long (cpp/aget p (cpp/int64_t (+ j 2))))]))))))
+          (finally (cpp/free p)))]
+    (assert (= 68 (count @rows)))
+    (assert (= (count @rows) (count (set @rows))))
+    (assert (= (set @rows)
+               (set (for [i (range 68)]
+                      [(mod i 17) (nth ["a\u0000b" "a\u0000b" "z" ""] (mod i 4))
+                       (if (even? i) (dec -9223372036854775807) 9223372036854775807)]))))
+    (assert (= 5000 (get-in result [:stats :input-rows])))
+    (assert (= 68 (get-in result [:stats :output-rows])))
+    (assert (> (get-in result [:stats :merge-runs]) 1))
+    (assert (<= (get-in result [:stats :max-open-runs]) 2))))
+
+(defn expect-clean-failure [root mode]
+  (let [p (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t 1) 8))]
+    (try
+      (assert
+        (try
+          (typed/reduce-batches {:directory root :budget-bytes 16384 :fan-in 2}
+            [(if (= mode :oversized) 1 0)]
+            (fn [emit]
+              (if (= mode :oversized)
+                (do (cpp/= (cpp/aget p 0) (cpp/typed_oversized))
+                    (emit (cpp/box p) 1))
+                (do
+                  (dotimes [i 2000]
+                    (cpp/= (cpp/aget p 0) (cpp/int64_t i))
+                    (emit (cpp/box p) 1))
+                  (when (= mode :producer) (throw (ex-info "producer" {}))))))
+            (fn [_ _] (when (= mode :consumer) (throw (ex-info "consumer" {})))))
+          false
+          (catch cpp/jank.runtime.object_ref _ true)))
+      (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path root)))
+      (finally (cpp/free p)))))
+
+(let [root (stage/open-stage! {})]
+  (try
+    (run-check root)
+    (doseq [mode [:producer :consumer :oversized]]
+      (expect-clean-failure root mode))
+    (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path root)))
+    (assert (= :unsupported-typed-spill
+               (try (typed/reduce-batches {:directory root :budget-bytes 128} [0]
+                      (fn [_]) (fn [_ _])) nil
+                    (catch cpp/jank.runtime.object_ref e (:reason (ex-data e))))))
+    (assert (cpp/std.filesystem.is_empty (cpp/std.filesystem.path root)))
+    (finally (stage/remove-stage! root))))
+
+(println :jank-typed-spill-passed)

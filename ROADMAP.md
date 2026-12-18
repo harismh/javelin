@@ -89,6 +89,7 @@ M24 lets [branches supply values to later operators](#m24-compose-branches-with-
 M25 [infers functional dependencies across branches](#m25-infer-functional-dependencies-across-branches).
 M26 [prunes unused branch outputs](#m26-prune-unused-branch-outputs).
 M27 [fuses exact distinct aggregation](#m27-fuse-exact-distinct-aggregation).
+M28 [spills distinct bases as typed runs](#m28-spill-distinct-bases-as-typed-runs).
 
 ## M0 Measure contention
 
@@ -710,6 +711,24 @@ one warm call per engine and does not isolate retry overhead.
 
 See the [decision record](doc/adr/0039-distinct-aggregation.md) and
 [measurement report](benchmarks/relations/distinct-aggregation.md).
+
+## M28 Spill distinct bases as typed runs
+
+When the in-memory basis or group table fills, restart the typed query
+against the pinned snapshot. Sort and deduplicate the full logical basis in bounded
+runs, merge them with bounded fan-in and stream group-first tuples into
+the arithmetic reducer. The existing exact path remains available for
+unsupported bounds and arithmetic.
+
+At one million readings, owner-witnesses took 895.87 ms on M28 and
+1,511.89 ms on original Datalevin. These direct-query medians use four warm
+calls across two processes per engine. Maximum warm physical footprint was
+63.5 MiB and 1,455.5 MiB respectively. The archived M27 sample took 80.85 s
+and reached 320.8 MiB in one warm call. The cross-run holdout retained
+250,496 distinct tuples from one million input rows.
+
+See [ADR-0040](doc/adr/0040-typed-spill.md) and the
+[typed spilling study](benchmarks/relations/typed-spilling.md).
 
 ## How to evaluate a change
 

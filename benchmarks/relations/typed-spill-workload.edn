@@ -1,0 +1,6 @@
+[{:id :cross-run-witnesses
+  :source :columns :ordered? true :args []
+  :form [:find ?tag (sum ?rank) (count ?owner) :with ?region
+         :where [?reading :reading/owner ?owner] [?owner :person/region ?region]
+                [?reading :reading/rank ?rank] [?reading :reading/tag ?tag]
+         :order-by ?tag]}]

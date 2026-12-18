@@ -1,0 +1,36 @@
++ script/jank run test/jank/checkpoint.jank -- $TMPDIR/javelin-jank-f9gt6lui/checkpoint
+:jank-checkpoint-passed
++ script/jank run test/jank/journal_columns.jank -- $TMPDIR/javelin-jank-f9gt6lui/journal_columns
+:jank-journal-columns-passed
++ script/jank run test/jank/journal_writer.jank -- $TMPDIR/javelin-jank-f9gt6lui/journal_writer
+:jank-journal-writer-passed
++ script/jank run test/jank/recovery_workloads.jank -- $TMPDIR/javelin-jank-f9gt6lui/recovery_workloads
+:jank-recovery-workloads-passed
++ script/jank run test/jank/journal_segments.jank -- $TMPDIR/javelin-jank-f9gt6lui/journal_segments
+:journal-segments-passed
++ script/jank run test/jank/journal_archives.jank -- $TMPDIR/javelin-jank-f9gt6lui/journal_archives
+:jank-journal-archives-passed
++ script/jank run test/jank/replica_bootstrap.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_bootstrap
+:jank-replica-bootstrap-passed
++ script/jank run test/jank/replica_replay.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_replay
+:jank-replica-replay-passed
++ script/jank run test/jank/replica.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica
+:replica-passed
++ script/jank run test/jank/replica_incremental.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_incremental
+:replica-incremental-passed
++ script/jank run test/jank/replica_retention.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_retention
+:replica-retention-passed
++ script/jank run test/jank/replica_cursor.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_cursor
+:replica-cursor-passed
++ script/jank run test/jank/store_isolation.jank -- $TMPDIR/javelin-jank-f9gt6lui/store_isolation
+:store-isolation-passed
++ script/jank run test/jank/replica_batch.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_batch
+:replica-batch-passed
++ script/jank run test/jank/replica_columns.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_columns
+:replica-columns-passed
++ script/jank run test/jank/replica_pressure.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_pressure
+:replica-pressure-passed
++ script/jank run test/jank/replica_pressure_limits.jank -- $TMPDIR/javelin-jank-f9gt6lui/replica_pressure_limits
+{:checkpoint-lsn 2, :recovered-lsn 3, :minimum-bytes 16384, :local-map-bytes 1228800, :wal-body-bytes 1049601, :pool-bytes 1048580, :scenario :existing, :page-bytes 16384, :tail-bytes 65536}
+{:checkpoint-lsn 2, :recovered-lsn 4, :minimum-bytes 65537, :local-map-bytes 1228800, :wal-body-bytes 1050690, :pool-bytes 1048580, :scenario :late, :page-bytes 16384, :tail-bytes 65536}
+:replica-pressure-limits-passed

@@ -1,0 +1,340 @@
+(ns javelin.query.typed-spill
+  "Private bounded external sorting of projected typed distinct bases."
+  (:include "algorithm" "cstdint" "cstdio" "cstring" "string" "vector" "stdexcept"
+            "limits" "memory" "utility")
+  (:require [javelin.columns.io :as io]
+            [javelin.query.spill :as spill]
+            [javelin.query.spill-io :as stage]))
+
+(cpp/raw "
+namespace javelin_tspill {
+using word = int64_t;
+inline uint32_t length(word p) {
+  auto b = reinterpret_cast<unsigned char const *>(p);
+  return (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) |
+         (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+}
+struct unsupported {};
+inline void fail(char const *message) { throw std::runtime_error(message); }
+inline void put64(std::string &s, uint64_t x) {
+  for (int i = 7; i >= 0; --i) s.push_back(char(x >> (i * 8)));
+}
+inline uint64_t get64(char const *p) {
+  uint64_t x = 0;
+  for (int i = 0; i < 8; ++i) x = (x << 8) | static_cast<unsigned char>(p[i]);
+  return x;
+}
+struct file {
+  std::vector<char> buffer;
+  FILE *p;
+  explicit file(std::string const &path, char const *mode, size_t bytes)
+    : buffer(bytes), p(std::fopen(path.c_str(), mode)) {
+    if (!p) fail(\"Cannot open typed spill file\");
+    if (std::setvbuf(p, buffer.data(), _IOFBF, buffer.size())) { std::fclose(p); p = nullptr; fail(\"Cannot configure typed spill file\"); }
+  }
+  file(file const&) = delete;
+  ~file() { if (p) std::fclose(p); }
+  void close() {
+    auto q = p; p = nullptr;
+    if (q && std::fclose(q)) fail(\"Cannot close typed spill file\");
+  }
+};
+struct engine {
+  std::string root;
+  std::vector<word> types;
+  size_t budget, fan, max_record, buffer_limit, io_bytes, used = 0;
+  uint64_t serial = 0, runs = 0, merges = 0, written = 0, peak = 0, open_peak = 0;
+  uint64_t input_rows = 0, output_rows = 0, comparisons = 0, records_written = 0, records_read = 0;
+  std::vector<std::string> buffer;
+  std::vector<std::vector<uint64_t>> levels;
+  std::unique_ptr<file> reader;
+  std::vector<word> out;
+  std::vector<unsigned char> texts;
+  size_t text_used = 0;
+  engine(char const *r, size_t rn, word const *t, size_t n, size_t b, size_t f)
+    : root(r, rn), types(t,t+n), budget(b), fan(f) {
+    if (!n || f < 2 || f > 64 || b < 1024 || n > b / 128) throw unsupported{};
+    // Reserve room for merge heads, decoded output, and bookkeeping.
+    max_record = b / (4 * (f + 2));
+    buffer_limit = b / 2;
+    io_bytes = std::min<size_t>(65536, b / (16 * (f + 2)));
+    if (io_bytes < 64 || max_record < 8) throw unsupported{};
+  }
+  std::string path(uint64_t id) const { return root + \"/\" + std::to_string(id); }
+  void write(file &f, std::string const &s) {
+    uint64_t n = s.size();
+    if (std::fwrite(&n, 1, 8, f.p) != 8 ||
+        std::fwrite(s.data(), 1, n, f.p) != n) fail(\"Cannot write typed spill\");
+    written += 8 + n; ++records_written;
+  }
+  void seal(file &f) {
+    uint64_t end = 0;
+    if (std::fwrite(&end, 1, 8, f.p) != 8) fail(\"Cannot finish typed spill\");
+    f.close(); written += 8;
+  }
+  bool read(file &f, std::string &s) {
+    uint64_t n;
+    auto got = std::fread(&n, 1, 8, f.p);
+    if (got != 8) fail(\"Incomplete typed spill header\");
+    if (!n) {
+      if (std::fgetc(f.p) != EOF || std::ferror(f.p)) fail(\"Invalid typed spill terminator\");
+      return false;
+    }
+    if (n > max_record) fail(\"Invalid typed spill length\");
+    s.resize(n);
+    if (std::fread(s.data(), 1, n, f.p) != n) fail(\"Incomplete typed spill record\");
+    ++records_read; return true;
+  }
+  void erase(uint64_t id) { if (std::remove(path(id).c_str())) fail(\"Cannot remove typed spill run\"); }
+  uint64_t merge(std::vector<uint64_t> const &ids) {
+    auto id = serial++;
+    file dest(path(id), \"wbx\", io_bytes);
+    std::vector<std::unique_ptr<file>> files;
+    std::vector<std::string> heads(ids.size());
+    std::vector<bool> live(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+      files.emplace_back(new file(path(ids[i]), \"rb\", io_bytes));
+      live[i] = read(*files.back(), heads[i]);
+    }
+    std::string last;
+    bool have = false;
+    while (true) {
+      size_t best = ids.size();
+      for (size_t i = 0; i < ids.size(); ++i)
+        if (live[i]) {
+          if (best == ids.size()) best = i;
+          else { ++comparisons; if (heads[i] < heads[best]) best = i; }
+        }
+      if (best == ids.size()) break;
+      if (!have || last != heads[best]) {
+        write(dest, heads[best]); last = heads[best]; have = true;
+      }
+      live[best] = read(*files[best], heads[best]);
+    }
+    seal(dest);
+    for (auto &f : files) f->close();
+    for (auto old : ids) erase(old);
+    ++runs; ++merges; open_peak = std::max<uint64_t>(open_peak, ids.size());
+    return id;
+  }
+  void remember(uint64_t id, size_t level) {
+    while (true) {
+      if (level >= 64) fail(\"Too many typed spill runs\");
+      if (levels.size() <= level) levels.resize(level + 1);
+      levels[level].push_back(id);
+      if (levels[level].size() < fan) return;
+      auto ids = std::move(levels[level]); levels[level].clear();
+      id = merge(ids); ++level;
+    }
+  }
+  void flush() {
+    if (buffer.empty()) return;
+    std::sort(buffer.begin(), buffer.end());
+    auto id = serial++;
+    file f(path(id), \"wbx\", io_bytes);
+    std::string const *prev = nullptr;
+    for (auto const &s : buffer) {
+      if (!prev || *prev != s) write(f, s);
+      prev = &s;
+    }
+    seal(f); ++runs;
+    std::vector<std::string>().swap(buffer); used = 0;
+    remember(id, 0);
+  }
+  void append(word const *rows, size_t count) {
+    if (reader) fail(\"Typed spill already finalized\");
+    for (size_t i = 0; i < count; ++i) {
+      ++input_rows;
+      std::string s;
+      for (size_t j = 0; j < types.size(); ++j) {
+        auto v = rows[i * types.size() + j];
+        if (!types[j]) put64(s, uint64_t(v) ^ (uint64_t(1) << 63));
+        else {
+          auto p = reinterpret_cast<unsigned char const *>(v);
+          auto n = length(v);
+          if (n > max_record) throw unsupported{};
+          for (size_t k = 0; k < n; ++k) {
+            auto c = p[4+k];
+            if (s.size() + (c ? 1 : 2) > max_record) throw unsupported{};
+            s.push_back(char(c));
+            if (!c) s.push_back(char(255));
+          }
+          s.push_back(0); s.push_back(0);
+        }
+        if (s.size() > max_record) throw unsupported{};
+      }
+      // Includes string allocation slack and vector growth.
+      size_t charge = 128 + 2 * s.capacity();
+      if (charge > buffer_limit) throw unsupported{};
+      if (used > buffer_limit - charge) flush();
+      used += charge; peak = std::max<uint64_t>(peak, used);
+      buffer.push_back(std::move(s));
+    }
+  }
+  void finish() {
+    flush();
+    std::vector<uint64_t> ids;
+    for (auto const &level : levels) for (auto id : level) ids.push_back(id);
+    while (ids.size() > 1) {
+      auto n = std::min(fan, ids.size());
+      std::vector<uint64_t> part(ids.begin(), ids.begin() + n);
+      auto id = merge(part);
+      ids.erase(ids.begin(), ids.begin() + n); ids.push_back(id);
+    }
+    if (!ids.empty()) reader.reset(new file(path(ids[0]), \"rb\", io_bytes));
+    size_t capacity = std::min<size_t>(1024, budget / (16 * types.size()));
+    if (!capacity) throw unsupported{};
+    out.resize(capacity * types.size());
+    texts.resize(budget / 4);
+  }
+  // Output pointers and their length-prefixed strings live until next().
+  size_t next() {
+    if (!reader) return 0;
+    size_t count = 0; text_used = 0;
+    // A pending record avoids losing a row when the text arena fills.
+    while (count < out.size() / types.size()) {
+      if (pending.empty() && !read(*reader, pending)) {
+        reader->close(); reader.reset(); break;
+      }
+      // Count decoded bytes and their four-byte prefixes before writing.
+      size_t text_need = 0, pos = 0;
+      for (auto t : types) {
+        if (!t) { if (pending.size() - pos < 8) fail(\"Invalid typed spill number\"); pos += 8; }
+        else {
+          size_t len = 0;
+          while (true) {
+            if (pos >= pending.size()) fail(\"Invalid typed spill string\");
+            auto c = static_cast<unsigned char>(pending[pos++]);
+            if (!c) {
+              if (pos >= pending.size()) fail(\"Invalid typed spill escape\");
+              auto e = static_cast<unsigned char>(pending[pos++]);
+              if (!e) break;
+              if (e != 255) fail(\"Invalid typed spill escape\");
+            }
+            ++len;
+          }
+          text_need += 4 + len;
+        }
+      }
+      if (pos != pending.size()) fail(\"Invalid typed spill record\");
+      if (text_need > texts.size() - text_used) {
+        if (!count) throw unsupported{};
+        break;
+      }
+      pos = 0;
+      for (size_t j = 0; j < types.size(); ++j) {
+        if (!types[j]) {
+          uint64_t bits = get64(pending.data() + pos) ^ (uint64_t(1) << 63);
+          std::memcpy(&out[count * types.size() + j], &bits, 8); pos += 8;
+        } else {
+          size_t start = text_used; text_used += 4;
+          while (true) {
+            auto c = static_cast<unsigned char>(pending[pos++]);
+            if (!c) { if (!static_cast<unsigned char>(pending[pos++])) break; }
+            texts[text_used++] = c;
+          }
+          auto n = uint32_t(text_used - start - 4);
+          for (int k = 0; k < 4; ++k) texts[start+k] = static_cast<unsigned char>(n >> (24-8*k));
+          out[count * types.size() + j] = reinterpret_cast<word>(texts.data() + start);
+        }
+      }
+      ++count; pending.clear();
+    }
+    output_rows += count;
+    return count;
+  }
+  std::string pending;
+};
+thread_local int error = 0;
+template<class F> int guard(F f) noexcept {
+  try { error = 0; f(); return 0; }
+  catch (unsupported const &) { error = -2; }
+  catch (...) { error = -1; }
+  return error;
+}
+void *make(char const *root, size_t rn, word const *types, size_t n, size_t b, size_t f) noexcept {
+  engine *e = nullptr;
+  guard([&] { e = new engine(root, rn, types, n, b, f); });
+  return e;
+}
+int last_error() noexcept { return error; }
+engine *get(void *p) { return static_cast<engine *>(p); }
+void destroy(void *p) noexcept { delete get(p); }
+int append(void *p, word const *rows, size_t n) noexcept { return guard([&] { get(p)->append(rows,n); }); }
+int finish(void *p) noexcept { return guard([&] { get(p)->finish(); }); }
+int64_t next(void *p) noexcept {
+  int64_t n = 0;
+  int status = guard([&] { n = get(p)->next(); });
+  return status < 0 ? status : n;
+}
+word *output(void *p) noexcept { return get(p)->out.data(); }
+uint64_t stat(void *p, int k) noexcept {
+  auto e = get(p);
+  switch (k) {
+    case 0: return e->runs;
+    case 1: return e->merges;
+    case 2: return e->written;
+    case 3: return e->peak;
+    case 4: return e->open_peak;
+    case 5: return e->input_rows;
+    case 6: return e->output_rows;
+    case 7: return e->comparisons;
+    case 8: return e->records_written;
+    default: return e->records_read;
+  }
+}
+}
+
+")
+
+(defn- check-status! [status]
+  (when (neg? status)
+    (if (= status -2)
+      (throw (ex-info "Typed spill exceeds supported bounds" {:reason :unsupported-typed-spill}))
+      (throw (ex-info "Typed spill I/O or allocation failure" {:reason :typed-spill-io}))))
+  status)
+
+(defn reduce-batches
+  "Sort and deduplicate projected rows. Input and output words use the fused
+   aggregate ABI. String pointers in output expire at the next callback."
+  [opts fields produce! consume!]
+  (let [{:keys [budget-bytes fan-in] :as opts} (spill/limits opts)
+        n (count fields)]
+    (io/check (and (pos? n) (every? #{0 1} fields) (pos? budget-bytes))
+              "Invalid typed spill configuration" {})
+    (let [types (cpp/cast (:* int64_t) (cpp/calloc (cpp/size_t n) 8))]
+      (io/check (cpp/!= types cpp/nullptr) "Cannot allocate typed spill metadata" {})
+      (try
+        (doseq [[i t] (map-indexed vector fields)]
+          (cpp/= (cpp/aget types (cpp/int64_t i)) (cpp/int64_t t)))
+        (stage/with-stage opts
+          (fn [root]
+            (let [path (cpp/cast cpp/jtl.immutable_string root)
+                  engine (cpp/javelin_tspill.make (.data path) (.size path) types
+                           (cpp/size_t n) (cpp/size_t budget-bytes) (cpp/size_t fan-in))]
+              (when (cpp/== engine cpp/nullptr)
+                (check-status! (cpp/javelin_tspill.last_error)))
+              (try
+                (produce! (fn [buffer count]
+                            (io/check (and (int? count) (not (neg? count)))
+                                      "Invalid typed spill batch" {})
+                            (check-status! (cpp/javelin_tspill.append engine
+                              (cpp/unbox (:* int64_t) buffer) (cpp/size_t count)))))
+                (check-status! (cpp/javelin_tspill.finish engine))
+                (loop []
+                  (let [count (check-status! (long (cpp/javelin_tspill.next engine)))]
+                    (when (pos? count)
+                      (consume! (cpp/box (cpp/javelin_tspill.output engine)) count)
+                      (recur))))
+                {:stats {:runs (long (cpp/javelin_tspill.stat engine 0))
+                         :merge-runs (long (cpp/javelin_tspill.stat engine 1))
+                         :bytes-written (long (cpp/javelin_tspill.stat engine 2))
+                         :peak-buffer-bytes (long (cpp/javelin_tspill.stat engine 3))
+                         :max-open-runs (long (cpp/javelin_tspill.stat engine 4))
+                         :input-rows (long (cpp/javelin_tspill.stat engine 5))
+                         :output-rows (long (cpp/javelin_tspill.stat engine 6))
+                         :merge-comparisons (long (cpp/javelin_tspill.stat engine 7))
+                         :records-written (long (cpp/javelin_tspill.stat engine 8))
+                         :records-read (long (cpp/javelin_tspill.stat engine 9))}}
+                (finally (cpp/javelin_tspill.destroy engine))))))
+        (finally (cpp/free types))))))

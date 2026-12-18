@@ -172,4 +172,47 @@ int64_t fused_fixture(int which) {
   (assert exact)
   (assert (nil? (fused/plan source exact)))
   (assert (fused/plan source unique)))
+;; A group-first typed spill must merge duplicate basis rows across runs,
+;; preserve text by content, and keep the labels owned between output batches.
+(let [a (long (cpp/fused_fixture 0)) b (long (cpp/fused_fixture 1))
+      z (long (cpp/fused_fixture 2)) label (str "a" (char 0) "b")
+      source '{:variables [?id ?tag ?v ?w] :types {?id "r" ?tag "s" ?v "l" ?w "l"} :basis #{?id}}
+      raw (mapv (fn [i] [i (nth [a b z] (mod i 3)) (mod i 127) (mod i 11)]) (range 5000))
+      rows (mapv (fn [[i tag v w]] [i (if (= z tag) "z" label) v w]) raw)
+      forms ['{:find [?tag (sum ?net) (avg ?net) (count ?w) (sum ?net)] :with [?w] :order-by [?tag]}
+             '{:find [?tag (sum ?net) (avg ?net) (count ?w)] :with [?w]
+               :keys [tag total average n] :order-by [(sum ?net) :desc] :offset 1 :limit 1}]]
+  (doseq [form forms]
+    (let [sink (aggregate/plan form '[[(*' ?v 2) ?net]] source)
+          plan (fused/plan source sink)
+          expected (mapv #(aggregate/execute sink % (fn [emit!] (doseq [r rows] (emit! r)))) [false true])
+          stats (atom [])]
+      (binding [spill/*options* {:budget-bytes 16384 :fan-in 3}
+                fused/*observe-spill* #(swap! stats conj %)]
+        (doseq [[count? answer] (map vector [false true] expected)]
+          (assert (= answer (fused/execute-spill plan count? (produces raw 97)))))
+      (assert (= 2 (count @stats)))
+      (assert (every? #(pos? (:bytes-written %)) @stats))))))
+
+;; The group table can fill before the distinct basis table. Sorted spill
+;; reduction emits one result per group without reserving an unbounded hash.
+(let [source '{:variables [?id ?key ?v] :types {?id "r" ?key "l" ?v "l"} :basis #{?id}}
+      sink (aggregate/plan '{:find [?key (sum ?v) (count ?v)] :order-by [?key]} [] source)
+      plan (fused/plan source sink)
+      rows (mapv (fn [i] [i (mod i 1000) (mod i 17)]) (range 5000))
+      expected (aggregate/execute sink false #(doseq [row rows] (% row)))]
+  (binding [spill/*options* {:budget-bytes 65536 :fan-in 3}]
+    (assert (= :capacity (try (fused/execute plan false (produces rows 97)) nil
+                             (catch cpp/jank.runtime.object_ref ex (:reason (ex-data ex))))))
+    (assert (= expected (fused/execute-spill plan false (produces rows 97))))
+    (assert (= 1000 (fused/execute-spill plan true (produces rows 97))))))
+
+(let [source '{:variables [?id ?v] :types {?id "r" ?v "l"} :basis #{?id}}
+      plan (fused/plan source (aggregate/plan '{:find [(sum ?v)]} [] source))]
+  (binding [spill/*options* {:budget-bytes 8192 :fan-in 3}]
+    (assert (= [] (fused/execute-spill plan false (produces []))))
+    (assert (= 0 (fused/execute-spill plan true (produces []))))
+    (assert (= :unsupported
+               (try (fused/execute-spill plan false (produces [[1 9223372036854775807] [2 1]])) nil
+                    (catch cpp/jank.runtime.object_ref e (:reason (ex-data e))))))))
 (println :jank-fused-aggregate-passed)

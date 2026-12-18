@@ -63,7 +63,7 @@
     (assert (= deps (get-in plan [:source :dependencies])))
     (assert (= (contains? #{:fused-distinct :bounded-distinct} operator) (:distinct-basis? plan)))
     (assert (= operator (or (:projection-strategy plan)
-                            (when (= :bounded-hash (:basis-stage plan)) :fused-distinct)
+                            (when (= :bounded-hash-or-typed-spill (:basis-stage plan)) :fused-distinct)
                             (:kernel plan))))
     (check-execution! expected operator #(apply d/q form db args))
     (check-execution! expected operator #(d/execute-prepared prepared db args))

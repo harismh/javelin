@@ -60,6 +60,7 @@
         distinct-var (when aggregate-var (find-var 'javelin.query.aggregate/grouped-fold))
         batch-var (when (find-ns 'javelin.query.fused-aggregate)
                     (find-var 'javelin.query.fused-aggregate/execute))
+        spill-var (when batch-var (find-var 'javelin.query.fused-aggregate/execute-spill))
         bulk-var (when fused-var (find-var 'javelin.query.fused-projection/bulk-finish))
         drain-var (when bulk-var (find-var 'javelin.query.fused-projection/bulk-drain))
         redefs (cond-> {#'query/q (event-wrapper events :general query/q)
@@ -84,6 +85,8 @@
                                                     (cpp/jank.runtime.var_get_root distinct-var)))
                  batch-var (assoc batch-var (event-wrapper events :fused-batch
                                               (cpp/jank.runtime.var_get_root batch-var)))
+                 spill-var (assoc spill-var (event-wrapper events :typed-spill
+                                              (cpp/jank.runtime.var_get_root spill-var)))
                  bulk-var (assoc bulk-var (event-wrapper events :bulk-set
                                             (cpp/jank.runtime.var_get_root bulk-var)))
                  drain-var (assoc drain-var (event-wrapper events :bulk-drain

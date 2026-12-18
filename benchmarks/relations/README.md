@@ -22,6 +22,8 @@ The [M26 branch-liveness study](liveness.md) prunes hidden branch outputs
 and tests two sealed queries and controls that require exact multiplicity.
 The [M27 typed distinct aggregation study](distinct-aggregation.md)
 moves exact logical-basis deduplication into the typed aggregate reducer.
+The [M28 typed spill study](typed-spilling.md) extends that reducer to
+oversized exact aggregates using bounded native sorted runs.
 
 ## Workload
 

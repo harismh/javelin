@@ -5,7 +5,8 @@
             [javelin.native-string :as bytes]
             [javelin.query :as query]
             [javelin.query.block-counts :as blocks]
-            [javelin.query.spill :as spill]))
+            [javelin.query.spill :as spill]
+            [javelin.query.typed-spill :as typed-spill]))
 
 (cpp/raw "
 namespace javelin_fused {
@@ -91,6 +92,37 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
   }
   return overflow || (op < 3 && narrow(a) && narrow(b) && !narrow(*out));
 }
+// The spill stream has compact, group-first basis tuples. Compute an output
+// chunk without materializing the other source fields beyond one scratch row.
+bool project_basis(int64_t const *input, int64_t count, int64_t stride,
+                   int64_t *row, int64_t const *code, int64_t code_size,
+                   int64_t const *fields, int64_t width, int64_t *output) {
+  for (int64_t i = 0; i < count; ++i) {
+    std::memcpy(row, input + i * stride, stride * 8);
+    for (int64_t j = 0; j < code_size; j += 4)
+      if (arithmetic(code[j], row[code[j+1]], row[code[j+2]], row + code[j+3]))
+        return false;
+    for (int64_t j = 0; j < width; ++j)
+      output[i * width + j] = row[fields[2*j]];
+  }
+  return true;
+}
+// Accumulate the consecutive rows that share the first row's group. The
+// caller owns the current group labels and carries the totals across batches.
+int64_t group_span(int64_t const *input, int64_t n, int64_t width,
+                   int64_t const *fields, int64_t groups,
+                   int64_t const *sums, int64_t n_sums, int64_t *totals) {
+  for (int64_t i = 0; i < n; ++i) {
+    auto row = input + i * width;
+    for (int64_t j = 0; j < groups; ++j)
+      if (!equal(input[j], row[j], fields[2*j+1] != 0)) return i;
+    if (add(totals[0], 1, totals)) return -1;
+    for (int64_t j = 0; j < n_sums; ++j)
+      if (add(totals[j+1], row[sums[j]], totals+j+1)) return -1;
+  }
+  return n;
+}
+
 }")
 
 (def ^:private opcodes {'+ 0 '- 1 '* 2 '+' 3 '-' 4 '*' 5})
@@ -215,6 +247,7 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
         distinct-data (cpp/unbox (:* int64_t) distinct-table)
         distinct-size-ptr (cpp/unbox (:* int64_t) distinct-size)
         failed (cpp/bool false)
+        capacity-failed (cpp/bool false)
         i (cpp/int64_t 0)]
     (loop []
       (when (cpp/!= 0 (cpp/& (cpp/< i len) (cpp/== false failed)))
@@ -235,6 +268,7 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
             (let [status (cpp/javelin_fused.distinct_insert row distinct-fields distinct-width
                            distinct-data distinct-limit distinct-size-ptr)]
               (cpp/= failed (cpp/< status 0))
+              (cpp/= capacity-failed failed)
               (cpp/= new-key (cpp/> status 0))))
           (when (cpp/!= 0 (cpp/& (cpp/== false failed) new-key))
             (let [hash (cpp/uint64_t 1469598103934665603)
@@ -255,7 +289,7 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
                     (let [entry (cpp/+ data (cpp/* bucket entry-width))]
                       (if (cpp/== 0 (cpp/aget entry 0))
                         (if (cpp/>= (cpp/aget size 0) load-limit)
-                          (do (cpp/= failed true) nil)
+                          (do (cpp/= failed true) (cpp/= capacity-failed true) nil)
                           (let [j (cpp/int64_t 0)]
                             (cpp/= (cpp/aget occupied (cpp/aget size 0)) bucket)
                             (cpp/= (cpp/aget size 0) (cpp/+ (cpp/aget size 0) 1))
@@ -298,7 +332,7 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
                   (do (cpp/= failed true) nil))))))
         (cpp/= i (cpp/+ i 1))
         (recur)))
-    (not failed)))
+    (cond capacity-failed :capacity failed :unsupported :else :ok)))
 
 (defn- get-slot [ptr slot]
   (let [p (cpp/unbox (:* int64_t) ptr)]
@@ -399,10 +433,109 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
                            :sum-count (count sums) :table table :entry-width entry-width
                            :max-groups cap :used used :size-box memory}]
               (produce! (fn [buffer n]
-                          (when-not (and (int? n) (<= 1 n blocks/block-rows)
-                                         (accept-batch! buffer n context))
-                            (throw (ex-info "Fused aggregate requires a retry"
-                                            {:javelin.query.fusion/retry true}))))))
+                          (let [status (if (and (int? n) (<= 1 n blocks/block-rows))
+                                         (accept-batch! buffer n context) :unsupported)]
+                            (when-not (= :ok status)
+                              (throw (ex-info "Fused aggregate requires a retry"
+                                              {:javelin.query.fusion/retry true :reason status})))))))
             (finish plan count? table used (get-slot memory 0) entry-width window
                     (when window
                       (cpp/box (cpp/+ (cpp/unbox (:* int64_t) used) (cpp/int64_t cap)))))))))))
+
+(def ^:dynamic *observe-spill* nil)
+
+(defn- retry! []
+  (throw (ex-info "Fused aggregate requires a retry"
+                  {:javelin.query.fusion/retry true :reason :unsupported})))
+
+(defn- spill-fold
+  [{:keys [program width groups sums results distinct-fields sink]} produce! rf init]
+  (let [{:keys [size instructions constants]} program
+        fields distinct-fields
+        basis-width (count fields)
+        sum-indices (mapv (zipmap (map first fields) (range)) sums)
+        code-size (count instructions)
+        metadata (vec (concat instructions (mapcat identity fields) sum-indices))
+        fixed-slots (+ size (count metadata) 1 (count sums))
+        settings (spill/limits)
+        budget (:budget-bytes settings)
+        chunk (min blocks/block-rows (quot (max 0 (- budget (* 8 fixed-slots)))
+                                         (* 64 basis-width)))
+        scratch-slots (+ fixed-slots (* chunk basis-width))]
+    (when-not (pos? chunk) (retry!))
+    (or (with-scratch scratch-slots
+          (fn [memory]
+            (let [p (cpp/unbox (:* int64_t) memory)
+                  row memory
+                  code (cpp/box (cpp/+ p (cpp/int64_t size)))
+                  field-meta (cpp/box (cpp/+ p (cpp/int64_t (+ size code-size))))
+                  sum-meta (cpp/box (cpp/+ p (cpp/int64_t (+ size code-size (* 2 basis-width)))))
+                  totals (cpp/box (cpp/+ p (cpp/int64_t (+ size (count metadata)))))
+                  projection (cpp/box (cpp/+ p (cpp/int64_t fixed-slots)))
+                  current (volatile! nil)
+                  out (volatile! init)
+                  render (fn []
+                           (let [n (get-slot totals 0)]
+                             (mapv (fn [[kind j]]
+                                     (if (= kind :group) (nth @current j)
+                                       (let [{:keys [op sum-index]} (nth results j)]
+                                         (case op
+                                           count n
+                                           sum (get-slot totals (inc sum-index))
+                                           avg (/ (double (get-slot totals (inc sum-index))) n)))))
+                                   (:output sink))))]
+              (doseq [[slot value] constants] (set-slot! row slot value))
+              (doseq [[slot value] (map-indexed vector metadata)] (set-slot! code slot value))
+              (let [{:keys [stats]}
+                    (typed-spill/reduce-batches
+                      (assoc settings :budget-bytes (- budget (* 8 scratch-slots)))
+                      (mapv second fields)
+                      (fn [accept!]
+                        (produce! (fn [buffer n]
+                                    (when-not (and (int? n) (<= 1 n blocks/block-rows)) (retry!))
+                                    (loop [i 0]
+                                      (when (< i n)
+                                        (let [count (min chunk (- n i))]
+                                          (when-not (cpp/javelin_fused.project_basis
+                                                      (cpp/+ (cpp/unbox (:* int64_t) buffer)
+                                                             (cpp/int64_t (* i width)))
+                                                      (cpp/int64_t count) (cpp/int64_t width) p
+                                                      (cpp/unbox (:* int64_t) code) (cpp/int64_t code-size)
+                                                      (cpp/unbox (:* int64_t) field-meta) (cpp/int64_t basis-width)
+                                                      (cpp/unbox (:* int64_t) projection))
+                                            (retry!))
+                                          (accept! projection count)
+                                          (recur (+ i count))))))))
+                      (fn [buffer n]
+                        (loop [i 0]
+                          (when (< i n)
+                            (let [input (cpp/+ (cpp/unbox (:* int64_t) buffer)
+                                               (cpp/int64_t (* i basis-width)))
+                                  group (mapv (fn [j]
+                                                (render-key (long (cpp/aget input (cpp/int64_t j)))
+                                                            (= 1 (second (nth groups j)))))
+                                              (range (count groups)))]
+                              (when (not= group @current)
+                                (when (some? @current) (vswap! out rf (render)))
+                                (vreset! current group)
+                                (cpp/memset (cpp/unbox (:* int64_t) totals) 0
+                                            (cpp/size_t (* 8 (inc (count sums)))))
+                                nil)
+                              (let [consumed (long (cpp/javelin_fused.group_span input
+                                                      (cpp/int64_t (- n i)) (cpp/int64_t basis-width)
+                                                      (cpp/unbox (:* int64_t) field-meta) (cpp/int64_t (count groups))
+                                                      (cpp/unbox (:* int64_t) sum-meta) (cpp/int64_t (count sums))
+                                                      (cpp/unbox (:* int64_t) totals)))]
+                                (when (neg? consumed) (retry!))
+                                (recur (+ i consumed))))))))]
+                (when *observe-spill* (*observe-spill* (assoc stats :scratch-bytes (* 8 scratch-slots))))
+                (when (some? @current) (vswap! out rf (render)))
+                [@out]))))
+        (retry!))))
+
+(defn execute-spill
+  "Replay a non-unique typed producer into bounded sorted basis runs."
+  [{:keys [sink distinct-fields] :as plan} count? produce!]
+  (when (seq distinct-fields)
+    (query/finish-relation (:query sink) {} count? false
+      (fn [rf init] (first (spill-fold plan produce! rf init))))))

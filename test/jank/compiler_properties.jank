@@ -627,6 +627,31 @@
                                 {:seed seed :mode mode :expected (count expected)
                                  :actual (count result) :bulk-completed? @completed?})))
               (observe! :large-bulk mode)))
+          ;; Use the same randomly generated string and signed numeric facts
+          ;; to force exact typed spilling without dropping count-only values.
+          (doseq [[form basis]
+                  [['[:find ?name (sum ?rank) (count ?rank)
+                      :where [?e :bulk/group ?group] [?group :bulk/name ?name] [?e :bulk/rank ?rank]]
+                    (set (map #(subvec % 1) expected))]
+                   ['[:find ?name (sum ?net) (count ?group)
+                      :where [?e :bulk/group ?group] [?group :bulk/name ?name] [?e :bulk/rank ?rank]
+                             [(*' ?rank -2) ?net]]
+                    (set (keep (fn [[_ group rank]]
+                                 (when (some? rank) [(nth names (dec group)) (*' rank -2) group])) facts))]]]
+            (let [want (set (map (fn [[name values]]
+                                   [name (reduce +' 0 (map second values)) (count values)])
+                                 (group-by first basis)))]
+              (doseq [[mode invoke] [[:direct #(d/q form db)]
+                                     [:prepared #(d/execute-prepared (d/prepare-q db form) [])]]]
+                (let [stats (atom nil)]
+                  (binding [spill/*options* {:budget-bytes 65536 :fan-in 3}
+                            fused-aggregate/*observe-spill* #(reset! stats %)]
+                    (assert (= want (set (invoke)))))
+                  (when-not (and @stats (pos? (:bytes-written @stats))
+                                 (= (count basis) (:output-rows @stats)))
+                    (throw (ex-info "Generated aggregate did not complete typed spill"
+                                    {:seed seed :mode mode :basis-count (count basis) :stats @stats})))
+                  (observe! :large-typed-spill mode)))))
           (finally (d/close-db db))))
       (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir))))))
 
@@ -790,6 +815,7 @@
                 (println "compiler property failure" (edn/encode report))
                 (throw (ex-info "Compiler property failed" {:seed (+ seed i)
                                                            :failure (:failure report)}))))))
+      (assert (= #{:direct :prepared} (:large-typed-spill @evidence)))
       (assert (contains? (:stages @evidence) :ordered-distinct))
       (let [compiled (:compiled-projections @evidence)
             fused (:fused-projections @evidence)
@@ -865,6 +891,7 @@
                           :phases (set (map first checks)) :stages (:stages @evidence)
                           :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)
                           :large-bulk (:large-bulk @evidence)
+                          :large-typed-spill (:large-typed-spill @evidence)
                           :distinct-aggregates (:distinct-aggregates @evidence)
                           :fused-anti (:fused-anti @evidence)
                           :fused-logical (:fused-logical @evidence)

@@ -1,0 +1,131 @@
+[{:id :heldout-gate
+  :source :columns
+  :ordered? true
+  :args [36]
+  :form [:find ?tag (sum ?rank) (count ?e) :in $ ?cap
+         :where [?e :reading/rank ?rank] [(< ?rank ?cap)]
+                [?e :reading/tag ?tag]
+                (or-join [?e ?w]
+                  (and [?e :reading/units ?w] (not [?e :reading/tag "tag-8"]))
+                  (and [?e :reading/owner ?p] [?p :person/region "north"] [?e :reading/rank ?w]))
+         :order-by ?tag]}
+ {:id :heldout-join
+  :source :columns
+  :ordered? true
+  :args [74]
+  :form [:find ?label (count ?sample) (sum ?score) :in $ ?cut
+         :where [?sample :reading/rank ?score] [(> ?score ?cut)]
+                (or-join [?sample ?token ?person]
+                  (and [?sample :reading/owner ?person] [?sample :reading/units ?token]
+                       (not [?person :person/region "east"]))
+                  (and [?sample :reading/tag "tag-9"] [?sample :reading/rank ?token]
+                       [?sample :reading/owner ?person]))
+                [?person :person/group ?group] [?group :group/label ?label]
+         :order-by ?label]}
+ {:id :with-witness
+  :source :columns
+  :ordered? true
+  :args [36]
+  :form [:find ?tag (sum ?rank) (count ?e) :with ?w :in $ ?cap
+         :where [?e :reading/rank ?rank] [(< ?rank ?cap)]
+                [?e :reading/tag ?tag]
+                (or-join [?e ?w]
+                  (and [?e :reading/units ?w] (not [?e :reading/tag "tag-8"]))
+                  (and [?e :reading/owner ?p] [?p :person/region "north"] [?e :reading/rank ?w]))
+         :order-by ?tag]}
+ {:id :shared-ranks
+  :source :columns
+  :ordered? true
+  :args [36]
+  :form [:find ?tag (sum ?rank) (count ?rank) :in $ ?cap
+         :where [?e :reading/rank ?rank] [(< ?rank ?cap)]
+                [?e :reading/tag ?tag]
+                (or-join [?e ?w]
+                  (and [?e :reading/units ?w] (not [?e :reading/tag "tag-8"]))
+                  (and [?e :reading/owner ?p] [?p :person/region "north"] [?e :reading/rank ?w]))
+         :order-by ?tag]}
+{:id :region-ranks
+  :source :columns :ordered? true :args [75]
+  :form [:find ?region (sum ?rank) (count ?tag) :in $ ?cap
+         :where [?reading :reading/owner ?person] [?person :person/region ?region]
+                [?reading :reading/rank ?rank] [(< ?rank ?cap)]
+                [?reading :reading/tag ?tag]
+         :order-by ?region]}
+ {:id :owner-witnesses
+  :source :columns :ordered? true :args []
+  :form [:find ?tag (sum ?rank) (count ?units) :with ?owner
+         :where [?e :reading/rank ?rank] [?e :reading/tag ?tag]
+                [?e :reading/owner ?owner] [?e :reading/units ?units]
+         :order-by ?tag]}
+ {:id :north-ranks
+  :source :columns :ordered? true :args ["north"]
+  :form [:find ?tag (sum ?rank) (count ?rank) :in $ ?wanted
+         :where [?e :reading/owner ?person] [?person :person/region ?wanted]
+                [?e :reading/rank ?rank] [?e :reading/tag ?tag]
+         :order-by ?tag]}
+ {:id :skewed-regions
+  :source :columns :ordered? true :args []
+  :form [:find ?region (sum ?net) (count ?tag)
+         :where [?reading :reading/owner ?person] [?person :person/region ?region]
+                [?reading :reading/rank ?rank] [?reading :reading/tag ?tag]
+                (or-join [?reading]
+                  [?reading :reading/tag "tag-0"]
+                  (and [?reading :reading/owner ?w] [?w :person/region "north"]))
+                [(+' ?rank 17) ?net]
+         :order-by ?region]}
+{:id :cross-run-witnesses
+  :source :columns :ordered? true :args []
+  :form [:find ?tag (sum ?rank) (count ?owner) :with ?region
+         :where [?reading :reading/owner ?owner] [?owner :person/region ?region]
+                [?reading :reading/rank ?rank] [?reading :reading/tag ?tag]
+         :order-by ?tag]}
+{:id :projection
+  :source :columns
+  :ordered? false
+  :args [17 81]
+  :form [:find ?r ?rank :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [(<= ?lo ?rank ?hi)]]}
+ {:id :duplicates
+  :source :columns
+  :ordered? false
+  :args [17 81]
+  :form [:find ?tag :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [?r :reading/tag ?tag] [(<= ?lo ?rank ?hi)]]}
+ {:id :filtered-join
+  :source :columns
+  :ordered? false
+  :args [38 "west"]
+  :form [:find ?r ?region ?units :in $ ?floor ?wanted
+         :where [?r :reading/owner ?p] [?p :person/region ?region]
+                [?r :reading/rank ?rank] [?r :reading/units ?units]
+                [(>= ?rank ?floor)] [(= ?region ?wanted)]]}
+ {:id :join-window
+  :source :columns
+  :ordered? true
+  :args [15 80 128]
+  :form [:find ?r ?rank ?region :in $ ?low ?high ?limit
+         :where [?r :reading/owner ?p] [?p :person/region ?region]
+                [?r :reading/rank ?rank] [(<= ?low ?rank ?high)]
+         :order-by [?rank :desc ?r :asc] :offset 41 :limit ?limit]}
+ {:id :heldout-chain
+  :source :columns
+  :ordered? false
+  :args [9 40]
+  :form [:find ?label ?r ?units :in $ ?lo ?hi
+         :where [?r :reading/owner ?p] [?p :person/group ?g]
+                [?g :group/label ?label] [?r :reading/units ?units]
+                [(< ?lo ?units ?hi)]]}
+ {:id :indexed-point
+  :source :rows
+  :ordered? true
+  :shape :tuple
+  :args ["person-19"]
+  :form [:find [?region ?key] :in $ ?key
+         :where [?p :person/key ?key] [?p :person/region ?region]]}
+ {:id :negation-control
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not [?r :reading/units _])]}]

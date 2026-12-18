@@ -112,7 +112,7 @@
       (check db ref totals params))
     (check-fusion db ref)
     (assert (= :fused-batch (:kernel (report db distinct-form args))))
-    (assert (= :bounded-hash (:basis-stage (report db distinct-form args))))
+    (assert (= :bounded-hash-or-typed-spill (:basis-stage (report db distinct-form args))))
     (assert (= 2 (get-in (report db totals args) [:window :capacity])))
     (binding [spill/*options* {:budget-bytes 768 :fan-in 2}]
       (check db ref distinct-form args)

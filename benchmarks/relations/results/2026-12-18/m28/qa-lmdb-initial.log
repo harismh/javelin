@@ -1,0 +1,44 @@
++ script/jank run test/jank/kv.jank -- $TMPDIR/javelin-jank-sam_3nq4/kv
+#error {
+ :cause "open-env Operation not permitted"
+ :data {:op :open-env, :code 1}
+ :via
+ [{:at ["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "jank" 1], :message "open-env Operation not permitted", :data {:op :open-env, :code 1}}]
+ :trace
+ [["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "jank" 1]
+  ["_clojure_core$ex_info_32867_2 + 43" "jank" 1]
+  ["javelin.lmdb/check (arity 2)" "lmdb.jank" 75]
+  ["javelin_lmdb$create_env_2923_4" "oref.hpp" 0]
+  ["javelin.lmdb/open (arity 4)" "core.jank" 3509]
+  ["object_ref::call" "oref.hpp" 599]
+  ["object_ref::call" "oref.hpp" 0]
+  ["kv/let (arity 0)" "kv.jank" 147]
+  ["jank::evaluate::eval(expr::let_ref) + 155" "jank" 1]
+  ["jank::evaluate::eval(expression_ref) + 299" "jank" 1]
+  ["jank::runtime::context::eval_string(jtl::immutable_string const&, jank::read::source_position const&) const + 479" "jank" 1]
+  ["jank::runtime::context::eval_file(jtl::immutable_string const&) + 291" "jank" 1]
+  ["jank::run() + 603" "jank" 1]
+  ["main::$_0::__invoke(int, char const**) + 1015" "jank" 1]
+  ["_jank_init_dynamic + 203" "jank" 1]
+  ["dyld4::prepare(dyld4::APIs&, mach_o::UnsafeHeader const*) + 4391" "dyld" 1]]}
+Traceback (most recent call last):
+  File "$ROOT/target/jank/m28/sol/qa-vector/suite.py", line 61, in <module>
+    main()
+    ~~~~^^
+  File "$ROOT/target/jank/m28/sol/qa-vector/suite.py", line 43, in main
+    jank("test/jank/kv.jank", tmp / "kv")
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$ROOT/target/jank/m28/sol/qa-vector/suite.py", line 21, in jank
+    run("script/jank", "run", script, *(["--", *args] if args else []))
+    ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "$ROOT/target/jank/m28/sol/qa-vector/suite.py", line 15, in run
+    subprocess.run(args, cwd=ROOT, check=True,
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                   env=dict(os.environ, JANK_MODULE_PATH=str(ROOT / "test/jank"),
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                            XDG_CACHE_HOME=os.environ.get("JANK_CACHE_HOME", ROOT / "target/jank/cache")))
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.2/Frameworks/Python.framework/Versions/3.15/lib/python3.15/subprocess.py", line 692, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command ('script/jank', 'run', 'test/jank/kv.jank', '--', PosixPath('$TMPDIR/javelin-jank-sam_3nq4/kv')) returned non-zero exit status 1.

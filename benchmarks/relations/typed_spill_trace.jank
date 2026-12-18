@@ -1,0 +1,88 @@
+(ns typed-spill-trace
+  (:include "cstdint")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.fused-aggregate :as fused]
+            [javelin.query.spill :as spill]))
+
+(defn- slot [ptr]
+  (long (cpp/aget (cpp/unbox (:* int64_t) ptr) (cpp/int64_t 0))))
+
+;; Diagnostic replay only. Read table counters immediately after each native
+;; batch returns, while scratch and the pinned string pool are still valid.
+(defn trace! [db case expected mode]
+  (let [events (atom [])
+        table-stats (atom {})
+        run fused/execute
+        fold spill/aggregate
+        accept-var (find-var 'javelin.query.fused-aggregate/accept-batch!)
+        scratch-var (find-var 'javelin.query.fused-aggregate/with-scratch)
+        accept (cpp/jank.runtime.var_get_root accept-var)
+        scratch (cpp/jank.runtime.var_get_root scratch-var)
+        invoke (if (= mode "prepared")
+                 (let [q (d/prepare-q db (:form case))] #(d/execute-prepared q (:args case)))
+                 #(apply d/q (:form case) db (:args case)))
+        answer
+        (binding [fused/*observe-spill* #(swap! events conj (assoc % :phase :typed-spill))]
+          (with-redefs-fn
+          {accept-var
+           (fn [buffer n context]
+             (let [result (accept buffer n context)
+                   cap (:distinct-cap context)]
+               (swap! table-stats update :observed-input-rows + n)
+               (swap! table-stats update :observed-batches inc)
+               (swap! table-stats assoc :group-capacity (:max-groups context)
+                      :groups (slot (:size-box context)))
+               (when (and cap (pos? cap))
+                 (swap! table-stats assoc :distinct-capacity cap
+                        :distinct-keys (slot (:distinct-size context))))
+               result))
+           scratch-var
+           (fn [slots f]
+             (swap! table-stats assoc :scratch-bytes (*' 8 slots))
+             (scratch slots f))
+           #'fused/execute
+           (fn [plan count? emit!]
+             (reset! table-stats {:batches 0 :input-rows 0 :accepted-batch-rows 0
+                                  :observed-batches 0 :observed-input-rows 0})
+             (try
+               (let [result (run plan count?
+                              (fn [accept!]
+                                (emit! (fn [buffer n]
+                                         (swap! table-stats update :batches inc)
+                                         (swap! table-stats update :input-rows + n)
+                                         (accept! buffer n)
+                                         (swap! table-stats update :accepted-batch-rows + n)))))]
+                 (swap! events conj (assoc @table-stats :phase :typed-aggregate
+                                           :result (if (nil? result) :declined :completed)))
+                 result)
+               (catch cpp/jank.runtime.object_ref e
+                 (when (:javelin.query.fusion/retry (ex-data e))
+                   (swap! events conj (assoc @table-stats :phase :typed-aggregate
+                                             :result :retry :reason (:reason (ex-data e)))))
+                 (throw e))))
+           #'spill/aggregate
+           (fn [opts produce! reduce! init]
+             (let [input (atom 0)
+                   result (fold opts
+                            (fn [emit!] (produce! (fn [key weight]
+                                                    (swap! input inc)
+                                                    (emit! key weight))))
+                            reduce! init)]
+               (swap! events conj {:phase :spill-aggregate :input-rows @input
+                                   :stats (:stats result)})
+               result))}
+          invoke))]
+    (assert (= expected answer) [(:id case) expected answer])
+    (println (pr-str {:case (:id case) :mode mode :events @events :answer-count (count answer)}))))
+
+(let [[data workload mode & ids] *command-line-args*
+      cases (edn/read-string (slurp workload))
+      db (d/open-column-db (str data "/columns"))]
+  (try
+    (doseq [id ids]
+      (let [case (some #(when (= (keyword id) (:id %)) %) cases)
+            expected (edn/read-string (slurp (str data "/" id ".edn")))]
+        (assert case)
+        (trace! db case expected mode)))
+    (finally (d/close-db db))))
