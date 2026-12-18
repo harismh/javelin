@@ -476,6 +476,32 @@ with a reducer that can [spill groups to disk](src/javelin/query/spill.jank).
 
 ## Search
 
+### Indexed documents
+
+Declare an Idoc attribute to query nested values with `idoc-match`.
+
+```clojure
+(require '[javelin.core :as d])
+
+(def schema {:mem/doc {:db/valueType :db.type/idoc :db/domain "memory"}})
+(def query '[:find ?e :in $ ?q
+             :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]])
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :mem/doc {:profile {:lang "en"}}}
+                  {:db/id 2 :mem/doc {:profile {:lang "fr"}}}])
+  (d/q query @c {:profile {:lang "en"}}))  ;; #{[1]}
+```
+
+An exact ID-only match can use postings without fetching documents. Array
+positions, wildcards and conjunctions may require checking the document.
+Indexes grow with the indexed leaves and are rebuilt from rows on reopen.
+`d/persist-search-indexes!` currently saves text and vector indexes only.
+See [ADR-0041](doc/adr/0041-transactional-documents.md) and the
+[document benchmark](benchmarks/idoc/README.md).
+
+### Text and vectors
+
 Text and vector indexes belong to the same revision as the rows they
 describe. A transaction updates the affected [text postings](src/javelin/search/fulltext.jank)
 and [vectors](src/javelin/search/vector_index.jank). Earlier snapshots retain
@@ -625,13 +651,13 @@ Credentials travel in clear text. Use it only on a trusted local machine.
 | Area | Current limits |
 | --- | --- |
 | [Secondary indexes](doc/adr/0022-persistent-search-indexes.md) | Saving indexes and scheduling deferred graph rebuilds are manual. Phrase positions, automatic embeddings and a durable queue for index updates are missing. |
-| Documents | `idoc-match` scans documents. There is no persistent index of nested paths and values. |
+| Documents | [Idoc indexes](doc/adr/0041-transactional-documents.md) are rebuilt on reopen. Durable nested-path indexes remain open. |
 | Large queries | Eligible joins, grouped counts and ordering can spill to disk. Unsupported shapes and large returned relations can still exhaust memory. |
 | Deployment | Replication is local and caller-driven. Network replication, promotion and automatic failover remain open. |
 
 The [analytics pilot](benchmarks/analytics/README.md) covers selected
 TPC-H and LDBC SNB queries. The rest of those suites, DSB, rule workloads,
-timed Write and TPC-C runs, and the document and text benchmarks are among
+timed Write and TPC-C runs, and the full document and text benchmark suites are among
 the [upstream workloads](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks)
 still to port.
 

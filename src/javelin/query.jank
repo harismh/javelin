@@ -131,6 +131,7 @@
                           (count (get-in db [:ave a v])))))
        :pull (:pull db)
        :relation (:relation db)
+       :relation-projection (:relation-projection db)
        :relation-plan (:relation-plan db)
        :indexed? (boolean (or (:scan db) (:ave db)))
        :cardinality-one? (:cardinality-one? db)
@@ -414,7 +415,7 @@
                  (throw (ex-info "Bind the entity before reading a :db/noindex attribute" {:attribute a})))
                (keep #(unify row terms %) (scan e a v)))
     :rule (keep #(unify row terms %) (rule-candidates ctx row clause))
-    :search (let [relation (get-in ctx [:sources source :relation])
+    :search (let [{:keys [relation relation-projection]} (get-in ctx [:sources source])
                   operator (:operator clause)
                   [attr spec options] (mapv #(term-value row %) (:arguments clause))]
               (when-not relation
@@ -424,7 +425,10 @@
                         (throw (ex-info "Search result tuple has too few columns"
                                         {:operator operator :expected (count terms) :actual (count tuple)})))
                       (unify row terms tuple))
-                    (relation operator attr spec options)))
+                    (if (and (= operator 'idoc-match) relation-projection)
+                      (relation-projection operator attr spec options (not= '_ (nth terms 2))
+                                           (term-value row (first terms)))
+                      (relation operator attr spec options))))
     :expression (let [value (invoke row (:scans ctx))]
                   (if binding
                     (when (some? value) (bind row binding value))

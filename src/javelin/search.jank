@@ -3,6 +3,7 @@
   (:require [javelin.query :as query]
             [javelin.search.lexical :as lexical]
             [javelin.idoc :as idoc]
+            [javelin.search.idoc :as docs]
             [javelin.search.fulltext :as fulltext]
             [javelin.search.ranked-text :as text]
             [javelin.search.snapshot :as snapshot]
@@ -22,19 +23,33 @@
     (scan nil attr nil)
     (query/facts database nil attr nil)))
 
-(defn- doc-matches [database attr form options]
+(defn- compile-doc-match [database attr form options]
   (when-not (= :db.type/idoc (get-in database [:schema attr :db/valueType]))
     (throw (ex-info "idoc-match requires an Idoc attribute" {:attribute attr})))
   (when-not (or (nil? options) (= {} options))
     (throw (ex-info "Unsupported idoc-match options" {:options options})))
-  (let [{:keys [matches?]} (idoc/compile-match form)
-        candidates (facts database attr)
-        results (into [] (filter (fn [[_ _ document]] (matches? document))) candidates)]
+  (idoc/compile-match form))
+
+(defn- doc-matches [database attr form options document? entity]
+  (let [{:keys [matches?] :as compiled} (compile-doc-match database attr form options)
+        index (snapshot/current database 'idoc-match attr)
+        candidate-plan (when index (docs/candidates index compiled entity))
+        exact? (boolean (:exact? candidate-plan))
+        ids (:ids candidate-plan)
+        fetch? (and candidate-plan (or document? (not exact?)))
+        candidates (cond
+                     fetch? (vec (mapcat #(query/facts database % attr nil) ids))
+                     candidate-plan (mapv #(vector % attr nil) ids)
+                     :else (vec (facts database attr)))
+        results (if exact? candidates
+                    (into [] (filter (fn [[_ _ document]] (matches? document))) candidates))
+        n (count candidates)]
     (when-let [trace idoc/*trace*]
-      (let [n (count candidates)]
-        (trace {:event :idoc-match-domain :domain (get-in database [:schema attr :db/domain])
-                :candidate-count n :verify-count n :match-count (count results)
-                :exact? false :doc-fetch-count n})))
+      (trace {:event :idoc-match-domain :domain (get-in database [:schema attr :db/domain])
+              :candidate-count (if candidate-plan (count ids) n)
+              :verify-count (if exact? 0 n) :match-count (count results)
+              :exact? exact? :indexed? (some? candidate-plan)
+              :doc-fetch-count (if (and candidate-plan (not fetch?)) 0 n)}))
     results))
 
 (defn- ranked-options [op opts]
@@ -116,9 +131,15 @@
 
 (defn describe
   "Report the access path for a bound search without traversing any postings."
-  [db op attr _spec opts]
+  [db op attr spec opts]
   (if (= op 'idoc-match)
-    {:method :idoc :attribute attr}
+    (let [compiled (compile-doc-match db attr spec opts)
+          reason (or (snapshot/fallback-reason db op attr)
+                     (when-not (docs/eligible? compiled) :unsupported-query))]
+      (if reason
+        {:method :scan :attribute attr :search-fallback-reason reason :strategy :verify}
+        {:method :idoc :attribute attr :index-revision (:revision db)
+         :strategy (if (:index-exact? compiled) :postings :candidate-verify)}))
     (let [options (ranked-options op opts)
           reason (snapshot/fallback-reason db op attr)
           index (get-in db [:search-indexes attr :index])
@@ -140,9 +161,12 @@
                                                    (or (and limit (>= (count (:delta index)) limit))
                                                        (vectors/rebuild-needed? index)))))))))))
 
-(defn relation [database operator attr spec options]
+(defn relation
+  ([database operator attr spec options]
+   (relation database operator attr spec options true nil))
+  ([database operator attr spec options document? entity]
   (case operator
-    idoc-match (doc-matches database attr spec options)
+    idoc-match (doc-matches database attr spec options document? entity)
     fulltext (fulltext-rows database attr spec options)
     vec-neighbors (vector-rows database attr spec options)
-    (throw (ex-info "Unsupported search operator" {:operator operator}))))
+    (throw (ex-info "Unsupported search operator" {:operator operator})))))

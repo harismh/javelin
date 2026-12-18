@@ -47,7 +47,7 @@ def main():
                      "spill", "group_spill", "top_k", "external_sort", "spill_codec", "join_spill", "mask_simd", "minimum", "paged_minimum",
                      "filtered_sum", "group_exists", "aggregate", "row_source",
                      "fused_aggregate", "typed_spill", "fused_rows", "snapshot_sharing", "csv",
-                     "wal", "lmdb_readers", "writer_batch", "search", "fulltext_index",
+                     "wal", "lmdb_readers", "writer_batch", "search", "idoc_query", "fulltext_index",
                      "vector_index", "vector_generation", "vector_patch", "vector_replay_shape", "vector_rebase", "vector_incremental", "wire", "remote_client"]:
             jank(f"test/jank/{name}.jank")
         jank("test/jank/kv.jank", tmp / "kv")
@@ -59,6 +59,7 @@ def main():
         jank("test/jank/reverse_index.jank", tmp / "reverse-index")
         jank("test/jank/binary_keys.jank", tmp / "binary-keys")
         jank("test/jank/search_snapshot.jank", tmp / "search-snapshot")
+        jank("test/jank/idoc_index.jank", tmp / "idoc-index")
         (tmp / "search-persistence").mkdir()
         jank("test/jank/search_persistence.jank", tmp / "search-persistence")
         for name in ("vector_publication", "vector_rebuild", "vector_bounded", "vector_patches"):

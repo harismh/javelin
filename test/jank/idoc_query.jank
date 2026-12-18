@@ -1,0 +1,75 @@
+(require '[javelin.core :as d]
+         '[javelin.idoc :as idoc]
+         '[javelin.search :as search]
+         '[javelin.query :as query])
+
+(def schema {:mem/doc {:db/valueType :db.type/idoc :db/domain "memory"}
+             :active {:db/valueType :db.type/boolean}})
+(def id-query '[:find ?e :in $ ?q
+                :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]])
+(def doc-query '[:find ?e ?doc :in $ ?q
+                 :where [(idoc-match $ :mem/doc ?q nil) [[?e _ ?doc]]]])
+(def docs {1 {:profile {:lang "ja"} :events [{:tags ["a" "a"] :kind "call"} {:tags ["b"] :kind "note"}]}
+           2 {:profile {:lang "ja"} :events [{:tags ["a"] :kind "note"}]}
+           3 {:profile {:lang "en"} :events [{:tags ["b"] :kind "note"}]}
+           4 {:profile {:lang 10} :events [{:tags ["a"] :kind "call"}]}
+           5 {:profile {:lang 10.0}}
+           6 {:profile {:lang false}}})
+(def cases [[{:profile {:lang "ja"}} #{[1] [2]}]
+            [{:events {:tags "a"}} #{[1] [2] [4]}]
+            [{:events {:tags "a" :kind "note"}} #{[2]}]
+            [{:profile {:lang 10}} #{[4]}]
+            [{:profile {:lang 10.0}} #{[5]}]
+            [{:profile {:lang false}} #{[6]}]
+            [{:events {:? {:tags "a"}}} #{[1] [2] [4]}]
+            ['(< 9 [:profile :lang] 11) #{[4]}]])
+(defn traced [f]
+  (let [events (atom [])
+        result (binding [idoc/*trace* #(swap! events conj %)] (f))]
+    [result @events]))
+
+(let [conn (d/create-conn nil schema)]
+  (try
+    (d/transact! conn (mapv (fn [[eid doc]] {:db/id eid :mem/doc doc :active (odd? eid)}) docs))
+    (let [db (d/db conn)
+          prepared (d/prepare-q db id-query)
+          predicate {:profile {:lang "ja"}}
+          missing (dissoc db :search-indexes)
+          stale (assoc-in db [:search-indexes :mem/doc :revision] -1)]
+      (doseq [[form expected] cases]
+        (assert (= expected (d/q id-query db form)))
+        (assert (= expected (d/execute-prepared prepared db [form])))
+        (assert (= expected (d/q id-query missing form)))
+        (assert (= expected (d/q id-query stale form))))
+      (doseq [invoke [#(d/q id-query db predicate) #(d/execute-prepared prepared db [predicate])]]
+        (let [[result [event]] (traced invoke)]
+          (assert (= #{[1] [2]} result))
+          (assert (:exact? event))
+          (assert (= 2 (:candidate-count event)))
+          (assert (= 0 (:verify-count event) (:doc-fetch-count event)))))
+      (with-redefs [query/facts (fn [& _] (throw (ex-info "Unexpected document read" {})))]
+        (assert (= #{[1] [2]} (d/q id-query db predicate)))
+        (assert (= #{[1] [2]} (d/execute-prepared prepared db [predicate]))))
+      (let [[result [event]] (traced #(d/q doc-query db predicate))]
+        (assert (= #{[1 (get docs 1)] [2 (get docs 2)]} result))
+        (assert (= 2 (:doc-fetch-count event))))
+      (let [[result events] (traced #(d/q '[:find ?e ?doc :in $ ?q
+                                           :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]
+                                                  [(idoc-match $ :mem/doc ?q nil) [[?e _ ?doc]]]]
+                                         db predicate))]
+        (assert (= #{[1 (get docs 1)] [2 (get docs 2)]} result))
+        (assert (= 2 (reduce + (map :doc-fetch-count events)))))
+      (assert (= #{[1]} (d/q '[:find ?e :in $ ?q
+                              :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]
+                                     [?e :active true]] db predicate)))
+      (assert (= :idoc (get-in (d/explain {} id-query db predicate) [:preferred-access-plan :method])))
+      (assert (= :scan (get-in (d/explain {} id-query stale predicate) [:preferred-access-plan :method])))
+      (d/transact! conn [[:db.fn/patchIdoc 1 :mem/doc [[:set [:profile :lang] "en"]]]])
+      (assert (= #{[2]} (d/execute-prepared prepared [predicate])))
+      (assert (= #{[1] [2]} (d/execute-prepared prepared db [predicate])))
+      (assert (= #{[2]} (d/q '[:find ?e :in $ $old ?q
+                                :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]
+                                       [(idoc-match $old :mem/doc ?q nil) [[?e _ _]]]]
+                               (d/db conn) db predicate))))
+    (finally (d/close conn))))
+(println "JANK-IDOC-QUERY-PASSED")

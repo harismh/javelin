@@ -1,0 +1,110 @@
+(ns idoc-index-checks
+  (:require [javelin.core :as d]
+            [javelin.idoc :as idoc]
+            [javelin.query :as query]
+            [javelin.search.idoc :as index]
+            [javelin.search.snapshot :as snapshot]))
+
+(def schema {:doc {:db/valueType :db.type/idoc}
+             :body {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}})
+(def seed [{:db/id 1 :doc {:a [{:x 1 :y "a"} {:x 2 :y "b"} {:x 1}] :n -2.5} :body "fox"}
+           {:db/id 2 :doc {:a [{:x 1 :y "b"}] :n 3.0}}
+           {:db/id 3 :doc {:a [{:x 1.0}] :n 3}}
+           {:db/id 4 :doc [[:root] {:a [{:x 1}]}]}])
+(def forms [{:a {:x 1}} {:a {:x 1.0}} {:a {:x 1 :y "b"}}
+            {:a {0 {:x 1}}} '(< -3.0 [:a 0 :x] 4.0)
+            {:a {:? 1}} {:* {:x 1}} {:a {:* {:x 1}}}
+            '(< 0 [:* :x] 3) '(< 0 [:a :? :x] 3)
+            {:n -2.5} {:a {:x 3}} '(< -3.0 [:n] 4.0)
+            '(< -3 [:n] 4) {:a {:x :*}}])
+
+(defn verify [db]
+  (let [idx (snapshot/current db 'idoc-match :doc)]
+    (assert idx)
+    (doseq [form forms
+            :let [{:keys [matches?] :as compiled} (idoc/compile-match form)
+                  result (index/candidates idx compiled)
+                  expected (into #{} (keep (fn [[e _ document]] (when (matches? document) e)))
+                                 (query/facts db nil :doc nil))]]
+      (when result
+        (assert (every? (:ids result) expected))
+        (when (:exact? result) (assert (= expected (:ids result))))))))
+
+;; Ordered insertion and removal exercise AVL rotations and successor deletion.
+(let [rows (into {} (map (fn [i] [i {:doc #{{:n i}}}]) (range 256)))
+      db {:entities rows}
+      original (index/build db :doc)
+      removed (filter #(zero? (mod % 3)) (range 256))
+      remaining (reduce dissoc rows removed)
+      updated (index/apply-updates original {:entities remaining} :doc
+                                   (map (fn [e] {:e e :a :doc}) removed))]
+  (doseq [[idx expected] [[original (set (range 256))] [updated (set (keys remaining))]]
+          op ['< '<= '> '>=]
+          [lo hi] [[0 255] [50 100] [100 50] [0 0] [128 128]]]
+    (let [form (if (#{'> '>=} op) (list op hi [:n] lo) (list op lo [:n] hi))
+          compiled (idoc/compile-match form)
+          actual (:ids (index/candidates idx compiled))
+          wanted (into #{} (filter #((:matches-number? compiled) %)) expected)]
+      (assert (= wanted actual))
+      (assert (= (if (contains? wanted 128) #{128} #{})
+                 (:ids (index/candidates idx compiled 128)))))))
+
+(let [rows {1 {:doc #{{:n -0.0}}} 2 {:doc #{{:n 0.0}}} 3 {:doc #{{:n 0}}}}
+      idx (index/build {:entities rows} :doc)]
+  (doseq [form [{:n 0.0} {:n -0.0} {:n 0} '(<= -0.0 [:n] 0.0)]]
+    (let [{:keys [matches?] :as compiled} (idoc/compile-match form)
+          expected (into #{} (keep (fn [[e attrs]] (when (matches? (first (:doc attrs))) e))) rows)]
+      (assert (= expected (:ids (index/candidates idx compiled)))))))
+
+(doseq [storage [:memory :disk]]
+  (let [path (str (first *command-line-args*) "-" (name storage))]
+    (d/with-conn [c (d/create-conn path schema {:snapshot-storage storage})]
+      (d/transact! c seed)
+      (let [old @c
+            old-index (snapshot/current old 'idoc-match :doc)
+            edits [[:db.fn/patchIdoc 1 :doc [[:unset [:a 0]] [:set [:a 0 :x] 9]]]
+                   [:db/retractEntity 2]
+                   [:db/add 3 :doc {:a [{:x 1} {:x 1}]}]]]
+        (verify old)
+        (verify (d/db-with old edits))
+        (d/with-transaction [tx c]
+          (d/transact! tx edits)
+          (verify @tx)
+          (d/abort-transact tx))
+        (d/transact! c edits)
+        (verify @c)
+        (verify old)
+        (assert (identical? old-index (snapshot/current old 'idoc-match :doc)))
+        (let [current (snapshot/current @c 'idoc-match :doc)
+              posting (get-in current [:terms [:n] :double :ids])]
+          (assert posting)
+          (d/transact! c [[:db/add 4 :body "other"]])
+          (assert (identical? current (snapshot/current @c 'idoc-match :doc)))
+          (d/transact! c [[:db.fn/patchIdoc 1 :doc [[:set [:a 0 :x] 8]]]])
+          (assert (identical? posting (get-in (snapshot/current @c 'idoc-match :doc) [:terms [:n] :double :ids]))))
+        (d/persist-search-indexes! c)
+        (assert (contains? (get-in @c [:search-generation :entries]) :body))
+        (assert (not (contains? (get-in @c [:search-generation :entries]) :doc)))
+        (when (= storage :disk) (d/compact-rows! c))
+        (verify @c)))
+    (d/with-conn [c (d/create-conn path nil {:snapshot-storage storage})]
+      (verify @c))))
+
+(let [root (str (first *command-line-args*) "-replica")]
+  (d/with-conn [primary (d/create-conn (str root "-primary") schema {:wal? true})]
+    (d/transact! primary seed)
+    (d/checkpoint! primary (str root "-base"))
+    (d/bootstrap-replica! (str root "-base") (str root "-reader"))
+    (d/with-conn [reader (d/open-replica (str root "-reader"))]
+      (let [old @reader]
+        (d/transact! primary [[:db.fn/patchIdoc 1 :doc [[:set [:n] 9.0]]]
+                              [:db/retractEntity 2]])
+        (d/sync-replica! reader primary)
+        (verify old)
+        (verify @reader)
+        (assert (= (index/candidates (snapshot/current @primary 'idoc-match :doc)
+                                     (idoc/compile-match {:n 9.0}))
+                   (index/candidates (snapshot/current @reader 'idoc-match :doc)
+                                     (idoc/compile-match {:n 9.0}))))))))
+
+(println "JANK-IDOC-INDEX-PASSED")

@@ -1,10 +1,12 @@
 (ns javelin.search.snapshot
   "Derived immutable search indexes published with their source rows."
   (:require [javelin.search.fulltext :as fulltext]
+            [javelin.search.idoc :as idoc]
             [javelin.search.vector-index :as vectors]))
 
 (defn- operator [spec]
   (cond
+    (= :db.type/idoc (:db/valueType spec)) 'idoc-match
     (:db.fulltext/autoDomain spec) 'fulltext
     (and (= :db.type/vec (:db/valueType spec))
          (not= :db.cardinality/many (:db/cardinality spec))) 'vec-neighbors))
@@ -13,6 +15,7 @@
   {:operator op :revision (:revision db)
    :index (case op
             fulltext (fulltext/build db attr)
+            idoc-match (idoc/build db attr)
             vec-neighbors (vectors/build db attr))})
 
 (defn build
@@ -57,6 +60,7 @@
                 :else (assoc entry :revision (:revision after)
                                    :index (case operator
                                             fulltext (fulltext/apply-updates index after a changes)
+                                            idoc-match (idoc/apply-updates index after a changes)
                                             vec-neighbors (vectors/apply-updates index after a changes)))))))
         {} indexes))))
 

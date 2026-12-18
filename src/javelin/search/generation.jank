@@ -57,7 +57,8 @@
   (lmdb/delete-prefix! txn prefix)
   (let [entries (reduce-kv
                   (fn [out attr entry]
-                    (if (and (:index entry) (= (:revision db) (:revision entry)))
+                    (if (and (#{'fulltext 'vec-neighbors} (:operator entry))
+                             (:index entry) (= (:revision db) (:revision entry)))
                       (assoc out attr (encode! txn db attr entry))
                       out))
                   {} (:search-indexes db))]

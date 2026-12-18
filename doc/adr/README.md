@@ -57,6 +57,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M26 | [0038 · Prune unused branch outputs](0038-branch-liveness.md) | 0029, 0035–0037 |
 | M27 | [0039 · Fuse exact distinct aggregation](0039-distinct-aggregation.md) | 0028, 0030, 0031, 0038 |
 | M28 | [0040 · Spill distinct bases as typed runs](0040-typed-spill.md) | 0028, 0039 |
+| M29 | [0041 · Transactional document indexes](0041-transactional-documents.md) | 0016, 0022 |
 
 ## Reviewing a proposal
 

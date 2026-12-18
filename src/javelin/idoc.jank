@@ -11,7 +11,7 @@
 (defn- segment? [value]
   (or (keyword? value) (string? value) (and (integer? value) (not (neg? value)))))
 
-(defn- scalar-type [v]
+(defn scalar-type [v]
   (cond
     (integer? v) :long
     (number? v) :double
@@ -203,6 +203,12 @@
       (when (= 1 (count form)) (recur (val (first form))))
       true)))
 
+(defn- index-path? [path]
+  (every? segment? path))
+
+(defn- supported-index-path? [path]
+  (and (index-path? path) (<= (count (filter #{:? :*} path)) 1)))
+
 (defn compile-match [form]
   (cond
     (map? form)
@@ -210,6 +216,9 @@
           [path value] (first patterns)]
       {:literal? (boolean (seq patterns))
        :literal value
+       :index-terms (when (every? #(supported-index-path? (first %)) patterns) patterns)
+       :index-exact? (and (seq patterns) (single-leaf? form)
+                          (not-any? #(or (integer? %) (#{:? :*} %)) (ffirst patterns)))
        :matches? #(matches-map? % form)
        :matches-posting? (when (single-leaf? form)
                            (fn [posting-path posting-value]
@@ -229,6 +238,8 @@
                                    (condition (compare lo value))
                                    (condition (compare value hi))))]
         {:range [lo hi]
+         :index-range-path (when (supported-index-path? path) path)
+         :index-exact? (not-any? #(or (integer? %) (#{:? :*} %)) path)
          :range-path (when (every? #(and (not (integer? %)) (not (#{:* :?} %))) path) path)
          :matches-number? matches-number?
          :matches? #(range-matches? % path lo hi condition)

@@ -1,0 +1,160 @@
+{
+  "arm": "m29",
+  "trial": 1,
+  "fixture": "fixture-1000.edn",
+  "fixture_sha256": "7c86adb54020d86c849fd3ea6bf13dbc810d48379fed0b5a737a817bd7c8bacc",
+  "seconds": 0.9799303328618407,
+  "counts": {
+    "load": 1,
+    "sealed": 72,
+    "trace": 122,
+    "mixed": 120,
+    "post-update": 10,
+    "close": 1,
+    "reopen": 1,
+    "reopen-check": 10,
+    "passed": 1
+  },
+  "returncode": 0,
+  "process_footprint_samples": {
+    "startup": {
+      "samples": 15,
+      "peak_bytes": 72319480
+    },
+    "load": {
+      "samples": 12,
+      "peak_bytes": 127828520
+    },
+    "sealed": {
+      "samples": 30,
+      "peak_bytes": 147178048
+    },
+    "mixed": {
+      "samples": 12,
+      "peak_bytes": 147325504
+    },
+    "post-update": {
+      "samples": 5,
+      "peak_bytes": 147325504
+    },
+    "close": {
+      "samples": 2,
+      "peak_bytes": 147325504
+    },
+    "reopen": {
+      "samples": 15,
+      "peak_bytes": 164446808
+    },
+    "reopen-check": {
+      "samples": 4,
+      "peak_bytes": 182633048
+    }
+  },
+  "footprint_samples": {
+    "load": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1130496,
+          "physical_bytes": 1130496
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 607111,
+          "physical_bytes": 610304
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 0
+        }
+      ],
+      "logical_bytes": 1745799,
+      "physical_bytes": 1740800
+    },
+    "close": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1163264,
+          "physical_bytes": 1163264
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 660122,
+          "physical_bytes": 663552
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 8192
+        }
+      ],
+      "logical_bytes": 1831578,
+      "physical_bytes": 1835008
+    },
+    "reopen": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1163264,
+          "physical_bytes": 1163264
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 660122,
+          "physical_bytes": 663552
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 8192
+        }
+      ],
+      "logical_bytes": 1831578,
+      "physical_bytes": 1835008
+    },
+    "passed": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1163264,
+          "physical_bytes": 1163264
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 660122,
+          "physical_bytes": 663552
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 8192
+        }
+      ],
+      "logical_bytes": 1831578,
+      "physical_bytes": 1835008
+    }
+  },
+  "after_exit": {
+    "files": [
+      {
+        "path": "data.mdb",
+        "logical_bytes": 1163264,
+        "physical_bytes": 1163264
+      },
+      {
+        "path": "javelin.wal",
+        "logical_bytes": 660122,
+        "physical_bytes": 663552
+      },
+      {
+        "path": "lock.mdb",
+        "logical_bytes": 8192,
+        "physical_bytes": 8192
+      }
+    ],
+    "logical_bytes": 1831578,
+    "physical_bytes": 1835008
+  }
+}

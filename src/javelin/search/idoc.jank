@@ -1,0 +1,174 @@
+(ns javelin.search.idoc
+  "Immutable typed postings for document leaves. Array positions are omitted
+   from indexed paths for implicit traversal. Explicit positions narrow to
+   possible matches and require verification, as do wildcard paths."
+  (:require [javelin.idoc :as idoc]
+            [javelin.query :as query]))
+
+(defn- document-terms [document]
+  (when document
+    (into #{} (map (fn [[path value]]
+                     [(into [] (remove integer?) path) (idoc/scalar-type value) value]))
+          (idoc/leaves document))))
+
+;; Persistent AVL trees provide bounded numeric traversal. jank's subseq is
+;; currently unimplemented, so range lookup descends directly to its bounds.
+(defn- height [node] (get node :height 0))
+(defn- node [key ids left right]
+  {:key key :ids ids :left left :right right
+   :height (inc (max (height left) (height right)))})
+(defn- rotate-left [n]
+  (let [r (:right n)]
+    (node (:key r) (:ids r)
+          (node (:key n) (:ids n) (:left n) (:left r)) (:right r))))
+(defn- rotate-right [n]
+  (let [l (:left n)]
+    (node (:key l) (:ids l) (:left l)
+          (node (:key n) (:ids n) (:right l) (:right n)))))
+(defn- balance [n]
+  (let [l (:left n) r (:right n)
+        delta (- (height l) (height r))]
+    (cond
+      (> delta 1)
+      (rotate-right (if (< (height (:left l)) (height (:right l)))
+                      (node (:key n) (:ids n) (rotate-left l) r) n))
+      (< delta -1)
+      (rotate-left (if (< (height (:right r)) (height (:left r)))
+                     (node (:key n) (:ids n) l (rotate-right r)) n))
+      :else n)))
+(defn- minimum-node [n]
+  (if (:left n) (recur (:left n)) n))
+(defn- tree-put [n key ids]
+  (if-not n
+    (when (seq ids) (node key ids nil nil))
+    (let [c (compare key (:key n))
+          l (:left n) r (:right n)]
+      (cond
+        (neg? c) (balance (node (:key n) (:ids n) (tree-put l key ids) r))
+        (pos? c) (balance (node (:key n) (:ids n) l (tree-put r key ids)))
+        (seq ids) (node key ids l r)
+        (nil? l) r
+        (nil? r) l
+        :else (let [s (minimum-node r)]
+                (balance (node (:key s) (:ids s) l (tree-put r (:key s) nil))))))))
+(defn- tree-get [n key]
+  (when n
+    (let [c (compare key (:key n))]
+      (cond (neg? c) (recur (:left n) key)
+            (pos? c) (recur (:right n) key)
+            :else (:ids n)))))
+(defn- tree-range [n lo hi matches? ids]
+  (if-not n ids
+    (let [key (:key n)
+          low (compare key lo) high (compare key hi)
+          ids (if (pos? low) (tree-range (:left n) lo hi matches? ids) ids)
+          ids (if (and (not (neg? low)) (not (pos? high)) (matches? key))
+                (into ids (:ids n)) ids)]
+      (if (neg? high) (tree-range (:right n) lo hi matches? ids) ids))))
+
+(defn- change-term [terms [path type value] eid add?]
+  (let [numeric? (#{:long :double} type)
+        values (get-in terms [path type] (when-not numeric? {}))
+        ids (or (if numeric? (tree-get values value) (get values value)) #{})
+        ids (if add? (conj ids eid) (disj ids eid))
+        values (if numeric? (tree-put values value ids)
+                 (if (seq ids) (assoc values value ids) (dissoc values value)))
+        types (get terms path {})
+        types (if (and values (or numeric? (seq values))) (assoc types type values) (dissoc types type))]
+    (if (seq types) (assoc terms path types) (dissoc terms path))))
+
+(defn- put-document [{:keys [docs terms] :as index} eid document]
+  (let [old (get docs eid)
+        new (document-terms document)]
+    (if (= old new) index
+      (let [terms (reduce #(if (contains? new %2) %1 (change-term %1 %2 eid false)) terms old)
+            terms (reduce #(if (contains? old %2) %1 (change-term %1 %2 eid true)) terms new)]
+        (assoc index :terms terms :docs (if new (assoc docs eid new) (dissoc docs eid)))))))
+
+(defn build [db attr]
+  (reduce (fn [index [eid _ document]] (put-document index eid document))
+          {:attr attr :docs {} :terms {}}
+          (query/facts db nil attr nil)))
+
+(defn apply-updates [index db-after attr updates]
+  (let [changed (into #{} (keep (fn [{:keys [e a report-only]}]
+                                 (when (and (= a attr) (not report-only)) e)))
+                      updates)]
+    (reduce (fn [index eid]
+              (put-document index eid (first (get (query/row db-after eid) attr))))
+            index changed)))
+
+(defn eligible? [{:keys [index-terms index-range-path]}]
+  (boolean (or (seq index-terms) index-range-path)))
+
+(defn- indexed-path [path] (into [] (remove integer?) path))
+
+(defn- wildcard? [path] (some #{:? :*} path))
+
+(defn- path-matches? [pattern path]
+  (let [pattern (indexed-path pattern)
+        n (count pattern) m (count path)]
+    (letfn [(step [i j]
+              (if (= i n) (= j m)
+                (let [part (nth pattern i)]
+                  (case part
+                    :* (or (step (inc i) j) (and (< j m) (step i (inc j))))
+                    :? (or (step (inc i) j) (and (< j m) (step (inc i) (inc j))))
+                    (and (< j m) (= part (nth path j)) (step (inc i) (inc j)))))))]
+      (step 0 0))))
+
+(defn- matching-paths [terms path]
+  (if (wildcard? path)
+    (filter #(path-matches? path %) (keys terms))
+    [(indexed-path path)]))
+
+(defn- term-matches? [pattern path]
+  (if (wildcard? pattern) (path-matches? pattern path) (= (indexed-path pattern) path)))
+
+(defn- entity-candidate [index compiled eid]
+  (let [terms (get-in index [:docs eid] #{})
+        {:keys [index-terms index-range-path index-exact? range matches-number?]} compiled
+        matched? (if index-range-path
+                   (some (fn [[path _ value]]
+                           (and (term-matches? index-range-path path)
+                                (matches-number? value))) terms)
+                   (every? (fn [[pattern value]]
+                             (let [type (idoc/scalar-type value)]
+                               (if (wildcard? pattern)
+                                 (some (fn [[path t v]]
+                                         (and (term-matches? pattern path) (= t type) (= v value))) terms)
+                                 (contains? terms [(indexed-path pattern) type value]))))
+                           index-terms))]
+    {:ids (if matched? #{eid} #{}) :exact? (boolean index-exact?)}))
+
+(defn candidates
+  "Return a superset of matching entity IDs, or nil for unsupported forms.
+   Exactness applies to entity membership for a single literal or range."
+  ([index compiled eid]
+   (when (and index (eligible? compiled))
+     (if (some? eid) (entity-candidate index compiled eid) (candidates index compiled))))
+  ([index {:keys [index-terms index-exact? index-range-path range matches-number?] :as compiled}]
+  (when (and index (eligible? compiled))
+    (if index-range-path
+      (let [[lo hi] range
+            type (idoc/scalar-type lo)
+            ids (reduce (fn [ids path]
+                          (tree-range (get-in index [:terms path type]) lo hi matches-number? ids))
+                        #{} (matching-paths (:terms index) index-range-path))]
+        {:ids ids :exact? (boolean index-exact?)})
+      (let [postings (map (fn [[path value]]
+                           (let [type (idoc/scalar-type value)
+                                 lookup (fn [path]
+                                          (let [values (get-in index [:terms path type])]
+                                            (or (if (#{:long :double} type) (tree-get values value)
+                                                  (get values value)) #{})))]
+                             (if (wildcard? path)
+                               (reduce (fn [ids p] (into ids (lookup p))) #{}
+                                       (matching-paths (:terms index) path))
+                               (lookup (indexed-path path)))))
+                         index-terms)
+            postings (if (= 1 (count index-terms)) postings (sort-by count postings))
+            ids (reduce (fn [ids posting]
+                          (into #{} (filter #(contains? posting %)) ids))
+                        (first postings) (rest postings))]
+        {:ids ids :exact? (boolean index-exact?)})))))

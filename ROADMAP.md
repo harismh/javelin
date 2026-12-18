@@ -90,6 +90,7 @@ M25 [infers functional dependencies across branches](#m25-infer-functional-depen
 M26 [prunes unused branch outputs](#m26-prune-unused-branch-outputs).
 M27 [fuses exact distinct aggregation](#m27-fuse-exact-distinct-aggregation).
 M28 [spills distinct bases as typed runs](#m28-spill-distinct-bases-as-typed-runs).
+M29 [indexes transactional documents](#m29-index-transactional-documents).
 
 ## M0 Measure contention
 
@@ -729,6 +730,27 @@ and reached 320.8 MiB in one warm call. The cross-run holdout retained
 
 See [ADR-0040](doc/adr/0040-typed-spill.md) and the
 [typed spilling study](benchmarks/relations/typed-spilling.md).
+
+## M29 Index transactional documents
+
+Publish typed document postings with each immutable snapshot. Update only
+affected entities and share unchanged postings. Use bounded numeric trees for
+ranges and verify candidates for explicit positions, wildcards and conjunctions
+that can span array elements. ID-only queries can skip document fetches when
+membership is exact.
+
+Rebuild derived document indexes from rows on reopen. Durable document index
+files remain a separate milestone. Full-text and vector index formats are unchanged.
+
+At 10,000 documents, nested equality took 0.921 ms on M29, 32.346 ms on
+M28 and 0.748 ms on Datalevin. Same-event conjunction took 1.437 ms,
+58.038 ms and 2.817 ms respectively. M29 beat M28 on all six shapes and
+Datalevin on one of six at 10,000 documents and five of six at 1,000.
+The index increased 10,000-document load time from 461 ms to 1,693 ms
+and reopen time from 782 ms to 2,039 ms.
+
+See [ADR-0041](doc/adr/0041-transactional-documents.md) and the
+[document indexing study](benchmarks/idoc/README.md).
 
 ## How to evaluate a change
 
