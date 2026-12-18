@@ -44,7 +44,7 @@
 
 (defn- check-execution! [expected operator run]
   (let [events (atom [])]
-    (with-redefs [fused/execute (observed events (constantly :fused-batch) fused/execute)
+    (with-redefs [fused/execute (observed events (fn [[plan]] (if (get-in plan [:sink :unique?]) :fused-batch :fused-distinct)) fused/execute)
                   aggregate/execute (observed events #(when-not (:unique? (first %)) :distinct)
                                               aggregate/execute)
                   projection/execute (observed events #(-> % second projection/describe :projection-strategy)
@@ -61,8 +61,10 @@
     (assert (= :row-extension (get-in plan [:source :logical-method])))
     (assert (= basis (:basis plan) (get-in plan [:source :basis])))
     (assert (= deps (get-in plan [:source :dependencies])))
-    (assert (= (contains? #{:distinct :bounded-distinct} operator) (:distinct-basis? plan)))
-    (assert (= operator (or (:projection-strategy plan) (:kernel plan) :distinct)))
+    (assert (= (contains? #{:fused-distinct :bounded-distinct} operator) (:distinct-basis? plan)))
+    (assert (= operator (or (:projection-strategy plan)
+                            (when (= :bounded-hash (:basis-stage plan)) :fused-distinct)
+                            (:kernel plan))))
     (check-execution! expected operator #(apply d/q form db args))
     (check-execution! expected operator #(d/execute-prepared prepared db args))
     expected))
@@ -76,7 +78,7 @@
     ;; A filter can read a branch value that the aggregate omits. Different
     ;; qualifying costs must still count the same item just once.
     (check! db (-> totals (assoc :find '[?name (count ?i)])
-                   (update :where conj '[(>= ?cost 10)])) [0] basis deps :distinct)
+                   (update :where conj '[(>= ?cost 10)])) [0] basis deps :fused-distinct)
     (check! db (assoc totals :find '[?i ?cost ?name] :order-by '[?i ?cost] :limit [3])
             [0] basis deps :bounded-top-k))
   ;; Both private aliases lead to the same owner. Multiple reviewer
@@ -106,14 +108,14 @@
     (assert (= [:fallback] @events))
     (check! db (assoc people :find '[?i]) [] basis deps :bounded-distinct)
     (check! db (assoc people :find '[(count ?i)] :with '[?p]) [] basis deps :fused-batch)
-    (check! db (assoc people :find '[(count ?i)]) [] basis deps :distinct))
+    (check! db (assoc people :find '[(count ?i)]) [] basis deps :fused-distinct))
   ;; Reciprocal matches constrain the pair, but neither partner is fixed.
   (check! db
     '[:find (count ?i) :where [?i :item/score _]
       (or (and [?i :item/reviewer ?p] [?p :person/partner ?q] [?q :person/partner ?p])
           (and [?i :item/reviewer ?q] [?q :person/partner ?p] [?p :person/partner ?q]))
       [(not= ?p ?q)]]
-    [] '#{?i ?p ?q} nil :distinct)
+    [] '#{?i ?p ?q} nil :fused-distinct)
   ;; Different owners, shadowed names, a private multivalued hop and one
   ;; disagreeing nested arm each allow multiple tuples per input.
   (doseq [form
@@ -130,7 +132,7 @@
                (and [?i :item/reviewer ?b] [?b :person/team ?t]))]
            '[:find (count ?i) :where [?i :item/score _]
              (or [?i :item/owner ?t] (or [?i :item/owner ?t] [?i :item/alternate ?t]))]]]
-    (check! db (conj form '[(> ?t 0)]) [] '#{?i ?t} nil :distinct)))
+    (check! db (conj form '[(> ?t 0)]) [] '#{?i ?t} nil :fused-distinct)))
 
 (defn- check-many! [root prepared]
   ;; Reuse the prepared query against a different physical schema. The
@@ -144,7 +146,7 @@
       (let [db (d/open-column-db base)]
         (try
           (assert (= [["alpha" 40 3] ["beta" 100 4]]
-                     (check! db totals [0] '#{?i ?owner ?cost} nil :distinct)
+                     (check! db totals [0] '#{?i ?owner ?cost} nil :fused-distinct)
                      (d/execute-prepared prepared db [0])))
           (finally (d/close-db db)))))))
 

@@ -1,0 +1,4 @@
+[1701 :distinct-measures true {:find [?v1 (sum ?v4) (count ?v5)], :with [?v6], :in [$ ?v2], :where [[(>= ?v4 ?v2)] [?v0 :post/tag ?v5] [(*' ?v4 0) ?v6] [?v3 :person/kind ?v1] [?v0 :post/owner ?v3] [?v0 :post/score ?v4]], :order-by [?v1]}]
+[1701 :distinct-computed true {:find [?v1 (sum ?v4) (count ?v5)], :with [?v3], :where [[?v0 :post/score ?v3] [?v0 :post/owner ?v2] [?v0 :post/tag ?v5] [?v2 :person/kind ?v1] [(*' ?v3 0) ?v4] [?v0 :post/score ?v3]], :order-by [?v1]}]
+[1702 :distinct-measures true {:find [?v5 (sum ?v4) (count ?v2)], :with [?v3], :in [$ ?v0], :where [[?v6 :article/label ?v2] [(*' ?v4 0) ?v3] [?v1 :author/region ?v5] [(>= ?v4 ?v0)] [?v6 :article/author ?v1] [?v6 :article/rank ?v4]], :order-by [?v5]}]
+[1702 :distinct-computed true {:find [?v5 (sum ?v1) (count ?v3)], :with [?v0], :where [[?v2 :article/rank ?v0] [?v2 :article/label ?v3] [?v4 :author/region ?v5] [?v2 :article/author ?v4] [(*' ?v0 0) ?v1] [?v2 :article/rank ?v0]], :order-by [?v5]}]

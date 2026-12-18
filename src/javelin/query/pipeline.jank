@@ -138,6 +138,8 @@
                 report (cond-> (assoc (if projection? (project/describe sink) (aggregate/describe sink))
                                       :source (rows/describe source))
                          batch (assoc :kernel :fused-batch :batch-rows blocks/block-rows)
+                         (and batch (not (:unique? sink)))
+                         (assoc :basis-stage :bounded-hash :runtime-fallback :checked)
                          projected-batch (merge (fused-project/describe projected-batch))
                          (and projected-batch (:basis-stage (project/describe sink)))
                          (assoc :basis-stage :bounded-hash)

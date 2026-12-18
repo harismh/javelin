@@ -35,12 +35,17 @@
 
 (defn- event-wrapper [trace name f]
   (fn [& args]
-    (let [result (apply f args)]
-      (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection :bulk-set
-                                             :compiled-aggregate :distinct-basis :fused-batch} name)
-                                 (nil? result))
-                          (keyword (str (clojure.core/name name) "-decline")) name))
-      result)))
+    (try
+      (let [result (apply f args)]
+        (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection :bulk-set
+                                               :compiled-aggregate :distinct-basis :fused-batch} name)
+                                   (nil? result))
+                            (keyword (str (clojure.core/name name) "-decline")) name))
+        result)
+      (catch cpp/jank.runtime.object_ref e
+        (when (and (= name :fused-batch) (:javelin.query.fusion/retry (ex-data e)))
+          (swap! trace conj :fused-batch-decline))
+        (throw e)))))
 
 (defn- trace-route! [db case prepared? expected]
   (let [events (atom [])

@@ -48,6 +48,20 @@
             :where [?p :post/owner ?a] [?a :person/kind ?kind] [?p :post/tag ?tag]
             :order-by [?kind]]
     :args :none}
+   {:id :distinct-measures
+    :form '[:find ?kind (sum ?score) (count ?tag) :with ?zero :in $ ?lo
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   [?p :post/score ?score] [?p :post/tag ?tag]
+                   [(>= ?score ?lo)] [(*' ?score 0) ?zero]
+            :order-by ?kind]
+    :args :cutoff}
+   {:id :distinct-computed
+    :form '[:find ?kind (sum ?zero) (count ?tag) :with ?score
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   [?p :post/score ?score] [?p :post/tag ?tag]
+                   [(*' ?score 0) ?zero]
+            :order-by ?kind]
+    :args :none}
    {:id :owners
     :form '[:find ?kind (count-distinct ?p)
             :where [?p :post/tag ?tag] [?p :post/owner ?a] [?a :person/kind ?kind]
@@ -329,6 +343,20 @@
                    (drop 1) (take 4) vec)
       :pairs (->> pairs distinct (group-by first)
                   (map (fn [[kind xs]] [kind (count xs)])) sort vec)
+      :distinct-measures
+      (->> (set (for [{:keys [kind score tags]} posts
+                      :when (and kind (some? score) (>= score cutoff)) tag tags]
+                  [kind score tag]))
+           (group-by first)
+           (map (fn [[kind xs]] [kind (reduce + 0 (map second xs)) (count xs)]))
+           sort vec)
+      :distinct-computed
+      (->> (set (for [{:keys [kind score tags]} posts
+                      :when (and kind (some? score)) tag tags]
+                  [kind score tag]))
+           (group-by first)
+           (map (fn [[kind xs]] [kind 0 (count xs)]))
+           sort vec)
       :owners (->> pairs (map #(subvec (vec %) 0 2)) distinct (group-by first)
                    (map (fn [[kind xs]] [kind (count xs)])) sort vec)
       :scalar (let [n (count (set (for [{:keys [id score tags]} posts
@@ -453,7 +481,10 @@
                                             fused-aggregate/execute
                                             (fn [plan count? produce!]
                                               (let [result (sum-fused plan count? produce!)]
-                                                (when (some? result) (vreset! observed :fused-aggregate))
+                                                (when (some? result)
+                                                  (vreset! observed :fused-aggregate)
+                                                  (when-not (get-in plan [:sink :unique?])
+                                                    (observe! :distinct-aggregates [phase id path])))
                                                 result))
                                             fused-rows/produce!
                                             (fn [db plan emit!]
@@ -805,10 +836,24 @@
           (doseq [phase [:disk-before :disk-after :disk-compact]
                   path [:direct :prepared]
                   id [:or-output :or-local-dependency :or-labels :or-sum :or-hidden :or-with-label :or-shared-score :or-owner :or-scope :or-pair]]
-            (let [sink (case id :or-sum :fused-aggregate :or-hidden :fused-aggregate :or-with-label :fused-aggregate :or-shared-score :compiled-aggregate :fused)
+            (let [sink (case id :or-sum :fused-aggregate :or-hidden :fused-aggregate :or-with-label :fused-aggregate :or-shared-score :fused-aggregate :fused)
                   event [phase id path sink]]
               (when-not (contains? (:extensions @evidence) event)
                 (throw (ex-info "Generated query missed its branch execution path" {:expected event}))))))
+        (when (and (= seed 1701) (<= 2 n))
+          (assert (contains? (:distinct-aggregates @evidence)
+                             [:disk-before :distinct-measures :direct])))
+        ;; Default seeds 1701 and 1702 repeat the score pattern in the
+        ;; computed-measure family, which declines the typed row source.
+        ;; The full-disk sweeps deliberately cover every aggregate route.
+        (when (and all-disk?
+                   (or (and (= seed 1701) (<= 6 n))
+                       (and (= seed 5000) (<= 100 n))))
+          (doseq [phase [:disk-before :disk-after :disk-compact]
+                  path [:direct :prepared]
+                  id [:distinct-measures :distinct-computed]]
+            (assert (contains? (:distinct-aggregates @evidence) [phase id path])
+                    [phase id path])))
         (when (and all-disk? (<= 100 n))
           (assert (= n (count (:extension-seeds @evidence))))
           (assert (contains? (:branch-scope @evidence) :many-overlap)))
@@ -820,6 +865,7 @@
                           :phases (set (map first checks)) :stages (:stages @evidence)
                           :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)
                           :large-bulk (:large-bulk @evidence)
+                          :distinct-aggregates (:distinct-aggregates @evidence)
                           :fused-anti (:fused-anti @evidence)
                           :fused-logical (:fused-logical @evidence)
                           :extensions (:extensions @evidence)

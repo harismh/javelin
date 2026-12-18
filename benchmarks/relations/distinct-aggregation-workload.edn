@@ -1,0 +1,29 @@
+[{:id :region-ranks
+  :source :columns :ordered? true :args [75]
+  :form [:find ?region (sum ?rank) (count ?tag) :in $ ?cap
+         :where [?reading :reading/owner ?person] [?person :person/region ?region]
+                [?reading :reading/rank ?rank] [(< ?rank ?cap)]
+                [?reading :reading/tag ?tag]
+         :order-by ?region]}
+ {:id :owner-witnesses
+  :source :columns :ordered? true :args []
+  :form [:find ?tag (sum ?rank) (count ?units) :with ?owner
+         :where [?e :reading/rank ?rank] [?e :reading/tag ?tag]
+                [?e :reading/owner ?owner] [?e :reading/units ?units]
+         :order-by ?tag]}
+ {:id :north-ranks
+  :source :columns :ordered? true :args ["north"]
+  :form [:find ?tag (sum ?rank) (count ?rank) :in $ ?wanted
+         :where [?e :reading/owner ?person] [?person :person/region ?wanted]
+                [?e :reading/rank ?rank] [?e :reading/tag ?tag]
+         :order-by ?tag]}
+ {:id :skewed-regions
+  :source :columns :ordered? true :args []
+  :form [:find ?region (sum ?net) (count ?tag)
+         :where [?reading :reading/owner ?person] [?person :person/region ?region]
+                [?reading :reading/rank ?rank] [?reading :reading/tag ?tag]
+                (or-join [?reading]
+                  [?reading :reading/tag "tag-0"]
+                  (and [?reading :reading/owner ?w] [?w :person/region "north"]))
+                [(+' ?rank 17) ?net]
+         :order-by ?region]}]

@@ -57,8 +57,15 @@ vector still records a row extension. It contributes at most one
 row per matching input. A varying person can still determine a live
 label when the aggregate requests both. Hiding the person output lets
 the fused aggregate run when the post is retained. If the query hides
-the post itself, the exact distinct fold must finish before the
-compiled aggregate returns.
+the post itself, M27's typed aggregate deduplicates the recipient
+before updating the group. The fixture records the bounded hash
+basis stage and checked runtime fallback. Three ordinary aggregate
+fixtures exercise count-only string values, computed `:with` values,
+multiple measures and a non-injective arithmetic expression.
+The execution checks require the fused consumer in both direct and
+prepared calls. A separate composable branch test forces a real capacity
+retry after accepting more than one batch and verifies actual spill I/O
+during the exact replay.
 
 The [generated checks](../../jank/compiler_properties.jank) compare these
 queries with an independent model over renamed variables, shuffled
@@ -67,15 +74,22 @@ edits. They also record which disk queries reached a fused logical probe
 or a row extension in direct and prepared execution. The generated
 extension cases include overlapping multivalued labels, two output
 variables, branch-private names, and a join through an emitted reference.
-The checks distinguish a fused aggregate from one that must first
-deduplicate a smaller set of variables. They record proven dependencies
+The checks distinguish unique fused aggregation from fused aggregation
+requiring exact basis deduplication. They record proven dependencies
 and the counts of live and pruned exports on the executed source.
 The same tag lookup shared by both arms is deterministic in a
 single-valued schema and can produce multiple answers in a multivalued
 schema. A live tag requested by `:with` keeps those multiplicities.
 An aggregate that keeps a score shared across posts still needs exact
-distinct. A 100-case all-disk run requires these routes before and
-after edits and after compaction.
+distinct. Two additional generated families combine string count inputs,
+computed aggregate or `:with` values, and group keys across renamed
+schemas. A 100-case all-disk run requires branch routes before and after
+edits and after compaction. The default sweep puts its first two cases on disk and requires a
+successful distinct-measures route. Those two seeds repeat the score
+pattern for the computed-measure family, exercising exact fallback.
+The configured all-disk sweeps additionally require actual successful
+typed distinct aggregation in both new families for direct and
+prepared calls across all three current-snapshot phases.
 
 The bulk collision fixture keeps two unequal projected tuples with the
 same runtime hash. It checks bulk completion through direct and prepared

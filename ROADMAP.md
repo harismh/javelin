@@ -88,6 +88,7 @@ M23 adds [disjunctions that filter rows](#m23-compile-disjunctions-as-row-filter
 M24 lets [branches supply values to later operators](#m24-compose-branches-with-joins-and-aggregates).
 M25 [infers functional dependencies across branches](#m25-infer-functional-dependencies-across-branches).
 M26 [prunes unused branch outputs](#m26-prune-unused-branch-outputs).
+M27 [fuses exact distinct aggregation](#m27-fuse-exact-distinct-aggregation).
 
 ## M0 Measure contention
 
@@ -684,6 +685,31 @@ readings can still share the same tag and rank. Counting each such
 pair once required duplicate removal across input rows and took
 787 ms on M26 and 614 ms on Datalevin. Each million-reading result
 comes from one warm call.
+
+## M27 Fuse exact distinct aggregation
+
+Queries that drop a source identity can still count, sum or average each
+distinct combination of group fields, aggregate inputs and `:with`
+fields. The typed reducer remembers these combinations across batches
+and updates each group once per combination. It keeps the cheaper reducer
+when uniqueness is proven.
+
+The two tables share the spill budget. Capacity and arithmetic guards
+discard the private partial result and retry the existing exact path.
+
+At one million readings, shared-ranks fell from 930.24 ms on M26 to
+59.60 ms on M27, compared with 694.03 ms on original Datalevin.
+Region-ranks fell from 3,020.57 ms to 106.41 ms, compared with
+356.72 ms on Datalevin. These direct-query medians use four warm calls
+per engine over two fresh processes each.
+
+The wider `:with ?owner` stress workload had 923,076 distinct keys at
+one million readings, exceeding capacity. M27 fell back to the exact
+spill path and took 80.85 s versus 0.98 s on Datalevin. This result uses
+one warm call per engine and does not isolate retry overhead.
+
+See the [decision record](doc/adr/0039-distinct-aggregation.md) and
+[measurement report](benchmarks/relations/distinct-aggregation.md).
 
 ## How to evaluate a change
 

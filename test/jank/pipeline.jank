@@ -53,6 +53,9 @@
   (assoc (query/sections totals)
     :find '[?region (sum ?net) (avg ?net) (count ?r)] :keys '[region total average count]))
 
+(def distinct-charges
+  (assoc (query/sections totals) :find '[?region (sum ?net)] :keys '[region total]))
+
 (def destinations
   (assoc (query/sections paths) :find '[?region (count ?end) (sum ?active)]))
 
@@ -104,11 +107,12 @@
 (defn verify [db ref]
   (let [args [0 1 1 2]
         totals-map (query/sections totals)
-        distinct-form (assoc totals-map :find '[?region (sum ?net)] :keys '[region total])]
+        distinct-form distinct-charges]
     (doseq [params [args [10 2 1 1] [50001 0 1 2] [-5 0 0 1]]]
       (check db ref totals params))
     (check-fusion db ref)
-    (assert (nil? (:kernel (report db distinct-form args))))
+    (assert (= :fused-batch (:kernel (report db distinct-form args))))
+    (assert (= :bounded-hash (:basis-stage (report db distinct-form args))))
     (assert (= 2 (get-in (report db totals args) [:window :capacity])))
     (binding [spill/*options* {:budget-bytes 768 :fan-in 2}]
       (check db ref distinct-form args)
@@ -138,7 +142,7 @@
             prepared (mapv (fn [form]
                              (let [run (d/prepare-q before form)]
                                [form run (run params)]))
-                           [totals charges])
+                           [totals charges distinct-charges])
             edits [[:db/add 21 :sensor/scale 2] [:db/retract 2 :site/linked 4]
                    [:db/add 1 :site/linked 4] [:db/add 3 :site/region "west"]
                    {:db/id 4294967302 :reading/sensor 22 :reading/value 81}]]

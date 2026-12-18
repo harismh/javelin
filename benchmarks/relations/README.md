@@ -20,6 +20,8 @@ The [M25 dependency study](dependencies.md) removes `:with` from that
 aggregate and tests when the compiler can safely skip duplicate removal.
 The [M26 branch-liveness study](liveness.md) prunes hidden branch outputs
 and tests two sealed queries and controls that require exact multiplicity.
+The [M27 typed distinct aggregation study](distinct-aggregation.md)
+moves exact logical-basis deduplication into the typed aggregate reducer.
 
 ## Workload
 

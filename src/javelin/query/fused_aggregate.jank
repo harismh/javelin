@@ -54,6 +54,34 @@ inline void numeric_topk(int64_t const *table, int64_t const *used, int64_t widt
   std::sort_heap(heap, heap + count, better);
   for (int64_t i = 0; i < count; ++i) heap[i] = used[heap[i]];
 }
+// Return 1 for a new logical basis tuple, 0 for a duplicate, -1 at capacity.
+// String addresses remain borrowed from the pinned snapshot for the whole call.
+inline int distinct_insert(int64_t const *row, int64_t const *fields, int64_t n,
+                           int64_t *table, int64_t cap, int64_t *size) {
+  uint64_t h = 1469598103934665603ULL;
+  for (int64_t j = 0; j < n; ++j)
+    h = hash(h, row[fields[2*j]], fields[2*j+1] != 0);
+  auto bucket = int64_t(h & uint64_t(cap - 1));
+  auto width = n + 1;
+  for (int64_t probes = 0; probes < cap; ++probes) {
+    auto entry = table + bucket * width;
+    if (!entry[0]) {
+      if (*size >= std::max<int64_t>(1, cap * 3 / 4)) return -1;
+      entry[0] = 1;
+      for (int64_t j = 0; j < n; ++j) entry[j+1] = row[fields[2*j]];
+      ++*size;
+      return 1;
+    }
+    bool same = true;
+    for (int64_t j = 0; j < n; ++j)
+      if (!equal(entry[j+1], row[fields[2*j]], fields[2*j+1] != 0)) {
+        same = false; break;
+      }
+    if (same) return 0;
+    bucket = (bucket + 1) & (cap - 1);
+  }
+  return -1;
+}
 bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
   bool overflow;
   switch (op % 3) {
@@ -116,19 +144,29 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
           (assoc window :order slots))))))
 
 (defn plan
-  "Compile a unique-basis arithmetic aggregate over typed batches."
+  "Compile an arithmetic aggregate over typed batches, with exact basis deduplication when needed."
   [source {:keys [unique? groups bindings aggregate-forms] :as sink}]
-  (when (and unique? (seq aggregate-forms)
+  (when (and (seq aggregate-forms)
              (every? #(#{'sum 'avg 'count} (:op %)) aggregate-forms))
     (when-let [{:keys [slots types] :as program} (compilation source bindings)]
-      (when (and (every? #(contains? #{"l" "r" "s"} (get types %)) groups)
+      (let [basis (when-not unique?
+                    (vec (distinct (concat groups (map :var aggregate-forms)
+                                           (:with (:query sink))))))]
+        (when (and (or unique?
+                       (every? #(and (contains? slots %)
+                                     (contains? #{"l" "r" "s"} (get types %)))
+                               basis))
+                 (every? #(contains? #{"l" "r" "s"} (get types %)) groups)
                  (every? #(or (= 'count (:op %)) (numbers (get types (:var %)))) aggregate-forms))
-        (let [sum-vars (vec (distinct (keep #(when (not= 'count (:op %)) (:var %)) aggregate-forms)))
-              sum-index (zipmap sum-vars (range))]
-          {:sink sink :program program :width (count (:variables source))
-           :groups (mapv #(vector (get slots %) (if (= "s" (get types %)) 1 0)) groups)
-           :sums (mapv slots sum-vars)
-           :results (mapv #(assoc % :sum-index (get sum-index (:var %))) aggregate-forms)})))))
+          (let [sum-vars (vec (distinct (keep #(when (not= 'count (:op %)) (:var %)) aggregate-forms)))
+                sum-index (zipmap sum-vars (range))]
+            {:sink sink :program program :width (count (:variables source))
+             :distinct-fields
+             (when-not unique?
+               (mapv #(vector (get slots %) (if (= "s" (get types %)) 1 0)) basis))
+             :groups (mapv #(vector (get slots %) (if (= "s" (get types %)) 1 0)) groups)
+             :sums (mapv slots sum-vars)
+             :results (mapv #(assoc % :sum-index (get sum-index (:var %))) aggregate-forms)}))))))
 
 (defn- capacity [available entry-bytes]
   ;; The table uses a mask for wraparound. Don't double an already full
@@ -150,9 +188,10 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
     (cpp/= (cpp/aget p (cpp/int64_t slot)) (cpp/int64_t value))
     nil))
 
-(defn- accept-batch! [buffer n {:keys [width scratch instructions instruction-size group-meta
-                                      group-count sum-slots sum-count table entry-width
-                                      max-groups used size-box]}]
+(defn- accept-batch!
+  [buffer n {:keys [distinct-meta distinct-table distinct-size distinct-cap distinct-count
+                    width scratch instructions instruction-size group-meta group-count
+                    sum-slots sum-count table entry-width max-groups used size-box]}]
   (let [input (cpp/unbox (:* int64_t) buffer)
         row (cpp/unbox (:* int64_t) scratch)
         code (cpp/unbox (:* int64_t) instructions)
@@ -170,6 +209,11 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
         limit (cpp/int64_t max-groups)
         load-limit (cpp/int64_t (max 1 (quot (*' max-groups 3) 4)))
         mask (cpp/int64_t (dec max-groups))
+        distinct-limit (cpp/int64_t distinct-cap)
+        distinct-width (cpp/int64_t distinct-count)
+        distinct-fields (cpp/unbox (:* int64_t) distinct-meta)
+        distinct-data (cpp/unbox (:* int64_t) distinct-table)
+        distinct-size-ptr (cpp/unbox (:* int64_t) distinct-size)
         failed (cpp/bool false)
         i (cpp/int64_t 0)]
     (loop []
@@ -186,66 +230,72 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
                   (cpp/+ row (cpp/aget code (cpp/+ j 3)))))
               (cpp/= j (cpp/+ j 4))
               (recur))))
-        (when (cpp/== false failed)
-          (let [hash (cpp/uint64_t 1469598103934665603)
-                j (cpp/int64_t 0)]
-            (loop []
-              (when (cpp/< j group-count)
-                (let [at (cpp/* 2 j)]
-                  (cpp/= hash (cpp/javelin_fused.hash hash (cpp/aget row (cpp/aget group at))
-                                (cpp/!= 0 (cpp/aget group (cpp/+ at 1))))))
-                (cpp/= j (cpp/+ j 1))
-                (recur)))
-            (let [bucket (cpp/int64_t (cpp/& hash mask))
-                  found (cpp/bool false)
-                  probes (cpp/int64_t 0)]
+        (let [new-key (cpp/bool true)]
+          (when (cpp/!= 0 (cpp/& (cpp/== false failed) (cpp/> distinct-limit 0)))
+            (let [status (cpp/javelin_fused.distinct_insert row distinct-fields distinct-width
+                           distinct-data distinct-limit distinct-size-ptr)]
+              (cpp/= failed (cpp/< status 0))
+              (cpp/= new-key (cpp/> status 0))))
+          (when (cpp/!= 0 (cpp/& (cpp/== false failed) new-key))
+            (let [hash (cpp/uint64_t 1469598103934665603)
+                  j (cpp/int64_t 0)]
               (loop []
-                (when (cpp/!= 0 (cpp/& (cpp/== false failed)
-                                        (cpp/& (cpp/== false found) (cpp/< probes limit))))
-                  (let [entry (cpp/+ data (cpp/* bucket entry-width))]
-                    (if (cpp/== 0 (cpp/aget entry 0))
-                      (if (cpp/>= (cpp/aget size 0) load-limit)
-                        (do (cpp/= failed true) nil)
-                        (let [j (cpp/int64_t 0)]
-                          (cpp/= (cpp/aget occupied (cpp/aget size 0)) bucket)
-                          (cpp/= (cpp/aget size 0) (cpp/+ (cpp/aget size 0) 1))
+                (when (cpp/< j group-count)
+                  (let [at (cpp/* 2 j)]
+                    (cpp/= hash (cpp/javelin_fused.hash hash (cpp/aget row (cpp/aget group at))
+                                  (cpp/!= 0 (cpp/aget group (cpp/+ at 1))))))
+                  (cpp/= j (cpp/+ j 1))
+                  (recur)))
+              (let [bucket (cpp/int64_t (cpp/& hash mask))
+                    found (cpp/bool false)
+                    probes (cpp/int64_t 0)]
+                (loop []
+                  (when (cpp/!= 0 (cpp/& (cpp/== false failed)
+                                          (cpp/& (cpp/== false found) (cpp/< probes limit))))
+                    (let [entry (cpp/+ data (cpp/* bucket entry-width))]
+                      (if (cpp/== 0 (cpp/aget entry 0))
+                        (if (cpp/>= (cpp/aget size 0) load-limit)
+                          (do (cpp/= failed true) nil)
+                          (let [j (cpp/int64_t 0)]
+                            (cpp/= (cpp/aget occupied (cpp/aget size 0)) bucket)
+                            (cpp/= (cpp/aget size 0) (cpp/+ (cpp/aget size 0) 1))
+                            (loop []
+                              (when (cpp/< j group-count)
+                                (cpp/= (cpp/aget entry (cpp/+ j 1))
+                                       (cpp/aget row (cpp/aget group (cpp/* j 2))))
+                                (cpp/= j (cpp/+ j 1))
+                                (recur)))
+                            (cpp/= found true)
+                            nil))
+                        (let [j (cpp/int64_t 0)
+                              same (cpp/bool true)]
                           (loop []
-                            (when (cpp/< j group-count)
-                              (cpp/= (cpp/aget entry (cpp/+ j 1))
-                                     (cpp/aget row (cpp/aget group (cpp/* j 2))))
+                            (when (cpp/!= 0 (cpp/& same (cpp/< j group-count)))
+                              (let [at (cpp/* 2 j)]
+                                (cpp/= same (cpp/javelin_fused.equal (cpp/aget entry (cpp/+ j 1))
+                                               (cpp/aget row (cpp/aget group at))
+                                               (cpp/!= 0 (cpp/aget group (cpp/+ at 1))))))
                               (cpp/= j (cpp/+ j 1))
                               (recur)))
-                          (cpp/= found true)
+                          (cpp/= found same)
                           nil))
-                      (let [j (cpp/int64_t 0)
-                            same (cpp/bool true)]
-                        (loop []
-                          (when (cpp/!= 0 (cpp/& same (cpp/< j group-count)))
-                            (let [at (cpp/* 2 j)]
-                              (cpp/= same (cpp/javelin_fused.equal (cpp/aget entry (cpp/+ j 1))
-                                             (cpp/aget row (cpp/aget group at))
-                                             (cpp/!= 0 (cpp/aget group (cpp/+ at 1))))))
-                            (cpp/= j (cpp/+ j 1))
-                            (recur)))
-                        (cpp/= found same)
+                      (when (cpp/== false found)
+                        (cpp/= bucket (cpp/& (cpp/+ bucket 1) mask))
+                        (cpp/= probes (cpp/+ probes 1))
                         nil))
-                    (when (cpp/== false found)
-                      (cpp/= bucket (cpp/& (cpp/+ bucket 1) mask))
-                      (cpp/= probes (cpp/+ probes 1))
-                      nil))
-                  (recur)))
-              (if found
-                (let [entry (cpp/+ data (cpp/* bucket entry-width))
-                      totals (cpp/+ entry (cpp/+ group-count 1))
-                      j (cpp/int64_t 0)]
-                  (cpp/= failed (cpp/javelin_fused.add (cpp/aget entry 0) 1 entry))
-                  (loop []
-                    (when (cpp/!= 0 (cpp/& (cpp/== false failed) (cpp/< j n-sums)))
-                      (cpp/= failed (cpp/javelin_fused.add (cpp/aget totals j)
-                                     (cpp/aget row (cpp/aget sums j)) (cpp/+ totals j)))
-                      (cpp/= j (cpp/+ j 1))
-                      (recur))))
-                (do (cpp/= failed true) nil)))))
+                    (recur)))
+                (if found
+                  (let [entry (cpp/+ data (cpp/* bucket entry-width))
+                        totals (cpp/+ entry (cpp/+ group-count 1))
+                        j (cpp/int64_t 0)]
+                    (cpp/= failed (cpp/javelin_fused.add (cpp/aget entry 0) 1 entry))
+                    (loop []
+                      (when (cpp/!= 0 (cpp/& (cpp/== false failed) (cpp/< j n-sums)))
+                        (cpp/= failed (cpp/javelin_fused.add (cpp/aget totals j)
+                                       (cpp/aget row (cpp/aget sums j)) (cpp/+ totals j)))
+                        (cpp/= j (cpp/+ j 1))
+                        (recur))))
+                  (do (cpp/= failed true) nil))))))
         (cpp/= i (cpp/+ i 1))
         (recur)))
     (not failed)))
@@ -302,17 +352,26 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
   [{:keys [program groups sums width] :as plan} count? produce!]
   (let [{:keys [size instructions constants]} program
         entry-width (+ 1 (count groups) (count sums))
-        meta (vec (concat instructions (mapcat identity groups) sums))
+        fields (:distinct-fields plan)
+        meta (vec (concat instructions (mapcat identity groups) sums (mapcat identity fields)))
         window (numeric-window plan)
         rank-slots (if window (+ (:capacity window) (* 2 (count (:order window)))) 0)
-        fixed-bytes (* 8 (+ 1 size (count meta) rank-slots))
+        fixed-bytes (* 8 (+ 1 (if fields 1 0) size (count meta) rank-slots))
         available (- (:budget-bytes (spill/limits)) fixed-bytes)
-        cap (capacity available (* 8 (inc entry-width)))
-        cap (if (empty? groups) (min cap 1) cap)]
-    (when (pos? cap)
+        ;; Reserve at most a quarter of the available table budget for groups.
+        ;; The remaining space bounds the exact basis set. Unique plans retain
+        ;; their original single-table allocation.
+        cap (capacity (if fields (quot (max 0 available) 4) available) (* 8 (inc entry-width)))
+        cap (if (empty? groups) (min cap 1) cap)
+        distinct-cap (if fields
+                       (capacity (- available (*' cap 8 (inc entry-width)))
+                                 (* 8 (inc (count fields))))
+                       0)]
+    (when (and (pos? cap) (or (nil? fields) (pos? distinct-cap)))
       ;; Each table entry stores the row count, group keys and shared sums.
       ;; The occupied bucket list is followed by the optional ranking scratch.
-      (with-scratch (+' 1 size (count meta) rank-slots (*' cap (inc entry-width)))
+      (with-scratch (+' 1 size (count meta) rank-slots (*' cap (inc entry-width))
+                           (if fields 1 0) (*' distinct-cap (inc (count fields))))
         (fn [memory]
           (let [p (cpp/unbox (:* int64_t) memory)
                 row (cpp/box (cpp/+ p 1))
@@ -324,6 +383,17 @@ bool arithmetic(int64_t op, int64_t a, int64_t b, int64_t *out) {
             (doseq [[slot value] constants] (set-slot! row slot value))
             (doseq [[slot value] (map-indexed vector meta)] (set-slot! code slot value))
             (let [context {:width width :scratch row :instructions code
+                           :distinct-meta
+                           (cpp/box (cpp/+ p (cpp/int64_t (+ 1 size (count instructions)
+                                                              (* 2 (count groups)) (count sums)))))
+                           :distinct-table (cpp/box (cpp/+ (cpp/unbox (:* int64_t) used)
+                                                         (cpp/int64_t (+' cap rank-slots))))
+                           :distinct-size
+                           (cpp/box
+                             (cpp/+ (cpp/unbox (:* int64_t) used)
+                                    (cpp/int64_t (+' cap rank-slots
+                                                     (*' distinct-cap (inc (count fields)))))))
+                           :distinct-cap distinct-cap :distinct-count (count fields)
                            :instruction-size (count instructions) :group-meta group
                            :group-count (count groups) :sum-slots sum-slots
                            :sum-count (count sums) :table table :entry-width entry-width

@@ -1,0 +1,55 @@
++ script/jank run test/jank/group_count.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/group-count
+JANK-GROUP-COUNT-PASSED
++ script/jank run test/jank/group_access.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/group-access
+JANK-GROUP-ACCESS-PASSED
++ script/jank run test/jank/many_transactions.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/many-transactions
+:jank-many-transactions-passed
++ script/jank run test/jank/cyclic.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/cyclic
+:jank-cyclic-passed
++ script/jank run test/jank/triangle.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/triangle
+:jank-triangle-passed
++ script/jank run test/jank/pipeline.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/pipeline
+:jank-pipeline-passed
++ script/jank run test/jank/compiler_plans.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/compiler_plans
+compiler plans and execution passed
++ script/jank run test/jank/compiler_properties.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/compiler_properties
+#error {
+ :cause "assertion failed"
+ :data {:assertion "(contains? (:distinct-aggregates (deref evidence)) [phase id path])", :message [:disk-before :distinct-computed :direct]}
+ :via
+ [{:at ["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "jank" 1], :message "assertion failed", :data {:assertion "(contains? (:distinct-aggregates (deref evidence)) [phase id path])", :message [:disk-before :distinct-computed :direct]}}]
+ :trace
+ [["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "jank" 1]
+  ["_clojure_core$ex_info_32867_2 + 43" "jank" 1]
+  ["compiler.properties/main! (arity 1)" "compiler_properties.jank" 851]
+  ["object_ref::call" "oref.hpp" 0]
+  ["compiler.properties/let (arity 0)" "compiler_properties.jank" 0]
+  ["jank::evaluate::eval(expr::let_ref) + 155" "jank" 1]
+  ["jank::evaluate::eval(expression_ref) + 299" "jank" 1]
+  ["jank::runtime::context::eval_string(jtl::immutable_string const&, jank::read::source_position const&) const + 479" "jank" 1]
+  ["jank::runtime::context::eval_file(jtl::immutable_string const&) + 291" "jank" 1]
+  ["jank::run() + 603" "jank" 1]
+  ["main::$_0::__invoke(int, char const**) + 1015" "jank" 1]
+  ["_jank_init_dynamic + 203" "jank" 1]
+  ["dyld4::prepare(dyld4::APIs&, mach_o::UnsafeHeader const*) + 4391" "dyld" 1]]}
+Traceback (most recent call last):
+  File "/Users/hareisu/Developer/datajolt/target/jank/m27/sol/qa-columns/suite.py", line 64, in <module>
+    main()
+    ~~~~^^
+  File "/Users/hareisu/Developer/datajolt/target/jank/m27/sol/qa-columns/suite.py", line 52, in main
+    jank(f"test/jank/{name}.jank", tmp / name)
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hareisu/Developer/datajolt/target/jank/m27/sol/qa-columns/suite.py", line 21, in jank
+    run("script/jank", "run", script, *(["--", *args] if args else []))
+    ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/hareisu/Developer/datajolt/target/jank/m27/sol/qa-columns/suite.py", line 15, in run
+    subprocess.run(args, cwd=ROOT, check=True,
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                   env=dict(os.environ, JANK_MODULE_PATH=str(ROOT / "test/jank"),
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                            XDG_CACHE_HOME=os.environ.get("JANK_CACHE_HOME", ROOT / "target/jank/cache")))
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/homebrew/Cellar/python@3.15/3.15.2/Frameworks/Python.framework/Versions/3.15/lib/python3.15/subprocess.py", line 692, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command ('script/jank', 'run', 'test/jank/compiler_properties.jank', '--', PosixPath('/var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-3edi6k2n/compiler_properties')) returned non-zero exit status 1.

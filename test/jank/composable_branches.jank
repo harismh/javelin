@@ -133,10 +133,36 @@
             prepared (d/prepare-q db form)]
         (assert (= :compiled-aggregate (:method plan)))
         (assert (:distinct-basis? plan))
+        (assert (= :fused-batch (:kernel plan)))
+        (assert (= :bounded-hash (:basis-stage plan)))
         (assert (= :row-extension (get-in plan [:source :logical-method])))
         (assert (= expected (d/q form db)))
-        (binding [spill/*options* {:budget-bytes 262144 :fan-in 3}]
-          (assert (= expected (d/execute-prepared prepared [])))))
+        (let [run aggregate/execute
+              accept-counts (atom [])
+              retries (atom 0)
+              exact-fold spill/aggregate
+              spillage (atom [])]
+          (binding [spill/*options* {:budget-bytes 524288 :fan-in 3}]
+            (with-redefs [aggregate/execute
+                          (fn [plan count? produce!]
+                            (try (run plan count?
+                                   (fn [emit!]
+                                     (produce! (fn [ptr n]
+                                                 (emit! ptr n)
+                                                 (swap! accept-counts conj n)))))
+                                 (catch cpp/jank.runtime.object_ref e
+                                   (when (:javelin.query.fusion/retry (ex-data e))
+                                     (swap! retries inc))
+                                   (throw e))))
+                          spill/aggregate
+                          (fn [& args]
+                            (let [result (apply exact-fold args)]
+                              (swap! spillage conj (get-in result [:stats :bytes-written]))
+                              result))]
+              (assert (= expected (d/execute-prepared prepared [])))))
+          (assert (= 1 @retries))
+          (assert (>= (reduce + 0 @accept-counts) 4096))
+          (assert (some pos? @spillage))))
       (finally (d/close-db db)))))
 
 (assert (seq (first *command-line-args*)))

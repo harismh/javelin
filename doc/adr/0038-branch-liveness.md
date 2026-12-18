@@ -125,3 +125,8 @@ Changing the first query to count ranks instead of readings leaves only
 684 distinct tag and rank pairs. The branch can stop at the first match,
 but different readings can produce the same pair. The execution trace
 confirmed that the aggregate still checked for duplicates.
+
+## Follow-up
+
+[M27](0039-distinct-aggregation.md) keeps exact duplicate removal inside
+the typed aggregate loop when the remaining basis is not proven unique.

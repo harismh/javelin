@@ -1,0 +1,36 @@
++ script/jank run test/jank/checkpoint.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/checkpoint
+:jank-checkpoint-passed
++ script/jank run test/jank/journal_columns.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/journal_columns
+:jank-journal-columns-passed
++ script/jank run test/jank/journal_writer.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/journal_writer
+:jank-journal-writer-passed
++ script/jank run test/jank/recovery_workloads.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/recovery_workloads
+:jank-recovery-workloads-passed
++ script/jank run test/jank/journal_segments.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/journal_segments
+:journal-segments-passed
++ script/jank run test/jank/journal_archives.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/journal_archives
+:jank-journal-archives-passed
++ script/jank run test/jank/replica_bootstrap.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_bootstrap
+:jank-replica-bootstrap-passed
++ script/jank run test/jank/replica_replay.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_replay
+:jank-replica-replay-passed
++ script/jank run test/jank/replica.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica
+:replica-passed
++ script/jank run test/jank/replica_incremental.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_incremental
+:replica-incremental-passed
++ script/jank run test/jank/replica_retention.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_retention
+:replica-retention-passed
++ script/jank run test/jank/replica_cursor.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_cursor
+:replica-cursor-passed
++ script/jank run test/jank/store_isolation.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/store_isolation
+:store-isolation-passed
++ script/jank run test/jank/replica_batch.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_batch
+:replica-batch-passed
++ script/jank run test/jank/replica_columns.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_columns
+:replica-columns-passed
++ script/jank run test/jank/replica_pressure.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_pressure
+:replica-pressure-passed
++ script/jank run test/jank/replica_pressure_limits.jank -- /var/folders/c3/w5jvntf94mz1lqg6y_6l6rrm0000gn/T/javelin-jank-i7lppw0e/replica_pressure_limits
+{:checkpoint-lsn 2, :recovered-lsn 3, :minimum-bytes 16384, :local-map-bytes 1228800, :wal-body-bytes 1049601, :pool-bytes 1048580, :scenario :existing, :page-bytes 16384, :tail-bytes 65536}
+{:checkpoint-lsn 2, :recovered-lsn 4, :minimum-bytes 65537, :local-map-bytes 1228800, :wal-body-bytes 1050689, :pool-bytes 1048580, :scenario :late, :page-bytes 16384, :tail-bytes 65536}
+:replica-pressure-limits-passed

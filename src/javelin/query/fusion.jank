@@ -5,12 +5,9 @@
             [javelin.query.fused-rows :as rows]))
 
 (defn plan [db source sink]
-  ;; A row may contribute directly only if the projected bindings and :with
-  ;; retain the source's complete row key. Otherwise spill must deduplicate.
-  (when (:unique? sink)
-    (when-let [reducer (aggregate/plan source sink)]
-      (when-let [scan (rows/plan db source)]
-        {:scan scan :reducer reducer}))))
+  (when-let [reducer (aggregate/plan source sink)]
+    (when-let [scan (rows/plan db source)]
+      {:scan scan :reducer reducer})))
 
 (defn execute
   "Consume borrowed buffers synchronously. Keep the mapping pinned through

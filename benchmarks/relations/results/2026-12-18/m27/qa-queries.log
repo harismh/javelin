@@ -1,0 +1,54 @@
++ script/jank run test/jank/mask_simd.jank
+:jank-mask-simd-passed
++ script/jank run test/jank/minimum.jank
+JANK-COLUMN-MINIMUM-PASSED
++ script/jank run test/jank/paged_minimum.jank
+:jank-paged-minimum-passed
++ script/jank run test/jank/filtered_sum.jank
+:jank-filtered-sum-passed
++ script/jank run test/jank/group_exists.jank
+:jank-group-exists-passed
++ script/jank run test/jank/aggregate.jank
+:jank-aggregate-passed
++ script/jank run test/jank/row_source.jank
+:jank-row-source-passed
++ script/jank run test/jank/fused_aggregate.jank
+:jank-fused-aggregate-passed
++ script/jank run test/jank/fused_rows.jank
+:jank-fused-rows-passed
++ script/jank run test/jank/snapshot_sharing.jank
+:jank-snapshot-sharing-passed
++ script/jank run test/jank/csv.jank
+:jank-csv-checks-passed
++ script/jank run test/jank/wal.jank
+:jank-wal-checks-passed
++ script/jank run test/jank/lmdb_readers.jank
+:jank-lmdb-readers-passed
++ script/jank run test/jank/writer_batch.jank
+:writer-batch-passed
++ script/jank run test/jank/search.jank
+JANK-SEARCH-PASSED
++ script/jank run test/jank/fulltext_index.jank
+:jank-fulltext-index-passed
++ script/jank run test/jank/vector_index.jank
+:vector-index-recall 1.0
+:vector-held-out-recall :base :ef-search 16 0.846875
+:vector-held-out-recall :base :ef-search 64 0.99375
+:vector-held-out-recall :edited :ef-search 16 0.84375
+:vector-held-out-recall :edited :ef-search 64 0.99375
+:jank-vector-index-passed
++ script/jank run test/jank/vector_generation.jank
+:jank-vector-generation-passed
++ script/jank run test/jank/vector_patch.jank
+:jank-vector-patch-passed
++ script/jank run test/jank/vector_replay_shape.jank
+:vector-replay-shape-passed
++ script/jank run test/jank/vector_rebase.jank
+:jank-vector-rebase-passed
++ script/jank run test/jank/vector_incremental.jank
+:incremental-recall 1.0
+:jank-vector-incremental-passed
++ script/jank run test/jank/wire.jank
+:jank-wire-checks-passed
++ script/jank run test/jank/remote_client.jank
+JANK-REMOTE-CLIENT-PASSED

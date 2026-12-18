@@ -53,6 +53,23 @@
   '[:find (sum ?charge) (count ?post)
     :where [?post :post/rank ?rank] [(*' ?rank 2) ?charge]])
 
+(def distinct-measures
+  '[:find ?mark (sum ?rank) (count ?who) :with ?zero
+    :where [?post :post/rank ?rank] [?post :post/mark ?mark]
+           [?post :post/shared ?who] [(*' ?rank 0) ?zero]
+    :order-by ?mark])
+
+(def distinct-text
+  '[:find (count ?mark) (sum ?one)
+    :where [?post :post/rank ?rank] [?post :post/mark ?mark]
+           [(*' ?rank 0) ?zero] [(+' ?zero 1) ?one]])
+
+(def distinct-group
+  '[:find ?mark (sum ?one) (count ?who)
+    :where [?post :post/rank ?rank] [?post :post/mark ?mark]
+           [?post :post/shared ?who] [(*' ?rank 0) ?zero] [(+' ?zero 1) ?one]
+    :order-by ?mark])
+
 (def selective '[:find (min ?rank) :where [?post :post/rank ?rank] [?post :post/owner 10]])
 (def anti-literal
   '[:find ?rank :where [?post :post/rank ?rank] (not [?post :post/year 1999])])
@@ -364,7 +381,7 @@
         aggregate [[:fused-logical :ran] [:fused-batch :ran]]
         extended [[:row-extension :ran] [:fused-projection :ran]]
         summed [[:row-extension :ran] [:fused-batch :ran]]
-        deduplicated [[:row-extension :ran] [:distinct-basis :ran] [:compiled-aggregate :ran]]
+        deduplicated [[:row-extension :ran] [:fused-batch :ran]]
         general [[:generic-rows :ran]]]
     ;; Both arms match post 21. The aggregate must receive that post once.
     ;; In the rollback case, the first arm binds ?who to 10 and fails.
@@ -469,6 +486,14 @@
         (record! :transactional-tree {} count-owners db 5)
         (record! :generated-minimum {} filtered-minimum db 5)
         (record! :fused-aggregate {} charges db)
+        (doseq [[id form want]
+                [[:distinct-measures distinct-measures [["Nils" 11 2] ["maybe" 8 1] ["other" 3 1]]]
+                 [:distinct-text distinct-text [[3 3]]]
+                 [:distinct-group distinct-group [["Nils" 1 1] ["maybe" 1 1] ["other" 1 1]]]]]
+          (record! id {} form db)
+          (execute! [id :direct] want [[:fused-batch :ran]] #(d/q form db))
+          (execute! [id :prepared] want [[:fused-batch :ran]]
+            #(d/execute-prepared (d/prepare-q db form) [])))
         (record! :compiled-projection {} joined-projection db 3)
         (record! :fused-window {} fused-window db 3)
         (record! :fused-stream {} fused-stream db)

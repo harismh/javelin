@@ -64,7 +64,7 @@ int64_t fused_fixture(int which) {
     (assert (= 3 (count (fused/execute unwindowed false (produces raw)))))
     (binding [spill/*options* {:budget-bytes 256}]
       (check-retry unwindowed raw)))
-  (assert (nil? (fused/plan source (assoc sink :unique? false)))))
+  (assert (fused/plan source (assoc sink :unique? false))))
 
 (let [source '{:variables [?e ?a ?b] :types {?e "r" ?a "l" ?b "l"} :basis #{?e}}
       form '{:find [(sum ?x)] :with [?e]}]
@@ -98,4 +98,78 @@ int64_t fused_fixture(int which) {
   (check-window source
     '{:find [(sum ?v) ?key] :with [?id] :keys [total key] :order-by [[?v :asc]] :limit 2}
     [[1 0 9223372036854775807] [2 -5 -9223372036854775808] [3 4 0]]))
+;; Equal text occurs at two distinct addresses and across three borrowed
+;; buffers. The basis contains group, sum, count-only, and computed :with
+;; values, but discards the physical entity key.
+(let [source '{:variables [?e ?tag ?x ?key ?witness]
+               :types {?e "r" ?tag "s" ?x "l" ?key "s" ?witness "l"} :basis #{?e}}
+      form '{:find [?tag (sum ?net) (count ?key) (avg ?net) (sum ?net)]
+             :with [?w]}
+      bindings '[[(*' ?witness 0) ?w] [(+' ?x 2) ?net]]
+      sink (aggregate/plan form bindings source)
+      fast (fused/plan source sink)
+      label (str "a" (char 0) "b")
+      a (long (cpp/fused_fixture 0))
+      b (long (cpp/fused_fixture 1))
+      z (long (cpp/fused_fixture 2))
+      raw [[1 a 3 a 10] [2 b 3 b 20]
+           [3 a 3 z 20] [4 z 3 a 30]
+           [5 b 4 a 40] [6 z 3 b 50]]
+      rows [[1 label 3 label 10] [2 label 3 label 20]
+            [3 label 3 "z" 20] [4 "z" 3 label 30]
+            [5 label 4 label 40] [6 "z" 3 label 50]]]
+  (assert (not (:unique? sink)))
+  (assert fast)
+  (doseq [batch-size [1 2 4 4096]]
+    (assert (= (aggregate/execute sink false #(doseq [row rows] (% row)))
+               (fused/execute fast false (produces raw batch-size)))))
+  (assert (= [] (fused/execute fast false (produces []))))
+  (assert (= 0 (fused/execute fast true (produces [])))))
+
+;; 196 and 312 have the same low 16 bits of the typed numeric hash,
+;; hence the same initial bucket at this budget. The set must probe and
+;; compare the complete value before identifying either as a duplicate.
+(let [source '{:variables [?e ?value] :types {?e "r" ?value "l"} :basis #{?e}}
+      sink (aggregate/plan '{:find [(sum ?value) (count ?value)]} [] source)
+      fast (fused/plan source sink)]
+  (binding [spill/*options* {:budget-bytes 4096}]
+    (assert (= [[508 2]]
+               (fused/execute fast false (produces [[1 196] [2 312] [3 196] [4 312]] 1))))))
+
+;; Many equal keys across the first full batch, followed by distinct keys
+;; sufficient to trigger capacity rejection in the second full batch.
+(let [source '{:variables [?e ?value] :types {?e "r" ?value "l"} :basis #{?e}}
+      sink (aggregate/plan '{:find [(sum ?value) (count ?value)]} [] source)
+      fast (fused/plan source sink)
+      rows (into (mapv #(vector % 7) (range 4096))
+                 (map #(vector (+ 4096 %) %) (range 4096)))
+      delivered (atom 0)
+      produce! (produces rows 4096)]
+  (assert fast)
+  (binding [spill/*options* {:budget-bytes 4096}]
+    (assert (try
+              (nil? (fused/execute fast false
+                      (fn [accept!]
+                        (produce! (fn [buffer n]
+                                    (swap! delivered inc)
+                                    (accept! buffer n))))))
+              (catch cpp/jank.runtime.object_ref e
+                (:javelin.query.fusion/retry (ex-data e)))))
+    (assert (= 2 @delivered)))
+  ;; Discarded scratch cannot contaminate the next invocation.
+  (assert (= [[8386560 4096]] (fused/execute fast false (produces rows 4096)))))
+
+(let [source '{:variables [?id ?key ?v] :types {?id "r" ?key "l" ?v "l"} :basis #{?id}}
+      sink (aggregate/plan '{:find [?key (sum ?v)]} [] source)
+      fast (fused/plan source sink)]
+  ;; Both group reducers see overflow only when the final batch is consumed.
+  (check-retry fast [[1 0 9223372036854775807] [2 0 9223372036854775807] [3 0 1]]))
+(let [source '{:variables [?id ?v ?d] :types {?id "r" ?v "l" ?d "d"} :basis #{?id}}
+      exact (aggregate/plan '{:find [(sum ?v)] :with [?d]} [] source)
+      unique (aggregate/plan '{:find [(sum ?v)] :with [?id ?d]} [] source)]
+  ;; Distinct equality for floating-point values belongs to the existing
+  ;; exact path. Retained identity still permits a unique reducer.
+  (assert exact)
+  (assert (nil? (fused/plan source exact)))
+  (assert (fused/plan source unique)))
 (println :jank-fused-aggregate-passed)
