@@ -15,6 +15,7 @@ ALL = (
 NEGATION = ("exclude-literal", "exclude-input", "reference-anti")
 ANTI = {"negation-control", *NEGATION}
 BRANCHES = ("unsupported-negation", "overlap-or", "reference-or-join")
+COMPOSITION = ("reading-values", "owner-region", "heldout-rollup")
 PREPARED = {"projection", "filtered-join", "join-window"}
 COMPILED = set(ALL) - {"indexed-point", "negation-control"}
 spec = importlib.util.spec_from_file_location("bounded_runner", HERE.parent / "bounded" / "run.py")
@@ -40,11 +41,13 @@ def metadata(log):
     method, fallback, source, *details = found["plan"].split(",")
     kernel = details[0] if details else "none"
     anti, anti_method = details[1:3] if len(details) >= 3 else ("0", "none")
-    logical, logical_method = details[3:] if len(details) == 5 else ("0", "none")
+    logical, logical_method = details[3:5] if len(details) >= 5 else ("0", "none")
+    stages, outputs = details[5:7] if len(details) >= 7 else ("0", "0")
     info = dict(prepare_ns=int(found["prepare"]), method=method, fallback=fallback,
                 typed_source=source, kernel=kernel, route=found["route"],
                 anti_joins=int(anti), anti_method=anti_method,
-                logical_probes=int(logical), logical_method=logical_method)
+                logical_probes=int(logical), logical_method=logical_method,
+                branch_stages=int(stages), branch_outputs=int(outputs))
     return info, allocations
 
 
@@ -66,6 +69,14 @@ def trial(args, engine, case, mode, repeat):
         info, allocations = metadata(log / "stdout.log")
     if args.allocation and set(allocations) != {row["run"] for row in rows}:
         raise ValueError(f"Missing per-invocation allocations: {log}")
+    return [{**r, **info, **allocations.get(r["run"], {}), "engine": engine, "trial": repeat,
+             "case": case, "mode": mode, "scale": args.scale}
+            for r in rows]
+
+
+def verify_route(args, rows):
+    info = rows[0]
+    engine, case, mode = info["engine"], info["case"], info["mode"]
     if engine == "m18" and case in COMPILED:
         if not (info["method"] == "compiled-projection" and
                 info["route"] == "compiled-projection"):
@@ -74,7 +85,7 @@ def trial(args, engine, case, mode, repeat):
         if not (info["method"] == "compiled-projection" and
                 info["kernel"] == info["route"] == "fused-projection"):
             raise ValueError(f"{engine.upper()} observed an unexpected path for {mode}/{case}: {info}")
-    if engine in {"m21", "m22", "m23"} and case in COMPILED:
+    if engine in {"m21", "m22", "m23", "m24"} and case in COMPILED:
         large_stream = case in {"projection", "filtered-join", "heldout-chain"} and rows[0]["rows"] >= 4096
         route = "bulk-set+fused-projection" if large_stream else "fused-projection"
         if not (info["method"] == "compiled-projection" and
@@ -83,26 +94,35 @@ def trial(args, engine, case, mode, repeat):
     if engine != "datalevin" and case == "indexed-point":
         if not (info["method"] == "unique-lookup" and info["route"] == f"{mode}-index"):
             raise ValueError(f"Point query left its indexed path for {mode}: {info}")
-    if engine in {"m22", "m23"} and case in ANTI:
+    if engine in {"m22", "m23", "m24"} and case in ANTI:
         routes = {"fused-anti+fused-projection", "fused-anti+bulk-set+fused-projection"}
         if not (info["method"] == "compiled-projection" and info["kernel"] == "fused-projection"
                 and info["anti_joins"] == 1 and info["anti_method"] == "pinned-probe"
                 and info["route"] in routes):
             raise ValueError(f"{engine.upper()} observed an unexpected anti-join path for {mode}/{case}: {info}")
-    if engine == "m23" and case in BRANCHES:
+    if engine in {"m23", "m24"} and case in BRANCHES:
         if not (info["method"] == "compiled-projection" and info["kernel"] == "fused-projection"
                 and info["anti_joins"] == 0 and info["anti_method"] == "none"
                 and info["logical_probes"] == 2 and info["logical_method"] == "pinned-probe"
                 and info["route"] == "fused-logical+bulk-set+fused-projection"):
-            raise ValueError(f"M23 observed an unexpected disjunction path for {mode}/{case}: {info}")
-    if engine != "datalevin" and ((case in BRANCHES and engine != "m23")
-                                  or (case in ANTI and engine not in {"m22", "m23"})):
+            raise ValueError(f"{engine.upper()} observed an unexpected disjunction path for {mode}/{case}: {info}")
+    if engine == "m24" and case in COMPOSITION:
+        rollup = case == "heldout-rollup"
+        sink = "compiled-aggregate" if rollup else "compiled-projection"
+        kernel = "fused-batch" if rollup else "fused-projection"
+        bulk = "bulk-set+" if not rollup and info["rows"] >= 4096 else ""
+        if not (info["method"] == sink and info["kernel"] == kernel
+                and info["typed_source"] == "typed-row-source"
+                and info["logical_method"] == "row-extension"
+                and info["branch_outputs"] == info["branch_stages"] == (2 if rollup else 1)
+                and info["route"] == f"row-extension+{bulk}{kernel}"):
+            raise ValueError(f"M24 observed an unexpected branch path for {mode}/{case}: {info}")
+    if engine != "datalevin" and ((case in COMPOSITION and engine != "m24")
+                                  or (case in BRANCHES and engine not in {"m23", "m24"})
+                                  or (case in ANTI and engine not in {"m22", "m23", "m24"})):
         route = "not-replayed" if args.skip_route_replay else "general"
-        if not (info["route"] == route and info["method"] != "compiled-projection"):
+        if not (info["route"] == route and info["method"] not in {"compiled-projection", "compiled-aggregate"}):
             raise ValueError(f"{engine.upper()} failed to use general evaluation for {mode}/{case}: {info}")
-    return [{**r, **info, **allocations.get(r["run"], {}), "engine": engine, "trial": repeat,
-             "case": case, "mode": mode, "scale": args.scale}
-            for r in rows]
 
 
 def abs_path(value):
@@ -116,12 +136,12 @@ def main():
     parser.add_argument("--trials", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=2)
     parser.add_argument("--workload", type=abs_path, default=HERE / "workload.edn")
-    parser.add_argument("--cases", nargs="+", choices=ALL + NEGATION + BRANCHES, default=ALL)
+    parser.add_argument("--cases", nargs="+", choices=ALL + NEGATION + BRANCHES + COMPOSITION, default=ALL)
     parser.add_argument("--modes", nargs="+", choices=("direct", "prepared"),
                         default=("direct", "prepared"))
     parser.add_argument("--all-prepared", action="store_true",
                         help="Include prepared cases beyond the standard matrix")
-    labels = ("m17", "m18", "m19", "m20", "m21", "m22", "m23")
+    labels = ("m17", "m18", "m19", "m20", "m21", "m22", "m23", "m24")
     parser.add_argument("--baseline-label", choices=labels[:-1], default="m17")
     parser.add_argument("--candidate-label", choices=labels[1:], default="m18")
     parser.add_argument("--arms", nargs="+", choices=(*labels, "datalevin"))
@@ -129,7 +149,7 @@ def main():
     parser.add_argument("--allocation", action="store_true",
                         help="Separate native-only BDWGC diagnostic run")
     parser.add_argument("--skip-route-replay", action="store_true",
-                        help="Skip the extra untimed invocation on 1M M21 negation or M22 disjunction baselines")
+                        help="Skip the extra untimed invocation on 1M M21 negation, M22 disjunction or M23 composition baselines")
     args = parser.parse_args()
     if args.trials < 1 or args.iterations < 1 or args.scale < 1:
         parser.error("positive trials, iterations and scale are required")
@@ -144,10 +164,10 @@ def main():
         args.arms = allowed
     elif set(args.arms) - set(allowed):
         parser.error(f"--arms may only select from {', '.join(allowed)}")
-    slow_cases = {"m21": ANTI, "m22": BRANCHES}.get(args.baseline_label, ())
+    slow_cases = {"m21": ANTI, "m22": BRANCHES, "m23": COMPOSITION}.get(args.baseline_label, ())
     if args.skip_route_replay and (args.arms != [args.baseline_label] or args.modes != ["direct"]
                                    or args.scale != 1000000 or args.allocation or set(args.cases) - set(slow_cases)):
-        parser.error("route replay can only be omitted on direct 1M M21 negation or M22 disjunction baselines")
+        parser.error("route replay can only be omitted on direct 1M M21 negation, M22 disjunction or M23 composition baselines")
     for name in ("cases", "modes", "arms"):
         values = getattr(args, name)
         if len(values) != len(set(values)):
@@ -156,7 +176,8 @@ def main():
     names = ("scale", "case", "mode", "trial", "engine", "run", "rows", "elapsed_ns",
              "samples", "peak_footprint_bytes", "prepare_ns", "method", "fallback",
              "typed_source", "kernel", "route", "anti_joins", "anti_method",
-             "logical_probes", "logical_method", "allocated_bytes", "collections")
+             "logical_probes", "logical_method", "branch_stages", "branch_outputs",
+             "allocated_bytes", "collections")
     with (args.output / "runs.csv").open("x", newline="") as file:
         writer = csv.DictWriter(file, names, lineterminator="\n")
         writer.writeheader()
@@ -168,8 +189,12 @@ def main():
                         continue
                     for engine in order:
                         print(repeat, mode, case, engine, flush=True)
-                        writer.writerows(trial(args, engine, case, mode, repeat))
+                        rows = trial(args, engine, case, mode, repeat)
+                        # Keep the measured results even if a held-out query
+                        # unexpectedly declines the compiled route.
+                        writer.writerows(rows)
                         file.flush()
+                        verify_route(args, rows)
 
 
 if __name__ == "__main__":

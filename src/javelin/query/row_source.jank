@@ -6,6 +6,7 @@
             [javelin.query.anti-join :as anti]
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
+            [javelin.query.fused-rows :as fused]
             [javelin.query.masks :as masks]
             [javelin.query.reduce-tree :as tree]))
 
@@ -155,6 +156,10 @@
   (cond-> {:method :typed-row-source :root root :anchor anchor :variables variables :types types
            :basis basis :pushed-predicates (count (mapcat val pushes))
            :selective-anchor (when selector (first selector))}
+    (seq (:extensions source))
+    (assoc :logical-method :row-extension
+           :branch-outputs (vec (mapcat :outputs (:extensions source)))
+           :branch-stages (count (:extensions source)))
     (get-in source [:anti :tree])
     (assoc :logical-probes (count (get-in source [:anti :groups])) :logical-method :pinned-probe)
     (and (:anti source) (not (get-in source [:anti :tree])))
@@ -223,9 +228,7 @@
         (when-some [value (columns/cell-at pool col (nth row owner))]
           (accept! row value))))))
 
-(defn produce!
-  "Emit vectors aligned with :variables under a pinned read lease. The plan
-   contains no mappings and is checked against the supplied schema."
+(defn- produce-tree!
   [{:keys [columns pool] :as db}
    {:keys [variables root anchor root-fields steps pushes selector schema] :as source} emit!]
   (columns/with-read db
@@ -255,3 +258,11 @@
         (if (:many? root-col)
           (scan-owners! root-col visit!)
           (scan-scalar! db root-col required (get pushes root) visit!))))))
+
+(defn produce!
+  "Emit vectors aligned with :variables under a pinned read lease. The plan
+   contains no mappings and is checked against the supplied schema."
+  [db source emit!]
+  (if (seq (:extensions source))
+    (columns/with-read db #(fused/produce-owned! db source emit!))
+    (produce-tree! db source emit!)))

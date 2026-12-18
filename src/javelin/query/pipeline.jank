@@ -10,7 +10,9 @@
             [javelin.query.expression :as expr]
             [javelin.query.fusion :as fusion]
             [javelin.query.fused-projection :as fused-project]
+            [javelin.query.fused-rows :as fused-rows]
             [javelin.query.project-rows :as project]
+            [javelin.query.row-extension :as extension]
             [javelin.query.row-source :as rows]
             [javelin.store :as store]))
 
@@ -91,16 +93,39 @@
             (assoc template :query q :patterns (bind patterns)
                    :predicates (bind predicates) :bindings (bind bindings) :globals values)))))))
 
-(defn- run [mode count? db {:keys [query patterns predicates bindings negations globals]}]
+(defn- filter-source [db {:keys [patterns predicates negations globals]}]
   (when-let [base (rows/plan db patterns predicates)]
-   (when-let [source (if (seq negations)
-                       (when-let [probe (if (anti/attributes negations)
-                                          (anti/plan (:columns db) base negations globals)
-                                          (anti/logical-plan (:columns db) base negations globals))]
-                         (-> base
-                             (assoc :anti probe)
-                             (update :schema merge (:schema probe))))
-                       base)]
+    (if (seq negations)
+      (when-let [probe (if (anti/attributes negations)
+                         (anti/plan (:columns db) base negations globals)
+                         (anti/logical-plan (:columns db) base negations globals))]
+        (-> base
+            (assoc :anti probe)
+            (update :schema merge (:schema probe))))
+      base)))
+
+(defn- plan-source [db request]
+  (or (filter-source db request)
+      (when (and (seq (:negations request)) (not (anti/attributes (:negations request))))
+        (when-let [source (extension/plan db request)]
+          ;; Ordinary consumers also read this program through the boxed
+          ;; adapter. Unsupported comparisons must decline at plan time.
+          (when (fused-rows/plan db source) source)))))
+
+(defn- run [mode count? db {:keys [query bindings projection? negations] :as request}]
+  (when-let [source (plan-source db request)]
+   (let [find (:find query)
+         simple? (and (seq negations) (every? #{:find :where :with :in} (keys query)))
+         ;; The planner translates scalar count to a count of projected
+         ;; basis tuples. Retain the remaining basis variables as :with.
+         basis-count? (and simple? projection? count?)
+         scalar? (and simple? (= 2 (count find)) (= '. (second find)) (seq? (first find)))
+         query (cond
+                 basis-count? (assoc query :find [(list 'count (first find))]
+                                           :with (vec (concat (rest find) (:with query))))
+                 scalar? (assoc query :find [(first find)])
+                 :else query)
+         count? (and count? (not basis-count?))]
     (when-let [sink (or (aggregate/plan query bindings source)
                         (when (and (not count?) (empty? bindings))
                           (project/plan query source)))]
@@ -127,7 +152,9 @@
                          (project/execute sink false #(rows/produce! db source %)))]
             (when-some [answer (or (when batch (fusion/execute db batch count?))
                                    (aggregate/execute sink count? #(rows/produce! db source %)))]
-              [:result answer]))))))))
+              [:result (cond basis-count? (or (ffirst answer) 0)
+                             (and scalar? (not count?)) (ffirst answer)
+                             :else answer)]))))))))
 
 (defn- handle-fallback [ex request]
   (cond
@@ -141,7 +168,7 @@
   (let [db (first inputs)]
     (when (or (:columns db) (and (:transactional-base db) (not (:scan db))))
       (when-let [prepared (if (= :auto template) (prepare form) template)]
-       (when-not (and count? (:projection? prepared))
+       (when-not (and count? (:projection? prepared) (empty? (:negations prepared)))
         (when-let [{:keys [attrs] :as request} (bind-inputs prepared (rest inputs))]
           (when-not (or (some #(get-in db [:schema % :db/noindex]) attrs)
                         (and (:projection? request) (query/small-probe? (:patterns request) db)))

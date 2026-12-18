@@ -111,9 +111,16 @@ std::string read_line(FILE *file) {
                   (if (reduced? acc) @acc
                     (recur (assoc heads least (read-row (nth files least))) next-key n acc)))))))))))
 
-(defn- drain-memory [rows step init]
-  (reduce (fn [acc [key weight]] (step acc key weight))
-          init (sort-by first rows)))
+(defn- drain-memory [buffered step init]
+  ;; Native sort may hold temporary map entries outside the GC's reach
+  ;; while its comparator allocates. Encode once and sort only indices.
+  ;; The reducer keeps the original keys and their encodings rooted.
+  (let [rows (mapv (fn [[key [weight _]]] [(edn/encode (wire-key key)) key weight]) buffered)
+        order (sort-by #(first (nth rows %)) (range (count rows)))]
+    (reduce (fn [acc i]
+              (let [[encoded key weight] (nth rows i)]
+                (step acc encoded key weight)))
+            init order)))
 
 (defn- buffered-reduce [opts produce! combine measure reduce-result init]
   (let [{:keys [budget-bytes fan-in directory sorted?]} (limits opts)
@@ -150,11 +157,9 @@ std::string read_line(FILE *file) {
                     (vswap! levels assoc level runs)))))
             (flush! []
               (when (pos? @used)
-                (let [rows (mapv (fn [[key [weight _]]]
-                                   [(edn/encode (wire-key key)) weight])
-                                 (persistent! @buffered))
+                (let [rows (persistent! @buffered)
                       path (new-run! #(drain-memory rows
-                                     (fn [n key weight] (+' n (write-row! % key weight))) 0))]
+                                     (fn [n encoded _ weight] (+' n (write-row! % encoded weight))) 0))]
                   (vreset! buffered (transient {}))
                   (vreset! used 0)
                   (remember! 0 path))))
@@ -186,8 +191,7 @@ std::string read_line(FILE *file) {
                             (merge-runs runs combine step init)))))
                   (let [rows (persistent! @buffered)]
                     (if sorted?
-                      (reduce (fn [acc [key [count _]]] (reduce-result acc key count))
-                              init (sort-by (fn [[key]] (edn/encode (wire-key key))) rows))
+                      (drain-memory rows (fn [acc _ key weight] (reduce-result acc key weight)) init)
                       (reduce-kv (fn [acc key [count _]] (reduce-result acc key count))
                                  init rows))))))]
       (try

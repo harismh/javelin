@@ -4,6 +4,7 @@
             [javelin.core :as d]
             [javelin.edn :as edn]
             [javelin.query :as query]
+            [javelin.query.aggregate :as aggregate]
             [javelin.query.count-kernel :as kernel]
             [javelin.query.count-tree :as count-tree]
             [javelin.query.external-sort :as sort-runs]
@@ -105,6 +106,25 @@
   '[:find ?post ?rank :where [?post :post/rank ?rank]
     (or-join [?post] (and [?post :post/owner ?who] (not [?who :person/name "Nils"]))
                      [?post :post/mark "other"])])
+(def branch-reference
+  '[:find ?post ?who ?label :where [?post :post/rank ?rank]
+    (or [?post :post/owner ?who] [?post :post/shared ?who])
+    [?who :person/name ?label]])
+(def branch-with
+  '[:find ?label :with ?post ?who :where [?post :post/rank ?rank]
+    (or [?post :post/owner ?who] [?post :post/shared ?who])
+    [?who :person/name ?label] :order-by ?label])
+(def branch-pair
+  '[:find ?post ?who ?label :where [?post :post/rank ?rank]
+    (or-join [?post ?who ?label]
+      (and [?post :post/owner ?who] [?who :person/name ?label])
+      (and [?post :post/shared ?who] [?post :post/mark ?label]))])
+(def branch-total
+  '[:find (sum ?rank) (count ?post) :with ?who :where [?post :post/rank ?rank]
+    (or [?post :post/owner ?who] [?post :post/shared ?who])])
+(def branch-distinct
+  '[:find (sum ?rank) (count ?post) :where [?post :post/rank ?rank]
+    (or [?post :post/owner ?who] [?post :post/shared ?who])])
 (def anti-invalid
   '[:find ?post :where [?post :post/rank _]
     (not-join [?post ?unknown] [?post :post/mark ?unknown])])
@@ -176,7 +196,8 @@
         window (assoc :window (fields window [:method :limit :offset :capacity]))
         projection (assoc :projection (fields projection [:method :limit :offset :distinct? :ordered-distinct-fusion]))
         source (assoc :source (fields source [:method :strategy :order :root :anchor :variables
-                                             :anti-joins :anti-join-method :logical-probes :logical-method]))))))
+                                             :anti-joins :anti-join-method :logical-probes :logical-method
+                                             :branch-outputs :branch-stages]))))))
 
 (defn- difference [path expected actual]
   (cond
@@ -244,10 +265,13 @@
                   minimum/filtered (observed events :minimum-kernel minimum/filtered)
                   count-tree/run (observed events :count-tree count-tree/run)
                   fused/execute (observed events :fused-batch fused/execute)
+                  aggregate/execute (observed events :compiled-aggregate aggregate/execute)
                   fused-projection/execute (observed events :fused-projection fused-projection/execute)
                   fused-rows/produce!
                   (fn [db plan emit!]
                     (let [result (produce! db plan emit!)]
+                      (when (seq (get-in plan [:source :extensions]))
+                        (swap! events conj [:row-extension :ran]))
                       (when (seq (:groups (:anti plan)))
                         (swap! events conj [(if (get-in plan [:anti :tree]) :fused-logical :fused-anti) :ran]))
                       result))
@@ -312,6 +336,8 @@
 (defn- check-logical! [record! db]
   (let [projection [[:fused-logical :ran] [:fused-projection :ran]]
         aggregate [[:fused-logical :ran] [:fused-batch :ran]]
+        extended [[:row-extension :ran] [:fused-projection :ran]]
+        summed [[:row-extension :ran] [:fused-batch :ran]]
         general [[:generic-rows :ran]]]
     ;; Both arms match post 21. The aggregate must receive that post once.
     ;; In the rollback case, the first arm binds ?who to 10 and fails.
@@ -325,8 +351,20 @@
              [:logical-shadow logical-shadow #{[20 "Ada"] [21 "Nils"]} projection]
              [:logical-declared logical-declared #{[21 "Nils"]} projection]
              [:logical-output logical-output #{[20 "Nils"] [20 "other"] [21 "Nils"]
-                                              [21 "maybe"] [21 "present"]} general]
-             [:logical-local-dependency logical-local-dependency #{[20 3]} general]]]
+                                              [21 "maybe"] [21 "present"]} extended]
+             [:logical-local-dependency logical-local-dependency #{[20 3]} extended]
+             [:plain-or-output
+              '[:find ?post ?mark :where [?post :post/rank ?rank]
+                (or [?post :post/mark ?mark] [?post :post/note ?mark])]
+              #{[20 "Nils"] [20 "other"] [21 "Nils"] [21 "maybe"] [21 "present"]} extended]
+             ;; Post 20 has the same owner and recipient. Post 21 has two.
+             ;; The aggregate receives three rows with ?who retained, two without.
+             [:branch-reference branch-reference #{[20 10 "Ada"] [21 10 "Ada"] [21 11 "Nils"]} extended]
+             [:branch-with branch-with [["Ada"] ["Ada"] ["Nils"]] extended]
+             [:branch-pair branch-pair #{[20 10 "Ada"] [20 10 "Nils"] [20 10 "other"]
+                                         [21 10 "Nils"] [21 10 "maybe"] [21 11 "Nils"]} extended]
+             [:branch-total branch-total [[19 3]] summed]
+             [:branch-distinct branch-distinct [[11 2]] [[:row-extension :ran] [:compiled-aggregate :ran]]]]]
       (record! id {} form db)
       (execute! [id :direct] want route #(d/q form db))
       (execute! [id :prepared] want route #(d/execute-prepared (d/prepare-q db form) [])))
@@ -340,14 +378,10 @@
         (execute! [:logical-input needle] want projection
           #(d/execute-prepared prepared [needle]))))
     (doseq [[id form want]
-            [[:plain-or-output
-              '[:find ?post ?mark :where [?post :post/rank ?rank]
-                (or [?post :post/mark ?mark] [?post :post/note ?mark])]
-              #{[20 "Nils"] [20 "other"] [21 "Nils"] [21 "maybe"] [21 "present"]}]
-             [:branch-expression
+            [[:branch-expression
               '[:find ?post :where [?post :post/rank ?rank]
                 (or-join [?post] [?post :post/mark "other"]
-                         (and [?post :post/year ?year] [(< ?year 2000)]))]
+                         (and [?post :post/note ?note] [(clojure.string/starts-with? ?note "pre")]))]
               #{[20] [21]}]
              [:oversized-or
               (conj '[:find ?post :where [?post :post/rank ?rank]]
@@ -360,8 +394,18 @@
                     #(d/execute-prepared (d/prepare-q db logical-invalid) [])]]
       (let [message (try (invoke) nil (catch cpp/jank.runtime.object_ref e (ex-message e)))]
         (assert (= "Insufficient query bindings" message))))
+    ;; Decline only after a complete scan. Retry must neither lose the
+    ;; branch outputs nor count the discarded first pass.
+    (let [run fused/execute]
+      (with-redefs [fused/execute (fn [plan count? produce!] (run plan count? produce!) nil)]
+        (execute! :branch-total-retry [[19 3]]
+          [[:row-extension :ran] [:fused-batch :declined] [:row-extension :ran] [:compiled-aggregate :ran]]
+          #(d/execute-prepared (d/prepare-q db branch-total) []))))
     (let [run fused-projection/execute]
       (with-redefs [fused-projection/execute (fn [db plan] (run db plan) nil)]
+        (execute! :branch-with-retry [["Ada"] ["Ada"] ["Nils"]]
+          [[:row-extension :ran] [:fused-projection :declined] [:row-extension :ran] [:compiled-projection :ran]]
+          #(d/q branch-with db))
         (execute! :logical-late-fallback #{[21 8]}
           [[:fused-logical :ran] [:fused-projection :declined] [:compiled-projection :ran]]
           #(d/q logical-rollback db))))))
@@ -472,9 +516,18 @@
                        :expected [[:minima-tree :ran]]
                        :actual [[:minima-tree :declined] [:generic-rows :ran]]}]
                      (:differences error))))
-        (let [prepared (d/prepare-q db logical-not-or)]
+        (let [prepared (d/prepare-q db logical-not-or)
+              total (d/prepare-q db branch-total)]
           (d/transact! conn [[:db/add 20 :post/rank 9]
+                             [:db/add 21 :post/shared 11]
                              [:db/add 20 :post/mark "maybe"] [:db/retract 21 :post/mark "maybe"]])
+          (record! :branch-retained {} branch-total db)
+          (record! :branch-overlay {} branch-total (d/db conn))
+          (execute! :branch-retained [[19 3]]
+            [[:field-decline :snapshot-not-current] [:generic-rows :ran]]
+            #(d/execute-prepared total db []))
+          (execute! :branch-overlay [[17 2]] [[:row-extension :ran] [:fused-batch :ran]]
+            #(d/execute-prepared total []))
           (record! :logical-retained {} logical-not-or db)
           (execute! :logical-retained #{[20 3]}
             [[:field-decline :snapshot-not-current] [:generic-rows :ran]]

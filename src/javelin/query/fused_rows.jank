@@ -1,10 +1,12 @@
 (ns javelin.query.fused-rows
   "Borrowed typed row batches for compiled aggregate consumers."
-  (:include "array" "cstdint" "cstring" "memory" "vector")
+  (:include "array" "cstdint" "cstring" "functional" "memory" "new" "string_view" "vector")
   (:require [javelin.columns :as columns]
             [javelin.int64 :as int64]
+            [javelin.native-string :as bytes]
             [javelin.query.block-counts :as blocks]
-            [javelin.query.expression :as expr]))
+            [javelin.query.expression :as expr]
+            [javelin.query.spill :as spill]))
 
 ;; These descriptors borrow mappings only for the duration of produce!.
 ;; Native reads use memcpy so mapped offsets need not be aligned.
@@ -28,11 +30,28 @@ struct step {
 };
 struct anti_step { int col; operand owner, term; int kind; };
 struct logic_node { int kind, group; std::vector<int> children; };
+struct branch_node {
+  anti_step probe;
+  int next;
+  std::vector<int> arms;
+};
+struct field { int slot; bool text; };
+struct extension {
+  int start{}, root{};
+  std::vector<branch_node> nodes;
+  std::vector<field> fields;
+  // A dense, insertion-ordered tuple buffer and an index with load <= 1/2.
+  // Only occupied buckets are cleared on the next incoming row.
+  size_t capacity{}, size{}, at{};
+  std::unique_ptr<uint32_t[]> buckets, used;
+  std::unique_ptr<int64_t[]> tuples;
+};
 struct engine {
   std::vector<column> cols;
   std::vector<step> steps;
   std::vector<std::vector<anti_step>> anti;
   std::vector<logic_node> logic;
+  std::vector<extension> extensions;
   std::vector<int64_t> row, batch;
   std::vector<cursor> frames;
   std::vector<std::unique_ptr<char[]>> strings;
@@ -104,7 +123,8 @@ inline int compare(int64_t a, int64_t b, bool text) {
   return c ? c : nx<ny ? -1 : nx>ny ? 1 : 0;
 }
 inline int64_t operand_value(engine const &e, operand o) { return o.slot<0 ? o.value : e.row[o.slot]; }
-inline int64_t anti_value(engine const &e, std::array<int64_t,24> const &locals, operand o) {
+template<size_t N>
+inline int64_t anti_value(engine const &e, std::array<int64_t,N> const &locals, operand o) {
   return o.slot>=0 ? e.row[o.slot] : o.slot==-1 ? o.value : locals[-2-o.slot];
 }
 // Return -1 for a malformed mapping, 0 for no match, 1 for an existing
@@ -154,6 +174,82 @@ inline int anti_accept(engine const &e) {
     if (found) return 0;
   }
   return 1;
+}
+using registers=std::array<int64_t,64>;
+inline char const *text_data(int64_t v) {
+  return reinterpret_cast<char const *>(uintptr_t(v))+4;
+}
+inline uint32_t text_length(int64_t v) { return be_length(text_data(v)-4); }
+inline int record(extension &b, registers const &locals) {
+  if (!b.capacity) return -2;
+  uint64_t hash=1469598103934665603ULL;
+  for (auto const &f:b.fields) {
+    auto v=locals[f.slot];
+    uint64_t h=f.text ? std::hash<std::string_view>{}({text_data(v),text_length(v)}) : uint64_t(v);
+    h=(h^(h>>30))*0xbf58476d1ce4e5b9ULL;
+    h=(h^(h>>27))*0x94d049bb133111ebULL;
+    hash=(hash ^ h ^ (h>>31))*1099511628211ULL;
+  }
+  auto mask=2*b.capacity-1, i=size_t(hash)&mask, width=b.fields.size();
+  while (auto n=b.buckets[i]) {
+    auto tuple=b.tuples.get()+(n-1)*width;
+    size_t j=0;
+    for (;j<width;++j) {
+      auto const &f=b.fields[j];
+      if (compare(tuple[j],locals[f.slot],f.text)!=0) break;
+    }
+    if (j==width) return 0;
+    i=(i+1)&mask;
+  }
+  if (b.size==b.capacity) return -2;
+  auto tuple=b.tuples.get()+b.size*width;
+  for (size_t j=0;j<width;++j) tuple[j]=locals[b.fields[j].slot];
+  b.used[b.size]=uint32_t(i);
+  b.buckets[i]=uint32_t(++b.size);
+  return 0;
+}
+// Each arm resumes at its enclosing continuation. An internal negation
+// needs only one witness. The outer continuation records complete tuples,
+// so overlapping internal witnesses never multiply downstream rows.
+inline int visit(engine const &e, extension &b, int i, registers &locals, bool collect) {
+  if (i<0) return collect ? record(b,locals) : 1;
+  auto const &node=b.nodes[i];
+  auto const &s=node.probe;
+  if (s.kind==4) {
+    auto witness=visit(e,b,node.arms[0],locals,false);
+    if (witness<0) return witness;
+    return witness ? 0 : visit(e,b,node.next,locals,collect);
+  }
+  if (s.kind==5) {
+    for (int arm:node.arms) {
+      auto status=visit(e,b,arm,locals,collect);
+      if (status) return status;
+    }
+    return 0;
+  }
+  cursor f;
+  auto opened=open(f,e.cols[s.col],anti_value(e,locals,s.owner));
+  if (opened<=0) return opened;
+  while (f.at<f.end) {
+    int64_t v;
+    if (value(f.p,f.at++,v)<0) return -1;
+    if ((s.kind==1 || s.kind==2) &&
+        compare(v,anti_value(e,locals,s.term),f.p->text)!=0) continue;
+    if (s.kind==3) locals[-2-s.term.slot]=v;
+    auto status=visit(e,b,node.next,locals,collect);
+    if (status || s.kind!=3) return status;
+  }
+  return 0;
+}
+inline int expand(engine &e, extension &b) {
+  bool collect=!b.fields.empty();
+  if (collect) for (size_t i=0;i<b.size;++i) b.buckets[b.used[i]]=0;
+  b.size=b.at=0;
+  registers locals{};
+  auto result=visit(e,b,b.root,locals,collect);
+  if (result<0) return result;
+  if (!collect) b.size=result;
+  return b.size ? 1 : 0;
 }
 inline bool matches(engine const &e, test const &t) {
   auto c=compare(operand_value(e,t.a),operand_value(e,t.b),t.text);
@@ -209,6 +305,36 @@ inline void logic_edge(void *p,int parent,int child) {
 inline void anti_add(void *p,int group,int col,int owner,int64_t ov,int term,int64_t tv,int kind) {
   static_cast<engine *>(p)->anti[group].push_back({col,{owner,ov},{term,tv},kind});
 }
+inline void extend(void *p,int start) {
+  auto &b=static_cast<engine *>(p)->extensions.emplace_back();
+  b.start=start;
+}
+inline int node_add(void *p,int col,int owner,int64_t ov,int term,int64_t tv,int kind,int next) {
+  auto &b=static_cast<engine *>(p)->extensions.back();
+  b.nodes.push_back({{col,{owner,ov},{term,tv},kind},next,{}});
+  return int(b.nodes.size()-1);
+}
+inline void arm_add(void *p,int index,int arm) {
+  static_cast<engine *>(p)->extensions.back().nodes[index].arms.push_back(arm);
+}
+inline void field_add(void *p,int slot,bool text) {
+  static_cast<engine *>(p)->extensions.back().fields.push_back({-2-slot,text});
+}
+inline bool prepare(void *p,int root,size_t budget) {
+  auto &b=static_cast<engine *>(p)->extensions.back();
+  b.root=root;
+  auto width=b.fields.size();
+  if (!width) return true;
+  auto limit=budget/(width*8+12);
+  if (!limit) return false;
+  size_t n=1;
+  while (2*n<=limit && n<65536) n*=2;
+  b.capacity=n;
+  b.buckets.reset(new(std::nothrow) uint32_t[2*n]{});
+  b.used.reset(new(std::nothrow) uint32_t[n]);
+  b.tuples.reset(new(std::nothrow) int64_t[n*width]);
+  return b.buckets && b.used && b.tuples;
+}
 inline int root_next(void *p,int col) {
   auto &e=*static_cast<engine *>(p);
   auto const &pieces=e.cols[col].pieces;
@@ -238,15 +364,29 @@ inline int root_next(void *p,int col) {
 inline int begin_step(void *p,int i) {
   auto &e=*static_cast<engine *>(p);
   auto const &s=e.steps[i];
+  if (s.kind==4) return expand(e,e.extensions[s.dest]);
   return open(e.frames[i],e.cols[s.col],e.row[s.owner]);
 }
 inline int advance(void *p,int i) {
   auto &e=*static_cast<engine *>(p);
   auto const &s=e.steps[i]; auto &f=e.frames[i];
+  if (s.kind==4) {
+    auto &b=e.extensions[s.dest];
+    auto width=b.fields.size();
+    while (b.at<b.size) {
+      if (width) std::memcpy(e.row.data()+b.start,b.tuples.get()+b.at*width,width*8);
+      ++b.at;
+      bool ok=true;
+      for (auto const &t:s.tests) if (!matches(e,t)) { ok=false; break; }
+      if (ok) return 1;
+    }
+    return 0;
+  }
   while (f.at<f.end) {
     int64_t v;
     if (value(f.p,f.at++,v)<0) return -1;
     if (s.kind==1 && compare(v,s.literal,f.p->text)!=0) continue;
+    if (s.kind==3 && compare(v,e.row[s.dest],f.p->text)!=0) continue;
     if (s.kind!=2) f.at=f.end;
     if (s.kind==2) e.row[s.dest]=v;
     bool ok=true;
@@ -272,6 +412,10 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
 (defn- retry! []
   (throw (ex-info "Fused row source requires ordinary evaluation" {:javelin.query.fusion/retry true})))
 
+(defn- decline! [reason]
+  (throw (ex-info "Typed row extension requires ordinary evaluation"
+                  {:javelin.query.block-counts/fallback true :reason reason})))
+
 (defn- comparison [types form]
   (when (and (seq? form) (contains? op-codes (first form))
              (<= 3 (count form) 4)
@@ -293,10 +437,13 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
   (when (and (seq variables) (= root (first variables)) (seq steps)
              (every? #(contains? #{"l" "r" "s"} %) (vals types)))
     (let [instructions
-          (mapv (fn [[[owner attr term] checks]]
+          (mapv (fn [[step checks match?]]
                   (let [tests (mapv #(comparison types %) checks)]
                     (when (every? some? tests)
-                      {:owner owner :attr attr :term term :tests (vec (mapcat identity tests))})))
+                      (assoc (if (map? step) step
+                               (let [[owner attr term] step]
+                                 {:owner owner :attr attr :term term :match? match?}))
+                             :tests (vec (mapcat identity tests))))))
                 steps)]
       (when (every? some? instructions)
         {:variables variables :types types :root root :anchor anchor :schema schema
@@ -349,17 +496,50 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
       (cpp/javelin_fused_rows.logic_edge (cpp/unbox (:* void) engine) id (cpp/int child)))
     (int id)))
 
-(defn- configure! [engine db {:keys [variables types anchor instructions anti]} attrs]
+(def ^:private probe-codes {:wild 0 :literal 1 :match 2 :bind 3 :not 4 :or 5})
+
+(defn- configure-node! [engine cols {:keys [kind body arms attr owner term]} next-id]
+  (let [compile-body (fn [body end]
+                       (reduce (fn [next node] (configure-node! engine cols node next))
+                               end (reverse body)))
+        children (case kind
+                   :not [(compile-body body -1)]
+                   :or (mapv #(compile-body % next-id) arms)
+                   [])
+        [oi ov] (anti-operand engine owner)
+        [ti tv] (anti-operand engine term)
+        id (cpp/javelin_fused_rows.node_add (cpp/unbox (:* void) engine)
+             (cpp/int (get cols attr -1)) (cpp/int oi) (cpp/int64_t ov)
+             (cpp/int ti) (cpp/int64_t tv) (cpp/int (get probe-codes kind)) (cpp/int next-id))]
+    (doseq [child children]
+      (cpp/javelin_fused_rows.arm_add (cpp/unbox (:* void) engine) id (cpp/int child)))
+    (int id)))
+
+(defn- configure-extensions! [engine cols types extensions]
+  (let [budget (quot (:budget-bytes (spill/limits)) (count extensions))]
+    (doseq [{:keys [start node outputs slots]} extensions]
+      (cpp/javelin_fused_rows.extend (cpp/unbox (:* void) engine) (cpp/int start))
+      (doseq [[v slot] (map vector outputs slots)]
+        (cpp/javelin_fused_rows.field_add (cpp/unbox (:* void) engine) (cpp/int slot)
+                                         (cpp/bool (= "s" (types v)))))
+      (let [root (configure-node! engine cols node -1)]
+        (when-not (cpp/javelin_fused_rows.prepare (cpp/unbox (:* void) engine)
+                    (cpp/int root) (cpp/size_t budget))
+          (decline! :branch-distinct-budget))))))
+
+(defn- configure! [engine db {:keys [variables types anchor instructions anti source]} attrs]
   (let [slots (zipmap variables (range))
         cols (zipmap attrs (range))]
     (doseq [[ci attr] (map-indexed vector attrs)]
       (configure-column! engine ci db attr))
-    (doseq [[i {:keys [owner attr term tests]}] (map-indexed vector instructions)]
-      (let [kind (cond (= '_ term) 0 (expr/variable? term) 2 :else 1)
-            dest (if (= kind 2) (get slots term) -1)
+    (when (seq (:extensions source))
+      (configure-extensions! engine cols types (:extensions source)))
+    (doseq [[i {:keys [owner attr term tests extension match?]}] (map-indexed vector instructions)]
+      (let [kind (cond (some? extension) 4 match? 3 (= '_ term) 0 (expr/variable? term) 2 :else 1)
+            dest (or extension (get slots term) -1)
             literal (if (= kind 1) (native-literal engine term) 0)]
-        (cpp/javelin_fused_rows.step_init (cpp/unbox (:* void) engine) (cpp/int i) (cpp/int (get cols attr))
-          (cpp/int (get slots owner)) (cpp/int dest) (cpp/int kind) (cpp/int64_t literal))
+        (cpp/javelin_fused_rows.step_init (cpp/unbox (:* void) engine) (cpp/int i) (cpp/int (get cols attr -1))
+          (cpp/int (get slots owner -1)) (cpp/int dest) (cpp/int kind) (cpp/int64_t literal))
         (doseq [[op a b text?] tests]
           (let [[ai av] (operand engine slots a)
                 [bi bv] (operand engine slots b)]
@@ -373,7 +553,7 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
               [ti tv] (anti-operand engine term)]
           (cpp/javelin_fused_rows.anti_add (cpp/unbox (:* void) engine) (cpp/int gi) (cpp/int (get cols attr))
             (cpp/int oi) (cpp/int64_t ov) (cpp/int ti) (cpp/int64_t tv)
-            (cpp/int (get {:wild 0 :literal 1 :match 2 :bind 3} kind))))))
+            (cpp/int (get probe-codes kind))))))
     (when-let [tree (:tree anti)] (configure-logic! engine tree))
     (get cols anchor)))
 
@@ -386,8 +566,10 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
                         (and (= type (:type c)) (= many? (boolean (:many? c))))))
                     schema)
     (retry!))
-  (let [attrs (vec (distinct (concat [anchor] (map :attr instructions)
-                                     (map :attr (mapcat identity (:groups anti))))))
+  (let [attrs (if (seq (get-in plan [:source :extensions]))
+                (vec (keys schema))
+                (vec (distinct (concat [anchor] (map :attr instructions)
+                                       (map :attr (mapcat identity (:groups anti)))))))
         ptr (cpp/box (cpp/javelin_fused_rows.create (cpp/int (count attrs))
                        (cpp/int (count instructions)) (cpp/int (count variables))
                        (cpp/int blocks/block-rows)))
@@ -426,6 +608,7 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
                             (cpp/= n 0))))
                       (let [next (cpp/+ depth 1)
                             opened (cpp/javelin_fused_rows.begin_step (cpp/unbox (:* void) engine) next)]
+                        (when (cpp/== opened -2) (decline! :branch-distinct-budget))
                         (when (cpp/< opened 0) (retry!))
                         (when (cpp/> opened 0) (cpp/= depth next))))))
                 nil))
@@ -433,3 +616,27 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
         (when (cpp/> n 0)
           (accept! (cpp/box (cpp/javelin_fused_rows.batch (cpp/unbox (:* void) engine))) (long n))))
       (finally (cpp/javelin_fused_rows.destroy (cpp/unbox (:* void) engine))))))
+
+(defn- owned-row [buffer base texts]
+  (mapv (fn [j text?]
+          (let [v (cpp/aget (cpp/unbox (:* int64_t) buffer) (cpp/size_t (+ base j)))]
+            (if text?
+              (bytes/owned (cpp/javelin_fused_rows.text_data v) (cpp/javelin_fused_rows.text_length v))
+              (long v))))
+        (range) texts))
+
+(defn produce-owned!
+  "Adapt the same extension program to ordinary spilling row consumers."
+  [db {:keys [types variables] :as source} emit!]
+  (if-let [scan (plan db source)]
+    (let [texts (mapv #(= "s" (get types %)) variables)]
+      (try
+        (produce! db scan
+          (fn [buffer n]
+            (dotimes [i n]
+              (emit! (owned-row buffer (* i (count variables)) texts)))))
+        (catch cpp/jank.runtime.object_ref ex
+          (if (:javelin.query.fusion/retry (ex-data ex))
+            (decline! :branch-source)
+            (throw ex)))))
+    (decline! :branch-source)))

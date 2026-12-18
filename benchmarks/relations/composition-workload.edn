@@ -1,0 +1,29 @@
+[{:id :reading-values
+  :source :columns
+  :ordered? false
+  :args [31]
+  :form [:find ?r ?value :in $ ?cap
+         :where [?r :reading/rank ?rank] [(<= ?rank ?cap)]
+                (or [?r :reading/rank ?value] [?r :reading/units ?value])]}
+ {:id :owner-region
+  :source :columns
+  :ordered? false
+  :args [59]
+  :form [:find ?r ?owner ?region :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (or-join [?r ?owner]
+                  (and [?r :reading/owner ?owner] [?r :reading/tag "tag-5"])
+                  (and [?r :reading/owner ?owner] (not [?owner :person/region "west"])))
+                [?owner :person/region ?region]]}
+ {:id :heldout-rollup
+  :source :columns
+  :ordered? true
+  :args [7 38]
+  :form [:find ?label (sum ?metric) (count ?r) :with ?owner ?group ?rank :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [(<= ?lo ?rank ?hi)]
+                (or-join [?r ?owner ?metric]
+                  (and [?r :reading/owner ?owner] [?r :reading/units ?metric])
+                  (and [?r :reading/owner ?owner] [?r :reading/rank ?metric] [?r :reading/tag "tag-5"]))
+                [?owner :person/group ?group] [?group :group/label ?label]
+                (not [?owner :person/region "east"])
+         :order-by ?label]}]

@@ -1,0 +1,153 @@
+(ns javelin.query.row-extension
+  "Lower connected logical clauses into steps of a typed row source."
+  (:require [clojure.set :as set]
+            [javelin.query :as query]
+            [javelin.query.anti-join :as anti]
+            [javelin.query.expression :as expr]
+            [javelin.query.row-source :as rows]))
+
+(defn- ready? [bound pending {:keys [kind terms exposed operator requires] :as clause}]
+  (and (set/subset? requires bound)
+       (case kind
+         :pattern (or (not (expr/variable? (first terms))) (contains? bound (first terms)))
+         :disjunction (boolean (seq (set/intersection exposed bound)))
+         :negation
+         (and (seq (set/intersection exposed bound))
+              ;; Implicit not must wait for every variable supplied by a
+              ;; sibling. Otherwise a correlated test becomes a local scan.
+              (or (= operator 'not-join)
+                  (set/subset? (set/intersection exposed
+                                 (into #{} (mapcat :binds) (remove #{clause} pending)))
+                               bound)))
+         false)))
+
+(defn- outputs [{:keys [operator form exposed]} bound]
+  (let [free (set/difference exposed bound)]
+    (if (= operator 'or-join)
+      (filterv free (second form))
+      (vec (sort free)))))
+
+(defn- register! [ctx]
+  (- -1 (swap! (:registers ctx) inc)))
+
+(declare compile-body)
+
+(defn- compile-node
+  "Each arm sees only the declared inputs and scalar globals. Reserve the
+   same registers for the exposed tuple in every arm, but do not put those
+   registers in scope until a successful pattern has written them."
+  [{:keys [columns globals] :as ctx} env targets
+   {:keys [kind exposed branches terms] :as clause}]
+  (if (= kind :pattern)
+    (let [v (nth terms 2)
+          destination (when (and (expr/variable? v) (not (contains? env v)))
+                        (or (get targets v) (register! ctx)))]
+      (anti/compile-pattern columns env terms destination))
+    (let [shared (select-keys env (set/union exposed globals))]
+      (if (= kind :negation)
+        (when-let [[_ body] (compile-body ctx shared {} (first branches))]
+          [env {:kind :not :body body}])
+        (let [vars (outputs clause (set (keys env)))
+              slots (into {} (map (fn [v] [v (or (get targets v) (register! ctx))])) vars)
+              arms (mapv #(compile-body ctx shared slots %) branches)
+              tuples (mapv #(select-keys (first %) vars) arms)
+              tuple (first tuples)]
+          (when (and (every? some? arms) (= (count vars) (count tuple))
+                     (every? #(= tuple %) tuples))
+            [(merge env tuple) {:kind :or :arms (mapv second arms)}]))))))
+
+(defn- next-clause [env pending compile!]
+  ;; Prefer direct probes before trying a dependent logical clause. A
+  ;; disjunction may be valid in Datalog but need a later forward binding.
+  (let [bound (set (keys env))]
+    (some (fn [clause]
+            (when (ready? bound pending clause)
+              (when-let [result (compile! clause)]
+                [(vec (remove #{clause} pending)) result])))
+          (sort-by #(if (= :pattern (:kind %)) 0 1) pending))))
+
+(defn- compile-body [ctx env targets clauses]
+  (loop [pending clauses env env out []]
+    (if (empty? pending)
+      [env out]
+      (when-let [[later [after node]]
+                 (next-clause env pending
+                   (fn [clause]
+                     (let [start @(:registers ctx)
+                           result (compile-node ctx env targets clause)]
+                       (when-not result (reset! (:registers ctx) start))
+                       result)))]
+        (recur later after (conj out node))))))
+
+(defn- append-probe [columns source env [_ a v :as pattern]]
+  (let [slot (count (:variables source))]
+    (when-let [[after {:keys [kind]}] (anti/compile-pattern columns env pattern slot)]
+      (let [bind? (= kind :bind)]
+        [after
+         (cond-> (update source :steps conj [pattern [] (= kind :match)])
+           bind? (update :variables conj v)
+           bind? (assoc-in [:types v] (get-in columns [a :type]))
+           (and bind? (get-in columns [a :many?])) (update :basis conj v))]))))
+
+(defn- append-logical [columns globals source env clause]
+  (let [ctx {:columns columns :globals (set (keys globals)) :registers (atom 0)}
+        vars (if (= :disjunction (:kind clause)) (outputs clause (set (keys env))) [])
+        start (count (:variables source))]
+    (when-let [[after node] (compile-node ctx env {} clause)]
+      ;; The logical attribute walk already limits plans to 64 nodes.
+      ;; Check register usage separately before installing native operands.
+      (when (<= @(:registers ctx) 64)
+        (let [types (into {} (map (fn [v] [v (second (get after v))])) vars)
+              stage {:node node :outputs vars :start start
+                     :slots (mapv #(first (first (get after %))) vars)}
+              slots (map-indexed (fn [i v] [v [[(+ start i) 0] (types v)]]) vars)]
+          [(into env slots)
+           (-> source
+               (update :steps conj [{:extension (count (:extensions source))} []])
+               (update :extensions conj stage)
+               (update :variables into vars)
+               (update :types merge types)
+               ;; Even two scalar arms can contribute different tuples.
+               (update :basis into vars))])))))
+
+(defn- extend-source [columns globals base clauses predicates]
+  (let [incoming (map-indexed (fn [i v] [v [[i 0] (get (:types base) v)]]) (:variables base))]
+    (loop [source (assoc base :extensions [])
+           env (into (anti/scalar-env globals) incoming)
+           pending clauses tests (mapv first predicates)]
+      ;; Check each predicate as soon as its operands are available, before
+      ;; an unrelated multivalued probe or branch can expand the row.
+      (let [bound (set (:variables source))
+            ready? #(set/subset? (expr/variables %) bound)
+            source (assoc-in source [:steps (dec (count (:steps source))) 1] (filterv ready? tests))
+            tests (filterv (complement ready?) tests)]
+        (if (empty? pending)
+          (when (empty? tests) source)
+          (when-let [[later [after extended]]
+                     (next-clause env pending
+                       (fn [clause]
+                         (if (= :pattern (:kind clause))
+                           (append-probe columns source env (:terms clause))
+                           (append-logical columns globals source env clause))))]
+            (recur extended after later tests)))))))
+
+(defn plan
+  "Start with an ordinary typed anchor. Subsequent joins can depend on
+   outputs of any previous logical stage. Only the immutable instructions
+   and schema are retained, never the prepared query context or mappings."
+  [{:keys [columns] :as db} {:keys [patterns predicates negations globals attrs]}]
+  (when (and (seq negations) (<= 1 (count patterns) 24))
+    (let [;; Reuse the evaluator's validation, exposed names and dependency
+          ;; sets, including the checks for underspecified disjunctions.
+          form {:where (into patterns negations) :in (into '[$] (keys globals))}
+          clauses (:clauses (query/prepare form (into [db] (vals globals))))
+          targets (set (map #(nth % 2) patterns))
+          anchors (remove #(contains? targets (first %)) patterns)
+          schema (into {} (map (fn [a] [a [(get-in columns [a :type])
+                                           (boolean (get-in columns [a :many?]))]])) attrs)]
+      (some (fn [anchor]
+              (when-let [base (rows/plan db [anchor] [])]
+                (let [pending (filterv #(not= anchor (:form %)) clauses)]
+                  (extend-source columns globals (assoc base :schema schema) pending predicates))))
+            (sort-by (fn [[_ a _]] (let [c (get columns a)] (or (:owner-count c) (:count c))))
+                     anchors)))))

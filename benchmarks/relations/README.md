@@ -14,6 +14,8 @@ for the same queries at three input sizes. The [M22 typed negation
 comparison](negation.md) reuses those fixtures to measure negative clauses.
 The [M23 disjunction study](disjunction.md) measures overlapping branches,
 correlated references and the nested negation that fell back in M22.
+The [M24 composition study](composition.md) follows new bindings from
+disjunctions into joins, projections and a held-out grouped aggregate.
 
 ## Workload
 

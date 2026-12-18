@@ -5,8 +5,10 @@
             [javelin.core :as d]
             [javelin.edn :as edn]
             [javelin.query :as query]
+            [javelin.query.aggregate :as aggregate]
             [javelin.query.count-kernel :as kernel]
             [javelin.query.count-tree :as tree]
+            [javelin.query.fused-aggregate :as fused-aggregate]
             [javelin.query.fused-projection :as fused]
             [javelin.query.fused-rows :as fused-rows]
             [javelin.query.project-rows :as projection]
@@ -145,6 +147,44 @@
     :form '[:find ?p :where [?p :post/owner _]
             (or-join [?p] [?p :post/tag "y"]
                      (and [?p :post/owner ?a] (not [?a :person/active 0])))]
+    :args :none}
+   {:id :or-labels
+    :form '[:find ?label :with ?p :where [?p :post/owner _]
+            (or-join [?p ?label] [?p :post/tag ?label]
+                     (and [?p :post/owner ?a] [?a :person/kind ?label]))
+            :order-by ?label]
+    :args :none}
+   {:id :or-sum
+    :form '[:find ?label (sum ?score) :with ?p :where [?p :post/score ?score]
+            (or-join [?p ?label] [?p :post/tag ?label]
+                     (and [?p :post/owner ?a] [?a :person/kind ?label]))
+            :order-by ?label]
+    :args :none}
+   {:id :or-hidden
+    :form '[:find (sum ?score) (count ?p) :where [?p :post/score ?score]
+            (or-join [?p ?label] [?p :post/tag ?label]
+                     (and [?p :post/owner ?a] [?a :person/kind ?label]))]
+    :args :none}
+   {:id :or-owner
+    :form '[:find ?p ?kind :in $ ?wanted :where [?p :post/score _]
+            (or-join [?p ?a] (and [?p :post/owner ?a] [?p :post/tag ?wanted])
+                     (and [?p :post/owner ?a] (not [?a :person/active 0])))
+            [?a :person/kind ?kind]]
+    :args :excluded}
+   {:id :or-scope
+    ;; ?kind is private to the left arm. The outer binding comes from
+    ;; the later join and may differ from every matching tag.
+    :form '[:find ?p ?kind :where [?p :post/score _]
+            (or-join [?p ?a]
+              (and [?p :post/owner ?a] [?p :post/tag ?kind] (not [?a :person/kind ?kind]))
+              (and [?p :post/owner ?a] [?a :person/active 0]))
+            [?a :person/kind ?kind]]
+    :args :none}
+   {:id :or-pair
+    :form '[:find ?p ?value ?label :where [?p :post/owner _]
+            (or-join [?p ?value ?label]
+              (and [?p :post/tag ?label] [?p :post/score ?value])
+              (and [?p :post/owner ?a] [?a :person/kind ?label] [?a :person/active ?value]))]
     :args :none}])
 
 (defn variables-in [form]
@@ -239,7 +279,9 @@
                 {:id eid :kind (:kind owner) :active (:active owner)
                  :score (:score p) :tags (:tag p)})
         pairs (for [{:keys [id kind tags]} posts :when kind tag tags]
-                [kind id tag])]
+                [kind id tag])
+        labels (for [{:keys [id score kind tags]} posts label (conj tags kind)]
+                 [id label score])]
     (case id
       :window (->> posts
                    (keep (fn [{:keys [id score active]}]
@@ -282,9 +324,28 @@
       :or-input (set (for [{:keys [id score tags]} posts
                            :when (or (contains? tags (first args)) (nil? score))] [id]))
       :nested-not (set (for [{:keys [id tags]} posts :when (contains? tags "x")] [id]))
-      :or-output (set (for [{:keys [id kind tags]} posts label (conj tags kind)] [id label]))
+      :or-output (set (for [[id label _] labels] [id label]))
       :or-local-dependency (set (for [{:keys [id tags active]} posts
                                       :when (or (contains? tags "y") (not= 0 active))] [id]))
+      :or-labels (vec (sort (map #(vector (second %)) labels)))
+      :or-sum (->> labels (filter #(some? (nth % 2))) (group-by second)
+                   (map (fn [[label xs]] [label (reduce + 0 (map #(nth % 2) xs))]))
+                   sort vec)
+      ;; Each owner supplies a label. Discarding it restores one contribution
+      ;; per scored post even when several distinct labels were produced.
+      :or-hidden (let [scores (keep :score posts)]
+                   (if (seq scores) [[(reduce + 0 scores) (count scores)]] []))
+      :or-owner (set (for [{:keys [id score kind active tags]} posts
+                           :when (and (some? score)
+                                      (or (contains? tags (first args)) (= 1 active)))]
+                       [id kind]))
+      :or-scope (set (for [{:keys [id score kind active tags]} posts
+                           :when (and (some? score)
+                                      (or (seq (disj tags kind)) (= 0 active)))]
+                       [id kind]))
+      :or-pair (into (set (for [{:keys [id kind active]} posts] [id active kind]))
+                     (for [{:keys [id score tags]} posts :when (some? score) tag tags]
+                       [id score tag]))
       :minimum (->> posts
                     (keep (fn [{:keys [kind score]}] (when (and kind (some? score)) [kind score])))
                     (group-by first)
@@ -306,6 +367,8 @@
                             probe (volatile! nil)
                             execute projection/execute
                             execute-fused fused/execute
+                            sum aggregate/execute
+                            sum-fused fused-aggregate/execute
                             produce! fused-rows/produce!
                             actual
                             (if (contains? #{:disk-before :disk-after :disk-compact :disk-held
@@ -320,20 +383,37 @@
                                               (let [result (execute-fused db plan)]
                                                 (when (some? result) (vreset! observed :fused))
                                                 result))
+                                            aggregate/execute
+                                            (fn [plan count? produce!]
+                                              (let [result (sum plan count? produce!)]
+                                                (when (some? result) (vreset! observed :compiled-aggregate))
+                                                result))
+                                            fused-aggregate/execute
+                                            (fn [plan count? produce!]
+                                              (let [result (sum-fused plan count? produce!)]
+                                                (when (some? result) (vreset! observed :fused-aggregate))
+                                                result))
                                             fused-rows/produce!
                                             (fn [db plan emit!]
                                               (let [result (produce! db plan emit!)]
+                                                (when (seq (get-in plan [:source :extensions]))
+                                                  (vreset! probe :row-extension))
                                                 (when (seq (:groups (:anti plan)))
                                                   (vreset! probe (if (get-in plan [:anti :tree])
                                                                    :fused-logical :fused-anti)))
                                                 result))]
                                 (f))
                               (f))
-                            _ (when @observed
+                            _ (when (and (= :row-extension @probe) @observed)
+                                (observe! :extensions [phase id path @observed])
+                                (when (some? *case-seed*)
+                                  (observe! :extension-seeds *case-seed*)))
+                            _ (when (contains? #{:compiled :fused} @observed)
                                 (observe! :compiled-projections [phase id path])
                                 (when (= :fused @observed)
                                   (observe! :fused-projections [phase id path])
-                                  (when @probe (observe! @probe [phase id path]))
+                                  (when (contains? #{:fused-logical :fused-anti} @probe)
+                                    (observe! @probe [phase id path]))
                                   (when (some? *case-seed*)
                                     (observe! :fused-seeds *case-seed*)))
                                 (when (some? *case-seed*)
@@ -587,6 +667,12 @@
             (when (not= declared-or shadow-or) (observe! :logical-scope :shadow-differs))
             (when (some (fn [[_ p]] (and (some? (:score p)) (contains? (:tag p) "x"))) all-posts)
               (observe! :logical-scope :overlap))
+            (when (and (:many? sample)
+                       (some (fn [[_ p]]
+                               (and (some? (:score p)) (> (count (:tag p)) 1)
+                                    (contains? (:tag p) (get-in before [(:owner p) :kind]))))
+                             all-posts))
+              (observe! :branch-scope :many-overlap))
             (when-let [failure (if all-disk?
                                  (binding [*case-seed* (+ seed i)] (run sample))
                                  (run sample))]
@@ -622,7 +708,18 @@
                   path [:direct :prepared]
                   id [:not-or :or-overlap :or-shadow :or-declared :or-rollback :or-input :nested-not]]
             (assert (contains? logical [phase id path]))))
-        (assert (not-any? #(contains? #{:or-output :or-local-dependency} (second %)) compiled))
+        (when (or (and (= seed 1701) (<= 2 n)) (and all-disk? (<= 100 n)))
+          (doseq [phase [:disk-before :disk-after :disk-compact]
+                  path [:direct :prepared]
+                  id [:or-output :or-local-dependency :or-labels :or-sum :or-hidden :or-owner :or-scope :or-pair]]
+            (let [sink (case id :or-sum :fused-aggregate :or-hidden :compiled-aggregate :fused)
+                  event [phase id path sink]]
+              (when-not (contains? (:extensions @evidence) event)
+                (throw (ex-info "Generated query missed its branch execution path" {:expected event}))))))
+        (when (and all-disk? (<= 100 n))
+          (assert (= n (count (:extension-seeds @evidence))))
+          (assert (contains? (:branch-scope @evidence) :many-overlap)))
+        (assert (not-any? #(= :disk-retained (first %)) (:extensions @evidence)))
         (assert (not (contains? phases :disk-retained))))
       (let [checks (:checks @evidence)]
         (println "compiler properties passed"
@@ -632,9 +729,12 @@
                           :large-bulk (:large-bulk @evidence)
                           :fused-anti (:fused-anti @evidence)
                           :fused-logical (:fused-logical @evidence)
+                          :extensions (:extensions @evidence)
+                          :branch-scope (:branch-scope @evidence)
                           :compiled-projections (:compiled-projections @evidence)
                           :fused-projections (:fused-projections @evidence)}
                    all-disk? (assoc :compiled-seed-count (count (:compiled-seeds @evidence))
+                                    :extension-seed-count (count (:extension-seeds @evidence))
                                     :fused-seed-count (count (:fused-seeds @evidence))))))))))
 
 (let [args *command-line-args*]

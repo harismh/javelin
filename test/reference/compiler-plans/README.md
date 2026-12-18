@@ -34,15 +34,27 @@ probe method under `:logical-method`. The execution checks cover
 Two successful arms must contribute one row to an aggregate. If an arm
 fails, the next arm can bind the same names independently. Prepared checks
 vary scalar inputs and compare current, overlaid and retained snapshots.
-Disjunctions with new output bindings, branch expressions, oversized
-trees or local bindings crossing a logical boundary use the general
-evaluator. A malformed plain `or` must report insufficient bindings.
+
+Branches that extend a row record `:branch-outputs` in slot order and
+`:branch-stages` under the source. A branch-local negation can also use
+this path with an empty output vector. The checks trace the producer and
+the consuming operator separately. When the owner and recipient are the
+same person, their name reaches the next join once. When they differ,
+the aggregate counts both with `:with ?who` and only one without it.
+Forced late declines verify that projection and aggregation can replay
+the source into the ordinary compiled operators. An unsupported string
+predicate inside an arm or an oversized tree uses the general evaluator.
+A malformed plain `or` must report insufficient bindings.
 
 The [generated checks](../../jank/compiler_properties.jank) compare these
 queries with an independent model over renamed variables, shuffled
 clauses, optional fields, single and multiple values, and transaction
-edits. They also record which disk queries reached the fused logical
-probe in direct and prepared execution.
+edits. They also record which disk queries reached a fused logical probe
+or a row extension in direct and prepared execution. The generated
+extension cases include overlapping multivalued labels, two output
+variables, branch-private names, and a join through an emitted reference.
+The checks distinguish a fused aggregate from one that must first
+deduplicate a smaller set of variables.
 
 The bulk collision fixture keeps two unequal projected tuples with the
 same runtime hash. It checks bulk completion through direct and prepared

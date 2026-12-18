@@ -36,7 +36,8 @@
 (defn- event-wrapper [trace name f]
   (fn [& args]
     (let [result (apply f args)]
-      (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection :bulk-set} name)
+      (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection :bulk-set
+                                             :compiled-aggregate :fused-batch} name)
                                  (nil? result))
                           (keyword (str (clojure.core/name name) "-decline")) name))
       result)))
@@ -49,12 +50,18 @@
                       (find-var 'javelin.query.project-rows/execute))
         fused-var (when (find-ns 'javelin.query.fused-projection)
                     (find-var 'javelin.query.fused-projection/execute))
+        aggregate-var (when (find-ns 'javelin.query.aggregate)
+                        (find-var 'javelin.query.aggregate/execute))
+        batch-var (when (find-ns 'javelin.query.fused-aggregate)
+                    (find-var 'javelin.query.fused-aggregate/execute))
         bulk-var (when fused-var (find-var 'javelin.query.fused-projection/bulk-finish))
         drain-var (when bulk-var (find-var 'javelin.query.fused-projection/bulk-drain))
         redefs (cond-> {#'query/q (event-wrapper events :general query/q)
                        #'fused-rows/produce!
                        (fn [db plan emit!]
                          (let [result (produce! db plan emit!)]
+                           (when (seq (get-in plan [:source :extensions]))
+                             (swap! events conj :row-extension))
                            (when (seq (:groups (:anti plan)))
                              (swap! events conj (if (get-in plan [:anti :tree]) :fused-logical :fused-anti)))
                            result))
@@ -65,6 +72,10 @@
                                                   (cpp/jank.runtime.var_get_root project-var)))
                  fused-var (assoc fused-var (event-wrapper events :fused-projection
                                               (cpp/jank.runtime.var_get_root fused-var)))
+                 aggregate-var (assoc aggregate-var (event-wrapper events :compiled-aggregate
+                                                       (cpp/jank.runtime.var_get_root aggregate-var)))
+                 batch-var (assoc batch-var (event-wrapper events :fused-batch
+                                              (cpp/jank.runtime.var_get_root batch-var)))
                  bulk-var (assoc bulk-var (event-wrapper events :bulk-set
                                             (cpp/jank.runtime.var_get_root bulk-var)))
                  drain-var (assoc drain-var (event-wrapper events :bulk-drain
@@ -105,7 +116,9 @@
                (or (get-in selected-plan-alternative [:source :anti-joins]) 0)
                (name (or (get-in selected-plan-alternative [:source :anti-join-method]) :none))
                (or (get-in selected-plan-alternative [:source :logical-probes]) 0)
-               (name (or (get-in selected-plan-alternative [:source :logical-method]) :none))))
+               (name (or (get-in selected-plan-alternative [:source :logical-method]) :none))
+               (or (get-in selected-plan-alternative [:source :branch-stages]) 0)
+               (count (get-in selected-plan-alternative [:source :branch-outputs]))))
       (line! "done"))))
 
 (defn -main [data workload id mode iterations scratch & [diagnostic]]

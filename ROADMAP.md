@@ -85,6 +85,7 @@ M20 improves [owned projection results](#m20-construct-owned-projection-results-
 M21 [bulk-builds owned projection sets](#m21-bulk-build-owned-projection-sets).
 M22 compiles [negation over typed columns](#m22-compile-typed-negation-and-anti-joins).
 M23 adds [disjunctions that filter rows](#m23-compile-disjunctions-as-row-filters).
+M24 lets [branches supply values to later operators](#m24-compose-branches-with-joins-and-aggregates).
 
 ## M0 Measure contention
 
@@ -602,8 +603,8 @@ general evaluator.
 [ADR-0035](doc/adr/0035-logical-filters.md) extends the typed row source
 to evaluate `or` and `or-join` when the outer query already supplies the
 bindings the branches expose. A row passes once even if several branches
-match. Inside `not`, the first match rejects the row. Branches that
-produce new outer bindings still use the general evaluator.
+match. Inside `not`, the first match rejects the row. In M23, branches
+that produced new outer bindings still used the general evaluator.
 
 In the [disjunction benchmark](benchmarks/relations/disjunction.md),
 the nested exclusion returned 26,756 rows from 32,768 readings. Its warm
@@ -611,6 +612,30 @@ median fell from 1,497 ms on M22 to 4.54 ms on M23. Original Datalevin
 took 21.54 ms on the same query. At one million readings, the three
 queries took 103–130 ms on M23 in a single warm run each. The two that
 returned over 800,000 rows used more memory than Datalevin.
+
+## M24 Compose branches with joins and aggregates
+
+[ADR-0036](doc/adr/0036-composable-branches.md) extends a typed row with
+values produced by `or` and `or-join`. A branch can supply a person ID
+to a later join or a number to an aggregate. Several branches can
+produce the same values. Javelin removes those duplicates for each
+input row, then applies the query's usual projection and `:with` rules.
+
+The [composition study](benchmarks/relations/composition.md) reserved
+one query until the compiler was frozen. It combines two branch outputs,
+two joins, a negation and grouped sums and counts. At 32,768 readings
+its warm median fell from 5,850 ms on M23 to 4.00 ms on M24. Original
+Datalevin took 51.55 ms. After a separate check exposed a bug in the
+aggregate sorter, the corrected build repeated the query in 3.89 ms.
+
+Removing three redundant `:with` variables gave the same result on this
+data but took 143.86 ms in one warm call. Both branches look up the
+same single-valued owner attribute. Recognizing that dependency would
+let the compiler skip a second duplicate check.
+
+The gains apply to the newly compiled queries. In the longer
+[control runs](benchmarks/relations/composition.md#controls), the two
+existing negation queries took 1.5–3.5% longer than on M23.
 
 ## How to evaluate a change
 

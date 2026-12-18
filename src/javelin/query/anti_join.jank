@@ -34,6 +34,28 @@
 
 (defn- literal [v] [-1 v])
 
+(defn scalar-env [globals]
+  (into {} (map (fn [[v value]] [v [(literal value) (literal-type value)]])) globals))
+
+(defn compile-pattern
+  "Resolve one forward probe. Operands name an incoming slot, a literal
+   (-1), or a private register (-2 onward). Only :bind writes a register."
+  [columns env [e a v] destination]
+  (let [type (:type (get columns a))
+        [owner owner-type] (if (expr/variable? e) (get env e) [(literal e) "l"])
+        existing (when (expr/variable? v) (get env v))
+        vt (cond (= '_ v) type existing (second existing)
+                 (expr/variable? v) type :else (literal-type v))]
+    (when (and (contains? #{"l" "r" "s"} type)
+               (contains? #{"l" "r"} owner-type)
+               (or (= '_ v) (and vt (compatible? type vt))))
+      (let [bind? (and (expr/variable? v) (nil? existing))
+            term (cond (= '_ v) nil existing (first existing)
+                       bind? [destination 0] :else (literal v))
+            kind (cond (= '_ v) :wild bind? :bind existing :match :else :literal)]
+        [(if bind? (assoc env v [term type]) env)
+         {:attr a :owner owner :term term :kind kind :text? (= type "s")}]))))
+
 (defn- compile-group [columns source globals form]
   (when-let [{:keys [declared patterns]} (parts form)]
     (let [slots (zipmap (:variables source) (range))
@@ -41,13 +63,8 @@
           used (into #{} (mapcat expr/variables) patterns)
           shared (or declared (set/intersection used outer))
           visible (set/union outer (set (keys globals)))
-          env (merge
-                (into {} (map (fn [v] [v [(get slots v) (get (:types source) v)]])) shared)
-                (into {} (map (fn [[v value]] [v [(literal value) (literal-type value)]])) globals))
-          ;; Every operand is [slot literal]. -1 denotes a literal and
-          ;; -2 onward denotes a group-local register.
-          env (into {} (map (fn [[v [slot type]]]
-                              [v [(if (vector? slot) slot [slot 0]) type]])) env)]
+          env (merge (into {} (map (fn [v] [v [[(get slots v) 0] (get (:types source) v)]])) shared)
+                     (scalar-env globals))]
       (when (and (seq (set/intersection (or declared used) visible))
                  (or (nil? declared) (set/subset? declared visible))
                  (every? #(some? (second %)) (vals env)))
@@ -55,23 +72,10 @@
           (if (seq pending)
             (when-let [p (some (fn [[e :as p]]
                                  (when (or (int64/fits? e) (contains? env e)) p)) pending)]
-              (let [[e a v] p
-                    col (get columns a)
-                    type (:type col)
-                    [owner owner-type] (if (expr/variable? e) (get env e) [(literal e) "l"])
-                    existing (when (expr/variable? v) (get env v))
-                    vt (cond (= '_ v) type existing (second existing)
-                             (expr/variable? v) type :else (literal-type v))]
-                (when (and (contains? #{"l" "r" "s"} type)
-                           (contains? #{"l" "r"} owner-type)
-                           (or (= '_ v) (and vt (compatible? type vt))))
-                  (let [bind? (and (expr/variable? v) (nil? existing))
-                        term (cond (= '_ v) nil existing (first existing)
-                                   bind? [(- -2 next-local) 0] :else (literal v))
-                        kind (cond (= '_ v) :wild bind? :bind existing :match :else :literal)
-                        env (if bind? (assoc env v [term type]) env)]
-                    (recur (vec (remove #{p} pending)) env (if bind? (inc next-local) next-local)
-                           (conj out {:attr a :owner owner :term term :kind kind :text? (= type "s")}))))))
+              (when-let [[env step] (compile-pattern columns env p (- -2 next-local))]
+                (recur (vec (remove #{p} pending)) env
+                       (if (= :bind (:kind step)) (inc next-local) next-local)
+                       (conj out step))))
             out))))))
 
 (defn plan [columns source forms globals]
@@ -114,6 +118,14 @@
 (defn logical? [form]
   (and (seq? form) (contains? '#{not not-join or or-join and} (first form))))
 
+(defn- declaration? [op decl]
+  (when (and (vector? decl) (seq decl))
+    (let [required? (and (= op 'or-join) (vector? (first decl)))
+          names (if required? (concat (first decl) (rest decl)) decl)]
+      (and (or (not required?) (seq (first decl)))
+           (every? expr/variable? names)
+           (= (count names) (count (set names)))))))
+
 (defn- logical-attrs [form depth remaining]
   (when (and (< depth 64) (pos? (swap! remaining dec)))
     (cond
@@ -124,8 +136,7 @@
             decl (when explicit? (second form))
             args (if explicit? (drop 2 form) (rest form))
             attrs (map #(logical-attrs % (inc depth) remaining) args)]
-        (when (and (or (not explicit?) (and (vector? decl) (seq decl)
-                                             (every? expr/variable? decl)))
+        (when (and (or (not explicit?) (declaration? op decl))
                    (seq args) (every? some? attrs))
           (into #{} (mapcat identity) attrs)))
       :else nil)))

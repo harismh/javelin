@@ -1,0 +1,178 @@
+(ns composable-branches-checks
+  (:include "filesystem")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.fused-rows :as fused]
+            [javelin.query.fused-aggregate :as aggregate]
+            [javelin.query.fused-projection :as projection]
+            [javelin.query.spill :as spill]))
+
+(def schema
+  {:group/points {:db/valueType :db.type/long}
+   :group/marker {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+   :group/lead {:db/valueType :db.type/ref}
+   :group/member {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :group/sponsor {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :person/weight {:db/valueType :db.type/long}
+   :person/region {:db/valueType :db.type/string}
+   :person/role {:db/valueType :db.type/string}
+   :person/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+   :person/check {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}})
+
+(def entities
+  [{:db/id 1 :person/weight 2 :person/region "west" :person/tag ["x" "東京"]
+    :person/role "x" :person/check [1 2]}
+   {:db/id 2 :person/weight 4 :person/region "east" :person/tag ["x" "y"]
+    :person/role "x" :person/check [1]}
+   {:db/id 3 :person/weight 6 :person/region "east" :person/tag ["z"]
+    :person/role "z" :person/check [2]}
+   {:db/id 4 :person/weight 8 :person/region "west" :person/tag ["z"]
+    :person/role "x" :person/check [1]}
+   {:db/id 99 :group/marker (vec (range 4097)) :group/member [1]}
+   {:db/id 100 :group/points 10 :group/lead 1 :group/member [1 2 3]
+    :group/sponsor [1 2] :group/marker [7]}
+   {:db/id 101 :group/points 20 :group/lead 1 :group/member [2 4] :group/sponsor [3]}
+   {:db/id 102 :group/points 10 :group/lead 2 :group/member [3 4] :group/sponsor [4]}])
+
+;; The first arm shadows the outer ?lead. Its negation must read the
+;; current witness, and only the exported pair participates in the union.
+(def pairs
+  '{:find [?g ?p ?tag ?w]
+    :in [$ ?banned ?floor]
+    :where [[?g :group/points ?score] [?g :group/lead ?lead]
+            (or-join [?g ?p ?tag]
+              (and [?g :group/member ?p] [?p :person/tag ?tag]
+                   [?p :person/check ?lead] (not [?lead :person/region ?banned]))
+              (and [?g :group/sponsor ?p] [?p :person/tag ?tag]))
+            [?p :person/weight ?w] [(>= ?w ?floor)]]})
+
+(def groups (assoc pairs :find '[?tag (sum ?w) (count ?p)] :with '[?g] :order-by '[?tag]))
+(def total (assoc pairs :find '[(sum ?w) .] :with '[?p ?g ?tag]))
+(def size (assoc pairs :find '[(count ?tag) .] :with '[?p ?g]))
+(def chained
+  '[:find ?g ?p ?tag ?w :in $ ?banned
+    :where [?p :person/weight ?w]
+           (not [?p :person/region ?banned])
+           (or [?p :person/tag ?tag] [?p :person/role ?tag])
+           (or [?g :group/member ?p] [?g :group/sponsor ?p])
+           [?g :group/points _]])
+(def nested
+  '[:find ?g ?tag :where [?g :group/points _]
+    (or-join [?g ?tag]
+      (and (or [?g :group/member ?p] [?g :group/sponsor ?p])
+           (not-join [?p] [?p :person/check ?who] (not [?who :person/region "west"]))
+           [?p :person/tag ?tag])
+      (and [?g :group/lead ?p] [?p :person/role ?tag]))])
+(def repeated-tag
+  '[:find ?g ?p ?tag :where [?g :group/points _]
+    (or-join [[?g] ?p ?tag]
+      (and [?g :group/member ?p] [?p :person/role ?tag])
+      (and [?g :group/sponsor ?p] [?p :person/role ?tag]))
+    [?p :person/tag ?tag]])
+
+(defn- check! [db expected?]
+  ;; The large marker column belongs only to late-retry! below.
+  (let [facts (mapv (juxt :e :a :v) (remove #(= :group/marker (:a %)) (d/datoms db :eav)))]
+    (doseq [[form args] [[pairs ["west" 0]] [pairs ["east" 4]] [pairs ["absent" 10]]
+                         [groups ["west" 0]] [total ["east" 2]] [size ["west" 20]]
+                         [chained ["west"]] [nested []] [repeated-tag []]
+                         [(assoc pairs :find '[?tag] :with '[?g] :order-by '[?tag]) ["west" 0]]
+                         [(assoc pairs :find '[(count ?tag)]) ["west" 0]]]]
+      (let [visits (atom 0) produce fused/produce!
+            expected (with-redefs [query/bounded-plan (constantly nil)]
+                       (apply query/q form facts args))]
+        (with-redefs [fused/produce! (fn [db plan accept!]
+                                       (let [r (produce db plan accept!)]
+                                         (when (seq (get-in plan [:source :extensions]))
+                                           (swap! visits inc))
+                                         r))]
+          (assert (= expected (apply d/q form db args)))
+          (assert (= expected (d/execute-prepared (d/prepare-q db form) db args))))
+        (assert (= (if expected? 2 0) @visits))
+        (with-redefs [projection/execute (constantly nil) aggregate/execute (constantly nil)]
+          (assert (= expected (apply d/q form db args))))))))
+
+(defn- late-retry! [db]
+  ;; A 40-byte tuple budget admits the first 4097 singleton unions. The
+  ;; following binding needs three distinct outputs. No partial set escapes.
+  (let [form '[:find ?g ?marker ?p :where [?g :group/marker ?marker]
+               (or [?g :group/member ?p] [?g :group/sponsor ?p])]
+        expected (into #{[100 7 1] [100 7 2] [100 7 3]} (map #(vector 99 % 1)) (range 4097))
+        produce fused/produce! generic query/q
+        batches (atom []) retries (atom 0)]
+    (binding [spill/*options* {:budget-bytes 40}]
+      (with-redefs [fused/produce! (fn [db plan accept!]
+                                     (produce db plan (fn [ptr n]
+                                                        (accept! ptr n)
+                                                        (swap! batches conj n))))
+                    query/q (fn [& args] (swap! retries inc) (apply generic args))]
+        (assert (= expected (d/q form db)))))
+    (assert (= [4096] @batches))
+    (assert (= 1 @retries))
+    ;; An early predicate should avoid the overflowing expansion entirely.
+    (binding [spill/*options* {:budget-bytes 40}]
+      (with-redefs [query/q (fn [& _] (throw (ex-info "Unexpected fallback" {})))]
+        (assert (= 4097 (count (d/q (conj form '[(< ?g 100)]) db))))))))
+
+(defn- distinct-groups! [base]
+  ;; Group 99 supplies 4097 markers for each of two labels. In group 100
+  ;; two different people emit "x" for marker 7. Dropping ?p from the basis
+  ;; must collapse those rows only after the join and before aggregation.
+  (let [db (d/open-column-db base)
+        form '[:find ?tag (sum ?marker) (count ?g)
+               :where [?g :group/marker ?marker]
+                      (or-join [?g ?p ?tag]
+                        (and [?g :group/member ?p] [?p :person/tag ?tag])
+                        (and [?g :group/sponsor ?p] [?p :person/role ?tag]))
+                      [?p :person/weight ?weight] [(>= ?weight 2)]
+               :order-by ?tag]
+        expected [["x" 8390663 4098] ["y" 7 1] ["z" 7 1] ["東京" 8390663 4098]]]
+    (try
+      (let [plan (:selected-plan-alternative (d/explain {} form db))
+            prepared (d/prepare-q db form)]
+        (assert (= :compiled-aggregate (:method plan)))
+        (assert (:distinct-basis? plan))
+        (assert (= :row-extension (get-in plan [:source :logical-method])))
+        (assert (= expected (d/q form db)))
+        (binding [spill/*options* {:budget-bytes 262144 :fan-in 3}]
+          (assert (= expected (d/execute-prepared prepared [])))))
+      (finally (d/close-db db)))))
+
+(assert (seq (first *command-line-args*)))
+(let [root (io/create-staging! (str (first *command-line-args*) "/composable-branches"))
+      base (str root "/base") path (str root "/db")]
+  (try
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source entities)
+      (d/with-conn [conn (d/create-conn path schema)]
+        (let [metadata (d/export-columns! @source base)]
+          (distinct-groups! base)
+          (d/fill-transactional-columns! conn base metadata))
+        (let [old (d/db conn) prepared (d/prepare-q old pairs)
+              plan (:selected-plan-alternative (d/explain {} groups old "west" 0))]
+          (assert (= :fused-batch (:kernel plan)))
+          (assert (= :row-extension (get-in plan [:source :logical-method])))
+          (assert (= '[?p ?tag] (get-in plan [:source :branch-outputs])))
+          (assert (= '#{?g ?p ?tag} (:basis plan)))
+          (assert (= [["x" 6 2] ["y" 4 1] ["z" 26 4] ["東京" 2 1]] (d/q groups old "west" 0)))
+          (assert (= 38 (d/q total old "west" 0)))
+          (assert (= 8 (d/q size old "west" 0)))
+          ;; An integer literal cannot be treated as a pooled string
+          ;; pointer by the comparison attached to the last step.
+          (let [mixed (conj repeated-tag '[(= ?tag 1)])]
+            (with-redefs [fused/produce! (fn [& _] (throw (ex-info "Unexpected typed scan" {})))]
+              (assert (= #{} (d/q mixed old)))))
+          (late-retry! old)
+          (check! old true)
+          (d/transact! conn [[:db/add 1 :person/role "東京"] [:db/retract 2 :person/tag "y"]
+                             [:db/add 101 :group/sponsor 2] [:db/add 4 :person/check 2]])
+          (check! (d/db conn) true)
+          (doseq [args [["east" 4] ["west" 2] ["west" 9]]]
+            (assert (= (apply d/q pairs (d/db conn) args) (d/execute-prepared prepared args)))
+            (assert (= (apply d/q pairs old args) (d/execute-prepared prepared old args))))
+          (d/compact-transactional-columns! conn)
+          (check! old false)
+          (check! (d/db conn) true))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path root)))))
+(println "composable branch checks passed")
