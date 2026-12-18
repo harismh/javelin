@@ -165,6 +165,16 @@
             (or-join [?p ?label] [?p :post/tag ?label]
                      (and [?p :post/owner ?a] [?a :person/kind ?label]))]
     :args :none}
+   {:id :or-with-label
+    :form '[:find (sum ?score) (count ?p) :with ?label :where [?p :post/score ?score]
+            (or-join [?p ?label] [?p :post/tag ?label]
+                     (and [?p :post/owner ?a] [?a :person/kind ?label]))]
+    :args :none}
+   {:id :or-shared-score
+    :form '[:find (sum ?score) (count ?score) :where [?p :post/score ?score]
+            (or-join [?p ?label] [?p :post/tag ?label]
+                     (and [?p :post/owner ?a] [?a :person/kind ?label]))]
+    :args :none}
    {:id :or-owner
     :form '[:find ?p ?kind :in $ ?wanted :where [?p :post/score _]
             (or-join [?p ?a] (and [?p :post/owner ?a] [?p :post/tag ?wanted])
@@ -207,6 +217,11 @@
     :args :none}
    {:id :or-cardinality
     :form '[:find (sum ?score) (count ?p) :where [?p :post/score ?score]
+            (or (and [?p :post/tag ?label] [?p :post/owner _])
+                (and [?p :post/tag ?label] [?p :post/score _]))]
+    :args :none}
+   {:id :or-cardinality-live
+    :form '[:find (sum ?score) (count ?p) :with ?label :where [?p :post/score ?score]
             (or (and [?p :post/tag ?label] [?p :post/owner _])
                 (and [?p :post/tag ?label] [?p :post/score _]))]
     :args :none}])
@@ -360,8 +375,17 @@
       (:or-hidden :or-different)
       (let [scores (keep :score posts)]
         (if (seq scores) [[(reduce + 0 scores) (count scores)]] []))
+      :or-with-label
+      (let [scores (keep #(nth % 2) labels)]
+        (if (seq scores) [[(reduce + 0 scores) (count scores)]] []))
+      :or-shared-score
+      (let [scores (set (keep :score posts))]
+        (if (seq scores) [[(reduce + 0 scores) (count scores)]] []))
       :or-cardinality
       (let [scores (keep :score (filter #(seq (:tags %)) posts))]
+        (if (seq scores) [[(reduce + 0 scores) (count scores)]] []))
+      :or-cardinality-live
+      (let [scores (for [{:keys [score tags]} posts :when (some? score) _ tags] score)]
         (if (seq scores) [[(reduce + 0 scores) (count scores)]] []))
       :or-mixed (->> labels (filter #(some? (nth % 2))) (group-by second)
                      (map (fn [[label xs]] [label (reduce + 0 (map #(nth % 2) xs)) (count xs)]))
@@ -402,6 +426,7 @@
                       (let [observed (volatile! nil)
                             probe (volatile! nil)
                             dependencies (volatile! nil)
+                            liveness (volatile! nil)
                             execute projection/execute
                             execute-fused fused/execute
                             sum aggregate/execute
@@ -435,7 +460,10 @@
                                               (let [result (produce! db plan emit!)]
                                                 (when (seq (get-in plan [:source :extensions]))
                                                   (vreset! probe :row-extension)
-                                                  (vreset! dependencies (count (get-in plan [:source :dependencies]))))
+                                                  (vreset! dependencies (count (get-in plan [:source :dependencies])))
+                                                  (vreset! liveness
+                                                    [(count (mapcat :outputs (get-in plan [:source :extensions])))
+                                                     (count (get-in plan [:source :pruned-outputs]))]))
                                                 (when (seq (:groups (:anti plan)))
                                                   (vreset! probe (if (get-in plan [:anti :tree])
                                                                    :fused-logical :fused-anti)))
@@ -444,9 +472,10 @@
                               (f))
                             _ (when (and (= :row-extension @probe) @observed)
                                 (observe! :extensions [phase id path @observed])
-                                (when (contains? #{:or-mixed :or-page :or-different :or-cardinality} id)
-                                  (let [many? (and (= :or-cardinality id) (:many? case))
-                                        key (if many? :or-many id)]
+                                (observe! :liveness [phase id path @liveness])
+                                (when (contains? #{:or-mixed :or-page :or-different :or-cardinality :or-cardinality-live} id)
+                                  (let [many? (and (contains? #{:or-cardinality :or-cardinality-live} id) (:many? case))
+                                        key (if many? (if (= id :or-cardinality) :or-many :or-many-live) id)]
                                     (observe! :dependencies [phase key path @observed @dependencies])))
                                 (when (some? *case-seed*)
                                   (observe! :extension-seeds *case-seed*)))
@@ -753,20 +782,30 @@
         (when (or (and (= seed 1701) (<= 2 n)) (and all-disk? (<= 100 n)))
           (doseq [phase [:disk-before :disk-after :disk-compact]
                   path [:direct :prepared]
-                  [id sink deps] (cond-> [[:or-mixed :fused-aggregate 1]
-                                          [:or-page :fused 1]
-                                          [:or-different :compiled-aggregate 0]]
+                  [id sink deps] (cond-> [[:or-mixed :fused-aggregate 0]
+                                          [:or-page :fused 0]
+                                          [:or-different :fused-aggregate 0]]
                                    (and all-disk? (<= 100 n))
-                                   (into [[:or-many :compiled-aggregate 0]
-                                          [:or-cardinality :fused-aggregate 1]]))]
+                                   (into [[:or-many :fused-aggregate 0]
+                                          [:or-cardinality :fused-aggregate 0]
+                                          [:or-many-live :fused-aggregate 0]
+                                          [:or-cardinality-live :fused-aggregate 1]]))]
             (let [event [phase id path sink deps]]
               (when-not (contains? (:dependencies @evidence) event)
                 (throw (ex-info "Generated query missed its dependency proof or execution path"
                                 {:expected event})))))
           (doseq [phase [:disk-before :disk-after :disk-compact]
                   path [:direct :prepared]
-                  id [:or-output :or-local-dependency :or-labels :or-sum :or-hidden :or-owner :or-scope :or-pair]]
-            (let [sink (case id :or-sum :fused-aggregate :or-hidden :compiled-aggregate :fused)
+                  [id widths] [[:or-hidden [0 1]] [:or-shared-score [0 1]]
+                               [:or-with-label [1 0]] [:or-different [0 1]]
+                               [:or-page [0 1]] [:or-mixed [1 1]]]]
+            (let [event [phase id path widths]]
+              (when-not (contains? (:liveness @evidence) event)
+                (throw (ex-info "Generated query missed its liveness proof" {:expected event})))))
+          (doseq [phase [:disk-before :disk-after :disk-compact]
+                  path [:direct :prepared]
+                  id [:or-output :or-local-dependency :or-labels :or-sum :or-hidden :or-with-label :or-shared-score :or-owner :or-scope :or-pair]]
+            (let [sink (case id :or-sum :fused-aggregate :or-hidden :fused-aggregate :or-with-label :fused-aggregate :or-shared-score :compiled-aggregate :fused)
                   event [phase id path sink]]
               (when-not (contains? (:extensions @evidence) event)
                 (throw (ex-info "Generated query missed its branch execution path" {:expected event}))))))
@@ -785,6 +824,7 @@
                           :fused-logical (:fused-logical @evidence)
                           :extensions (:extensions @evidence)
                           :dependencies (:dependencies @evidence)
+                          :liveness (:liveness @evidence)
                           :branch-scope (:branch-scope @evidence)
                           :compiled-projections (:compiled-projections @evidence)
                           :fused-projections (:fused-projections @evidence)}

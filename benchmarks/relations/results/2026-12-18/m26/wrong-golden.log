@@ -1,0 +1,22 @@
+{:path [:branch-distinct :source :pruned-outputs 0], :expected ?other, :actual ?who}
+#error {
+ :cause "Compiler plan verification mismatch"
+ :data {:reason :golden, :differences [{:path [:branch-distinct :source :pruned-outputs 0], :expected ?other, :actual ?who}]}
+ :via
+ [{:at ["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "jank" 1], :message "Compiler plan verification mismatch", :data {:reason :golden, :differences [{:path [:branch-distinct :source :pruned-outputs 0], :expected ?other, :actual ?who}]}}]
+ :trace
+ [["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "jank" 1]
+  ["_clojure_core$ex_info_32867_2 + 43" "jank" 1]
+  ["compiler.plan.checks/check! (arity 3)" "compiler_plans.jank" 263]
+  ["object_ref::call" "oref.hpp" 0]
+  ["compiler.plan.checks/check-plans! (arity 3)" "compiler_plans.jank" 678]
+  ["object_ref::call" "oref.hpp" 582]
+  ["compiler.plan.checks/run-checks! (arity 3)" "compiler_plans.jank" 688]
+  ["jank::evaluate::eval(expr::let_ref) + 155" "jank" 1]
+  ["jank::evaluate::eval(expression_ref) + 299" "jank" 1]
+  ["jank::runtime::context::eval_string(jtl::immutable_string const&, jank::read::source_position const&) const + 479" "jank" 1]
+  ["jank::runtime::context::eval_file(jtl::immutable_string const&) + 291" "jank" 1]
+  ["jank::run() + 603" "jank" 1]
+  ["main::$_0::__invoke(int, char const**) + 1015" "jank" 1]
+  ["_jank_init_dynamic + 203" "jank" 1]
+  ["dyld4::prepare(dyld4::APIs&, mach_o::UnsafeHeader const*) + 4391" "dyld" 1]]}

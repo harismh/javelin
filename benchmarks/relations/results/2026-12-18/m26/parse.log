@@ -1,0 +1,14 @@
+2026-12-18 17:27:21 JST
+1 direct hidden-alternatives m25
+Traceback (most recent call last):
+  File "<repo>/target/jank/m26/sol/runner.py", line 224, in <module>
+    main()
+    ~~~~^^
+  File "<repo>/target/jank/m26/sol/runner.py", line 215, in main
+    rows = trial(args, engine, case, mode, repeat)
+  File "<repo>/target/jank/m26/sol/runner.py", line 72, in trial
+    rows, _ = bounded.read_trial(command, cwd, log, args.iterations, Path(folder))
+              ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<repo>/benchmarks/bounded/run.py", line 122, in read_trial
+    raise RuntimeError(f"Incomplete benchmark trial in {log_dir} (exit {proc.returncode})")
+RuntimeError: Incomplete benchmark trial in <repo>/target/jank/m26/sol/m25-32768/1-direct-hidden-alternatives-m25 (exit 0)

@@ -62,8 +62,9 @@
   (let [bound (set (keys env))]
     (some (fn [clause]
             (when (ready? bound pending clause)
-              (when-let [result (compile! clause)]
-                [(vec (remove #{clause} pending)) result])))
+              (let [later (vec (remove #{clause} pending))]
+                (when-let [result (compile! clause later)]
+                  [later result]))))
           (sort-by #(if (= :pattern (:kind %)) 0 1) pending))))
 
 (defn- compile-body [ctx env targets clauses]
@@ -72,7 +73,7 @@
       [env out]
       (when-let [[later [after node]]
                  (next-clause env pending
-                   (fn [clause]
+                   (fn [clause _]
                      (let [start @(:registers ctx)
                            result (compile-node ctx env targets clause)]
                        (when-not result (reset! (:registers ctx) start))
@@ -116,33 +117,38 @@
       (let [paths (step {} node)]
         (into {} (keep (fn [[i v]] (when-let [path (paths i)] [v path]))) exports)))))
 
-(defn- append-logical [columns globals source env clause]
+(defn- append-logical [columns globals source env clause live]
   (let [ctx {:columns columns :globals (set (keys globals)) :registers (atom 0)}
-        vars (if (= :disjunction (:kind clause)) (outputs clause (set (keys env))) [])
         start (count (:variables source))]
     (when-let [[after node] (compile-node ctx env {} clause)]
       ;; The logical attribute walk already limits plans to 64 nodes.
       ;; Check register usage separately before installing native operands.
       (when (<= @(:registers ctx) 64)
-        (let [types (into {} (map (fn [v] [v (second (get after v))])) vars)
+        ;; Compile the complete arms first. A local binding can still feed
+        ;; another probe even if the row never needs to carry it. An empty
+        ;; export lets the native loop stop at the first complete witness.
+        (let [out (if (= :disjunction (:kind clause)) (outputs clause (set (keys env))) [])
+              vars (filterv live out)
+              types (into {} (map (fn [v] [v (second (get after v))])) vars)
               stage {:node node :outputs vars :start start
                      :slots (mapv #(first (first (get after %))) vars)}
+              ;; A pruned sibling is no longer a valid determinant.
               deps (if (seq vars) (branch-dependencies columns (:variables source) stage) {})
               slots (map-indexed (fn [i v] [v [[(+ start i) 0] (types v)]]) vars)]
           [(into env slots)
            (-> source
                (update :steps conj [{:extension (count (:extensions source))} []])
                (update :extensions conj stage)
+               (update :pruned-outputs into (remove live out))
                (update :variables into vars)
                (update :types merge types)
-               ;; The stage still deduplicates its full tuple for each input.
-               ;; Only the key needed to identify the resulting row shrinks.
+               ;; The stage deduplicates the live tuple for each input.
                (update :dependencies merge deps)
                (update :basis into (remove deps vars)))])))))
 
-(defn- extend-source [columns globals base clauses predicates]
+(defn- extend-source [columns globals base clauses predicates needed]
   (let [incoming (map-indexed (fn [i v] [v [[i 0] (get (:types base) v)]]) (:variables base))]
-    (loop [source (assoc base :extensions [])
+    (loop [source (assoc base :extensions [] :pruned-outputs [])
            env (into (anti/scalar-env globals) incoming)
            pending clauses tests (mapv first predicates)]
       ;; Check each predicate as soon as its operands are available, before
@@ -155,22 +161,27 @@
           (when (empty? tests) source)
           (when-let [[later [after extended]]
                      (next-clause env pending
-                       (fn [clause]
+                       (fn [clause later]
                          (if (= :pattern (:kind clause))
                            (append-probe columns source env (:terms clause))
-                           (append-logical columns globals source env clause))))]
+                           ;; A fresh output is live if the consumer needs it
+                           ;; or a later clause can read it. Only exposed names
+                           ;; cross logical scopes, including implicit not.
+                           (append-logical columns globals source env clause
+                             (into needed (mapcat #(or (:exposed %) (:binds %))) later)))))]
             (recur extended after later tests)))))))
 
 (defn plan
   "Start with an ordinary typed anchor. Subsequent joins can depend on
    outputs of any previous logical stage. Only the immutable instructions
    and schema are retained, never the prepared query context or mappings."
-  [{:keys [columns] :as db} {:keys [patterns predicates negations globals attrs]}]
+  [{:keys [columns] :as db} {:keys [patterns predicates negations globals attrs query bindings]}]
   (when (and (seq negations) (<= 1 (count patterns) 24))
     (let [;; Reuse the evaluator's validation, exposed names and dependency
           ;; sets, including the checks for underspecified disjunctions.
           form {:where (into patterns negations) :in (into '[$] (keys globals))}
           clauses (:clauses (query/prepare form (into [db] (vals globals))))
+          needed (expr/variables [(:find query) (:with query) (:order-by query) bindings predicates])
           targets (set (map #(nth % 2) patterns))
           anchors (remove #(contains? targets (first %)) patterns)
           schema (into {} (map (fn [a] [a [(get-in columns [a :type])
@@ -178,6 +189,6 @@
       (some (fn [anchor]
               (when-let [base (rows/plan db [anchor] [])]
                 (let [pending (filterv #(not= anchor (:form %)) clauses)]
-                  (extend-source columns globals (assoc base :schema schema) pending predicates))))
+                  (extend-source columns globals (assoc base :schema schema) pending predicates needed))))
             (sort-by (fn [[_ a _]] (let [c (get columns a)] (or (:owner-count c) (:count c))))
                      anchors)))))

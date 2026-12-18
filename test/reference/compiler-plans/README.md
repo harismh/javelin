@@ -51,10 +51,14 @@ reported by the source and the one used by its consumer. The source
 also reports `:dependencies` when all arms agree on a single-valued
 lookup. The mixed pair retains the varying metric. The page orders
 by post alone even though each arm binds a hidden label through a
-different local name. A varying person can still determine their
-label. If a query hides the post itself or two arms get the person
-from different attributes, the checks require the exact distinct
-fold to finish before the compiled aggregate returns.
+different local name. M26 removes unused branch exports from the
+row and records them in `:pruned-outputs`. An empty `:branch-outputs`
+vector still records a row extension. It contributes at most one
+row per matching input. A varying person can still determine a live
+label when the aggregate requests both. Hiding the person output lets
+the fused aggregate run when the post is retained. If the query hides
+the post itself, the exact distinct fold must finish before the
+compiled aggregate returns.
 
 The [generated checks](../../jank/compiler_properties.jank) compare these
 queries with an independent model over renamed variables, shuffled
@@ -64,11 +68,14 @@ or a row extension in direct and prepared execution. The generated
 extension cases include overlapping multivalued labels, two output
 variables, branch-private names, and a join through an emitted reference.
 The checks distinguish a fused aggregate from one that must first
-deduplicate a smaller set of variables. They record how many outputs
-were proven on the actual row source. The same tag lookup shared by
-both arms is deterministic in a single-valued schema and can produce
-multiple answers in a multivalued schema. A 100-case all-disk run
-requires both routes before and after edits and after compaction.
+deduplicate a smaller set of variables. They record proven dependencies
+and the counts of live and pruned exports on the executed source.
+The same tag lookup shared by both arms is deterministic in a
+single-valued schema and can produce multiple answers in a multivalued
+schema. A live tag requested by `:with` keeps those multiplicities.
+An aggregate that keeps a score shared across posts still needs exact
+distinct. A 100-case all-disk run requires these routes before and
+after edits and after compaction.
 
 The bulk collision fixture keeps two unequal projected tuples with the
 same runtime hash. It checks bulk completion through direct and prepared

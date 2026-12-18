@@ -49,7 +49,8 @@
                                               aggregate/execute)
                   projection/execute (observed events #(-> % second projection/describe :projection-strategy)
                                                projection/execute)]
-      (assert (= expected (run))))
+      (let [actual (run)]
+        (assert (= expected actual) [expected actual @events])))
     (assert (= [operator] @events) [operator @events])))
 
 (defn- check! [db form args basis deps operator]
@@ -72,25 +73,29 @@
   (let [basis '#{?i ?cost} deps '{?owner [?i :item/owner]}]
     (assert (= [["alpha" 40 3] ["beta" 70 2]]
                (check! db totals [0] basis deps :fused-batch)))
-    (check! db (assoc totals :find '[?name (count ?i)]) [0] basis deps :distinct)
+    ;; A filter can read a branch value that the aggregate omits. Different
+    ;; qualifying costs must still count the same item just once.
+    (check! db (-> totals (assoc :find '[?name (count ?i)])
+                   (update :where conj '[(>= ?cost 10)])) [0] basis deps :distinct)
     (check! db (assoc totals :find '[?i ?cost ?name] :order-by '[?i ?cost] :limit [3])
             [0] basis deps :bounded-top-k))
   ;; Both private aliases lead to the same owner. Multiple reviewer
   ;; witnesses, nested unions and a second stage still give one row per item.
   (check! db
-    '[:find (count ?i) :where [?i :item/score _]
+    '{:find [?name (count ?i)] :order-by [?name] :where [[?i :item/score _]
       (or-join [[?i] ?team]
         (and [?i :item/owner ?a] [?a :person/team ?team] [?i :item/reviewer ?w])
         (and (or [?i :item/owner ?b]
                  (and [?i :item/owner ?b] (not [?b :person/team 13])))
              [?b :person/team ?team]))
-      (or [?team :team/name ?name] (and [?team :team/name ?name] [?team :team/name _]))]
+      (or [?team :team/name ?name] (and [?team :team/name ?name] [?team :team/name _]))]}
     [] '#{?i} '{?team [?i :item/owner :person/team] ?name [?team :team/name]} :fused-batch)
   ;; The exported person varies. Only the team follows a common lookup.
   (let [people '{:find [?i ?p]
                  :where [[?i :item/score _]
                          (or (and [?i :item/reviewer ?p] [?p :person/team ?team])
-                             (and [?i :item/owner ?p] [?p :person/team ?team]))]}
+                             (and [?i :item/owner ?p] [?p :person/team ?team]))
+                         [(< ?p ?team)]]}
         basis '#{?i ?p} deps '{?team [?p :person/team]}
         expected (check! db people [] basis deps :stream-owned)
         events (atom [])]
@@ -106,7 +111,8 @@
   (check! db
     '[:find (count ?i) :where [?i :item/score _]
       (or (and [?i :item/reviewer ?p] [?p :person/partner ?q] [?q :person/partner ?p])
-          (and [?i :item/reviewer ?q] [?q :person/partner ?p] [?p :person/partner ?q]))]
+          (and [?i :item/reviewer ?q] [?q :person/partner ?p] [?p :person/partner ?q]))
+      [(not= ?p ?q)]]
     [] '#{?i ?p ?q} nil :distinct)
   ;; Different owners, shadowed names, a private multivalued hop and one
   ;; disagreeing nested arm each allow multiple tuples per input.
@@ -124,7 +130,7 @@
                (and [?i :item/reviewer ?b] [?b :person/team ?t]))]
            '[:find (count ?i) :where [?i :item/score _]
              (or [?i :item/owner ?t] (or [?i :item/owner ?t] [?i :item/alternate ?t]))]]]
-    (check! db form [] '#{?i ?t} nil :distinct)))
+    (check! db (conj form '[(> ?t 0)]) [] '#{?i ?t} nil :distinct)))
 
 (defn- check-many! [root prepared]
   ;; Reuse the prepared query against a different physical schema. The

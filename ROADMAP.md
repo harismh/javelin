@@ -87,6 +87,7 @@ M22 compiles [negation over typed columns](#m22-compile-typed-negation-and-anti-
 M23 adds [disjunctions that filter rows](#m23-compile-disjunctions-as-row-filters).
 M24 lets [branches supply values to later operators](#m24-compose-branches-with-joins-and-aggregates).
 M25 [infers functional dependencies across branches](#m25-infer-functional-dependencies-across-branches).
+M26 [prunes unused branch outputs](#m26-prune-unused-branch-outputs).
 
 ## M0 Measure contention
 
@@ -657,10 +658,32 @@ In a final comparison with 100 warm calls per query, M25 took
 ran slower on M25 in the first two comparisons and faster in the
 last, so its performance change remains uncertain.
 
-When branches could produce different values and the query omitted
-them, the aggregate still had to remove duplicates. At one million
+When two branches produced different values that the query ignored,
+M25 sent both to the aggregate for duplicate removal. At one million
 readings that query took 12.64 seconds on M25 and 373 ms on Datalevin
 in one warm call each.
+
+## M26 Prune unused branch outputs
+
+[ADR-0038](doc/adr/0038-branch-liveness.md) describes how the compiler
+decides which values need to leave a branch. To count films with a
+writer or director, the first matching credit is enough. Add
+`:with ?person` and each distinct person must contribute to the count
+for that film. A later join on `?person` also needs the binding, even
+when the result omits it.
+
+In the [liveness study](benchmarks/relations/liveness.md), the query
+that discarded the branch value took 2.59 ms on M26, down from
+113.66 ms on M25 at 32,768 readings. Original Datalevin took 31.88 ms.
+Two queries held back until the compiler was frozen improved from
+219.81 to 3.20 ms and from 106.28 to 3.17 ms. These are warm medians.
+
+At one million readings the original query took 12.99 seconds on a
+fresh run of M25, 38.45 ms on M26 and 391 ms on Datalevin. Different
+readings can still share the same tag and rank. Counting each such
+pair once required duplicate removal across input rows and took
+787 ms on M26 and 614 ms on Datalevin. Each million-reading result
+comes from one warm call.
 
 ## How to evaluate a change
 

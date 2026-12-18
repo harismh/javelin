@@ -1,0 +1,46 @@
+[{:id :heldout-gate
+  :source :columns
+  :ordered? true
+  :args [36]
+  :form [:find ?tag (sum ?rank) (count ?e) :in $ ?cap
+         :where [?e :reading/rank ?rank] [(< ?rank ?cap)]
+                [?e :reading/tag ?tag]
+                (or-join [?e ?w]
+                  (and [?e :reading/units ?w] (not [?e :reading/tag "tag-8"]))
+                  (and [?e :reading/owner ?p] [?p :person/region "north"] [?e :reading/rank ?w]))
+         :order-by ?tag]}
+ {:id :heldout-join
+  :source :columns
+  :ordered? true
+  :args [74]
+  :form [:find ?label (count ?sample) (sum ?score) :in $ ?cut
+         :where [?sample :reading/rank ?score] [(> ?score ?cut)]
+                (or-join [?sample ?token ?person]
+                  (and [?sample :reading/owner ?person] [?sample :reading/units ?token]
+                       (not [?person :person/region "east"]))
+                  (and [?sample :reading/tag "tag-9"] [?sample :reading/rank ?token]
+                       [?sample :reading/owner ?person]))
+                [?person :person/group ?group] [?group :group/label ?label]
+         :order-by ?label]}
+ {:id :with-witness
+  :source :columns
+  :ordered? true
+  :args [36]
+  :form [:find ?tag (sum ?rank) (count ?e) :with ?w :in $ ?cap
+         :where [?e :reading/rank ?rank] [(< ?rank ?cap)]
+                [?e :reading/tag ?tag]
+                (or-join [?e ?w]
+                  (and [?e :reading/units ?w] (not [?e :reading/tag "tag-8"]))
+                  (and [?e :reading/owner ?p] [?p :person/region "north"] [?e :reading/rank ?w]))
+         :order-by ?tag]}
+ {:id :shared-ranks
+  :source :columns
+  :ordered? true
+  :args [36]
+  :form [:find ?tag (sum ?rank) (count ?rank) :in $ ?cap
+         :where [?e :reading/rank ?rank] [(< ?rank ?cap)]
+                [?e :reading/tag ?tag]
+                (or-join [?e ?w]
+                  (and [?e :reading/units ?w] (not [?e :reading/tag "tag-8"]))
+                  (and [?e :reading/owner ?p] [?p :person/region "north"] [?e :reading/rank ?w]))
+         :order-by ?tag]}]

@@ -218,7 +218,7 @@
         source (assoc :source
                  (cond-> (fields source [:method :strategy :order :root :anchor :variables
                                         :anti-joins :anti-join-method :logical-probes :logical-method
-                                        :branch-outputs :branch-stages])
+                                        :branch-outputs :branch-stages :pruned-outputs])
                    (:branch-stages source) (assoc :basis (vec (sort (:basis source))))
                    (:dependencies source) (assoc :dependencies (ordered-map (:dependencies source)))))))))
 
@@ -391,13 +391,15 @@
              [:branch-pair branch-pair #{[20 10 "Ada"] [20 10 "Nils"] [20 10 "other"]
                                          [21 10 "Nils"] [21 10 "maybe"] [21 11 "Nils"]} extended]
              [:branch-total branch-total [[19 3]] summed]
-             [:branch-distinct branch-distinct [[11 2]] deduplicated]
+             [:branch-distinct branch-distinct [[11 2]] summed]
              ;; ?who is fixed by ?post, but both metrics must survive.
              [:branch-mixed branch-mixed [["Ada" 2003 2] ["Nils" 2007 2]] summed]
              ;; Ordering on ?post alone suffices even with a hidden label.
              [:branch-page branch-page [[20 3]] extended]
              ;; A varying ?who determines the label for that person.
+             ;; Keep it only when the aggregate explicitly needs it.
              [:branch-sibling branch-sibling [[19 3]] summed]
+             [:branch-sibling-live (assoc (query/sections branch-sibling) :with '[?who ?label]) [[19 3]] summed]
              ;; Both posts name the same recipient. Hiding the post still
              ;; requires distinct even though it determines the recipient.
              [:branch-missing-root branch-missing-root [[1]] deduplicated]]]

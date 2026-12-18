@@ -113,4 +113,6 @@ As a counterexample, another query selects a reading's rank or its
 units and omits the selected value from the aggregate. At one million
 readings, 167,480 readings produced two different values. The trace
 showed no dependency for this output and confirmed that the distinct
-step ran. Both the sum and count matched the expected result.
+step ran. Both the sum and count matched the expected result. [M26](0038-branch-liveness.md)
+recognizes when the rest of the query needs only the existence of a
+match and can discard the selected value inside the branch.

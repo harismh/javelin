@@ -1,0 +1,140 @@
+(ns branch-liveness-checks
+  (:include "filesystem")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.fused-rows :as fused]
+            [javelin.query.fused-projection :as fused-projection]
+            [javelin.query.fusion :as fusion]
+            [javelin.query.spill :as spill]))
+
+(def schema
+  {:group/score {:db/valueType :db.type/long}
+   :group/member {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :group/sponsor {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :person/tag {:db/valueType :db.type/string}
+   :person/weight {:db/valueType :db.type/long}})
+
+(def entities
+  [{:db/id 1 :person/tag "a" :person/weight 2}
+   {:db/id 2 :person/tag "a" :person/weight 4}
+   {:db/id 3 :person/tag "b" :person/weight 6}
+   {:db/id 4 :person/tag "c" :person/weight 8}
+   {:db/id 100 :group/score 10 :group/member [1 2 3] :group/sponsor [2 4]}
+   {:db/id 101 :group/score 20 :group/member [2 3] :group/sponsor [1]}
+   {:db/id 102 :group/score 30 :group/member [4] :group/sponsor [3]}])
+
+(def base
+  '{:find [(count ?g) .]
+    :where [[?g :group/score ?score]
+            (or-join [?g ?p ?tag]
+              (and [?g :group/member ?p] [?p :person/tag ?tag])
+              (and [?g :group/sponsor ?p] [?p :person/tag ?tag]))]})
+
+(defn- check! [db form outputs pruned]
+  (let [plan (:selected-plan-alternative (d/explain {} form db))
+        source (:source plan)
+        facts (mapv (juxt :e :a :v) (d/datoms db :eav))
+        expected (with-redefs [query/bounded-plan (constantly nil)] (query/q form facts))
+        prepared (d/prepare-q db form)
+        visits (atom 0)
+        produce fused/produce!
+        aggregate fusion/execute
+        project fused-projection/execute
+        observe-batch (fn [f]
+                        (fn [& args]
+                          (let [before @visits result (apply f args)]
+                            (when (and (some? result) (= before @visits))
+                              (swap! visits inc))
+                            result)))]
+    (assert (= :row-extension (:logical-method source)) [form plan])
+    (assert (= outputs (:branch-outputs source)) [form source])
+    (assert (= pruned (or (:pruned-outputs source) [])) [form source])
+    (when (empty? pruned) (assert (not (contains? source :pruned-outputs))))
+    (with-redefs [query/q (fn [& _] (throw (ex-info "Unexpected generic fallback" {:form form})))
+                  query/count-query (fn [& _] (throw (ex-info "Unexpected count fallback" {:form form})))
+                  fusion/execute (observe-batch aggregate)
+                  fused-projection/execute (observe-batch project)
+                  fused/produce! (fn [db plan accept!]
+                                  (let [result (produce db plan accept!)]
+                                    (when (seq (get-in plan [:source :extensions]))
+                                      (swap! visits inc))
+                                    result))]
+      (assert (= expected (d/q form db)))
+      (assert (pos? @visits) [form @visits])
+      (assert (= expected (d/execute-prepared prepared db []))))
+    expected))
+
+(defn- verify! [db groups]
+  ;; All witnesses are local to the union. Even a tiny table budget must
+  ;; permit the native existence loop to complete.
+  (binding [spill/*options* {:budget-bytes 40}]
+    (assert (= groups (check! db base [] '[?p ?tag]))))
+  ;; The tag survives independently of the person. Multiple people and
+  ;; overlapping arms can produce the same tag.
+  (check! db (assoc base :find '[?g ?tag] :order-by '[?g ?tag]) '[?tag] '[?p])
+  ;; The person remains live for a later join and arithmetic expression.
+  (check! db (-> base (assoc :find '[?g (sum ?n)] :order-by '[?g])
+                 (update :where into '[[?p :person/weight ?w] [(+ ?w 1) ?n]]))
+          '[?p] '[?tag])
+  ;; Predicate, implicit negation and explicit negation all read ?p.
+  (check! db (-> base (assoc :find '[?g ?tag] :order-by '[?g ?tag])
+                 (update :where into '[[?p :person/weight ?w] [(> ?w 2)]
+                                       (not [?p :person/tag "c"])
+                                       (not-join [?p] [?p :person/weight 8])]))
+          '[?p ?tag] [])
+  (check! db (-> base (assoc :find '[?g ?tag] :order-by '[?g ?tag])
+                 (update :where conj '(not [?p :person/tag "c"])))
+          '[?p ?tag] [])
+  ;; Private variables are needed until the complete arm succeeds.
+  (check! db
+    '{:find [(count ?g) .]
+      :where [[?g :group/score _]
+              (or-join [?g ?local]
+                (and [?g :group/member ?local] [?local :person/weight 2])
+                (and [?g :group/sponsor ?local] [?local :person/weight 8]))]}
+    [] '[?local])
+  ;; An explicit scope can reuse the name of an earlier export privately.
+  (check! db
+    (-> base (assoc :find '[?g ?p ?label] :order-by '[?g ?p ?label])
+        (update :where conj
+          '(or-join [?g ?label]
+             (and [?g :group/member ?p] [?p :person/tag ?label])
+             (and [?g :group/sponsor ?p] [?p :person/tag ?label]))))
+    '[?p ?label] '[?tag])
+  (check! db
+    (-> base (assoc :find '[?g ?label] :order-by '[?g ?label])
+        (update :where conj
+          '(or-join [?g ?label]
+             (and [?g :group/member ?p] [?p :person/tag ?label])
+             (and [?g :group/sponsor ?p] [?p :person/tag ?label]))))
+    '[?label] '[?p ?tag])
+  ;; A varying pruned person cannot establish a dependency for the tag.
+  (let [form (assoc base :find '[(count ?g) .] :with '[?tag])
+        plan (:selected-plan-alternative (d/explain {} form db))]
+    (assert (nil? (get-in plan '[:source :dependencies ?tag])))
+    (assert (contains? (:basis plan) '?tag))
+    (check! db form '[?tag] '[?p])))
+
+(assert (seq (first *command-line-args*)))
+(let [root (io/create-staging! (str (first *command-line-args*) "/branch-liveness"))
+      base-path (str root "/base")]
+  (try
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source entities)
+      (d/with-conn [conn (d/create-conn (str root "/db") schema)]
+        (d/fill-transactional-columns! conn base-path (d/export-columns! @source base-path))
+        (let [old (d/db conn) prepared (d/prepare-q old base)]
+          (verify! old 3)
+          (d/transact! conn [[:db/retract 100 :group/member 1]
+                             [:db/retract 100 :group/member 2]
+                             [:db/retract 100 :group/member 3]
+                             [:db/retract 100 :group/sponsor 2]
+                             [:db/retract 100 :group/sponsor 4]])
+          (doseq [compact? [false true]]
+            (when compact? (d/compact-transactional-columns! conn))
+            (assert (= 3 (d/execute-prepared prepared old [])))
+            (assert (= 2 (d/execute-prepared prepared [])))
+            (verify! (d/db conn) 2)))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path root)))))
+(println "branch liveness checks passed")
