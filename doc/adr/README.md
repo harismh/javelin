@@ -53,6 +53,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M22 | [0034 · Compile typed negation](0034-typed-negation.md) | 0017, 0030, 0031 |
 | M23 | [0035 · Compile disjunctions as row filters](0035-logical-filters.md) | 0029, 0031, 0034 |
 | M24 | [0036 · Compose branches with joins and aggregates](0036-composable-branches.md) | 0029–0031, 0034, 0035 |
+| M25 | [0037 · Infer functional dependencies across branches](0037-branch-dependencies.md) | 0029–0031, 0036 |
 
 ## Reviewing a proposal
 

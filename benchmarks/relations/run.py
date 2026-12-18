@@ -16,6 +16,7 @@ NEGATION = ("exclude-literal", "exclude-input", "reference-anti")
 ANTI = {"negation-control", *NEGATION}
 BRANCHES = ("unsupported-negation", "overlap-or", "reference-or-join")
 COMPOSITION = ("reading-values", "owner-region", "heldout-rollup")
+DEPENDENCIES = ("reduced-rollup", "heldout-chain-rollup", "hidden-alternatives")
 PREPARED = {"projection", "filtered-join", "join-window"}
 COMPILED = set(ALL) - {"indexed-point", "negation-control"}
 spec = importlib.util.spec_from_file_location("bounded_runner", HERE.parent / "bounded" / "run.py")
@@ -43,11 +44,13 @@ def metadata(log):
     anti, anti_method = details[1:3] if len(details) >= 3 else ("0", "none")
     logical, logical_method = details[3:5] if len(details) >= 5 else ("0", "none")
     stages, outputs = details[5:7] if len(details) >= 7 else ("0", "0")
+    dependencies, distinct = details[7:9] if len(details) >= 9 else ("", "")
     info = dict(prepare_ns=int(found["prepare"]), method=method, fallback=fallback,
                 typed_source=source, kernel=kernel, route=found["route"],
                 anti_joins=int(anti), anti_method=anti_method,
                 logical_probes=int(logical), logical_method=logical_method,
-                branch_stages=int(stages), branch_outputs=int(outputs))
+                branch_stages=int(stages), branch_outputs=int(outputs),
+                branch_dependencies=int(dependencies) if dependencies else None, distinct_basis=distinct)
     return info, allocations
 
 
@@ -85,7 +88,7 @@ def verify_route(args, rows):
         if not (info["method"] == "compiled-projection" and
                 info["kernel"] == info["route"] == "fused-projection"):
             raise ValueError(f"{engine.upper()} observed an unexpected path for {mode}/{case}: {info}")
-    if engine in {"m21", "m22", "m23", "m24"} and case in COMPILED:
+    if engine in {"m21", "m22", "m23", "m24", "m25"} and case in COMPILED:
         large_stream = case in {"projection", "filtered-join", "heldout-chain"} and rows[0]["rows"] >= 4096
         route = "bulk-set+fused-projection" if large_stream else "fused-projection"
         if not (info["method"] == "compiled-projection" and
@@ -94,19 +97,19 @@ def verify_route(args, rows):
     if engine != "datalevin" and case == "indexed-point":
         if not (info["method"] == "unique-lookup" and info["route"] == f"{mode}-index"):
             raise ValueError(f"Point query left its indexed path for {mode}: {info}")
-    if engine in {"m22", "m23", "m24"} and case in ANTI:
+    if engine in {"m22", "m23", "m24", "m25"} and case in ANTI:
         routes = {"fused-anti+fused-projection", "fused-anti+bulk-set+fused-projection"}
         if not (info["method"] == "compiled-projection" and info["kernel"] == "fused-projection"
                 and info["anti_joins"] == 1 and info["anti_method"] == "pinned-probe"
                 and info["route"] in routes):
             raise ValueError(f"{engine.upper()} observed an unexpected anti-join path for {mode}/{case}: {info}")
-    if engine in {"m23", "m24"} and case in BRANCHES:
+    if engine in {"m23", "m24", "m25"} and case in BRANCHES:
         if not (info["method"] == "compiled-projection" and info["kernel"] == "fused-projection"
                 and info["anti_joins"] == 0 and info["anti_method"] == "none"
                 and info["logical_probes"] == 2 and info["logical_method"] == "pinned-probe"
                 and info["route"] == "fused-logical+bulk-set+fused-projection"):
             raise ValueError(f"{engine.upper()} observed an unexpected disjunction path for {mode}/{case}: {info}")
-    if engine == "m24" and case in COMPOSITION:
+    if engine in {"m24", "m25"} and case in COMPOSITION:
         rollup = case == "heldout-rollup"
         sink = "compiled-aggregate" if rollup else "compiled-projection"
         kernel = "fused-batch" if rollup else "fused-projection"
@@ -116,10 +119,29 @@ def verify_route(args, rows):
                 and info["logical_method"] == "row-extension"
                 and info["branch_outputs"] == info["branch_stages"] == (2 if rollup else 1)
                 and info["route"] == f"row-extension+{bulk}{kernel}"):
-            raise ValueError(f"M24 observed an unexpected branch path for {mode}/{case}: {info}")
-    if engine != "datalevin" and ((case in COMPOSITION and engine != "m24")
-                                  or (case in BRANCHES and engine not in {"m23", "m24"})
-                                  or (case in ANTI and engine not in {"m22", "m23", "m24"})):
+            raise ValueError(f"{engine.upper()} observed an unexpected branch path for {mode}/{case}: {info}")
+    if engine in {"m24", "m25"} and case in DEPENDENCIES:
+        hidden = case == "hidden-alternatives"
+        fused = engine == "m25" and not hidden
+        consumer = "fused-batch" if fused else "compiled-aggregate"
+        # The original M24 driver observes only the aggregate. The new
+        # driver also traces its distinct fold, including on rebuilt M24.
+        if not fused and info["distinct_basis"]:
+            consumer = "distinct-basis+compiled-aggregate"
+        if engine == "m25":
+            expected = {"reduced-rollup": 1, "heldout-chain-rollup": 2, "hidden-alternatives": 0}
+            if info["branch_dependencies"] != expected[case] or info["distinct_basis"] != str(hidden).lower():
+                raise ValueError(f"M25 reported an unexpected dependency proof for {mode}/{case}: {info}")
+        if not (info["method"] == "compiled-aggregate"
+                and info["kernel"] == ("fused-batch" if fused else "none")
+                and info["typed_source"] == "typed-row-source"
+                and info["logical_method"] == "row-extension"
+                and info["branch_outputs"] == info["branch_stages"] == (1 if hidden else 2)
+                and info["route"] == f"row-extension+{consumer}"):
+            raise ValueError(f"{engine.upper()} observed an unexpected aggregate path for {mode}/{case}: {info}")
+    if engine != "datalevin" and ((case in COMPOSITION + DEPENDENCIES and engine not in {"m24", "m25"})
+                                  or (case in BRANCHES and engine not in {"m23", "m24", "m25"})
+                                  or (case in ANTI and engine not in {"m22", "m23", "m24", "m25"})):
         route = "not-replayed" if args.skip_route_replay else "general"
         if not (info["route"] == route and info["method"] not in {"compiled-projection", "compiled-aggregate"}):
             raise ValueError(f"{engine.upper()} failed to use general evaluation for {mode}/{case}: {info}")
@@ -136,12 +158,12 @@ def main():
     parser.add_argument("--trials", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=2)
     parser.add_argument("--workload", type=abs_path, default=HERE / "workload.edn")
-    parser.add_argument("--cases", nargs="+", choices=ALL + NEGATION + BRANCHES + COMPOSITION, default=ALL)
+    parser.add_argument("--cases", nargs="+", choices=ALL + NEGATION + BRANCHES + COMPOSITION + DEPENDENCIES, default=ALL)
     parser.add_argument("--modes", nargs="+", choices=("direct", "prepared"),
                         default=("direct", "prepared"))
     parser.add_argument("--all-prepared", action="store_true",
                         help="Include prepared cases beyond the standard matrix")
-    labels = ("m17", "m18", "m19", "m20", "m21", "m22", "m23", "m24")
+    labels = ("m17", "m18", "m19", "m20", "m21", "m22", "m23", "m24", "m25")
     parser.add_argument("--baseline-label", choices=labels[:-1], default="m17")
     parser.add_argument("--candidate-label", choices=labels[1:], default="m18")
     parser.add_argument("--arms", nargs="+", choices=(*labels, "datalevin"))
@@ -177,7 +199,7 @@ def main():
              "samples", "peak_footprint_bytes", "prepare_ns", "method", "fallback",
              "typed_source", "kernel", "route", "anti_joins", "anti_method",
              "logical_probes", "logical_method", "branch_stages", "branch_outputs",
-             "allocated_bytes", "collections")
+             "branch_dependencies", "distinct_basis", "allocated_bytes", "collections")
     with (args.output / "runs.csv").open("x", newline="") as file:
         writer = csv.DictWriter(file, names, lineterminator="\n")
         writer.writeheader()

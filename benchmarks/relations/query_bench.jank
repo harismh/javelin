@@ -37,7 +37,7 @@
   (fn [& args]
     (let [result (apply f args)]
       (swap! trace conj (if (and (contains? #{:compiled-projection :fused-projection :bulk-set
-                                             :compiled-aggregate :fused-batch} name)
+                                             :compiled-aggregate :distinct-basis :fused-batch} name)
                                  (nil? result))
                           (keyword (str (clojure.core/name name) "-decline")) name))
       result)))
@@ -52,6 +52,7 @@
                     (find-var 'javelin.query.fused-projection/execute))
         aggregate-var (when (find-ns 'javelin.query.aggregate)
                         (find-var 'javelin.query.aggregate/execute))
+        distinct-var (when aggregate-var (find-var 'javelin.query.aggregate/grouped-fold))
         batch-var (when (find-ns 'javelin.query.fused-aggregate)
                     (find-var 'javelin.query.fused-aggregate/execute))
         bulk-var (when fused-var (find-var 'javelin.query.fused-projection/bulk-finish))
@@ -74,6 +75,8 @@
                                               (cpp/jank.runtime.var_get_root fused-var)))
                  aggregate-var (assoc aggregate-var (event-wrapper events :compiled-aggregate
                                                        (cpp/jank.runtime.var_get_root aggregate-var)))
+                 distinct-var (assoc distinct-var (event-wrapper events :distinct-basis
+                                                    (cpp/jank.runtime.var_get_root distinct-var)))
                  batch-var (assoc batch-var (event-wrapper events :fused-batch
                                               (cpp/jank.runtime.var_get_root batch-var)))
                  bulk-var (assoc bulk-var (event-wrapper events :bulk-set
@@ -118,7 +121,9 @@
                (or (get-in selected-plan-alternative [:source :logical-probes]) 0)
                (name (or (get-in selected-plan-alternative [:source :logical-method]) :none))
                (or (get-in selected-plan-alternative [:source :branch-stages]) 0)
-               (count (get-in selected-plan-alternative [:source :branch-outputs]))))
+               (count (get-in selected-plan-alternative [:source :branch-outputs]))
+               (count (get-in selected-plan-alternative [:source :dependencies]))
+               (get selected-plan-alternative :distinct-basis? :unknown)))
       (line! "done"))))
 
 (defn -main [data workload id mode iterations scratch & [diagnostic]]

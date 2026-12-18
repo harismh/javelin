@@ -1,0 +1,163 @@
+(ns branch-dependencies-checks
+  (:include "filesystem")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.aggregate :as aggregate]
+            [javelin.query.fused-aggregate :as fused]
+            [javelin.query.fused-projection :as projection]
+            [javelin.query.spill :as spill]))
+
+(def schema
+  {:item/score {:db/valueType :db.type/long}
+   :item/net {:db/valueType :db.type/long}
+   :item/owner {:db/valueType :db.type/ref}
+   :item/alternate {:db/valueType :db.type/ref}
+   :item/reviewer {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :person/team {:db/valueType :db.type/ref}
+   :person/partner {:db/valueType :db.type/ref}
+   :team/name {:db/valueType :db.type/string}})
+
+(def entities
+  [{:db/id 1 :person/team 11 :person/partner 2}
+   {:db/id 2 :person/team 11 :person/partner 1}
+   {:db/id 3 :person/team 12 :person/partner 3}
+   {:db/id 11 :team/name "alpha"} {:db/id 12 :team/name "beta"}
+   {:db/id 100 :item/score 10 :item/net 10 :item/owner 1 :item/alternate 3 :item/reviewer [1 2 3]}
+   {:db/id 101 :item/score 10 :item/net 20 :item/owner 1 :item/alternate 2 :item/reviewer [1 2]}
+   {:db/id 102 :item/score 30 :item/net 40 :item/owner 3 :item/alternate 1 :item/reviewer [1]}])
+
+(def totals
+  '{:find [?name (sum ?cost) (count ?i)] :in [$ ?floor]
+    :where [[?i :item/score ?score] [(<= ?floor ?score)]
+            (or-join [?i ?owner ?cost]
+              (and [?i :item/owner ?owner] [?i :item/net ?cost])
+              (and [?i :item/score ?cost] [?i :item/owner ?owner]))
+            [?owner :person/team ?team] [?team :team/name ?name]]
+    :order-by [?name]})
+
+(defn- observed [events tag f]
+  (fn [& args]
+    (let [result (apply f args)]
+      (when (some? result) (swap! events conj (tag args)))
+      result)))
+
+(defn- check-execution! [expected operator run]
+  (let [events (atom [])]
+    (with-redefs [fused/execute (observed events (constantly :fused-batch) fused/execute)
+                  aggregate/execute (observed events #(when-not (:unique? (first %)) :distinct)
+                                              aggregate/execute)
+                  projection/execute (observed events #(-> % second projection/describe :projection-strategy)
+                                               projection/execute)]
+      (assert (= expected (run))))
+    (assert (= [operator] @events) [operator @events])))
+
+(defn- check! [db form args basis deps operator]
+  (let [plan (:selected-plan-alternative (apply d/explain {} form db args))
+        facts (mapv (juxt :e :a :v) (d/datoms db :eav))
+        expected (with-redefs [query/bounded-plan (constantly nil)] (apply query/q form facts args))
+        prepared (d/prepare-q db form)]
+    (assert (= :row-extension (get-in plan [:source :logical-method])))
+    (assert (= basis (:basis plan) (get-in plan [:source :basis])))
+    (assert (= deps (get-in plan [:source :dependencies])))
+    (assert (= (contains? #{:distinct :bounded-distinct} operator) (:distinct-basis? plan)))
+    (assert (= operator (or (:projection-strategy plan) (:kernel plan) :distinct)))
+    (check-execution! expected operator #(apply d/q form db args))
+    (check-execution! expected operator #(d/execute-prepared prepared db args))
+    expected))
+
+(defn- verify! [db]
+  ;; Item 100 contributes once even though both arms produce the same tuple.
+  ;; Items 101 and 102 each contribute two different costs.
+  (let [basis '#{?i ?cost} deps '{?owner [?i :item/owner]}]
+    (assert (= [["alpha" 40 3] ["beta" 70 2]]
+               (check! db totals [0] basis deps :fused-batch)))
+    (check! db (assoc totals :find '[?name (count ?i)]) [0] basis deps :distinct)
+    (check! db (assoc totals :find '[?i ?cost ?name] :order-by '[?i ?cost] :limit [3])
+            [0] basis deps :bounded-top-k))
+  ;; Both private aliases lead to the same owner. Multiple reviewer
+  ;; witnesses, nested unions and a second stage still give one row per item.
+  (check! db
+    '[:find (count ?i) :where [?i :item/score _]
+      (or-join [[?i] ?team]
+        (and [?i :item/owner ?a] [?a :person/team ?team] [?i :item/reviewer ?w])
+        (and (or [?i :item/owner ?b]
+                 (and [?i :item/owner ?b] (not [?b :person/team 13])))
+             [?b :person/team ?team]))
+      (or [?team :team/name ?name] (and [?team :team/name ?name] [?team :team/name _]))]
+    [] '#{?i} '{?team [?i :item/owner :person/team] ?name [?team :team/name]} :fused-batch)
+  ;; The exported person varies. Only the team follows a common lookup.
+  (let [people '{:find [?i ?p]
+                 :where [[?i :item/score _]
+                         (or (and [?i :item/reviewer ?p] [?p :person/team ?team])
+                             (and [?i :item/owner ?p] [?p :person/team ?team]))]}
+        basis '#{?i ?p} deps '{?team [?p :person/team]}
+        expected (check! db people [] basis deps :stream-owned)
+        events (atom [])]
+    ;; A one-tuple branch table still overflows even on the streaming path.
+    (binding [spill/*options* {:budget-bytes 40}]
+      (with-redefs [query/q (observed events (constantly :fallback) query/q)]
+        (assert (= expected (d/q people db)))))
+    (assert (= [:fallback] @events))
+    (check! db (assoc people :find '[?i]) [] basis deps :bounded-distinct)
+    (check! db (assoc people :find '[(count ?i)] :with '[?p]) [] basis deps :fused-batch)
+    (check! db (assoc people :find '[(count ?i)]) [] basis deps :distinct))
+  ;; Reciprocal matches constrain the pair, but neither partner is fixed.
+  (check! db
+    '[:find (count ?i) :where [?i :item/score _]
+      (or (and [?i :item/reviewer ?p] [?p :person/partner ?q] [?q :person/partner ?p])
+          (and [?i :item/reviewer ?q] [?q :person/partner ?p] [?p :person/partner ?q]))]
+    [] '#{?i ?p ?q} nil :distinct)
+  ;; Different owners, shadowed names, a private multivalued hop and one
+  ;; disagreeing nested arm each allow multiple tuples per input.
+  (doseq [form
+          ['[:find (count ?i) :where [?i :item/owner ?a] [?i :item/alternate ?b]
+             (or (and [?a :person/team ?t] [?b :person/team _])
+                 (and [?b :person/team ?t] [?a :person/team _]))]
+           '[:find (count ?i) :where [?i :item/owner ?p]
+             (or-join [?i ?t]
+               (and [?i :item/owner ?p] [?p :person/team ?t])
+               (and [?i :item/alternate ?p] [?p :person/team ?t]))]
+           '[:find (count ?i) :where [?i :item/score _]
+             (or-join [?i ?t]
+               (and [?i :item/reviewer ?a] [?a :person/team ?t])
+               (and [?i :item/reviewer ?b] [?b :person/team ?t]))]
+           '[:find (count ?i) :where [?i :item/score _]
+             (or [?i :item/owner ?t] (or [?i :item/owner ?t] [?i :item/alternate ?t]))]]]
+    (check! db form [] '#{?i ?t} nil :distinct)))
+
+(defn- check-many! [root prepared]
+  ;; Reuse the prepared query against a different physical schema. The
+  ;; two owners of item 100 are in one team and must only contribute once.
+  (let [schema (assoc-in schema [:item/owner :db/cardinality] :db.cardinality/many)
+        base (str root "/many")]
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source entities)
+      (d/transact! source [[:db/add 100 :item/owner 2] [:db/add 101 :item/owner 3]])
+      (d/export-columns! @source base)
+      (let [db (d/open-column-db base)]
+        (try
+          (assert (= [["alpha" 40 3] ["beta" 100 4]]
+                     (check! db totals [0] '#{?i ?owner ?cost} nil :distinct)
+                     (d/execute-prepared prepared db [0])))
+          (finally (d/close-db db)))))))
+
+(assert (seq (first *command-line-args*)))
+(let [root (io/create-staging! (str (first *command-line-args*) "/branch-dependencies"))
+      base (str root "/base")]
+  (try
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source entities)
+      (d/with-conn [conn (d/create-conn (str root "/db") schema)]
+        (d/fill-transactional-columns! conn base (d/export-columns! @source base))
+        (let [old (d/db conn) prepared (d/prepare-q old totals)]
+          (verify! old)
+          (check-many! root prepared)
+          (d/transact! conn [[:db/add 100 :item/net 15] [:db/add 101 :item/owner 3]])
+          (doseq [compact? [false true]]
+            (when compact? (d/compact-transactional-columns! conn))
+            (assert (= [["alpha" 40 3] ["beta" 70 2]] (d/execute-prepared prepared old [0])))
+            (assert (= [["alpha" 25 2] ["beta" 100 4]] (d/execute-prepared prepared [0])))
+            (assert (= [["beta" 70 2]] (d/execute-prepared prepared [20])))))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path root)))))
+(println "branch dependency checks passed")

@@ -125,6 +125,26 @@
 (def branch-distinct
   '[:find (sum ?rank) (count ?post) :where [?post :post/rank ?rank]
     (or [?post :post/owner ?who] [?post :post/shared ?who])])
+(def branch-mixed
+  '[:find ?label (sum ?value) (count ?post) :where [?post :post/rank _]
+    (or-join [?post ?who ?value]
+      (and [?post :post/owner ?who] [?post :post/year ?value])
+      (and [?post :post/rank ?value] [?post :post/owner ?who]))
+    [?who :person/name ?label] :order-by ?label])
+(def branch-page
+  '[:find ?post ?rank :where [?post :post/rank ?rank]
+    (or-join [?post ?label]
+      (and [?post :post/mark "Nils"] [?post :post/owner ?left] [?left :person/name ?label])
+      (and [?post :post/owner ?right] [?right :person/name ?label] [?post :post/note _]))
+    :order-by ?post :desc :offset 1 :limit 1])
+(def branch-sibling
+  '[:find (sum ?rank) (count ?post) :with ?who :where [?post :post/rank ?rank]
+    (or (and [?post :post/owner ?who] [?who :person/name ?label])
+        (and [?post :post/shared ?who] [?who :person/name ?label]))])
+(def branch-missing-root
+  '[:find (count ?who) :where [?post :post/rank _]
+    (or (and [?post :post/shared ?who] [?post :post/mark "Nils"])
+        (and [?post :post/shared ?who] [?post :post/note _]))])
 (def anti-invalid
   '[:find ?post :where [?post :post/rank _]
     (not-join [?post ?unknown] [?post :post/mark ?unknown])])
@@ -195,9 +215,12 @@
         (= :fused-projection kernel) (assoc :batch-rows (:batch-rows selected))
         window (assoc :window (fields window [:method :limit :offset :capacity]))
         projection (assoc :projection (fields projection [:method :limit :offset :distinct? :ordered-distinct-fusion]))
-        source (assoc :source (fields source [:method :strategy :order :root :anchor :variables
-                                             :anti-joins :anti-join-method :logical-probes :logical-method
-                                             :branch-outputs :branch-stages]))))))
+        source (assoc :source
+                 (cond-> (fields source [:method :strategy :order :root :anchor :variables
+                                        :anti-joins :anti-join-method :logical-probes :logical-method
+                                        :branch-outputs :branch-stages])
+                   (:branch-stages source) (assoc :basis (vec (sort (:basis source))))
+                   (:dependencies source) (assoc :dependencies (ordered-map (:dependencies source)))))))))
 
 (defn- difference [path expected actual]
   (cond
@@ -256,6 +279,7 @@
 
 (defn- run-observed [events f]
   (let [compile-current projection/compile-current
+        distinct-fold (find-var 'javelin.query.aggregate/grouped-fold)
         produce! fused-rows/produce!
         borrow-columns store/with-query-columns
         borrow-fields store/with-query-fields]
@@ -293,7 +317,9 @@
       (binding [count-tree/*compiler* (trace-compiler events :generated kernel/aot-kernel)]
         (with-redefs [count-tree/jit-compiler
                       (when (kernel/dynamic-runtime?) (trace-compiler events :jit kernel/compile-kernel))]
-          (f))))))
+          (with-redefs-fn
+            {distinct-fold (observed events :distinct-basis (cpp/jank.runtime.var_get_root distinct-fold))}
+            f))))))
 
 (defn- projection-reader-events [events f]
   (let [reader (find-var 'javelin.query.fused-projection/with-reader)
@@ -338,6 +364,7 @@
         aggregate [[:fused-logical :ran] [:fused-batch :ran]]
         extended [[:row-extension :ran] [:fused-projection :ran]]
         summed [[:row-extension :ran] [:fused-batch :ran]]
+        deduplicated [[:row-extension :ran] [:distinct-basis :ran] [:compiled-aggregate :ran]]
         general [[:generic-rows :ran]]]
     ;; Both arms match post 21. The aggregate must receive that post once.
     ;; In the rollback case, the first arm binds ?who to 10 and fails.
@@ -364,7 +391,16 @@
              [:branch-pair branch-pair #{[20 10 "Ada"] [20 10 "Nils"] [20 10 "other"]
                                          [21 10 "Nils"] [21 10 "maybe"] [21 11 "Nils"]} extended]
              [:branch-total branch-total [[19 3]] summed]
-             [:branch-distinct branch-distinct [[11 2]] [[:row-extension :ran] [:compiled-aggregate :ran]]]]]
+             [:branch-distinct branch-distinct [[11 2]] deduplicated]
+             ;; ?who is fixed by ?post, but both metrics must survive.
+             [:branch-mixed branch-mixed [["Ada" 2003 2] ["Nils" 2007 2]] summed]
+             ;; Ordering on ?post alone suffices even with a hidden label.
+             [:branch-page branch-page [[20 3]] extended]
+             ;; A varying ?who determines the label for that person.
+             [:branch-sibling branch-sibling [[19 3]] summed]
+             ;; Both posts name the same recipient. Hiding the post still
+             ;; requires distinct even though it determines the recipient.
+             [:branch-missing-root branch-missing-root [[1]] deduplicated]]]
       (record! id {} form db)
       (execute! [id :direct] want route #(d/q form db))
       (execute! [id :prepared] want route #(d/execute-prepared (d/prepare-q db form) [])))

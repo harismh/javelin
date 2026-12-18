@@ -116,8 +116,8 @@ confirmed that the row extension fed the fused aggregate directly.
 
 Removing `:with ?owner ?group ?rank` gives the same answer on this
 fixture. Each reading has one owner and rank, and each owner belongs
-to one group. The compiler doesn't yet prove those dependencies across
-the branches. It therefore runs a separate distinct step for this form.
+to one group. M24 couldn't prove those dependencies across the branches,
+so it ran a separate distinct step for this form.
 
 That check [exposed a failure](../../benchmarks/relations/results/2026-12-18/m24/reduced-basis-first.log)
 in the shared aggregate sort. The [sort](../../src/javelin/query/spill.jank)
@@ -129,6 +129,6 @@ After the fix, the original query took 3.89 ms warm at 32,768
 readings (median of four calls). The [version without `:with`](../../benchmarks/relations/results/2026-12-18/m24/reduced-basis.log)
 took 143.86 ms in one warm call. Both compiled the branches. Only the
 first fed the fused aggregate. In this example both arms read the same
-single-valued owner attribute from the same reading. A future planner
-could use that fact to prove uniqueness even when the owner is absent
-from the aggregate's inputs.
+single-valued owner attribute from the same reading. [M25](0037-branch-dependencies.md)
+uses that fact to prove uniqueness even when the owner is absent from
+the aggregate's inputs.

@@ -16,6 +16,8 @@ The [M23 disjunction study](disjunction.md) measures overlapping branches,
 correlated references and the nested negation that fell back in M22.
 The [M24 composition study](composition.md) follows new bindings from
 disjunctions into joins, projections and a held-out grouped aggregate.
+The [M25 dependency study](dependencies.md) removes `:with` from that
+aggregate and tests when the compiler can safely skip duplicate removal.
 
 ## Workload
 

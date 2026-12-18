@@ -86,6 +86,7 @@ M21 [bulk-builds owned projection sets](#m21-bulk-build-owned-projection-sets).
 M22 compiles [negation over typed columns](#m22-compile-typed-negation-and-anti-joins).
 M23 adds [disjunctions that filter rows](#m23-compile-disjunctions-as-row-filters).
 M24 lets [branches supply values to later operators](#m24-compose-branches-with-joins-and-aggregates).
+M25 [infers functional dependencies across branches](#m25-infer-functional-dependencies-across-branches).
 
 ## M0 Measure contention
 
@@ -629,13 +630,37 @@ Datalevin took 51.55 ms. After a separate check exposed a bug in the
 aggregate sorter, the corrected build repeated the query in 3.89 ms.
 
 Removing three redundant `:with` variables gave the same result on this
-data but took 143.86 ms in one warm call. Both branches look up the
-same single-valued owner attribute. Recognizing that dependency would
-let the compiler skip a second duplicate check.
+data but took 143.86 ms in one warm call. Both branches looked up the
+same single-valued owner attribute. M24 still checked for duplicates
+before aggregating.
 
 The gains apply to the newly compiled queries. In the longer
 [control runs](benchmarks/relations/composition.md#controls), the two
 existing negation queries took 1.5–3.5% longer than on M23.
+
+## M25 Infer functional dependencies across branches
+
+[ADR-0037](doc/adr/0037-branch-dependencies.md) explains when a branch
+output can be left out of the key that identifies a row. If every arm
+reads the same single-valued owner attribute from the same reading,
+the reading ID determines the owner. A query that keeps the reading ID
+can omit the owner from `:with` and still feed the fused aggregate.
+
+In the [dependency study](benchmarks/relations/dependencies.md), the
+query without `:with` took 134.65 ms on M24, 3.85 ms on M25 and
+50.19 ms on original Datalevin at 32,768 readings. A held-out query
+that passed values through two successive disjunctions fell from
+43.12 ms to 3.20 ms. These are warm medians.
+
+In a final comparison with 100 warm calls per query, M25 took
+3.14 ms without `:with` and 3.13 ms with it. An existing owner lookup
+ran slower on M25 in the first two comparisons and faster in the
+last, so its performance change remains uncertain.
+
+When branches could produce different values and the query omitted
+them, the aggregate still had to remove duplicates. At one million
+readings that query took 12.64 seconds on M25 and 373 ms on Datalevin
+in one warm call each.
 
 ## How to evaluate a change
 

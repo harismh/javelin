@@ -1,0 +1,36 @@
+[{:id :reduced-rollup
+  :source :columns
+  :ordered? true
+  :args [7 38]
+  :form [:find ?label (sum ?metric) (count ?r) :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [(<= ?lo ?rank ?hi)]
+                (or-join [?r ?owner ?metric]
+                  (and [?r :reading/owner ?owner] [?r :reading/units ?metric])
+                  (and [?r :reading/owner ?owner] [?r :reading/rank ?metric] [?r :reading/tag "tag-5"]))
+                [?owner :person/group ?group] [?group :group/label ?label]
+                (not [?owner :person/region "east"])
+         :order-by ?label]}
+ {:id :heldout-chain-rollup
+  :source :columns
+  :ordered? true
+  :args [81]
+  :form [:find ?name (count ?sample) (sum ?score) :in $ ?cut
+         :where [?sample :reading/rank ?score] [(> ?score ?cut)]
+                (or-join [?sample ?person]
+                  (and [?sample :reading/owner ?person] [?sample :reading/tag "tag-2"])
+                  (and [?sample :reading/owner ?person] (not [?person :person/region "west"])))
+                (or-join [?sample ?person ?team]
+                  (and [?person :person/group ?team] [?sample :reading/tag "tag-13"])
+                  (and [?sample :reading/units _] [?person :person/group ?team]
+                       (not [?team :group/label "south-group"])))
+                [?team :group/label ?name]
+         :order-by ?name]}
+ {:id :hidden-alternatives
+  :source :columns
+  :ordered? true
+  :args [19]
+  :form [:find ?tag (sum ?rank) (count ?event) :in $ ?cap
+         :where [?event :reading/rank ?rank] [(< ?rank ?cap)]
+                [?event :reading/tag ?tag]
+                (or [?event :reading/rank ?value] [?event :reading/units ?value])
+         :order-by ?tag]}]

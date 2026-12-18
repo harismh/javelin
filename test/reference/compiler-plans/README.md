@@ -46,6 +46,16 @@ the source into the ordinary compiled operators. An unsupported string
 predicate inside an arm or an oversized tree uses the general evaluator.
 A malformed plain `or` must report insufficient bindings.
 
+For row extensions the fixture keeps both physical keys, the one
+reported by the source and the one used by its consumer. The source
+also reports `:dependencies` when all arms agree on a single-valued
+lookup. The mixed pair retains the varying metric. The page orders
+by post alone even though each arm binds a hidden label through a
+different local name. A varying person can still determine their
+label. If a query hides the post itself or two arms get the person
+from different attributes, the checks require the exact distinct
+fold to finish before the compiled aggregate returns.
+
 The [generated checks](../../jank/compiler_properties.jank) compare these
 queries with an independent model over renamed variables, shuffled
 clauses, optional fields, single and multiple values, and transaction
@@ -54,7 +64,11 @@ or a row extension in direct and prepared execution. The generated
 extension cases include overlapping multivalued labels, two output
 variables, branch-private names, and a join through an emitted reference.
 The checks distinguish a fused aggregate from one that must first
-deduplicate a smaller set of variables.
+deduplicate a smaller set of variables. They record how many outputs
+were proven on the actual row source. The same tag lookup shared by
+both arms is deterministic in a single-valued schema and can produce
+multiple answers in a multivalued schema. A 100-case all-disk run
+requires both routes before and after edits and after compaction.
 
 The bulk collision fixture keeps two unequal projected tuples with the
 same runtime hash. It checks bulk completion through direct and prepared

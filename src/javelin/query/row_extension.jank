@@ -89,6 +89,33 @@
            bind? (assoc-in [:types v] (get-in columns [a :type]))
            (and bind? (get-in columns [a :many?])) (update :basis conj v))]))))
 
+(defn- branch-dependencies [columns incoming {:keys [outputs slots node]}]
+  ;; Registers distinguish private aliases from shadowed names. Only fresh
+  ;; bindings add paths, so each determinant precedes its dependents.
+  (let [exports (zipmap slots outputs)]
+    (letfn [(step [paths {:keys [kind owner term attr arms]}]
+              (case kind
+                :bind
+                (let [i (first owner)
+                      ;; An exported sibling can itself vary between arms.
+                      ;; Its dependents need only agree for each value of it.
+                      path (cond (>= i 0) [(nth incoming i)]
+                                 (exports i) [(exports i)]
+                                 :else (get paths i))]
+                  (if (and path (not (get-in columns [attr :many?])))
+                    (assoc paths (first term) (conj path attr))
+                    paths))
+                :or
+                ;; Keep the same determinant and full path in every arm,
+                ;; including when the union itself supplies a private alias.
+                (let [results (mapv #(reduce step paths %) arms)]
+                  (into {} (filter (fn [[i path]]
+                                     (every? #(= path (get % i)) (rest results))))
+                        (first results)))
+                paths))]
+      (let [paths (step {} node)]
+        (into {} (keep (fn [[i v]] (when-let [path (paths i)] [v path]))) exports)))))
+
 (defn- append-logical [columns globals source env clause]
   (let [ctx {:columns columns :globals (set (keys globals)) :registers (atom 0)}
         vars (if (= :disjunction (:kind clause)) (outputs clause (set (keys env))) [])
@@ -100,6 +127,7 @@
         (let [types (into {} (map (fn [v] [v (second (get after v))])) vars)
               stage {:node node :outputs vars :start start
                      :slots (mapv #(first (first (get after %))) vars)}
+              deps (if (seq vars) (branch-dependencies columns (:variables source) stage) {})
               slots (map-indexed (fn [i v] [v [[(+ start i) 0] (types v)]]) vars)]
           [(into env slots)
            (-> source
@@ -107,8 +135,10 @@
                (update :extensions conj stage)
                (update :variables into vars)
                (update :types merge types)
-               ;; Even two scalar arms can contribute different tuples.
-               (update :basis into vars))])))))
+               ;; The stage still deduplicates its full tuple for each input.
+               ;; Only the key needed to identify the resulting row shrinks.
+               (update :dependencies merge deps)
+               (update :basis into (remove deps vars)))])))))
 
 (defn- extend-source [columns globals base clauses predicates]
   (let [incoming (map-indexed (fn [i v] [v [[i 0] (get (:types base) v)]]) (:variables base))]

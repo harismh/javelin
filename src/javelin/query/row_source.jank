@@ -160,6 +160,7 @@
     (assoc :logical-method :row-extension
            :branch-outputs (vec (mapcat :outputs (:extensions source)))
            :branch-stages (count (:extensions source)))
+    (seq (:dependencies source)) (assoc :dependencies (:dependencies source))
     (get-in source [:anti :tree])
     (assoc :logical-probes (count (get-in source [:anti :groups])) :logical-method :pinned-probe)
     (and (:anti source) (not (get-in source [:anti :tree])))
