@@ -218,7 +218,7 @@
        :literal value
        :index-terms (when (every? #(supported-index-path? (first %)) patterns) patterns)
        :index-exact? (and (seq patterns) (single-leaf? form)
-                          (not-any? #(or (integer? %) (#{:? :*} %)) (ffirst patterns)))
+                          (not-any? integer? (ffirst patterns)))
        :matches? #(matches-map? % form)
        :matches-posting? (when (single-leaf? form)
                            (fn [posting-path posting-value]
@@ -238,7 +238,7 @@
                                    (condition (compare lo value))
                                    (condition (compare value hi))))]
         {:range [lo hi]
-         :index-range-path (when (supported-index-path? path) path)
+         :index-range-path (when (and (supported-index-path? path) (not= :* (peek path))) path)
          :index-exact? (not-any? #(or (integer? %) (#{:? :*} %)) path)
          :range-path (when (every? #(and (not (integer? %)) (not (#{:* :?} %))) path) path)
          :matches-number? matches-number?

@@ -21,7 +21,8 @@
 (def row-schema (assoc schema
                   :note {:db/valueType :db.type/string :db/noindex true
                          :db/fulltext true :db.fulltext/autoDomain true}
-                  :embedding {:db/valueType :db.type/vec}))
+                  :embedding {:db/valueType :db.type/vec}
+                  :doc {:db/valueType :db.type/idoc}))
 (def old-code (str "~" (char 0)))
 (def new-code (str "😀" (char 0) "z"))
 
@@ -64,9 +65,9 @@
             (check (= 2 (count (:values index))))))
         (check (= note (:note (d/entity db [:code "a"]))))
         (check (= #{[1 note] [2 "same"]} (d/q '[:find ?e ?v :where [?e :code _] [?e :note ?v]] db)))
-        (check (= 6 (count (d/datoms db :eav))))
-        (check (= 4 (count (d/datoms db :ave))))
-        (doseq [attr [:note :embedding]]
+        (check (= 8 (count (d/datoms db :eav))))
+        (check (= 6 (count (d/datoms db :ave))))
+        (doseq [attr [:note :embedding :doc]]
           (check (= (pos? saves) (= :generation (get-in db [:search-indexes attr :origin]))))
           (check (= revision (get-in db [:search-indexes attr :revision])))
           (check (some? (get-in db [:search-indexes attr :index]))))
@@ -74,6 +75,11 @@
                                db note)))
         (check (= (if (= revision 1) #{[1]} #{[2]})
                   (d/q '[:find ?e :where [(vec-neighbors $ :embedding [0 0] {:top 1}) [[?e _ _]]]] db)))
+        (check (= {:nested {:value note}} (:doc (d/entity db 1))))
+        (let [q '[:find ?e :in $ ?form :where [(idoc-match $ :doc ?form nil) [[?e _ _]]]]]
+          (check (= #{[1]} (d/q q db {:* {:value note}})))
+          (check (= #{} (d/q q db {:nested {:? (if (= revision 1) "new" "old")}})))
+          (check (= #{[2]} (d/q q db {:nested {:? "same"}}))))
         (check (not (contains? (:ave db) :note)))))))
 
 (defn- check-bounded! [dir revision]
@@ -176,8 +182,8 @@
         (ack!))
       "rows-init"
       (d/with-conn [c (d/create-conn dir row-schema {:wal? true :vector-opts {:dimensions 2}})]
-        (d/transact! c [{:db/id 1 :code "a" :note "old" :embedding [0 0]}
-                        {:db/id 2 :code "b" :note "same" :embedding [1 1]}]))
+        (d/transact! c [{:db/id 1 :code "a" :note "old" :embedding [0 0] :doc {:nested {:value "old"}}}
+                        {:db/id 2 :code "b" :note "same" :embedding [1 1] :doc {:nested {:value "same"}}}]))
       "patch-init"
       (d/with-conn [c (d/create-conn dir row-schema {:wal? true :vector-opts {:dimensions 2 :rebuild :bounded
                                                               :max-pending-edits 128}})]
@@ -271,7 +277,8 @@
           "rows-save" (d/persist-search-indexes! c)
           "rows-rebuild" (check (= :published (:status (d/rebuild-vector-index! c :embedding))))
           "rows-edit" (d/transact-ack! c [[:db/add [:code "a"] :note "new"]
-                                          [:db/add 1 :embedding [2 2]]])
+                                          [:db/add 1 :embedding [2 2]]
+                                          [:db.fn/patchIdoc 1 :doc [[:set [:nested :value] "new"]]]])
           "compact" (d/compact-transactional-columns! c)
           "tail" (d/transact! c [[:db/add 1 :score 40]])
           "copy" (d/checkpoint! c base)

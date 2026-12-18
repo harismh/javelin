@@ -139,6 +139,7 @@
       (if reason
         {:method :scan :attribute attr :search-fallback-reason reason :strategy :verify}
         {:method :idoc :attribute attr :index-revision (:revision db)
+         :index-origin (get-in db [:search-indexes attr :origin] :rows)
          :strategy (if (:index-exact? compiled) :postings :candidate-verify)}))
     (let [options (ranked-options op opts)
           reason (snapshot/fallback-reason db op attr)

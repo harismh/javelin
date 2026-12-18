@@ -58,6 +58,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M27 | [0039 · Fuse exact distinct aggregation](0039-distinct-aggregation.md) | 0028, 0030, 0031, 0038 |
 | M28 | [0040 · Spill distinct bases as typed runs](0040-typed-spill.md) | 0028, 0039 |
 | M29 | [0041 · Transactional document indexes](0041-transactional-documents.md) | 0016, 0022 |
+| M30 | [0042 · Durable document postings](0042-durable-document-postings.md) | 0041 |
 
 ## Reviewing a proposal
 

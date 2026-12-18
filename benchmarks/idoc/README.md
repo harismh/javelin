@@ -1,5 +1,7 @@
 # Indexed document benchmark
 
+The follow-up [M30 document generation benchmark](M30.md) compares saved and unsaved document indexes with fresh M29 and original Datalevin controls.
+
 This focused port of the Datalevin idoc-bench workload at [fc56446e29e0384e4ce5e373c29b6c524c263255](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks/idoc-bench) compares original Datalevin, Javelin M28 (`99f76365`) and the transactional document index in M29. The sealed fixture retains the original document generator, language/entity/city/tag vocabularies and seed 42, with an additional deterministic seed 43 for queries and operations. All engines receive identical fixture bytes at each scale.
 
 The public Datalog query is the original benchmark's ID-only relation binding.
@@ -91,7 +93,7 @@ Generate the fixture files from an original Datalevin checkout/archive at the sp
 root="$PWD"
 work="$root/target/jank/idoc-bench"
 datalevin_source=/absolute/path/to/datalevin-fc56446e
-mkdir -p "$work/m28-src" "$work/m28" "$work/m29"
+mkdir -p "$work/m28-src" "$work/m29-src" "$work/m28" "$work/m29"
 
 # Generate exact matched fixtures with original Datalevin's Clojure runtime.
 (
@@ -102,6 +104,7 @@ mkdir -p "$work/m28-src" "$work/m28" "$work/m29"
 (cd "$work" && shasum -a 256 -c "$root/benchmarks/idoc/results/fixture.SHA256SUMS")
 
 git archive 99f76365 src | tar -xf - -C "$work/m28-src"
+git archive 3164de2b src | tar -xf - -C "$work/m29-src"
 build_arm() {
   source_tree="$1"
   binary_dir="$2"
@@ -113,7 +116,7 @@ build_arm() {
     --name idoc-bench compile idoc-bench
 }
 build_arm "$work/m28-src/src" "$work/m28"
-build_arm "$root/src" "$work/m29"
+build_arm "$work/m29-src/src" "$work/m29"
 
 python3 -B benchmarks/idoc/run.py \
   --m28 "$work/m28/idoc-bench" --m29 "$work/m29/idoc-bench" \

@@ -119,7 +119,7 @@
   (store/storage-stats db))
 
 (defn persist-search-indexes!
-  "Save immutable Datalog text and vector indexes in this local store.
+  "Save immutable Datalog document, text and vector indexes in this local store.
    Later edits track changed entities in the same transaction as their rows.
    Returns the revision, attributes and encoded bytes without changing facts."
   [conn]

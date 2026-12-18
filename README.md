@@ -493,12 +493,13 @@ Declare an Idoc attribute to query nested values with `idoc-match`.
   (d/q query @c {:profile {:lang "en"}}))  ;; #{[1]}
 ```
 
-An exact ID-only match can use postings without fetching documents. Array
-positions, wildcards and conjunctions may require checking the document.
-Indexes grow with the indexed leaves and are rebuilt from rows on reopen.
-`d/persist-search-indexes!` currently saves text and vector indexes only.
-See [ADR-0041](doc/adr/0041-transactional-documents.md) and the
-[document benchmark](benchmarks/idoc/README.md).
+Single-leaf ID matches, including eligible wildcards, can use postings
+without fetching documents. Explicit positions and correlated conjunctions
+may require verification. Save document postings with
+`(d/persist-search-indexes! conn)` alongside text and vector indexes.
+On reopen, saved postings are restored and dirty entities are revisited.
+See [ADR-0042](doc/adr/0042-durable-document-postings.md) and the
+[M30 document study](benchmarks/idoc/M30.md).
 
 ### Text and vectors
 
@@ -651,7 +652,7 @@ Credentials travel in clear text. Use it only on a trusted local machine.
 | Area | Current limits |
 | --- | --- |
 | [Secondary indexes](doc/adr/0022-persistent-search-indexes.md) | Saving indexes and scheduling deferred graph rebuilds are manual. Phrase positions, automatic embeddings and a durable queue for index updates are missing. |
-| Documents | [Idoc indexes](doc/adr/0041-transactional-documents.md) are rebuilt on reopen. Durable nested-path indexes remain open. |
+| Documents | [Idoc postings](doc/adr/0042-durable-document-postings.md) require an explicit save. Multiple wildcards can require a scan, and correlated matches can require verification. |
 | Large queries | Eligible joins, grouped counts and ordering can spill to disk. Unsupported shapes and large returned relations can still exhaust memory. |
 | Deployment | Replication is local and caller-driven. Network replication, promotion and automatic failover remain open. |
 

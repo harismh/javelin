@@ -91,6 +91,7 @@ M26 [prunes unused branch outputs](#m26-prune-unused-branch-outputs).
 M27 [fuses exact distinct aggregation](#m27-fuse-exact-distinct-aggregation).
 M28 [spills distinct bases as typed runs](#m28-spill-distinct-bases-as-typed-runs).
 M29 [indexes transactional documents](#m29-index-transactional-documents).
+M30 [saves document postings](#m30-save-document-postings).
 
 ## M0 Measure contention
 
@@ -751,6 +752,23 @@ and reopen time from 782 ms to 2,039 ms.
 
 See [ADR-0041](doc/adr/0041-transactional-documents.md) and the
 [document indexing study](benchmarks/idoc/README.md).
+
+## M30 Save document postings
+
+Save typed document postings with the search generation and restore them
+without scanning source documents. Replay dirty entities after the saved
+revision. Use structural paths for exact single-leaf wildcard ID queries.
+Explicit positions and correlated conjunctions retain verification.
+
+At 10,000 documents, saved M30 reopened in 916 ms versus 1,804 ms on
+M29 and 2,150 ms on unsaved M30. Saving took 901 ms and wrote 964 KB.
+Recursive wildcard queries took about 3.3 ms on both M30 arms before
+saving, versus 58.7 ms on M29 and 1.0 ms on Datalevin. Load time rose
+from 1,444 to 1,791 ms, and array matching was 31% slower than M29.
+Patches and replacements cost 15% and 11% more.
+
+See [ADR-0042](doc/adr/0042-durable-document-postings.md) and the
+[M30 document study](benchmarks/idoc/M30.md).
 
 ## How to evaluate a change
 

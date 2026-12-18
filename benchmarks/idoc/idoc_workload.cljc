@@ -66,7 +66,7 @@
       ;; Measure the actual trace separately from timing.
       (trace-query conn spec phase want))))
 
-(defn -main [path fixture]
+(defn -main [path fixture & [save-mode]]
   (let [{:keys [docs predicates schedule]} (edn/read-string (slurp fixture))
         current (atom docs)
         dirty (atom {})
@@ -78,6 +78,13 @@
         (emit {:phase :load :rows (count docs) :ns duration}))
       (emit {:stage :sealed})
       (run-queries conn docs predicates :sealed)
+      #?(:jank
+         (when (= save-mode "save")
+           (emit {:stage :save})
+           (let [[receipt duration] (measure #(d/persist-search-indexes! conn))]
+             (when-not (= #{:mem/doc} (:attributes receipt))
+               (throw (ex-info "Document generation not saved" {:receipt receipt})))
+             (emit {:phase :save :bytes (:bytes receipt) :ns duration}))))
       (emit {:stage :mixed})
       (doseq [[op eid score seen spec] schedule]
         (let [prior (nth @current (dec eid))
@@ -113,6 +120,24 @@
     (emit {:stage :reopen})
     (let [[conn duration] (measure #(d/create-conn path schema opts))]
       (emit {:phase :reopen :ns duration})
+      #?(:jank
+         (when save-mode
+           (let [db (d/db conn)
+                 origin (get-in db [:search-indexes :mem/doc :origin] :rows)
+                 expected (if (= save-mode "save") :generation :rows)
+                 manifest (:search-generation db)
+                 descriptor (get-in manifest [:entries :mem/doc])
+                 edited (count (into #{} (keep (fn [[op eid]]
+                                                 (when (#{:patch :replace} op) eid))) schedule))]
+             (when-not (and (= expected origin)
+                            (if (= save-mode "save")
+                              (and (= edited (:edits descriptor))
+                                   (< (:base descriptor) (:revision db))
+                                   (= (:through manifest) (:revision db)))
+                              (nil? manifest)))
+               (throw (ex-info "Unexpected document generation" {:expected expected :actual origin
+                                                                  :edited edited :manifest manifest})))
+             (emit {:phase :origin :origin origin :dirty-entities (get descriptor :edits 0)}))))
       (try
         (emit {:stage :reopen-check})
         (run-queries conn @current (concat (take 6 predicates)

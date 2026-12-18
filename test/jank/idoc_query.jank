@@ -47,6 +47,13 @@
           (assert (:exact? event))
           (assert (= 2 (:candidate-count event)))
           (assert (= 0 (:verify-count event) (:doc-fetch-count event)))))
+      ;; Both wildcard forms use exact postings for single leaves.
+      (doseq [[form expected] [[{:events {:? {:tags "a"}}} #{[1] [2] [4]}]
+                               [{:* {:kind "note"}} #{[1] [2] [3]}]]]
+        (let [[result [event]] (traced #(d/q id-query db form))]
+          (assert (= expected result))
+          (assert (:exact? event))
+          (assert (= 0 (:verify-count event) (:doc-fetch-count event)))))
       (with-redefs [query/facts (fn [& _] (throw (ex-info "Unexpected document read" {})))]
         (assert (= #{[1] [2]} (d/q id-query db predicate)))
         (assert (= #{[1] [2]} (d/execute-prepared prepared db [predicate]))))

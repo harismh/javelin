@@ -1,14 +1,17 @@
 (ns javelin.search.idoc
   "Immutable typed postings for document leaves. Array positions are omitted
-   from indexed paths for implicit traversal. Explicit positions narrow to
-   possible matches and require verification, as do wildcard paths."
-  (:require [javelin.idoc :as idoc]
+   as structural markers. Explicit positions require verification.
+   Single-leaf wildcard queries can use structural postings."
+  (:include "cstdint" "cstring" "string" "jtl/immutable_string.hpp")
+  (:require [javelin.native-string :as native-string]
+            [javelin.edn :as edn]
+            [javelin.idoc :as idoc]
             [javelin.query :as query]))
 
 (defn- document-terms [document]
   (when document
     (into #{} (map (fn [[path value]]
-                     [(into [] (remove integer?) path) (idoc/scalar-type value) value]))
+                     [(into [] (map #(if (integer? %) -1 %)) path) (idoc/scalar-type value) value]))
           (idoc/leaves document))))
 
 ;; Persistent AVL trees provide bounded numeric traversal. jank's subseq is
@@ -40,13 +43,13 @@
   (if (:left n) (recur (:left n)) n))
 (defn- tree-put [n key ids]
   (if-not n
-    (when (seq ids) (node key ids nil nil))
+    (when (some? ids) (node key ids nil nil))
     (let [c (compare key (:key n))
           l (:left n) r (:right n)]
       (cond
         (neg? c) (balance (node (:key n) (:ids n) (tree-put l key ids) r))
         (pos? c) (balance (node (:key n) (:ids n) l (tree-put r key ids)))
-        (seq ids) (node key ids l r)
+        (some? ids) (node key ids l r)
         (nil? l) r
         (nil? r) l
         :else (let [s (minimum-node r)]
@@ -57,37 +60,83 @@
       (cond (neg? c) (recur (:left n) key)
             (pos? c) (recur (:right n) key)
             :else (:ids n)))))
+(defn- posting-set [ids]
+  (cond (nil? ids) #{} (integer? ids) #{ids} :else ids))
+
+(defn- posting-change [ids eid add?]
+  (if add?
+    (cond (nil? ids) eid
+          (integer? ids) (if (= ids eid) ids #{ids eid})
+          :else (conj ids eid))
+    (cond (nil? ids) nil
+          (integer? ids) (when-not (= ids eid) ids)
+          :else (let [remaining (disj ids eid)]
+                  (case (count remaining)
+                    0 nil
+                    1 (first remaining)
+                    remaining)))))
+
 (defn- tree-range [n lo hi matches? ids]
   (if-not n ids
     (let [key (:key n)
           low (compare key lo) high (compare key hi)
           ids (if (pos? low) (tree-range (:left n) lo hi matches? ids) ids)
           ids (if (and (not (neg? low)) (not (pos? high)) (matches? key))
-                (into ids (:ids n)) ids)]
+                (if (integer? (:ids n)) (conj ids (:ids n)) (into ids (:ids n))) ids)]
       (if (neg? high) (tree-range (:right n) lo hi matches? ids) ids))))
 
 (defn- change-term [terms [path type value] eid add?]
   (let [numeric? (#{:long :double} type)
         values (get-in terms [path type] (when-not numeric? {}))
-        ids (or (if numeric? (tree-get values value) (get values value)) #{})
-        ids (if add? (conj ids eid) (disj ids eid))
+        ids (if numeric? (tree-get values value) (get values value))
+        ids (posting-change ids eid add?)
         values (if numeric? (tree-put values value ids)
-                 (if (seq ids) (assoc values value ids) (dissoc values value)))
+                 (if (some? ids) (assoc values value ids) (dissoc values value)))
         types (get terms path {})
         types (if (and values (or numeric? (seq values))) (assoc types type values) (dissoc types type))]
     (if (seq types) (assoc terms path types) (dissoc terms path))))
 
-(defn- put-document [{:keys [docs terms] :as index} eid document]
-  (let [old (get docs eid)
+(defn- update-paths [paths before after changed]
+  (reduce (fn [paths path]
+            (let [key (into [] (remove integer?) path)
+                  old? (contains? before path)
+                  new? (contains? after path)]
+              (cond
+                (= old? new?) paths
+                new? (update paths key (fnil conj #{}) path)
+                :else (let [remaining (disj (get paths key #{}) path)]
+                        (if (seq remaining) (assoc paths key remaining) (dissoc paths key))))))
+          paths changed))
+
+(defn- tree-key [n key]
+  (when n
+    (let [c (compare key (:key n))]
+      (cond (neg? c) (recur (:left n) key)
+            (pos? c) (recur (:right n) key)
+            :else (:key n)))))
+
+(defn- canonical-term [terms [path type value]]
+  (let [entry (find terms path)
+        path (key entry)
+        values (get (val entry) type)
+        value (if (#{:long :double} type)
+                (tree-key values value)
+                (key (find values value)))]
+    [path type value]))
+
+(defn- put-document [{:keys [docs terms paths] :as index} eid document]
+  (let [old (when-let [terms (get docs eid)] (set terms))
         new (document-terms document)]
     (if (= old new) index
       (let [terms (reduce #(if (contains? new %2) %1 (change-term %1 %2 eid false)) terms old)
             terms (reduce #(if (contains? old %2) %1 (change-term %1 %2 eid true)) terms new)]
-        (assoc index :terms terms :docs (if new (assoc docs eid new) (dissoc docs eid)))))))
+        (assoc index :terms terms
+               :paths (update-paths paths (:terms index) terms (into #{} (map first) (concat old new)))
+               :docs (if new (assoc docs eid (mapv #(canonical-term terms %) new)) (dissoc docs eid)))))))
 
 (defn build [db attr]
   (reduce (fn [index [eid _ document]] (put-document index eid document))
-          {:attr attr :docs {} :terms {}}
+          {:attr attr :docs {} :terms {} :paths {}}
           (query/facts db nil attr nil)))
 
 (defn apply-updates [index db-after attr updates]
@@ -101,45 +150,56 @@
 (defn eligible? [{:keys [index-terms index-range-path]}]
   (boolean (or (seq index-terms) index-range-path)))
 
-(defn- indexed-path [path] (into [] (remove integer?) path))
-
 (defn- wildcard? [path] (some #{:? :*} path))
 
 (defn- path-matches? [pattern path]
-  (let [pattern (indexed-path pattern)
+  (let [pattern pattern
         n (count pattern) m (count path)]
     (letfn [(step [i j]
-              (if (= i n) (= j m)
+              (if (= i n) (every? integer? (subvec path j))
                 (let [part (nth pattern i)]
+                  (or (and (< j m) (integer? (nth path j)) (not (integer? part)) (not= part :*) (step i (inc j)))
                   (case part
-                    :* (or (step (inc i) j) (and (< j m) (step i (inc j))))
-                    :? (or (step (inc i) j) (and (< j m) (step (inc i) (inc j))))
-                    (and (< j m) (= part (nth path j)) (step (inc i) (inc j)))))))]
+                    :* (and (< j m)
+                            (or (step (inc i) j)
+                                (if (= (inc j) m) (= (inc i) n) (step i (inc j)))))
+                    :? (and (< j m) (step (inc i) (inc j)))
+                    (and (< j m) (= (if (integer? part) -1 part) (nth path j)) (step (inc i) (inc j))))))))]
       (step 0 0))))
 
-(defn- matching-paths [terms path]
-  (if (wildcard? path)
-    (filter #(path-matches? path %) (keys terms))
-    [(indexed-path path)]))
+(defn- matching-paths [index path]
+  (let [paths (if (or (wildcard? path) (some integer? path))
+                (keys (:terms index))
+                (get (:paths index) path))]
+    (filter #(path-matches? path %) paths)))
 
 (defn- term-matches? [pattern path]
-  (if (wildcard? pattern) (path-matches? pattern path) (= (indexed-path pattern) path)))
+  (path-matches? pattern path))
 
 (defn- entity-candidate [index compiled eid]
-  (let [terms (get-in index [:docs eid] #{})
-        {:keys [index-terms index-range-path index-exact? range matches-number?]} compiled
+  (let [terms (get-in index [:docs eid] [])
+        {:keys [index-terms index-range-path index-exact? matches-number?]} compiled
         matched? (if index-range-path
                    (some (fn [[path _ value]]
                            (and (term-matches? index-range-path path)
                                 (matches-number? value))) terms)
                    (every? (fn [[pattern value]]
                              (let [type (idoc/scalar-type value)]
-                               (if (wildcard? pattern)
-                                 (some (fn [[path t v]]
-                                         (and (term-matches? pattern path) (= t type) (= v value))) terms)
-                                 (contains? terms [(indexed-path pattern) type value]))))
+                               (some (fn [[path t v]]
+                                       (and (term-matches? pattern path) (= t type) (= v value))) terms)))
                            index-terms))]
     {:ids (if matched? #{eid} #{}) :exact? (boolean index-exact?)}))
+
+(defn- posting [index [path value]]
+  (let [type (idoc/scalar-type value)
+        lookup (fn [path]
+                 (let [values (get-in index [:terms path type])]
+                   (posting-set (if (#{:long :double} type) (tree-get values value)
+                                  (get values value)))))
+        paths (seq (matching-paths index path))]
+    (if (and paths (nil? (next paths)))
+      (lookup (first paths))
+      (reduce (fn [ids p] (into ids (lookup p))) #{} paths))))
 
 (defn candidates
   "Return a superset of matching entity IDs, or nil for unsupported forms.
@@ -154,21 +214,226 @@
             type (idoc/scalar-type lo)
             ids (reduce (fn [ids path]
                           (tree-range (get-in index [:terms path type]) lo hi matches-number? ids))
-                        #{} (matching-paths (:terms index) index-range-path))]
+                        #{} (matching-paths index index-range-path))]
         {:ids ids :exact? (boolean index-exact?)})
-      (let [postings (map (fn [[path value]]
-                           (let [type (idoc/scalar-type value)
-                                 lookup (fn [path]
-                                          (let [values (get-in index [:terms path type])]
-                                            (or (if (#{:long :double} type) (tree-get values value)
-                                                  (get values value)) #{})))]
-                             (if (wildcard? path)
-                               (reduce (fn [ids p] (into ids (lookup p))) #{}
-                                       (matching-paths (:terms index) path))
-                               (lookup (indexed-path path)))))
-                         index-terms)
+      (let [postings (map #(posting index %) index-terms)
             postings (if (= 1 (count index-terms)) postings (sort-by count postings))
             ids (reduce (fn [ids posting]
                           (into #{} (filter #(contains? posting %)) ids))
                         (first postings) (rest postings))]
         {:ids ids :exact? (boolean index-exact?)})))))
+
+(cpp/raw "
+namespace javelin_idoc_codec {
+inline constexpr char magic[] = {'J', 'I', 'D', '1'};
+struct reader {
+  const char *data;
+  size_t size;
+  size_t at{};
+  reader(const char *bytes, size_t count) : data(bytes), size(count) {}
+  bool start() {
+    if (size < sizeof(magic) || std::memcmp(data, magic, sizeof(magic))) return false;
+    at = sizeof(magic);
+    return true;
+  }
+  size_t remaining() const { return size - at; }
+  int64_t number() {
+    uint64_t value = 0;
+    for (unsigned shift = 0; shift < 63 && at < size; shift += 7) {
+      auto byte = static_cast<uint8_t>(data[at++]);
+      value |= static_cast<uint64_t>(byte & 127) << shift;
+      if (!(byte & 128)) return shift && !byte ? -1 : static_cast<int64_t>(value);
+    }
+    return -1;
+  }
+  uint64_t bits() {
+    if (remaining() < 8) return 0;
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= uint64_t(uint8_t(data[at++])) << (8 * i);
+    return value;
+  }
+  int64_t integer() { auto b = bits(); int64_t v; std::memcpy(&v, &b, 8); return v; }
+  double real() { auto b = bits(); double v; std::memcpy(&v, &b, 8); return v; }
+  const char *field(size_t n) {
+    if (n > remaining()) return nullptr;
+    auto result = data + at;
+    at += n;
+    return result;
+  }
+};
+inline void bits(std::string *out, uint64_t value) {
+  for (unsigned i = 0; i < 8; ++i) out->push_back(char(value >> (8 * i)));
+}
+inline void integer(std::string *out, int64_t value) {
+  uint64_t b; std::memcpy(&b, &value, 8); bits(out, b);
+}
+inline void real(std::string *out, double value) {
+  uint64_t b; std::memcpy(&b, &value, 8); bits(out, b);
+}
+inline void start(std::string *out) { out->append(magic, sizeof(magic)); }
+inline void number(std::string *out, uint64_t value) {
+  while (value >= 128) {
+    out->push_back(static_cast<char>(value | 128));
+    value >>= 7;
+  }
+  out->push_back(static_cast<char>(value));
+}
+inline void text(std::string *out, const char *data, size_t size) {
+  number(out, size);
+  out->append(data, size);
+}
+}")
+
+
+(defmacro ^:private put-number! [out value]
+  `(cpp/javelin_idoc_codec.number (cpp/& ~out) (cpp/uint64_t ~value)))
+
+(defmacro ^:private put-text! [out value]
+  `(let [bytes# (cpp/cast cpp/jtl.immutable_string ~value)]
+     (cpp/javelin_idoc_codec.text (cpp/& ~out) (.data bytes#) (.size bytes#))))
+
+(defn- tree-entries [n]
+  (when n
+    (concat (tree-entries (:left n)) [[(:key n) (:ids n)]] (tree-entries (:right n)))))
+
+(defn freeze
+  "Encode typed postings once per path and value. Reverse terms are derived on load."
+  [{:keys [terms]}]
+  (let [out (cpp/std.string)]
+    (cpp/javelin_idoc_codec.start (cpp/& out))
+    (put-number! out (count terms))
+    (doseq [[path types] terms]
+      (put-text! out (edn/encode path))
+      (put-number! out (count types))
+      (doseq [[type values] types]
+        (put-text! out (edn/encode type))
+        (let [entries (if (#{:long :double} type) (tree-entries values) values)]
+          (put-number! out (count entries))
+          (doseq [[value ids] entries]
+            (case type
+              :long (cpp/javelin_idoc_codec.integer (cpp/& out) (cpp/int64_t value))
+              :double (cpp/javelin_idoc_codec.real (cpp/& out) (cpp/double value))
+              (let [encoded (edn/encode value)
+                    decoded (edn/read-string encoded)]
+                (when-not (and (= type (idoc/scalar-type decoded)) (= value decoded))
+                  (throw (ex-info "Idoc scalar cannot be encoded" {:value value})))
+                (put-text! out encoded)))
+            (if (integer? ids)
+              (do (when (neg? ids) (throw (ex-info "Invalid Idoc entity" {:eid ids})))
+                  (put-number! out 1)
+                  (put-number! out ids))
+              (do
+                (put-number! out (count ids))
+                (loop [remaining (seq (sort ids)) previous 0]
+                  (when remaining
+                    (let [eid (first remaining)]
+                      (when (< eid previous) (throw (ex-info "Invalid Idoc entity" {:eid eid})))
+                      (put-number! out (- eid previous))
+                      (recur (next remaining) eid))))))))))
+    (native-string/owned (.data out) (.size out))))
+
+(defn- invalid! []
+  (throw (ex-info "Invalid Idoc generation" {:format :jid1})))
+
+(defn- read-number! [cursor]
+  (let [r (cpp/unbox (:* javelin_idoc_codec.reader) cursor)
+        n (long (.number r))]
+    (if (neg? n) (invalid!) n)))
+
+(defn- read-count! [cursor]
+  (let [r (cpp/unbox (:* javelin_idoc_codec.reader) cursor)
+        n (read-number! cursor)]
+    (if (cpp/> (cpp/size_t n) (.remaining r)) (invalid!) n)))
+
+(defn- read-text! [cursor]
+  (let [r (cpp/unbox (:* javelin_idoc_codec.reader) cursor)
+        n (read-number! cursor)
+        p (.field r (cpp/size_t n))]
+    (when (cpp/== p cpp/nullptr) (invalid!))
+    (native-string/owned p (cpp/size_t n))))
+
+(defn- read-edn! [cursor]
+  (let [text (read-text! cursor)
+        value (edn/read-string text)]
+    ;; Require the complete canonical field, including no trailing forms.
+    (when-not (= text (edn/encode value)) (invalid!))
+    value))
+
+(defn- read-value! [cursor type]
+  (let [r (cpp/unbox (:* javelin_idoc_codec.reader) cursor)]
+    (when (and (#{:long :double} type) (cpp/< (.remaining r) (cpp/size_t 8))) (invalid!))
+    (cond
+      (= type :long) (long (.integer r))
+      (= type :double) (let [v (double (.real r))]
+                         (when-not (<= -1.7976931348623157E308 v 1.7976931348623157E308) (invalid!))
+                         v)
+      :else (read-edn! cursor))))
+
+(defn- read-ids! [cursor]
+  (let [n (read-count! cursor)]
+    (when (zero? n) (invalid!))
+    (loop [i 0 previous 0 ids #{}]
+      (if (= i n) ids
+        (let [delta (read-number! cursor)
+              eid (+' previous delta)]
+          (when (or (and (pos? i) (zero? delta)) (> eid 9223372036854775807)) (invalid!))
+          (recur (inc i) eid (conj ids eid)))))))
+
+(defn- add-reverse [docs ids term]
+  (reduce (fn [out eid] (update out eid (fnil conj []) term)) docs ids))
+
+(defn- balanced-tree [entries lo hi]
+  (when (< lo hi)
+    (let [mid (quot (+ lo hi) 2)
+          [value ids] (nth entries mid)]
+      (node value ids (balanced-tree entries lo mid) (balanced-tree entries (inc mid) hi)))))
+
+(defn- read-values! [cursor path type docs n]
+  (let [numeric? (#{:long :double} type)]
+    (loop [j 0 values (if numeric? [] {}) current docs previous nil]
+      (if (= j n) [(if numeric? (balanced-tree values 0 n) values) current]
+        (let [value (read-value! cursor type)
+              ids (read-ids! cursor)
+              ids (if (= 1 (count ids)) (first ids) ids)]
+          (when (or (not= type (idoc/scalar-type value))
+                    (if numeric?
+                      (and (pos? j) (not (neg? (compare previous value))))
+                      (contains? values value))) (invalid!))
+          (recur (inc j)
+                 (if numeric? (conj values [value ids]) (assoc values value ids))
+                 (add-reverse current (posting-set ids) [path type value])
+                 value))))))
+
+(defn- read-types! [cursor path docs]
+  (let [n (read-count! cursor)]
+    (when (zero? n) (invalid!))
+    (loop [i 0 types {} current docs]
+      (if (= i n) [types current]
+        (let [type (read-edn! cursor)
+              count-values (read-count! cursor)]
+          (when (or (not (#{:long :double :string :keyword :boolean :symbol :instant :uuid} type))
+                    (contains? types type) (zero? count-values)) (invalid!))
+          (let [result (read-values! cursor path type current count-values)]
+            (recur (inc i) (assoc types type (first result)) (second result))))))))
+
+(defn thaw
+  "Restore postings and reverse terms without reading source documents."
+  [encoded attr]
+  (when-not (string? encoded) (invalid!))
+  (let [bytes (cpp/cast cpp/jtl.immutable_string encoded)
+        r (cpp/javelin_idoc_codec.reader (.data bytes) (.size bytes))
+        cursor (cpp/box (cpp/& r))]
+    (when-not (.start r) (invalid!))
+    (let [n (read-count! cursor)
+          index
+          (loop [i 0 terms {} docs {}]
+            (if (= i n) {:attr attr :terms terms :docs docs
+                         :paths (update-paths {} {} terms (keys terms))}
+              (let [path (read-edn! cursor)]
+                (when-not (and (vector? path) (<= (count path) 64)
+                               (every? #(or (= -1 %) (keyword? %) (string? %)) path)
+                               (not (contains? terms path))) (invalid!))
+                (let [[types docs] (read-types! cursor path docs)]
+                  (recur (inc i) (assoc terms path types) docs)))))]
+      (when (cpp/!= 0 (.remaining r)) (invalid!))
+      index)))

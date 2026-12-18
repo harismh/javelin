@@ -6,6 +6,7 @@
             [javelin.lmdb :as lmdb]
             [javelin.query :as query]
             [javelin.search.fulltext :as text]
+            [javelin.search.idoc :as idoc]
             [javelin.search.snapshot :as snapshot]
             [javelin.search.vector-index :as vectors]))
 
@@ -30,6 +31,7 @@
   (let [id (str (random-uuid))
         blob (case operator
                fulltext (text/freeze index)
+               idoc-match (idoc/freeze index)
                vec-neighbors (vectors/freeze index))
         stamp (fingerprint blob)]
     {:blob blob
@@ -57,7 +59,7 @@
   (lmdb/delete-prefix! txn prefix)
   (let [entries (reduce-kv
                   (fn [out attr entry]
-                    (if (and (#{'fulltext 'vec-neighbors} (:operator entry))
+                    (if (and (#{'fulltext 'idoc-match 'vec-neighbors} (:operator entry))
                              (:index entry) (= (:revision db) (:revision entry)))
                       (assoc out attr (encode! txn db attr entry))
                       out))
@@ -235,6 +237,11 @@
             (let [saved (text/thaw blob attr)]
               (if (empty? ids) saved
                 (text/apply-updates saved db attr (map (fn [e] {:e e :a attr}) ids))))
+            idoc-match
+            (let [saved (idoc/thaw blob attr)]
+              (require-valid (every? #(<= % (:high-id db)) (keys (:docs saved))))
+              (if (empty? ids) saved
+                (idoc/apply-updates saved db attr (map (fn [e] {:e e :a attr}) ids))))
             vec-neighbors
             (let [saved (restore-vector txn db attr blob descriptor)]
               (if (empty? ids) saved

@@ -30,6 +30,49 @@
         (assert (every? (:ids result) expected))
         (when (:exact? result) (assert (= expected (:ids result))))))))
 
+;; Structural array steps distinguish wildcard children from scalar values.
+(let [documents [{:a 1} {:a [1]} {:a {:b 1}} {:a [{:b 1}]}
+                 {:a [[{:b 1}]]} {:a {:b [1]}} {:a [{:b 2} {:b 1}]}
+                 {:a [{:b 1 :c 2} {:b 2 :c 1}]}]
+      rows (into {} (map-indexed (fn [i doc] [(inc i) {:doc #{doc}}]) documents))
+      idx (index/build {:entities rows} :doc)
+      restored (index/thaw (index/freeze idx) :doc)]
+  (doseq [form [{:a {:? 1}} {:a {:* 1}} {:a {:? {:b 1}}}
+                {:a {:* {:b 1}}} {:* {:b 1}} {:? {:a 1}}
+                {:a {0 {:b 1}}} {:a {:b 1 :c 1}}
+                '(< 0 [:a :? :b] 2) '(< 0 [:* :b] 2)]
+          index [idx restored]]
+    (let [{:keys [matches?] :as compiled} (idoc/compile-match form)
+          expected (into #{} (keep (fn [[eid attrs]] (when (matches? (first (:doc attrs))) eid))) rows)
+          result (index/candidates index compiled)]
+      (assert (every? (:ids result) expected))
+      (when (:exact? result) (assert (= expected (:ids result))))))
+  (doseq [blob ["" "bad" (str (index/freeze idx) "x")]]
+    (assert (try (index/thaw blob :doc) false (catch :default _ true)))))
+
+;; Typed scalar encoding preserves boundaries and escaped text.
+(let [values [0 -9223372036854775808 9223372036854775807 -0.0 1.25
+              "a\u0000雪" true false :ns/key 'ns/symbol
+              #uuid "529c6941-0908-4c4d-ada5-37445e7e8ea6"
+             ]
+      rows (into {} (map-indexed (fn [i value] [(inc i) {:doc #{{:v value}}}]) values))
+      original (index/build {:entities rows} :doc)
+      restored (index/thaw (index/freeze original) :doc)]
+  (doseq [value values]
+    (let [compiled (idoc/compile-match {:v value})]
+      (assert (= (index/candidates original compiled) (index/candidates restored compiled)))))
+  (assert (nil? (index/candidates restored (idoc/compile-match '(< 0 [:*] 10))))))
+
+;; Shared postings promote and demote without changing retained snapshots.
+(let [one (index/build {:entities {1 {:doc #{{:v 7}}}}} :doc)
+      two (index/apply-updates one {:entities {1 {:doc #{{:v 7}}} 2 {:doc #{{:v 7}}}}}
+                               :doc [{:e 2 :a :doc}])
+      again (index/apply-updates two {:entities {1 {:doc #{{:v 7}}}}} :doc [{:e 2 :a :doc}])
+      compiled (idoc/compile-match {:v 7})]
+  (assert (= #{1} (:ids (index/candidates one compiled))))
+  (assert (= #{1 2} (:ids (index/candidates two compiled))))
+  (assert (= #{1} (:ids (index/candidates again compiled)))))
+
 ;; Ordered insertion and removal exercise AVL rotations and successor deletion.
 (let [rows (into {} (map (fn [i] [i {:doc #{{:n i}}}]) (range 256)))
       db {:entities rows}
@@ -84,7 +127,7 @@
           (assert (identical? posting (get-in (snapshot/current @c 'idoc-match :doc) [:terms [:n] :double :ids]))))
         (d/persist-search-indexes! c)
         (assert (contains? (get-in @c [:search-generation :entries]) :body))
-        (assert (not (contains? (get-in @c [:search-generation :entries]) :doc)))
+        (assert (contains? (get-in @c [:search-generation :entries]) :doc))
         (when (= storage :disk) (d/compact-rows! c))
         (verify @c)))
     (d/with-conn [c (d/create-conn path nil {:snapshot-storage storage})]
