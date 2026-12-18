@@ -105,5 +105,107 @@
                   (when-some [v (columns/cell-at (:pool db) col eid)] (value? v))))))]
     (visit 0 (vec (repeat 24 nil)))))
 
+(declare logical-accepted?)
 (defn accepted? [db anti row]
-  (not-any? #(exists-group? db % row) (:groups anti)))
+  (if (:tree anti) (logical-accepted? db anti row)
+    (not-any? #(exists-group? db % row) (:groups anti))))
+
+
+(defn logical? [form]
+  (and (seq? form) (contains? '#{not not-join or or-join and} (first form))))
+
+(defn- logical-attrs [form depth remaining]
+  (when (and (< depth 64) (pos? (swap! remaining dec)))
+    (cond
+      (pattern? form) #{(second form)}
+      (logical? form)
+      (let [op (first form)
+            explicit? (contains? '#{not-join or-join} op)
+            decl (when explicit? (second form))
+            args (if explicit? (drop 2 form) (rest form))
+            attrs (map #(logical-attrs % (inc depth) remaining) args)]
+        (when (and (or (not explicit?) (and (vector? decl) (seq decl)
+                                             (every? expr/variable? decl)))
+                   (seq args) (every? some? attrs))
+          (into #{} (mapcat identity) attrs)))
+      :else nil)))
+
+(defn logical-attributes [forms]
+  (let [remaining (atom 65)
+        attrs (map #(logical-attrs % 0 remaining) forms)]
+    (when (every? some? attrs) (into #{} (mapcat identity) attrs))))
+
+(defn logical-plan [columns source forms globals]
+  (let [groups (atom [])
+        nodes (atom 0)
+        visible (into (set (:variables source)) (keys globals))]
+    (letfn [(leaf [patterns scope]
+              (when (and (seq patterns) (every? pattern? patterns) (seq scope))
+                (let [;; Only actual outer slots belong to the declaration.
+                      form (list* 'not-join (vec (filter (set (:variables source)) scope)) patterns)]
+                  (when-let [steps (compile-group columns source globals form)]
+                    (let [i (count @groups)]
+                      (swap! groups conj steps)
+                      [:exists i])))))
+            (body [forms scope]
+              (if (every? pattern? forms)
+                (leaf forms scope)
+                ;; Independent conjuncts may share incoming bindings. Decline
+                ;; locals crossing a logical boundary.
+                (let [patterns (filterv pattern? forms)
+                      logical (filterv logical? forms)
+                      locals (set/difference (expr/variables patterns) scope)]
+                  (when (and (= (count forms) (+ (count patterns) (count logical)))
+                             (empty? (set/intersection locals (expr/variables logical)))
+                             (every? empty?
+                               (for [i (range (count logical)) j (range i)]
+                                 (set/difference
+                                   (set/intersection (expr/variables (nth logical i))
+                                                     (expr/variables (nth logical j))) scope))))
+                    (let [children (into (if (seq patterns) [(leaf patterns scope)] [])
+                                         (map #(node % scope)) logical)]
+                      (when (every? some? children) [:and children]))))))
+            (node [form scope]
+              (when (<= (swap! nodes inc) 64)
+               (if (pattern? form) (leaf [form] scope)
+                (when (logical? form)
+                  (let [op (first form)
+                        explicit? (contains? '#{not-join or-join} op)
+                        decl (when explicit? (second form))
+                        args (if explicit? (drop 2 form) (rest form))
+                        declared (when (vector? decl) (set decl))
+                        valid? (or (not explicit?)
+                                   (and (vector? decl) (seq decl) (every? expr/variable? decl)
+                                        (= (count decl) (count declared))
+                                        (set/subset? declared scope)))
+                        scope (if explicit? (set/union declared (set (keys globals))) scope)]
+                    (when (and valid? (seq args)
+                               (or explicit? (not (contains? '#{or not} op))
+                                   (if (= op 'or)
+                                     (set/subset? (expr/variables args) scope)
+                                     (seq (set/intersection (expr/variables args) scope)))))
+                      (case op
+                        (not not-join) (when-let [child (body args scope)] [:not child])
+                        (or or-join)
+                        (let [children (mapv (fn [arm]
+                                               (if (and (seq? arm) (= 'and (first arm)))
+                                                 (body (rest arm) scope)
+                                                 (node arm scope))) args)]
+                          (when (every? some? children) [:or children]))
+                        nil)))))))]
+      (let [nodes (mapv #(node % visible) forms)]
+        (when (every? some? nodes)
+          {:groups @groups :tree [:and nodes]
+           :schema (into {} (map (fn [a] [a [(:type (get columns a))
+                                            (boolean (:many? (get columns a)))]]))
+                         (logical-attributes forms))})))))
+
+(defn- tree-accepted? [db groups row [op arg]]
+  (case op
+    :exists (exists-group? db (nth groups arg) row)
+    :not (not (tree-accepted? db groups row arg))
+    :and (every? #(tree-accepted? db groups row %) arg)
+    :or (boolean (some #(tree-accepted? db groups row %) arg))))
+
+(defn logical-accepted? [db plan row]
+  (tree-accepted? db (:groups plan) row (:tree plan)))

@@ -71,7 +71,7 @@ def main():
         jank("test/jank/cyclic.jank", tmp / "cyclic")
         jank("test/jank/triangle.jank", tmp / "triangle")
         jank("test/jank/pipeline.jank", tmp / "pipeline")
-        for name in ("compiler_plans", "compiler_properties", "project_rows", "anti_join"):
+        for name in ("compiler_plans", "compiler_properties", "project_rows", "anti_join", "logical_branches"):
             (tmp / name).mkdir()
             jank(f"test/jank/{name}.jank", tmp / name)
         jank("test/jank/kv_batch.jank", tmp / "kv-batch")

@@ -155,8 +155,10 @@
   (cond-> {:method :typed-row-source :root root :anchor anchor :variables variables :types types
            :basis basis :pushed-predicates (count (mapcat val pushes))
            :selective-anchor (when selector (first selector))}
-    (:anti source) (assoc :anti-joins (count (get-in source [:anti :groups]))
-                          :anti-join-method :pinned-probe)))
+    (get-in source [:anti :tree])
+    (assoc :logical-probes (count (get-in source [:anti :groups])) :logical-method :pinned-probe)
+    (and (:anti source) (not (get-in source [:anti :tree])))
+    (assoc :anti-joins (count (get-in source [:anti :groups])) :anti-join-method :pinned-probe)))
 
 (defn- scan-scalar! [db col required filters visit!]
   (let [cols (into {} (map (fn [[a c]] [a (assoc c :pool (or (:pool c) (:pool db)))]) (:columns db)))]

@@ -51,6 +51,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M20 | [0032 · Construct owned projection results efficiently](0032-owned-projection-results.md) | 0028, 0030, 0031 |
 | M21 | [0033 · Bulk-build owned projection sets](0033-bulk-projection-sets.md) | 0031, 0032 |
 | M22 | [0034 · Compile typed negation](0034-typed-negation.md) | 0017, 0030, 0031 |
+| M23 | [0035 · Compile disjunctions as row filters](0035-logical-filters.md) | 0029, 0031, 0034 |
 
 ## Reviewing a proposal
 

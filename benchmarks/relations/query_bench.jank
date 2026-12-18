@@ -55,7 +55,8 @@
                        #'fused-rows/produce!
                        (fn [db plan emit!]
                          (let [result (produce! db plan emit!)]
-                           (when (seq (:groups (:anti plan))) (swap! events conj :fused-anti))
+                           (when (seq (:groups (:anti plan)))
+                             (swap! events conj (if (get-in plan [:anti :tree]) :fused-logical :fused-anti)))
                            result))
                        #'index-projection/execute (event-wrapper events :direct-index index-projection/execute)
                        #'index-projection/compile-current
@@ -102,7 +103,9 @@
                (name (or (get-in selected-plan-alternative [:source :method]) :none))
                (name (or (:kernel selected-plan-alternative) :none))
                (or (get-in selected-plan-alternative [:source :anti-joins]) 0)
-               (name (or (get-in selected-plan-alternative [:source :anti-join-method]) :none))))
+               (name (or (get-in selected-plan-alternative [:source :anti-join-method]) :none))
+               (or (get-in selected-plan-alternative [:source :logical-probes]) 0)
+               (name (or (get-in selected-plan-alternative [:source :logical-method]) :none))))
       (line! "done"))))
 
 (defn -main [data workload id mode iterations scratch & [diagnostic]]

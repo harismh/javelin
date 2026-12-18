@@ -1,0 +1,11 @@
+scale,case,mode,trial,engine,run,rows,elapsed_ns,samples,peak_footprint_bytes,prepare_ns,method,fallback,typed_source,kernel,route,anti_joins,anti_method,logical_probes,logical_method,allocated_bytes,collections
+32768,unsupported-negation,direct,1,m23,0,26756,7283000,3,104038952,0,compiled-projection,none,typed-row-source,fused-projection,fused-logical+bulk-set+fused-projection,0,none,2,pinned-probe,,
+32768,unsupported-negation,direct,1,m23,1,26756,5108000,2,104219176,0,compiled-projection,none,typed-row-source,fused-projection,fused-logical+bulk-set+fused-projection,0,none,2,pinned-probe,,
+32768,overlap-or,direct,1,m23,0,27729,6077000,2,109445648,0,compiled-projection,none,typed-row-source,fused-projection,fused-logical+bulk-set+fused-projection,0,none,2,pinned-probe,,
+32768,overlap-or,direct,1,m23,1,27729,4899000,2,109462032,0,compiled-projection,none,typed-row-source,fused-projection,fused-logical+bulk-set+fused-projection,0,none,2,pinned-probe,,
+32768,reference-or-join,direct,1,m23,0,8658,4476000,2,55214560,0,compiled-projection,none,typed-row-source,fused-projection,fused-logical+bulk-set+fused-projection,0,none,2,pinned-probe,,
+32768,reference-or-join,direct,1,m23,1,8658,2977000,2,55886304,0,compiled-projection,none,typed-row-source,fused-projection,fused-logical+bulk-set+fused-projection,0,none,2,pinned-probe,,
+32768,negation-control,direct,1,m23,0,2296,1682000,2,41779680,0,compiled-projection,none,typed-row-source,fused-projection,fused-anti+fused-projection,1,pinned-probe,0,none,,
+32768,negation-control,direct,1,m23,1,2296,1479000,2,41796064,0,compiled-projection,none,typed-row-source,fused-projection,fused-anti+fused-projection,1,pinned-probe,0,none,,
+32768,projection,direct,1,m23,0,20678,3530000,2,98943528,0,compiled-projection,none,typed-row-source,fused-projection,bulk-set+fused-projection,0,none,0,none,,
+32768,projection,direct,1,m23,1,20678,3456000,2,98959912,0,compiled-projection,none,typed-row-source,fused-projection,bulk-set+fused-projection,0,none,0,none,,

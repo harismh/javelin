@@ -83,6 +83,8 @@ M18 compiles [typed relation projections](#m18-compile-typed-relation-projection
 M19 adds [late materialization](#m19-fuse-typed-projection-batches).
 M20 improves [owned projection results](#m20-construct-owned-projection-results-efficiently).
 M21 [bulk-builds owned projection sets](#m21-bulk-build-owned-projection-sets).
+M22 compiles [negation over typed columns](#m22-compile-typed-negation-and-anti-joins).
+M23 adds [disjunctions that filter rows](#m23-compile-disjunctions-as-row-filters).
 
 ## M0 Measure contention
 
@@ -592,7 +594,23 @@ the general evaluator. The [negation study](benchmarks/relations/negation.md)
 measured a 629.17 to 1.75 ms warm improvement for missing-attribute
 negation at 32,768 readings. At one million readings the eligible
 queries took 42.8–127.9 ms warm, compared with 41.0–59.5 seconds on M21.
-Nested logical negation remains a costly general-evaluator fallback.
+In M22, putting an `or` inside `not` still sent the whole query to the
+general evaluator.
+
+## M23 Compile disjunctions as row filters
+
+[ADR-0035](doc/adr/0035-logical-filters.md) extends the typed row source
+to evaluate `or` and `or-join` when the outer query already supplies the
+bindings the branches expose. A row passes once even if several branches
+match. Inside `not`, the first match rejects the row. Branches that
+produce new outer bindings still use the general evaluator.
+
+In the [disjunction benchmark](benchmarks/relations/disjunction.md),
+the nested exclusion returned 26,756 rows from 32,768 readings. Its warm
+median fell from 1,497 ms on M22 to 4.54 ms on M23. Original Datalevin
+took 21.54 ms on the same query. At one million readings, the three
+queries took 103–130 ms on M23 in a single warm run each. The two that
+returned over 800,000 rows used more memory than Datalevin.
 
 ## How to evaluate a change
 

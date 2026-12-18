@@ -27,10 +27,12 @@ struct step {
   std::vector<test> tests;
 };
 struct anti_step { int col; operand owner, term; int kind; };
+struct logic_node { int kind, group; std::vector<int> children; };
 struct engine {
   std::vector<column> cols;
   std::vector<step> steps;
   std::vector<std::vector<anti_step>> anti;
+  std::vector<logic_node> logic;
   std::vector<int64_t> row, batch;
   std::vector<cursor> frames;
   std::vector<std::unique_ptr<char[]>> strings;
@@ -128,8 +130,24 @@ inline int anti_exists(engine const &e, std::vector<anti_step> const &steps, siz
   }
   return 0;
 }
+inline int logic_eval(engine const &e, int i, std::array<int64_t,24> &locals) {
+  auto const &n=e.logic[i];
+  if (n.kind==0) return anti_exists(e,e.anti[n.group],0,locals);
+  if (n.kind==1) {
+    auto v=logic_eval(e,n.children[0],locals);
+    return v<0 ? v : !v;
+  }
+  for (auto child:n.children) {
+    auto v=logic_eval(e,child,locals);
+    if (v<0) return v;
+    if (n.kind==2 && !v) return 0;
+    if (n.kind==3 && v) return 1;
+  }
+  return n.kind==2 ? 1 : 0;
+}
 inline int anti_accept(engine const &e) {
   std::array<int64_t,24> locals{};
+  if (!e.logic.empty()) return logic_eval(e,int(e.logic.size()-1),locals);
   for (auto const &group:e.anti) {
     auto found=anti_exists(e,group,0,locals);
     if (found<0) return -1;
@@ -180,6 +198,14 @@ inline void test_add(void *p,int step,int op,int a,int64_t av,int b,int64_t bv,b
   static_cast<engine *>(p)->steps[step].tests.push_back({op,{a,av},{b,bv},text});
 }
 inline void anti_init(void *p,int n) { static_cast<engine *>(p)->anti.resize(n); }
+inline int logic_add(void *p,int kind,int group) {
+  auto &v=static_cast<engine *>(p)->logic;
+  v.push_back({kind,group,{}});
+  return int(v.size()-1);
+}
+inline void logic_edge(void *p,int parent,int child) {
+  static_cast<engine *>(p)->logic[parent].children.push_back(child);
+}
 inline void anti_add(void *p,int group,int col,int owner,int64_t ov,int term,int64_t tv,int kind) {
   static_cast<engine *>(p)->anti[group].push_back({col,{owner,ov},{term,tv},kind});
 }
@@ -313,6 +339,16 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
 (defn- anti-operand [engine [slot value]]
   [(or slot -1) (if (= slot -1) (native-literal engine value) 0)])
 
+(defn- configure-logic! [engine [kind arg]]
+  (let [children (case kind :not [arg] (:and :or) arg [])
+        indices (mapv #(configure-logic! engine %) children)
+        id (cpp/javelin_fused_rows.logic_add (cpp/unbox (:* void) engine)
+             (cpp/int (case kind :exists 0 :not 1 :and 2 :or 3))
+             (cpp/int (if (= kind :exists) arg 0)))]
+    (doseq [child indices]
+      (cpp/javelin_fused_rows.logic_edge (cpp/unbox (:* void) engine) id (cpp/int child)))
+    (int id)))
+
 (defn- configure! [engine db {:keys [variables types anchor instructions anti]} attrs]
   (let [slots (zipmap variables (range))
         cols (zipmap attrs (range))]
@@ -338,6 +374,7 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
           (cpp/javelin_fused_rows.anti_add (cpp/unbox (:* void) engine) (cpp/int gi) (cpp/int (get cols attr))
             (cpp/int oi) (cpp/int64_t ov) (cpp/int ti) (cpp/int64_t tv)
             (cpp/int (get {:wild 0 :literal 1 :match 2 :bind 3} kind))))))
+    (when-let [tree (:tree anti)] (configure-logic! engine tree))
     (get cols anchor)))
 
 (defn produce!

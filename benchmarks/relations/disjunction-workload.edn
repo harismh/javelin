@@ -1,0 +1,36 @@
+;; The first case keeps its historical M22 name and query unchanged.
+[{:id :unsupported-negation
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not (or [?r :reading/tag "tag-5"] [?r :reading/tag "tag-7"]))]}
+ {:id :overlap-or
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (or [?r :reading/tag "tag-5"] [?r :reading/units _])]}
+ {:id :reference-or-join
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (or-join [?r] [?r :reading/tag "tag-5"]
+                         (and [?r :reading/owner ?p] [?p :person/region "west"]))]}
+ {:id :negation-control
+  :source :columns
+  :ordered? false
+  :args [9]
+  :form [:find ?r ?rank :in $ ?floor
+         :where [?r :reading/rank ?rank] [(>= ?rank ?floor)]
+                (not [?r :reading/units _])]}
+ {:id :projection
+  :source :columns
+  :ordered? false
+  :args [17 81]
+  :form [:find ?r ?rank :in $ ?lo ?hi
+         :where [?r :reading/rank ?rank] [(<= ?lo ?rank ?hi)]]}]

@@ -72,9 +72,39 @@
 (def anti-declared
   '[:find ?post ?label :where [?post :post/owner ?owner] [?owner :person/name ?label]
     (not-join [?post ?label] [?post :post/mark ?label])])
-(def anti-unsupported
+(def logical-not-or
   '[:find ?post ?rank :where [?post :post/rank ?rank]
     (not (or [?post :post/mark "maybe"] [?post :post/mark "absent"]))])
+(def logical-overlap
+  '[:find ?rank :with ?post :where [?post :post/rank ?rank]
+    (or [?post :post/mark "Nils"] [?post :post/note _]) :order-by ?rank])
+(def logical-aggregate
+  '[:find (sum ?rank) (count ?post) :where [?post :post/rank ?rank]
+    (or [?post :post/mark "Nils"] [?post :post/note _])])
+(def logical-rollback
+  '[:find ?post ?rank :where [?post :post/rank ?rank]
+    (or-join [?post]
+      (and [?post :post/shared ?who] [?who :person/name "Nils"])
+      (and [?post :post/owner ?who] [?who :person/name "Nils"]))])
+(def logical-double-not
+  '[:find ?post ?rank :where [?post :post/rank ?rank]
+    (not-join [?post] (not [?post :post/note _]))])
+(def logical-shadow
+  '[:find ?post ?label :where [?post :post/owner ?owner] [?owner :person/name ?label]
+    (or-join [?post] [?post :post/mark ?label] [?post :post/note ?label])])
+(def logical-declared
+  '[:find ?post ?label :where [?post :post/owner ?owner] [?owner :person/name ?label]
+    (or-join [?post ?label] [?post :post/mark ?label] [?post :post/note ?label])])
+(def logical-invalid
+  '[:find ?post :where [?post :post/rank ?rank]
+    (or [?post :post/mark ?label] [?post :post/note _])])
+(def logical-output
+  '[:find ?post ?mark :where [?post :post/rank ?rank]
+    (or-join [?post ?mark] [?post :post/mark ?mark] [?post :post/note ?mark])])
+(def logical-local-dependency
+  '[:find ?post ?rank :where [?post :post/rank ?rank]
+    (or-join [?post] (and [?post :post/owner ?who] (not [?who :person/name "Nils"]))
+                     [?post :post/mark "other"])])
 (def anti-invalid
   '[:find ?post :where [?post :post/rank _]
     (not-join [?post ?unknown] [?post :post/mark ?unknown])])
@@ -146,7 +176,7 @@
         window (assoc :window (fields window [:method :limit :offset :capacity]))
         projection (assoc :projection (fields projection [:method :limit :offset :distinct? :ordered-distinct-fusion]))
         source (assoc :source (fields source [:method :strategy :order :root :anchor :variables
-                                             :anti-joins :anti-join-method]))))))
+                                             :anti-joins :anti-join-method :logical-probes :logical-method]))))))
 
 (defn- difference [path expected actual]
   (cond
@@ -206,7 +236,8 @@
 (defn- run-observed [events f]
   (let [compile-current projection/compile-current
         produce! fused-rows/produce!
-        borrow-columns store/with-query-columns]
+        borrow-columns store/with-query-columns
+        borrow-fields store/with-query-fields]
     (with-redefs [query/q (observed events :generic-rows query/q)
                   query/count-query (observed events :generic-count query/count-query)
                   tree/run (observed events :minima-tree tree/run)
@@ -217,7 +248,8 @@
                   fused-rows/produce!
                   (fn [db plan emit!]
                     (let [result (produce! db plan emit!)]
-                      (when (seq (:groups (:anti plan))) (swap! events conj [:fused-anti :ran]))
+                      (when (seq (:groups (:anti plan)))
+                        (swap! events conj [(if (get-in plan [:anti :tree]) :fused-logical :fused-anti) :ran]))
                       result))
                   project-rows/execute (observed events :compiled-projection project-rows/execute)
                   projection/execute (observed events :direct-index projection/execute)
@@ -227,6 +259,11 @@
                   (fn [db decline read]
                     (borrow-columns db
                       (fn [reason] (swap! events conj [:column-decline reason]) (decline reason))
+                      read))
+                  store/with-query-fields
+                  (fn [db attrs decline read]
+                    (borrow-fields db attrs
+                      (fn [reason] (swap! events conj [:field-decline reason]) (decline reason))
                       read))
                   top-k/select (observed events :top-k top-k/select)]
       (binding [count-tree/*compiler* (trace-compiler events :generated kernel/aot-kernel)]
@@ -272,6 +309,63 @@
           #(d/execute-prepared (d/prepare-q db count-owners {:compile :jit}) [5])))
       (finally (d/close-db db)))))
 
+(defn- check-logical! [record! db]
+  (let [projection [[:fused-logical :ran] [:fused-projection :ran]]
+        aggregate [[:fused-logical :ran] [:fused-batch :ran]]
+        general [[:generic-rows :ran]]]
+    ;; Both arms match post 21. The aggregate must receive that post once.
+    ;; In the rollback case, the first arm binds ?who to 10 and fails.
+    ;; The next arm must be able to bind the same name to 11.
+    (doseq [[id form want route]
+            [[:logical-not-or logical-not-or #{[20 3]} projection]
+             [:logical-overlap logical-overlap [[3] [8]] projection]
+             [:logical-aggregate logical-aggregate [[11 2]] aggregate]
+             [:logical-rollback logical-rollback #{[21 8]} projection]
+             [:logical-double-not logical-double-not #{[21 8]} projection]
+             [:logical-shadow logical-shadow #{[20 "Ada"] [21 "Nils"]} projection]
+             [:logical-declared logical-declared #{[21 "Nils"]} projection]
+             [:logical-output logical-output #{[20 "Nils"] [20 "other"] [21 "Nils"]
+                                              [21 "maybe"] [21 "present"]} general]
+             [:logical-local-dependency logical-local-dependency #{[20 3]} general]]]
+      (record! id {} form db)
+      (execute! [id :direct] want route #(d/q form db))
+      (execute! [id :prepared] want route #(d/execute-prepared (d/prepare-q db form) [])))
+    ;; A scalar input remains visible inside explicit branches. Reuse the
+    ;; same prepared operation across hits and misses.
+    (let [form '[:find ?post ?rank :in $ ?needle :where [?post :post/rank ?rank]
+                 (or-join [?post] [?post :post/mark ?needle] [?post :post/note ?needle])]
+          prepared (d/prepare-q db form)]
+      (doseq [[needle want] [["present" #{[21 8]}] ["absent" #{}]
+                             ["Nils" #{[20 3] [21 8]}] ["other" #{[20 3]}]]]
+        (execute! [:logical-input needle] want projection
+          #(d/execute-prepared prepared [needle]))))
+    (doseq [[id form want]
+            [[:plain-or-output
+              '[:find ?post ?mark :where [?post :post/rank ?rank]
+                (or [?post :post/mark ?mark] [?post :post/note ?mark])]
+              #{[20 "Nils"] [20 "other"] [21 "Nils"] [21 "maybe"] [21 "present"]}]
+             [:branch-expression
+              '[:find ?post :where [?post :post/rank ?rank]
+                (or-join [?post] [?post :post/mark "other"]
+                         (and [?post :post/year ?year] [(< ?year 2000)]))]
+              #{[20] [21]}]
+             [:oversized-or
+              (conj '[:find ?post :where [?post :post/rank ?rank]]
+                    (cons 'or (repeat 65 '[?post :post/mark "other"])))
+              #{[20]}]]]
+      (execute! [id :direct] want general #(d/q form db))
+      (execute! [id :prepared] want general #(d/execute-prepared (d/prepare-q db form) [])))
+    ;; The plain or exposes ?label, but only one arm can bind it.
+    (doseq [invoke [#(d/q logical-invalid db)
+                    #(d/execute-prepared (d/prepare-q db logical-invalid) [])]]
+      (let [message (try (invoke) nil (catch cpp/jank.runtime.object_ref e (ex-message e)))]
+        (assert (= "Insufficient query bindings" message))))
+    (let [run fused-projection/execute]
+      (with-redefs [fused-projection/execute (fn [db plan] (run db plan) nil)]
+        (execute! :logical-late-fallback #{[21 8]}
+          [[:fused-logical :ran] [:fused-projection :declined] [:compiled-projection :ran]]
+          #(d/q logical-rollback db))))))
+
 (defn- physical-plans [scratch]
   (let [plans (atom (sorted-map))
         record! (fn [name options form & inputs]
@@ -302,7 +396,7 @@
         (record! :with-projection {} with-projection db)
         (record! :minima-tree {} minima db)
         (record! :selective-probe {} selective db)
-        (record! :unsupported-shape {} anti-unsupported db)
+        (check-logical! record! db)
         (record! :anti-missing {} anti-missing db)
         (record! :anti-reference {} anti-reference db)
         (record! :anti-input {} anti-input db "other")
@@ -314,7 +408,6 @@
           #(d/execute-prepared (d/prepare-q db charges) []))
         (execute! :minima-tree [["Ada" 3]] [[:minima-tree :ran]] #(d/q minima db))
         (execute! :selective-probe [[3]] [[:generic-rows :ran]] #(d/q selective db))
-        (execute! :unsupported-shape #{[20 3]} [[:generic-rows :ran]] #(d/q anti-unsupported db))
         (let [anti-route [[:fused-anti :ran] [:fused-projection :ran]]]
           (execute! :anti-literal #{[3]} anti-route #(d/q anti-literal db))
           (execute! :anti-missing #{[20 3]} anti-route #(d/q anti-missing db))
@@ -379,7 +472,15 @@
                        :expected [[:minima-tree :ran]]
                        :actual [[:minima-tree :declined] [:generic-rows :ran]]}]
                      (:differences error))))
-        (d/transact! conn [[:db/add 20 :post/rank 9]])
+        (let [prepared (d/prepare-q db logical-not-or)]
+          (d/transact! conn [[:db/add 20 :post/rank 9]
+                             [:db/add 20 :post/mark "maybe"] [:db/retract 21 :post/mark "maybe"]])
+          (record! :logical-retained {} logical-not-or db)
+          (execute! :logical-retained #{[20 3]}
+            [[:field-decline :snapshot-not-current] [:generic-rows :ran]]
+            #(d/execute-prepared prepared db []))
+          (execute! :logical-overlay #{[21 8]} [[:fused-logical :ran] [:fused-projection :ran]]
+            #(d/execute-prepared prepared [])))
         (record! :retained-snapshot {} minima db)
         (execute! :retained-snapshot [["Ada" 3]]
           [[:column-decline :snapshot-not-current] [:generic-rows :ran]]

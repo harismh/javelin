@@ -1,0 +1,76 @@
+(ns logical-branches-checks
+  (:include "filesystem" "string")
+  (:require [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.fused-rows :as fused]
+            [javelin.query.fused-projection :as projection]))
+
+(def schema
+  {:person/region {:db/valueType :db.type/string}
+   :post/rank {:db/valueType :db.type/long}
+   :post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+   :post/owner {:db/valueType :db.type/ref}})
+
+(def cases
+  [['[:find ?p :where [?p :post/rank ?rank]
+      (not (or [?p :post/tag "x"] [?p :post/rank 2]))] []]
+   ['[:find ?p :where [?p :post/rank ?rank]
+      (or [?p :post/tag "x"] [?p :post/tag "y"])] []]
+   ['[:find ?p :where [?p :post/rank ?rank]
+      (or-join [?p] [?p :post/tag "x"]
+        (and [?p :post/owner ?a] [?a :person/region "west"]))] []]
+   ['[:find ?p :where [?p :post/rank ?rank]
+      (or (and [?p :post/tag "x"] (not [?p :post/tag "y"]))
+          [?p :post/rank 2])] []]
+   ['[:find ?p :in $ ?tag :where [?p :post/rank ?rank]
+      (not-join [?p] (or [?p :post/tag ?tag] [?p :post/rank 2]))] ["x"]]
+   ['[:find ?p :where [?p :post/rank ?rank]
+      (not (not [?p :post/tag "x"]))] []]])
+
+(defn- check! [db compiled?]
+  (let [facts (mapv (juxt :e :a :v) (d/datoms db :eav))]
+    (doseq [[form args] cases]
+      (let [expected (with-redefs [query/bounded-plan (constantly nil)]
+                       (apply query/q form facts args))
+            visits (atom 0)
+            produce fused/produce!]
+        (with-redefs [fused/produce! (fn [db plan accept!]
+                                       (let [r (produce db plan accept!)]
+                                         (when (:tree (:anti plan)) (swap! visits inc)) r))]
+          (assert (= expected (apply d/q form db args))))
+        (assert (= (if compiled? 1 0) @visits))
+        (with-redefs [projection/execute (constantly nil)]
+          (assert (= expected (apply d/q form db args))))
+        (assert (= expected (d/execute-prepared (d/prepare-q db form) db args)))))))
+
+(assert (seq (first *command-line-args*)))
+(let [root (io/create-staging! (str (first *command-line-args*) "/logical-branches"))
+      base (str root "/base") path (str root "/db")]
+  (try
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source
+        (into [{:db/id 1 :person/region "west"} {:db/id 2 :person/region "east"}]
+              (map (fn [i] {:db/id (+ 100 i) :post/rank (mod i 3)
+                            :post/owner (if (even? i) 1 2)
+                            :post/tag (case (mod i 3) 0 ["x" "y"] 1 ["x"] [])})
+                   (range 40))))
+      (d/with-conn [conn (d/create-conn path schema)]
+        (d/fill-transactional-columns! conn base (d/export-columns! @source base))
+        (let [old (d/db conn)
+              form (first (first cases))
+              visits (atom 0) produce fused/produce!]
+          (assert (= :pinned-probe (get-in (d/explain {} form old)
+                                          [:selected-plan-alternative :source :logical-method])))
+          (with-redefs [fused/produce! (fn [db plan accept!]
+                                        (let [r (produce db plan accept!)]
+                                          (when (:tree (:anti plan)) (swap! visits inc)) r))]
+            (check! old true))
+          (assert (pos? @visits))
+          (d/transact! conn [[:db/add 101 :post/tag "y"] [:db/retract 100 :post/tag "x"]])
+          (check! (d/db conn) true)
+          (d/compact-transactional-columns! conn)
+          (check! old false)
+          (check! (d/db conn) true))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path root)))))
+(println "logical branches checks passed")

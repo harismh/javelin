@@ -25,7 +25,7 @@
   (reduce
     (fn [parts clause]
       (cond
-        (and (seq? clause) (contains? '#{not not-join} (first clause)))
+        (and (seq? clause) (contains? '#{not not-join or or-join} (first clause)))
         (update parts :negations conj clause)
         (not (vector? clause)) (reduced nil)
         (and (= 3 (count clause)) (expr/variable? (first clause))
@@ -52,7 +52,10 @@
                    (not-any? names (expr/variables [find with (:order-by q)]))
                    (not (every? #(and (seq? %) (= 'min (first %))) find)))
           (when-let [{:keys [patterns negations bindings] :as parts} (split-clauses where names)]
-            (when-let [negative-attrs (if (seq negations) (anti/attributes negations) #{})]
+            (when-let [negative-attrs (if (seq negations)
+                                      (or (anti/attributes negations)
+                                          (anti/logical-attributes negations))
+                                      #{})]
               (when (and (seq patterns)
                          (or (empty? negations)
                              (not-any? (expr/variables (map second bindings))
@@ -91,7 +94,9 @@
 (defn- run [mode count? db {:keys [query patterns predicates bindings negations globals]}]
   (when-let [base (rows/plan db patterns predicates)]
    (when-let [source (if (seq negations)
-                       (when-let [probe (anti/plan (:columns db) base negations globals)]
+                       (when-let [probe (if (anti/attributes negations)
+                                          (anti/plan (:columns db) base negations globals)
+                                          (anti/logical-plan (:columns db) base negations globals))]
                          (-> base
                              (assoc :anti probe)
                              (update :schema merge (:schema probe))))

@@ -135,17 +135,18 @@ since the oracle generator refuses to overwrite output.
 root="$PWD"
 fixtures="$root/target/jank/relations-m20"
 work="$root/target/jank/relations-m22"
-mkdir -p "$work/m21"
+mkdir -p "$work/m21" "$work/m22"
 git archive 57231f49 src | tar -xf - -C "$work/m21"
+git archive 92038942 src | tar -xf - -C "$work/m22"
 script/build-jank-benchmark relations "$work/m21/src" "$work/m21-bin"
-script/build-jank-benchmark relations "$root/src" "$work/m22-bin"
+script/build-jank-benchmark relations "$work/m22/src" "$work/m22-bin"
 for scale in 32768 100000 1000000; do
   python3 -B benchmarks/relations/negation_oracle.py "$fixtures/data-$scale"
 done
 cp benchmarks/relations/negation-workload.edn benchmarks/relations/negation_oracle.py "$fixtures"
 (cd "$fixtures" &&
   shasum -a 256 -c "$root/benchmarks/relations/results/2026-12-18/m22/corpus.SHA256SUMS")
-(cd src &&
+(cd "$work/m22/src" &&
   shasum -a 256 -c "$root/benchmarks/relations/results/2026-12-18/m22/m22-src.SHA256SUMS")
 
 run_negation_comparison() {

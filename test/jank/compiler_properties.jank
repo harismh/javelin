@@ -93,6 +93,58 @@
     :form '[:find ?p ?score
             :where [?p :post/score ?score]
                    (not-join [?p] [?p :post/owner ?a] [?a :person/active 0])]
+    :args :none}
+   {:id :not-or
+    :form '[:find ?p ?score
+            :where [?p :post/score ?score]
+                   (not (or [?p :post/tag "x"] [?p :post/tag "y"]))]
+    :args :none}
+   {:id :or-overlap
+    :form '[:find ?kind :with ?p
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   (or [?p :post/tag "x"] [?p :post/score _])
+            :order-by ?kind]
+    :args :none}
+   {:id :or-count
+    :form '[:find (count ?p) . :with ?tag
+            :where [?p :post/tag ?tag] (or [?p :post/tag "x"] [?p :post/score _])]
+    :args :none}
+   {:id :or-shadow
+    :form '[:find ?p ?kind
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   (or-join [?p] [?p :post/tag ?kind] [?p :post/score -3])]
+    :args :none}
+   {:id :or-declared
+    :form '[:find ?p ?kind
+            :where [?p :post/owner ?a] [?a :person/kind ?kind]
+                   (or-join [?p ?kind] [?p :post/tag ?kind] [?p :post/score -3])]
+    :args :none}
+   {:id :or-rollback
+    :form '[:find ?p ?score
+            :where [?p :post/score ?score]
+                   (or-join [?p]
+                     (and [?p :post/tag ?v] [?p :post/owner ?a] [?a :person/kind ?v])
+                     (and [?p :post/owner ?v] [?v :person/active 0]))]
+    :args :none}
+   {:id :or-input
+    :form '[:find ?p :in $ ?blocked
+            :where [?p :post/owner _]
+                   (or-join [?p] [?p :post/tag ?blocked] (not-join [?p] [?p :post/score _]))]
+    :args :excluded}
+   {:id :nested-not
+    :form '[:find ?p :where [?p :post/owner _]
+            (not-join [?p] (not [?p :post/tag "x"]))]
+    :args :none}
+   {:id :or-output
+    :form '[:find ?p ?label
+            :where [?p :post/owner _]
+                   (or-join [?p ?label] [?p :post/tag ?label]
+                            (and [?p :post/owner ?a] [?a :person/kind ?label]))]
+    :args :none}
+   {:id :or-local-dependency
+    :form '[:find ?p :where [?p :post/owner _]
+            (or-join [?p] [?p :post/tag "y"]
+                     (and [?p :post/owner ?a] (not [?a :person/active 0])))]
     :args :none}])
 
 (defn variables-in [form]
@@ -212,6 +264,27 @@
       :anti-input (set (for [{:keys [id tags]} posts :when (not (contains? tags (first args)))] [id]))
       :anti-reference (set (for [{:keys [id score active]} posts
                                  :when (and (some? score) (not= active 0))] [id score]))
+      :not-or (set (for [{:keys [id score tags]} posts
+                         :when (and (some? score) (not-any? #{"x" "y"} tags))] [id score]))
+      :or-overlap (vec (sort (for [{:keys [kind score tags]} posts
+                                   :when (or (contains? tags "x") (some? score))] [kind])))
+      :or-count (let [n (reduce + 0 (for [{:keys [score tags]} posts
+                                          :when (or (contains? tags "x") (some? score))]
+                                      (count tags)))]
+                  (when (pos? n) n))
+      :or-shadow (set (for [{:keys [id kind tags score]} posts
+                            :when (or (seq tags) (= -3 score))] [id kind]))
+      :or-declared (set (for [{:keys [id kind tags score]} posts
+                              :when (or (contains? tags kind) (= -3 score))] [id kind]))
+      :or-rollback (set (for [{:keys [id score tags kind active]} posts
+                              :when (and (some? score) (or (contains? tags kind) (= 0 active)))]
+                          [id score]))
+      :or-input (set (for [{:keys [id score tags]} posts
+                           :when (or (contains? tags (first args)) (nil? score))] [id]))
+      :nested-not (set (for [{:keys [id tags]} posts :when (contains? tags "x")] [id]))
+      :or-output (set (for [{:keys [id kind tags]} posts label (conj tags kind)] [id label]))
+      :or-local-dependency (set (for [{:keys [id tags active]} posts
+                                      :when (or (contains? tags "y") (not= 0 active))] [id]))
       :minimum (->> posts
                     (keep (fn [{:keys [kind score]}] (when (and kind (some? score)) [kind score])))
                     (group-by first)
@@ -230,7 +303,7 @@
                     (observe! :checks [phase id path])
                     (try
                       (let [observed (volatile! nil)
-                            anti? (volatile! false)
+                            probe (volatile! nil)
                             execute projection/execute
                             execute-fused fused/execute
                             produce! fused-rows/produce!
@@ -250,7 +323,9 @@
                                             fused-rows/produce!
                                             (fn [db plan emit!]
                                               (let [result (produce! db plan emit!)]
-                                                (when (seq (:groups (:anti plan))) (vreset! anti? true))
+                                                (when (seq (:groups (:anti plan)))
+                                                  (vreset! probe (if (get-in plan [:anti :tree])
+                                                                   :fused-logical :fused-anti)))
                                                 result))]
                                 (f))
                               (f))
@@ -258,7 +333,7 @@
                                 (observe! :compiled-projections [phase id path])
                                 (when (= :fused @observed)
                                   (observe! :fused-projections [phase id path])
-                                  (when @anti? (observe! :fused-anti [phase id path]))
+                                  (when @probe (observe! @probe [phase id path]))
                                   (when (some? *case-seed*)
                                     (observe! :fused-seeds *case-seed*)))
                                 (when (some? *case-seed*)
@@ -501,12 +576,17 @@
                 before (model-base sample)
                 plain (oracle sample before {:id :anti-plain})
                 shadow (oracle sample before {:id :anti-shadow})
+                declared-or (oracle sample before {:id :or-declared})
+                shadow-or (oracle sample before {:id :or-shadow})
                 all-posts (filter (fn [[_ fields]] (contains? fields :owner)) before)
                 matched (- (count all-posts) (count plain))
                 run #(run-case % root (or all-disk? (< i 2)) false)]
             (when (pos? matched) (observe! :anti-scope :correlated-match))
             (when (seq plain) (observe! :anti-scope :correlated-mismatch))
             (when (not= plain shadow) (observe! :anti-scope :shadow-differs))
+            (when (not= declared-or shadow-or) (observe! :logical-scope :shadow-differs))
+            (when (some (fn [[_ p]] (and (some? (:score p)) (contains? (:tag p) "x"))) all-posts)
+              (observe! :logical-scope :overlap))
             (when-let [failure (if all-disk?
                                  (binding [*case-seed* (+ seed i)] (run sample))
                                  (run sample))]
@@ -526,16 +606,23 @@
       (let [compiled (:compiled-projections @evidence)
             fused (:fused-projections @evidence)
             anti (:fused-anti @evidence)
+            logical (:fused-logical @evidence)
             phases (set (map first compiled))]
         ;; Individual seeds may repeat a clause and deliberately decline.
         (when (and (= seed 1701) (<= 2 n))
           (assert (= #{:correlated-match :correlated-mismatch :shadow-differs} (:anti-scope @evidence)))
+          (assert (= #{:shadow-differs :overlap} (:logical-scope @evidence)))
           (assert (contains? phases :disk-before))
           (assert (contains? phases :disk-compact))
           (assert (some #(= [:projection-with :prepared] (subvec % 1)) compiled))
           (assert (some #(= :disk-compact (first %)) fused))
           (assert (some #(and (= :disk-compact (first %)) (= :direct (peek %))) anti))
-          (assert (some #(and (= :disk-compact (first %)) (= :prepared (peek %))) anti)))
+          (assert (some #(and (= :disk-compact (first %)) (= :prepared (peek %))) anti))
+          (doseq [phase [:disk-before :disk-after :disk-compact]
+                  path [:direct :prepared]
+                  id [:not-or :or-overlap :or-shadow :or-declared :or-rollback :or-input :nested-not]]
+            (assert (contains? logical [phase id path]))))
+        (assert (not-any? #(contains? #{:or-output :or-local-dependency} (second %)) compiled))
         (assert (not (contains? phases :disk-retained))))
       (let [checks (:checks @evidence)]
         (println "compiler properties passed"
@@ -544,6 +631,7 @@
                           :paths (set (map #(nth % 2) checks)) :jit? (contains? (:paths @evidence) :jit)
                           :large-bulk (:large-bulk @evidence)
                           :fused-anti (:fused-anti @evidence)
+                          :fused-logical (:fused-logical @evidence)
                           :compiled-projections (:compiled-projections @evidence)
                           :fused-projections (:fused-projections @evidence)}
                    all-disk? (assoc :compiled-seed-count (count (:compiled-seeds @evidence))

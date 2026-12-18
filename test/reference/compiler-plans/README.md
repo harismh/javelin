@@ -25,8 +25,24 @@ The JIT plan and execution checks require the dynamic jank runtime.
 The negation fixtures record the typed source strategy and verify that
 the fused probe actually completes for missing, literal, input and
 reference negation. They also check prepared execution, explicit
-`not-join` variable scope, unsupported nested forms and the ordinary
-compiled route after a forced late fused decline.
+`not-join` variable scope and the ordinary compiled route after a
+forced late fused decline.
+
+Logical filters record the leaf count under `:logical-probes` and the
+probe method under `:logical-method`. The execution checks cover
+`or`, `or-join`, nested negation and conjunctions inside branches.
+Two successful arms must contribute one row to an aggregate. If an arm
+fails, the next arm can bind the same names independently. Prepared checks
+vary scalar inputs and compare current, overlaid and retained snapshots.
+Disjunctions with new output bindings, branch expressions, oversized
+trees or local bindings crossing a logical boundary use the general
+evaluator. A malformed plain `or` must report insufficient bindings.
+
+The [generated checks](../../jank/compiler_properties.jank) compare these
+queries with an independent model over renamed variables, shuffled
+clauses, optional fields, single and multiple values, and transaction
+edits. They also record which disk queries reached the fused logical
+probe in direct and prepared execution.
 
 The bulk collision fixture keeps two unequal projected tuples with the
 same runtime hash. It checks bulk completion through direct and prepared
