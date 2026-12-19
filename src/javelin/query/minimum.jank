@@ -2,6 +2,7 @@
   "Minima over typed columns and their active row masks."
   (:include "bit" "cstdint" "cstring" "string")
   (:require [javelin.columns :as columns]
+            [javelin.columns.stats :as stats]
             [javelin.int64 :as int64]
             [javelin.native-string :as native-string]
             [javelin.query.masks :as masks]))
@@ -99,7 +100,15 @@
                         (if dense? :dense-self :sparse-self)
                         (if dense? :dense-pair :sparse-pair))
                 value (when (<= start end)
-                        ((get kernels shape) {:lo start :hi end} in-col out-col low high))]
+                        (cond
+                          (= :none (stats/integer-selection (:stats in-col) low high false))
+                          (stats/note! :minimum-filter-none)
+                          (and (some? best) (= :integer (get-in out-col [:stats :kind]))
+                               (>= (get-in out-col [:stats :min]) best))
+                          (stats/note! :minimum-output-bound)
+                          :else
+                          (do (stats/note! :minimum-read)
+                              ((get kernels shape) {:lo start :hi end} in-col out-col low high))))]
             (recur (if (<= in-hi out-hi) (next inputs) inputs)
                    (if (<= out-hi in-hi) (next outputs) outputs)
                    (if (and (some? value) (or (nil? best) (< value best))) value best)))

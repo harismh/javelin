@@ -69,6 +69,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M38 | [0050 · Reuse ordering during bulk ingestion](0050-bulk-ingestion.md) | 0002, 0011, 0023, 0025, 0027 |
 | M39 | [0051 · Store typed columns in immutable segments](0051-segmented-columns.md) | 0002, 0004, 0005, 0008, 0014, 0050 |
 | M40 | [0052 · Traverse segmented columns during query execution](0052-segment-traversal.md) | 0005, 0008, 0051 |
+| M41 | [0053 · Skip irrelevant segments and reuse join selections](0053-query-locality.md) | 0005, 0008, 0051, 0052 |
 
 ## Reviewing a proposal
 

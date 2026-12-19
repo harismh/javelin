@@ -5,6 +5,7 @@
             [javelin.columns.delta :as delta]
             [javelin.columns.io :as io]
             [javelin.columns.overlay :as overlay]
+            [javelin.columns.stats :as stats]
             [javelin.edn :as edn]
             [javelin.lmdb :as lmdb]))
 
@@ -409,12 +410,16 @@
         db (columns/open-db directory)]
     (try
       (let [receipt (columns/summary db)
+            bounds (stats/encode (columns/physical-columns db))
             files (sort-by (comp - :size second) (columns/blob-mappings db))]
+        (io/check (nil? (lmdb/borrowed txn (str key-prefix "stats.edn")))
+                  "Transactional column statistics already exist" {:group group})
         (doseq [[name _] files]
           (io/check (nil? (lmdb/borrowed txn (str key-prefix name)))
                     "Transactional column blob already exists" {:group group :file name}))
         (doseq [[name mapping] files]
           (lmdb/store-mapping! txn (str key-prefix name) mapping cpp/MDB_NOOVERWRITE))
+        (when bounds (lmdb/store! txn (str key-prefix "stats.edn") bounds))
         receipt)
       (finally (columns/close-db db)))))
 

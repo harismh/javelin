@@ -96,6 +96,13 @@ M31 [reduces document index allocation](#m31-reduce-document-index-allocation).
 M32 [unifies search and analytical execution](#m32-unified-search-and-analytical-execution).
 M33 [bounds selective grouped counts](#m33-bounded-selective-grouped-counts).
 M34 [selects dense search joins in bounded blocks](#m34-dense-search-selections).
+M35 [tracks edits by attribute](#m35-attribute-level-column-changes).
+M36 [projects search results from typed relations](#m36-typed-search-relations).
+M37 [costs search paths at execution time](#m37-costed-search-access-and-measured-explain).
+M38 [reuses ordering during bulk ingestion](#m38-bulk-ingestion).
+M39 [splits large attributes into immutable segments](#m39-segmented-column-storage).
+M40 [reduces the cost of crossing segment boundaries](#m40-segment-traversal).
+M41 [prunes scans and limits repeated reads in large joins](#m41-scale-aware-query-planning-and-data-locality).
 
 ## M0 Measure contention
 
@@ -964,6 +971,38 @@ across both schedules matched the archive, including warm-ups.
 
 See [ADR-0052](doc/adr/0052-segment-traversal.md) and the
 [M40 comparison](benchmarks/JOB-bench/results/M40/README.md).
+
+## M41 Scale-aware query planning and data locality
+
+Save bounds on integers, references and string prefixes when installing
+a column group. Skip a segment when its bounds rule out a match. For a
+single reference between two large inputs, eligible counts and minima
+can filter the targets once and reuse that selection across all source
+windows. The planner keeps the previous windowed join if it estimates
+that the new plan would need more than 256 MiB of working memory.
+
+On a synthetic store with 152 million entities on each side, the
+median time for a broad count fell from 6.86 s to 239 ms with
+clustered references and from 7.94 s to 546 ms with shuffled
+references. Each median covers two runs per build. A more selective
+filter took 29 ms with clustered references and 531 ms with shuffled
+references on M41. Shuffling spreads the matches across the store
+and limits how much the segment bounds can rule out.
+
+Two single-table scans had to read almost every value across 32
+columns. Each process read about 36.3 GiB from disk. M41 took 1.3%
+longer on the source and 3.0% longer on the target, with one run per
+build and opposite run orders. Computing the bounds also added a
+pass at import. In separate tests the median time to install a group
+rose from 99 to 174 ms for 32 million numeric facts and from 31 to
+53 ms for four million labels.
+
+The 113 IMDb queries gave the same results on both layouts. Median
+suite time changed by +0.16% on the original layout and −0.50% on
+segmented columns across two measured passes per build.
+
+See [ADR-0053](doc/adr/0053-query-locality.md) and the
+[M41 study](benchmarks/JOB-bench/results/M41/README.md).
 
 ## How to evaluate a change
 

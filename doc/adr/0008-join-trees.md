@@ -39,8 +39,10 @@ eligible trees can split the work into disjoint windows. The count
 executor shares a budget of 16,777,216 IDs across the aliases in one
 window. The minimum executor uses 134,217,728 IDs. A window can cross
 several [physical intervals](0052-segment-traversal.md), including
-pages from later transactions. Trees outside the supported bounds
-fall back to the general evaluator.
+pages from later transactions. When a single reference connects two
+large domains, a [packed selection](0053-query-locality.md) can let
+every source window share one set of eligible targets. Trees outside
+the supported bounds fall back to the general evaluator.
 
 [Count tests](../../test/jank/count_tree.jank) exercise multiplicity
 and overflow. The [SIMD comparison](../../benchmarks/JOB-bench/results/2026-12-12-jank-simd/README.md)

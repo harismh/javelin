@@ -5,6 +5,7 @@
             [javelin.query.branch :as branch]
             [javelin.query.count-kernel :as kernel]
             [javelin.query.masks :as masks]
+            [javelin.query.local-join :as local]
             [javelin.query.reduce-tree :as tree]
             [javelin.query.semijoin :as plan]))
 
@@ -250,7 +251,8 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
             (let [{:keys [nodes graph] :as context} (tree/bounded-tree db shape)
                   rows (tree/domain-rows nodes)
                   windowed? (and (> rows max-domain-rows)
-                                 (tree/windowable? context max-domain-rows))]
+                                 (tree/windowable? context max-domain-rows))
+                  locality (when windowed? (local/plan context max-domain-rows nil))]
               (cond
                 (some empty-node? (vals nodes)) (f {:empty? true})
                 (or windowed?
@@ -259,8 +261,8 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
                 (let [root (first (sort-by (fn [node] [(- (count (get graph node)))
                                                        (masks/size (get nodes node)) (str node)])
                                            (keys nodes)))
-                      rooted (assoc context :root root :windowed? windowed?)]
-                  (f (assoc rooted :leaves (leaf-branches rooted))))))))))))
+                      rooted (assoc context :root root :windowed? windowed? :locality locality)]
+                  (f (assoc rooted :leaves (when-not locality (leaf-branches rooted)))))))))))))
 
 (defn- count-context [db {:keys [root] :as context}]
   (try
@@ -274,9 +276,10 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
   "Count a supported typed-column tree, or return nil for general execution."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? windowed?] :as context}]
+    (fn [{:keys [empty? windowed? locality columns] :as context}]
       (cond
         empty? 0
+        locality (local/run context locality (partial tree/select-window! columns) nil)
         windowed? (let [total (volatile! 0)]
                     (tree/visit-windows! context max-domain-rows
                       (fn [window] (vswap! total +' (count-context db window))))
@@ -287,14 +290,16 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
   "Inspect the selected count plan without compiling a function or executing the join."
   [form db]
   (with-plan form db
-    (fn [{:keys [root empty? leaves graph windowed?]}]
+    (fn [{:keys [root empty? leaves graph windowed? locality]}]
       (let [describe (fn [[alias {:keys [shape] :as leaf}]]
                        (assoc leaf :leaf alias :implementation (:kind *compiler*)
                               :cached? (boolean (branch/cached? (:cache *compiler*) shape))
                               :jank (kernel/generated-form shape)))
             report (cond-> {:method :weighted-tree :root root :empty? (boolean empty?)
                              :joins graph :branches (mapv describe (sort-by first leaves))}
-                     windowed? (assoc :method :windowed-weighted-tree :window-rows max-domain-rows))]
+                     (and windowed? (not locality))
+                     (assoc :method :windowed-weighted-tree :window-rows max-domain-rows)
+                     locality (merge (local/describe locality)))]
         {:access-path-selected? true
          :preferred-access-plan report
          :selected-plan-alternative report}))))

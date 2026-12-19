@@ -1,0 +1,296 @@
+(ns scale41
+  "Ordinary public query and admission checks for the large two-domain fixture."
+  (:include "time.h" "cstdio" "cstring" "unistd.h")
+  (:require [clojure.string :as str]
+            [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.columns.transactional :as transactional]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [javelin.query.masks :as masks]
+            [javelin.query.reduce-tree :as tree]))
+
+(def payload-fields 32)
+(def groups
+  (vec (concat ["source-rank" "target-rank" "source-value" "clustered" "shuffled"
+                "source-label" "target-label"]
+               (for [side ["source" "target"] group (range 4)] (str side "-payload-" group)))))
+
+(def schema
+  (into {:source/rank {:db/valueType :db.type/long}
+         :target/rank {:db/valueType :db.type/long}
+         :source/value {:db/valueType :db.type/long}
+         :source/clustered {:db/valueType :db.type/ref}
+         :source/shuffled {:db/valueType :db.type/ref}
+         :source/label {:db/valueType :db.type/string}
+         :target/label {:db/valueType :db.type/string}}
+        (for [side ["source" "target"] i (range payload-fields)]
+          [(keyword side (str "p" i)) {:db/valueType :db.type/long}])))
+
+(defn nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (= 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Scale41 result differs" {:expected expected :actual actual})))
+  actual)
+
+(defn emit [value]
+  (println (pr-str value))
+  (cpp/fflush cpp/nullptr))
+
+(defn group-facts [n group]
+  (cond
+    (= group "source-value") (-' n (quot n 17))
+    (some #{group} (drop 7 groups)) (*' 8 n)
+    :else n))
+
+(defn label [side index]
+  (let [digits (str index)]
+    (str side (apply str (repeat (- 15 (count digits)) "0")) digits)))
+
+(defn selective-bounds [n]
+  (let [lo (+' (quot n 3) 123)
+        length (min 1000003 (quot n 7))]
+    [lo (+' lo (dec length))]))
+
+(defn numeric-bounds [n]
+  (let [lo (+' (quot n 2) 101)
+        length (min 1001 (quot n 10))]
+    [lo (+' lo (dec length))]))
+
+(defn count-form [entity where]
+  (into [:find (list 'count entity) '. :where] where))
+
+(defn joined-count-form [attr where]
+  (into [:find '(count ?s) '. :with '?t :where ['?s attr '?t]] where))
+
+(defn payload-where [side entity]
+  (vec
+    (mapcat (fn [i]
+              (let [v (symbol (str "?" side "-p" i))]
+                [[entity (keyword side (str "p" i)) v] [(list 'not= v 0)]]))
+            (range payload-fields))))
+
+(defn query [shape n]
+  (let [[low high] (selective-bounds n)
+        [number-low number-high] (numeric-bounds n)
+        label-index (min (dec n) (+' (quot n 2) 123))
+        base '[[?s :source/value ?v] [?t :target/rank ?rank]]]
+    (case shape
+      "numeric-selective"
+      (count-form '?t [['?t :target/rank '?rank] [(list '<= number-low '?rank number-high)]])
+      "numeric-broad"
+      (count-form '?t [['?t :target/rank '?rank] [(list '< '?rank (quot n 2))]])
+      "string-selective"
+      (into '[:find (min ?rank) :where [?t :target/label ?text] [?t :target/rank ?rank]]
+            [[(list '= '?text (label "t" label-index))]])
+      "string-broad"
+      '[:find (min ?rank) :where [?t :target/label ?text] [?t :target/rank ?rank]
+        [(like ?text "%0")]]
+      "cluster-selective-count"
+      (joined-count-form :source/clustered (conj base [(list '<= low '?rank high)]))
+      "shuffle-selective-count"
+      (joined-count-form :source/shuffled (conj base [(list '<= low '?rank high)]))
+      "cluster-broad-count"
+      (joined-count-form :source/clustered (conj base [(list '< '?rank (quot n 2))]))
+      "shuffle-broad-count"
+      (joined-count-form :source/shuffled (conj base [(list '< '?rank (quot n 2))]))
+      "shuffle-broad-min"
+      (into '[:find (min ?v) (min ?rank) :where [?s :source/shuffled ?t]
+              [?s :source/value ?v] [?t :target/rank ?rank]]
+            [[(list '< '?rank (quot n 2))]])
+      "payload-source-broad" (count-form '?s (payload-where "source" '?s))
+      "payload-target-broad" (count-form '?t (payload-where "target" '?t))
+      "out-of-core-join"
+      (joined-count-form :source/clustered
+        (into (payload-where "source" '?s) (payload-where "target" '?t)))
+      (throw (ex-info "Unknown scale41 query" {:shape shape})))))
+
+(defn verify-plan [db form]
+  (let [plan (d/explain {} form db)
+        method (get-in plan [:preferred-access-plan :method])]
+    (when-not (and method (:access-path-selected? plan) (nil? (:typed-fallback-reason plan)))
+      (throw (ex-info "Expected compiled query" {:plan plan})))
+    (:preferred-access-plan plan)))
+
+(defn result [expected raw]
+  (if (vector? expected) (vec raw) raw))
+
+(defn query! [db shape n expected trace?]
+  (let [form (query shape n)
+        plan (verify-plan db form)
+        windows (when trace? (volatile! 0))
+        window-rows (when trace? (volatile! 0))
+        visit tree/visit-windows!
+        start (nanos)
+        measurement (when trace?
+                      (with-redefs [tree/visit-windows!
+                                    (fn [context budget consume]
+                                      (visit context budget
+                                        (fn [window]
+                                          (vswap! windows inc)
+                                          (vswap! window-rows +' (tree/domain-rows (:nodes window)))
+                                          (consume window))))]
+                        (d/explain {:run? true} form db)))
+        raw (if trace? (get-in measurement [:execution :result]) (d/q form db))
+        answer (result expected raw)
+        elapsed (-' (nanos) start)]
+    (check expected answer)
+    (emit (cond-> {:query shape :elapsed-ns elapsed :method (:method plan)
+                   :plan (select-keys plan [:source-rows :target-rows :source-partitions :target-partitions
+                                           :target-selection-bytes :matched-targets? :block-rows
+                                           :intermediate-bytes :intermediate-limit :window-rows])
+                   :result answer}
+            trace? (assoc :windows @windows :window-rows @window-rows
+                          :execution (select-keys (:execution measurement) [:route :events :elapsed-ns]))))))
+
+(defn admit! [database input n group]
+  (check true (boolean (some #{group} groups)))
+  (let [facts (group-facts n group)
+        start (nanos)
+        receipt (d/fill-columns-lazy! database schema (str input "/" group) facts)]
+    (check facts (:facts receipt))
+    (emit {:stage :admit :group group :elapsed-ns (-' (nanos) start)
+           :facts (:facts receipt) :revision (:revision receipt)})))
+
+(defn layout! [database n expected-groups]
+  (d/with-transactional-columns database
+    (fn [db]
+      (let [facts (reduce +' 0 (map #(group-facts n %) (take expected-groups groups)))]
+        (check facts (:count db))
+        (check expected-groups (:revision db))
+        (emit {:stage :layout :facts facts :revision (:revision db) :high-id (:high-id db)
+               :attributes (into (sorted-map)
+                 (map (fn [[attr col]]
+                        [attr {:facts (:count col)
+                               :segments (count (columns/pieces col))
+                               :stats-segments (count (filter #(get-in % [2 :stats]) (columns/pieces col)))
+                               :values-bytes (reduce +' 0 (map #(get-in % [2 :values :size]) (columns/pieces col)))
+                               :pool-bytes (reduce +' 0 (map #(get-in % [2 :pool :size] 0) (columns/pieces col)))
+                               :bitmap-bytes (reduce +' 0 (map #(get-in % [2 :bitmap :size]) (columns/pieces col)))}]))
+                 (:columns db))})))))
+
+(defn verify-sample! [database input]
+  ;; Compare representative immutable blobs from every group. Full physical
+  ;; scans at admission and the analytical controls complement these samples.
+  (lmdb/with-read-only database
+    (fn [txn]
+      (doseq [[i name] (map-indexed vector groups)]
+        (transactional/with-group txn (inc i)
+          (fn [db]
+            (let [files (vec (sort-by first (columns/blob-mappings db)))
+                  catalog (first (filter #(= "catalog.tsv" (first %)) files))
+                  chosen (into [catalog]
+                            (mapcat (fn [ext]
+                                      (let [eligible (vec (filter (fn [[file mapping]]
+                                                                    (and (str/ends-with? file ext)
+                                                                         (pos? (:size mapping)))) files))
+                                            n (count eligible)]
+                                        (when (pos? n)
+                                          (mapv #(nth eligible %) (distinct [0 (quot n 2) (dec n)])))))
+                            [".v" ".b" ".pool"]))]
+              (doseq [[file {:keys [ptr size]}] chosen
+                      :when (not= "stats.edn" file)]
+                (let [mapping (io/read-map (str input "/" name "/" file))]
+                  (try
+                    (check size (:size mapping))
+                    (when (pos? size)
+                      (when-not (cpp/== 0 (cpp/memcmp (cpp/unbox (:* char) ptr)
+                                                      (cpp/unbox (:* char) (:ptr mapping))
+                                                      (cpp/size_t size)))
+                        (throw (ex-info "Persisted sample differs" {:group name :file file}))))
+                    (finally (io/unmap! mapping)))))
+              (emit {:stage :bytes :group name :samples (mapv (fn [[file mapping]] [file (:size mapping)]) chosen)}))))))))
+
+(defn mixed! [database n original]
+  (let [[lo _] (selective-bounds n)
+        index (+' lo (mod (- 4 (mod lo 4)) 4))
+        first-id (inc' index)
+        eid (if (zero? (mod first-id 17)) (+' first-id 2) first-id)
+        new-label (identity "s999999999999999")
+        label-query (into '[:find (min ?rank) :where [?s :source/label ?text] [?s :source/rank ?rank]]
+                         [[(list '= '?text new-label)]])
+        count-form (query "cluster-selective-count" n)
+        writer (d/open-column-writer database)]
+    (try
+      (d/with-transactional-columns database
+        (fn [before]
+          (let [start (nanos)
+                receipt (d/transact-columns! writer [[:db/add eid :source/clustered (*' 2 n)]
+                                                      [:db/add eid :source/label new-label]])]
+            (check 1 (:changed receipt))
+            (emit {:stage :mixed-write :eid eid :revision (:revision receipt) :elapsed-ns (-' (nanos) start)}))
+          (check [] (vec (d/q label-query before)))
+          (check original (d/q count-form before))
+          (emit {:stage :pinned-reader :revision (:revision before) :count original :new-label []})
+          (d/with-transactional-columns database
+            (fn [after]
+              (let [start (nanos)
+                    count (check (dec' original) (d/q count-form after))
+                    elapsed (-' (nanos) start)
+                    name (check [[(dec' eid)]] (vec (d/q label-query after)))]
+                (emit {:stage :new-reader :revision (:revision after) :count count
+                       :new-label name :method (:method (verify-plan after count-form))
+                       :elapsed-ns elapsed}))))))
+      (finally (d/close-column-writer! writer)))))
+
+(defn await! [job]
+  (loop [attempts 6000]
+    (if (realized? job)
+      @job
+      (do
+        (when (zero? attempts) (throw (ex-info "Concurrent control timed out" {})))
+        (cpp/usleep 10000)
+        (recur (dec attempts))))))
+
+(defn concurrent! [database n expected-before]
+  ;; Separate from the pinned sequential update. Hold a broad query's old
+  ;; read lease while a writer thread commits a distinct reference edit.
+  (let [writer (d/open-column-writer database)
+        release (promise)
+        form (query "cluster-broad-count" n)
+        eid 5]
+    (try
+      (d/with-transactional-columns database
+        (fn [before]
+          (let [job (future
+                      (await! release)
+                      (cpp/usleep 50000)
+                      (let [start (nanos)
+                            receipt (d/transact-columns! writer [[:db/add eid :source/clustered (*' 2 n)]])
+                            end (nanos)]
+                        (check 1 (:changed receipt))
+                        {:write-start start :write-end end :revision (:revision receipt)}))
+                read-start (nanos)]
+            (deliver release true)
+            (let [old-count (check expected-before (d/q form before))
+                  read-end (nanos)
+                  {:keys [write-start write-end revision]} (await! job)]
+              (emit {:stage :concurrent :read-start read-start :read-end read-end
+                     :write-start write-start :write-end write-end :write-revision revision
+                     :old-revision (:revision before) :old-count old-count
+                     :commit-during-read? (<= read-start write-start write-end read-end)})
+              (d/with-transactional-columns database
+                (fn [after]
+                  (check revision (:revision after))
+                  (emit {:stage :concurrent-new :revision revision
+                         :count (check (dec' expected-before) (d/q form after))})))))))
+      (finally (d/close-column-writer! writer)))))
+
+(defn -main [mode database input n-text value expected-text]
+  (let [n (parse-long n-text)]
+    (case mode
+      "admit" (admit! database input n value)
+      "layout" (layout! database n (parse-long value))
+      "sample-bytes" (verify-sample! database input)
+      "mixed" (mixed! database n (edn/read-string value))
+      "concurrent" (concurrent! database n (edn/read-string value))
+      ("query" "trace") (d/with-transactional-columns database
+                          #(query! % value n (edn/read-string expected-text) (= mode "trace")))
+      (throw (ex-info "Unknown scale41 mode" {:mode mode})))
+    (emit {:stage :done :mode mode :owners n})))

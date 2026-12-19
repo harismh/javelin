@@ -1,0 +1,46 @@
+(ns concurrent41
+  "Optional longer concurrent read if the ordinary broad join finishes before commit."
+  (:include "unistd.h")
+  (:require [scale41 :as s]
+            [javelin.core :as d]))
+
+(defn -main [database n-text expected-text]
+  (let [n (parse-long n-text)
+        expected (parse-long expected-text)
+        limit (quot n 8)
+        form (s/count-form '?s
+               (into [['?s :source/rank '?rank] [(list '< '?rank limit)]]
+                 (s/payload-where "source" '?s)))
+        row '[:find ?v . :where [6 :source/p0 ?v]]
+        writer (d/open-column-writer database)
+        release (promise)]
+    (try
+      (d/with-transactional-columns database
+        (fn [before]
+          (let [job (future
+                      (s/await! release)
+                      (cpp/usleep 50000)
+                      (let [start (s/nanos)
+                            receipt (d/transact-columns! writer [[:db/add 6 :source/p0 0]])
+                            end (s/nanos)]
+                        (s/check 1 (:changed receipt))
+                        {:write-start start :write-end end :revision (:revision receipt)}))
+                read-start (s/nanos)]
+            (deliver release true)
+            (let [old-count (s/check expected (d/q form before))
+                  read-end (s/nanos)
+                  {:keys [write-start write-end revision]} (s/await! job)
+                  old-value (s/check 5 (d/q row before))]
+              (s/emit {:stage :concurrent :read-start read-start :read-end read-end
+                       :write-start write-start :write-end write-end :write-revision revision
+                       :old-revision (:revision before) :old-count old-count
+                       :old-value old-value :selected-owners limit
+                       :commit-during-read? (<= read-start write-start write-end read-end)})
+              (d/with-transactional-columns database
+                (fn [after]
+                  (s/check revision (:revision after))
+                  (s/emit {:stage :concurrent-new :revision revision
+                           :count (s/check (dec' expected) (d/q form after))
+                           :new-value (s/check 0 (d/q row after))})))))))
+      (finally (d/close-column-writer! writer))))
+  (s/emit {:stage :done :mode "concurrent41" :owners (parse-long n-text)}))

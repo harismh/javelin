@@ -2,7 +2,8 @@
   "Import and read immutable typed columns with scalar or multivalued attributes."
   (:include "filesystem")
   (:require [clojure.string :as str]
-            [javelin.columns.io :as io]))
+            [javelin.columns.io :as io]
+            [javelin.columns.stats :as stats]))
 
 (def catalog-magic "JAVELIN-COLUMNS-LE-V1")
 (def segmented-magic "JAVELIN-COLUMNS-SEGMENTS-V1")
@@ -578,7 +579,25 @@
                     (let [mapping (borrow name)]
                       (io/check (some? mapping) "Missing transactional column blob" {:file name})
                       mapping))
-        db (open-blobs load-blob (atom []))]
+        db (open-blobs load-blob (atom []))
+        physical (if (:segmented? db)
+                   (mapcat #(map (fn [[_ _ col]] col) (:segments %)) (vals (:columns db)))
+                   (vals (:columns db)))
+        bounds (stats/decode (borrow "stats.edn") physical)
+        attach (fn [col]
+                 (if-let [s (get bounds (:id col))] (assoc col :stats s) col))
+        db (if bounds
+             (update db :columns
+               (fn [cols]
+                 (reduce-kv
+                   (fn [out attr col]
+                     (assoc out attr
+                       (if (:segments col)
+                         (update col :segments
+                           #(mapv (fn [[lo hi page]] [lo hi (attach page)]) %))
+                         (attach col))))
+                   {} cols)))
+             db)]
     (try (f db) (finally (close-db db)))))
 
 (defn check-open! [db]
@@ -934,6 +953,15 @@
                               [[(str id ".v") values] [(str id ".b") bitmap]])
                       (:segmented? db) (conj [(str id ".pool") pool])))
                   physical))))
+
+(defn physical-columns
+  "Physical descriptors of an open snapshot, in catalog slot order."
+  [db]
+  (check-open! db)
+  (sort-by :id
+    (if (:segmented? db)
+      (mapcat #(map (fn [[_ _ col]] col) (:segments %)) (vals (:columns db)))
+      (map #(assoc % :pool (:pool db)) (vals (:columns db))))))
 
 (defn- validate-column! [db {:keys [attr count lo hi bitmap many?] :as col}]
   (if many?

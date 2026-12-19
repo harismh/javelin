@@ -1,0 +1,15 @@
+(ns trace41
+  "Opt-in physical pruning counters around the same public scale query."
+  (:require [javelin.columns.stats :as stats]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [scale41 :as scale]))
+
+(defn -main [database n-text shape expected-text]
+  (let [counts (volatile! {})
+        n (parse-long n-text)]
+    (binding [stats/*pruning-counts* counts]
+      (d/with-transactional-columns database
+        #(scale/query! % shape n (edn/read-string expected-text) true)))
+    (scale/emit {:stage :pruning :query shape :counts @counts})
+    (scale/emit {:stage :done :mode "trace41" :owners n})))

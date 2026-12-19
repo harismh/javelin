@@ -5,6 +5,10 @@ on a read-only IMDb snapshot. The [original SQL queries](https://github.com/hari
 come from the workload described by Viktor Leis et al. in
 [How Good Are Query Optimizers, Really?](https://www.vldb.org/pvldb/vol9/p204-leis.pdf).
 
+- [Query locality](results/M41/README.md) compares M40 and M41 on all
+  113 IMDb queries with both storage layouts. A separate 85.10 GiB
+  synthetic store tests segment pruning and joins with 152 million
+  entities on each side.
 - [Segment traversal](results/M40/README.md) compares M39 and M40 on
   the same two IMDb files. Separate runs alternate builds on a fixed
   file to measure how switching layouts affects the comparison.

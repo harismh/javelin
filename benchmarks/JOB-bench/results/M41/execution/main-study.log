@@ -1,0 +1,159 @@
+m41-sample-bytes
+{:stage :bytes, :group "source-rank", :samples [["catalog.tsv" 840] ["0.v" 64000024] ["17.v" 64000024] ["9.v" 64000024] ["0.b" 1000001] ["17.b" 1000001] ["9.b" 1000001]]}
+Peak 54.3 MiB
+numeric-selective-m40-0
+{:query "numeric-selective", :elapsed-ns 3365179000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+Peak 130.6 MiB
+numeric-selective-m41-0
+{:query "numeric-selective", :elapsed-ns 39455000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+Peak 75.5 MiB
+numeric-selective-m41-1
+{:query "numeric-selective", :elapsed-ns 29406000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+Peak 136.7 MiB
+numeric-selective-m40-1
+{:query "numeric-selective", :elapsed-ns 165455000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+Peak 130.6 MiB
+numeric-broad-m40-0
+{:query "numeric-broad", :elapsed-ns 231531000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+Peak 129.8 MiB
+numeric-broad-m41-0
+{:query "numeric-broad", :elapsed-ns 105744000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+Peak 136.7 MiB
+numeric-broad-m41-1
+{:query "numeric-broad", :elapsed-ns 104336000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+Peak 136.6 MiB
+numeric-broad-m40-1
+{:query "numeric-broad", :elapsed-ns 226637000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+Peak 130.2 MiB
+string-selective-m40-0
+{:query "string-selective", :elapsed-ns 12416627000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+Peak 72.0 MiB
+string-selective-m41-0
+{:query "string-selective", :elapsed-ns 47187000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+Peak 51.9 MiB
+string-selective-m41-1
+{:query "string-selective", :elapsed-ns 43539000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+Peak 75.7 MiB
+string-selective-m40-1
+{:query "string-selective", :elapsed-ns 1209545000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+Peak 70.1 MiB
+string-broad-m40-0
+{:query "string-broad", :elapsed-ns 4678296000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[0]]}
+Peak 74.1 MiB
+string-broad-m41-0
+{:query "string-broad", :elapsed-ns 1209544000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[0]]}
+Peak 77.7 MiB
+string-broad-m41-1
+{:query "string-broad", :elapsed-ns 1097918000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[0]]}
+Peak 77.8 MiB
+string-broad-m40-1
+{:query "string-broad", :elapsed-ns 1103751000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[0]]}
+Peak 73.8 MiB
+cluster-selective-count-m40-0
+{:query "cluster-selective-count", :elapsed-ns 7677445000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 941178}
+Peak 206.3 MiB
+cluster-selective-count-m41-0
+{:query "cluster-selective-count", :elapsed-ns 29398000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+Peak 67.9 MiB
+cluster-selective-count-m41-1
+{:query "cluster-selective-count", :elapsed-ns 28759000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+Peak 69.3 MiB
+cluster-selective-count-m40-1
+{:query "cluster-selective-count", :elapsed-ns 6459739000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 941178}
+Peak 206.3 MiB
+shuffle-selective-count-m40-0
+{:query "shuffle-selective-count", :elapsed-ns 9111120000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 941180}
+Peak 206.3 MiB
+shuffle-selective-count-m41-0
+{:query "shuffle-selective-count", :elapsed-ns 486127000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+Peak 88.4 MiB
+shuffle-selective-count-m41-1
+{:query "shuffle-selective-count", :elapsed-ns 574992000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+Peak 88.5 MiB
+shuffle-selective-count-m40-1
+{:query "shuffle-selective-count", :elapsed-ns 6989562000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 941180}
+Peak 206.2 MiB
+cluster-broad-count-m40-0
+{:query "cluster-broad-count", :elapsed-ns 6876948000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 71529412}
+Peak 206.2 MiB
+cluster-broad-count-m41-0
+{:query "cluster-broad-count", :elapsed-ns 238289000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+Peak 79.2 MiB
+cluster-broad-count-m41-1
+{:query "cluster-broad-count", :elapsed-ns 238767000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+Peak 79.3 MiB
+cluster-broad-count-m40-1
+{:query "cluster-broad-count", :elapsed-ns 6840542000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 71529412}
+Peak 206.3 MiB
+shuffle-broad-count-m40-0
+{:query "shuffle-broad-count", :elapsed-ns 7875721000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 71529413}
+Peak 206.3 MiB
+shuffle-broad-count-m41-0
+{:query "shuffle-broad-count", :elapsed-ns 552828000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+Peak 87.5 MiB
+shuffle-broad-count-m41-1
+{:query "shuffle-broad-count", :elapsed-ns 539465000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+Peak 87.5 MiB
+shuffle-broad-count-m40-1
+{:query "shuffle-broad-count", :elapsed-ns 8007234000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 71529413}
+Peak 206.2 MiB
+shuffle-broad-min-m40-0
+{:query "shuffle-broad-min", :elapsed-ns 7280818000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[-151999275 0]]}
+Peak 84.6 MiB
+shuffle-broad-min-m41-0
+{:query "shuffle-broad-min", :elapsed-ns 1317140000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+Peak 107.1 MiB
+shuffle-broad-min-m41-1
+{:query "shuffle-broad-min", :elapsed-ns 1307924000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+Peak 98.3 MiB
+shuffle-broad-min-m40-1
+{:query "shuffle-broad-min", :elapsed-ns 3515784000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[-151999275 0]]}
+Peak 84.6 MiB
+payload-source-broad-m40-0
+{:query "payload-source-broad", :elapsed-ns 119069825000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 147250014}
+Peak 151.2 MiB
+payload-source-broad-m41-0
+{:query "payload-source-broad", :elapsed-ns 120602748000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 147250014}
+Peak 154.3 MiB
+payload-target-broad-m41-0
+{:query "payload-target-broad", :elapsed-ns 134758123000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 147250014}
+Peak 154.3 MiB
+payload-target-broad-m40-0
+{:query "payload-target-broad", :elapsed-ns 130791478000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 147250014}
+Peak 151.3 MiB
+out-of-core-join-m41-single
+{:query "out-of-core-join", :elapsed-ns 418007785000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 144875020}
+Peak 128.1 MiB
+cluster-selective-count-m40-trace
+{:query "cluster-selective-count", :elapsed-ns 23882120000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 941178, :windows 380, :window-rows 5928000000, :execution {:route :columns, :events [{:operation :planner, :route :columns}], :elapsed-ns 23882081000}}
+Peak 206.2 MiB
+shuffle-selective-count-m40-trace
+{:query "shuffle-selective-count", :elapsed-ns 9257203000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 941180, :windows 380, :window-rows 5928000000, :execution {:route :columns, :events [{:operation :planner, :route :columns}], :elapsed-ns 9257177000}}
+Peak 206.3 MiB
+numeric-selective-m41-trace41
+{:query "numeric-selective", :elapsed-ns 28634000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001, :windows 19, :window-rows 152000000, :execution {:route :columns, :events [{:operation :planner, :route :columns}], :elapsed-ns 28607000}}
+Peak 51.9 MiB
+numeric-broad-m41-trace41
+{:query "numeric-broad", :elapsed-ns 107445000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000, :windows 19, :window-rows 152000000, :execution {:route :columns, :events [{:operation :planner, :route :columns}], :elapsed-ns 107409000}}
+Peak 136.7 MiB
+string-selective-m41-trace41
+{:query "string-selective", :elapsed-ns 784540000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]], :windows 19, :window-rows 152000000, :execution {:route :columns, :events [{:operation :planner, :route :columns}], :elapsed-ns 784501000}}
+Peak 75.7 MiB
+string-broad-m41-trace41
+{:query "string-broad", :elapsed-ns 17522162000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[0]], :windows 19, :window-rows 152000000, :execution {:route :columns, :events [{:operation :planner, :route :columns}], :elapsed-ns 17522087000}}
+Peak 77.9 MiB
+cluster-selective-count-m41-trace41
+{:query "cluster-selective-count", :elapsed-ns 110769000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178, :wi
+Peak 69.8 MiB
+shuffle-selective-count-m41-trace41
+{:query "shuffle-selective-count", :elapsed-ns 4270289000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180, :w
+Peak 88.4 MiB
+cluster-broad-count-m41-trace41
+{:query "cluster-broad-count", :elapsed-ns 1133722000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412, :win
+Peak 79.2 MiB
+shuffle-broad-count-m41-trace41
+{:query "shuffle-broad-count", :elapsed-ns 750424000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413, :wind
+Peak 88.5 MiB
+shuffle-broad-min-m41-trace41
+{:query "shuffle-broad-min", :elapsed-ns 14060450000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]
+Peak 104.8 MiB

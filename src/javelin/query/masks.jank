@@ -2,7 +2,8 @@
   "Dense sets of candidate entity IDs. All raw pointers are query-local."
   (:include "array" "bit" "cstdint" "cstdlib" "cstring")
   (:require [javelin.columns :as columns]
-            [javelin.columns.io :as io]))
+            [javelin.columns.io :as io]
+            [javelin.columns.stats :as stats]))
 
 ;; Bridge Clang vector operators which the jank analyzer cannot express.
 ;; The row iteration, packed bitmap reads, and edge handling are in jank.
@@ -538,15 +539,23 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
       (let [inside (cpp/& (cpp/>= v lo) (cpp/<= v hi))]
         (cpp/= (cpp/aget out i) (cpp/!= inside flip))))))
 
+(defn- numeric-pruned! [mask col start end low high invert?]
+  (case (stats/integer-selection (:stats col) low high invert?)
+    :none (do (stats/note! :numeric-none)
+              (zero-interval! (:ptr mask) (:lo mask) start end))
+    :all (stats/note! :numeric-all)
+    (do (stats/note! :numeric-read)
+        (numeric-interval! mask col start end low high invert?))))
+
 (defn numeric!
   "Filter candidates with known presence. Reuse the mask across physical pages."
   [{:keys [lo hi] :as mask} col low high invert?]
   (if (sectioned? col)
     (piece-intervals [start end physical _] mask col
-      (numeric-interval! mask physical start end low high invert?))
+      (numeric-pruned! mask physical start end low high invert?))
     (let [start (max lo (:lo col)) end (min hi (:hi col))]
       (when (<= start end)
-        (numeric-interval! mask col start end low high invert?)))))
+        (numeric-pruned! mask col start end low high invert?)))))
 
 (defn minimum-number [mask col]
   (let [best (cpp/long 9223372036854775807)]

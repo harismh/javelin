@@ -143,6 +143,7 @@ compares the stored revision header with the sum of the group catalogs.
 | 5 | 2,167,649,107 | 530 | 20.75 GiB |
 
 The test used prebuilt physical segments and one small join target.
-It establishes a working size for that shape of data. Converting a raw
-fact stream at this scale, joining two large domains and maintaining
-secondary indexes under writes remain separate capacity questions.
+[M41](0053-query-locality.md) extends the test to a join between two
+large domains. Converting a raw fact stream at this scale and
+maintaining secondary indexes under sustained writes remain separate
+capacity questions.

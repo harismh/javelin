@@ -4,6 +4,7 @@
             [javelin.columns :as columns]
             [javelin.query.expression :as expr]
             [javelin.query.minimum :as minimum]
+            [javelin.query.local-join :as local]
             [javelin.query.masks :as masks]
             [javelin.query.semijoin :as semijoin]
             [javelin.query.text-scan :as text]))
@@ -139,6 +140,16 @@
   (let [mask (get masks node)]
     (doseq [a (get-in nodes [node :attrs])]
       (when (not= a omit) (require-present! mask (get columns a))))))
+
+(defn select-window!
+  "Apply a real alias's required presence and predicates to one owner window.
+   The callback runs only while a nonempty selection is live."
+  [cols {:keys [attrs filters]} lo hi accept]
+  (let [mask (masks/allocate {:lo lo :hi hi} 1)]
+    (try
+      (doseq [attr attrs] (require-present! mask (get cols attr)))
+      (when (local-filters! mask cols filters) (accept mask))
+      (finally (masks/release! mask)))))
 
 (defn- numeric-comparison? [columns [op a b]]
   (and (contains? '#{= not= < <= > >=} op)
@@ -323,6 +334,20 @@
           (vswap! best combine-minima row))))
     (if-some [row @best] (list row) (list))))
 
+(defn- local-minima [{:keys [columns minima locality] :as context}]
+  (let [best (volatile! nil)
+        targets (set (map first minima))
+        hits (local/run context locality (partial select-window! columns)
+               (fn [alias mask]
+                 (when (contains? targets alias)
+                   (let [view {:columns columns :masks {alias mask}}
+                         row (mapv (fn [[owner :as projection]]
+                                     (when (= alias owner)
+                                       (projected-minimum view projection)))
+                                   minima)]
+                     (vswap! best combine-minima row)))))]
+    (if (pos? hits) (list @best) (list))))
+
 (defn- with-plan [form db f]
   (when-let [{:keys [nodes edges minima]} (semijoin/plan form db)]
     (columns/with-read db
@@ -333,23 +358,25 @@
                 kernel (filtered-minimum nodes columns minima)]
             (let [rows (domain-rows nodes)
                   windowed? (and (not kernel) (> rows window-rows)
-                                 (windowable? context window-rows))]
+                                 (windowable? context window-rows))
+                  locality (when windowed? (local/plan context window-rows minima))]
               (cond
                 (some (fn [[_ node]] (> (:lo node) (:hi node))) nodes) (f {:empty? true :minima minima})
                 (or kernel windowed?
                     (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes)) (<= rows 536870912)))
-                (f (assoc context :minima minima :kernel kernel :windowed? windowed?))))))))))
+                (f (assoc context :minima minima :kernel kernel :windowed? windowed? :locality locality))))))))))
 
 (defn run
   "Return nil to defer to the general evaluator. A successful empty query returns ()."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? nodes graph columns minima kernel windowed?] :as context}]
+    (fn [{:keys [empty? nodes graph columns minima kernel windowed? locality] :as context}]
       (cond
         empty? (list)
         kernel (if-some [value ((if (= :paged (:shape kernel)) minimum/filtered-blocks minimum/filtered)
                                  (first (vals nodes)) columns kernel)]
                  (list [value]) (list))
+        locality (local-minima context)
         windowed? (partitioned-minima db context)
         :else (execute db nodes graph columns minima)))))
 
@@ -357,10 +384,12 @@
   "Describe the same minima reduction that run would use."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? graph minima kernel windowed?]}]
+    (fn [{:keys [empty? graph minima kernel windowed? locality]}]
       (let [report (cond-> {:method :semijoin-minima :empty? (boolean empty?)
                             :joins graph :minima minima}
-                     windowed? (assoc :method :windowed-semijoin-minima :window-rows window-rows)
+                     (and windowed? (not locality))
+                     (assoc :method :windowed-semijoin-minima :window-rows window-rows)
+                     locality (merge (local/describe locality))
                      kernel (assoc :kernel (assoc kernel :op :filtered-minimum
                                                         :implementation :generated
                                                         :jank (if (= :paged (:shape kernel))

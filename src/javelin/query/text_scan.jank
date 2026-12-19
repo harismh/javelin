@@ -3,6 +3,7 @@
   (:include "cstring" "string" "string_view" "unordered_set" "vector")
   (:require [clojure.string :as str]
             [javelin.columns.io :as io]
+            [javelin.columns.stats :as stats]
             [javelin.native-string :as native-string]
             [javelin.query.expression :as expr]
             [javelin.query.masks :as masks]))
@@ -225,4 +226,21 @@
     (when (<= lo hi)
       (let [p (cpp/unbox (:* char) (:ptr domain))
             part {:lo lo :hi hi :ptr (cpp/box (cpp/+ p (cpp/long (- lo (:lo domain)))))}]
-        (restrict-interval! part col form)))))
+        (let [[op a b] form
+              literal (if (keyword? a) b a)
+              impossible? (and (:stats col) (= 3 (count form))
+                               (cond
+                                 (contains? '#{= not=} op)
+                                 (and (string? literal)
+                                      (not (stats/possible-string? (:stats col) literal)))
+                                 (contains? '#{in not-in} op)
+                                 (and (keyword? a) (coll? b) (every? string? b)
+                                      (not-any? #(stats/possible-string? (:stats col) %) b))
+                                 :else false))]
+          (if impossible?
+            (if (contains? '#{= in} op)
+              (do (stats/note! :string-none)
+                  (cpp/memset (cpp/unbox (:* char) (:ptr part)) 0 (cpp/size_t (masks/size part))) nil)
+              (stats/note! :string-all))
+            (do (stats/note! :string-read)
+                (restrict-interval! part col form))))))))

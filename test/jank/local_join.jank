@@ -1,0 +1,128 @@
+(ns local-join-checks
+  (:require [javelin.columns :as columns]
+            [javelin.core :as d]
+            [javelin.query.count-tree :as count-tree]
+            [javelin.query.local-join :as local]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.semijoin :as semijoin]))
+
+(def high 4294967311)
+(def target-ids (vec (concat (range 1 34) (range high (+' high 31)))))
+(def source-ids (vec (concat (range 100 164) (range (+' high 100) (+' high 164)))))
+(def schema
+  {:t/rank {:db/valueType :db.type/long}
+   :t/name {:db/valueType :db.type/string}
+   :t/optional {:db/valueType :db.type/long}
+   :s/ref {:db/valueType :db.type/ref}
+   :s/value {:db/valueType :db.type/long}
+   :s/rank {:db/valueType :db.type/long}})
+(def names ["z" "alpha" "青" ""])
+(defn target-index [i] (mod (* i 17) 64))
+(def dangling #{3 67})
+(defn source-ref [i]
+  (if (dangling i) 999 (nth target-ids (target-index i))))
+(def targets
+  (mapv (fn [i eid]
+          (cond-> {:db/id eid :t/rank i :t/name (nth names (mod i 4))}
+            (not= 0 (mod i 3)) (assoc :t/optional (* 2 i))))
+        (range) target-ids))
+(def sources
+  (mapv (fn [i eid]
+          (cond-> {:db/id eid :s/rank i :s/ref (source-ref i)}
+            (not= 0 (mod i 5)) (assoc :s/value (- i 100))))
+        (range) source-ids))
+
+(def basis
+  '[:find ?s ?t :where [?s :s/ref ?t] [?t :t/rank ?rank]
+    [?s :s/value ?value] [(<= 8 ?rank 48)]])
+(def count-query
+  '[:find (count ?s) . :with ?t :where [?s :s/ref ?t] [?t :t/rank ?rank]
+    [?s :s/value ?value] [(<= 8 ?rank 48)]])
+(def minima
+  '[:find (min ?rank) (min ?value) (min ?name) (datalevin-bench.core/sql-min ?optional)
+    :where [?s :s/ref ?t] [?t :t/rank ?rank] [?s :s/value ?value] [?t :t/name ?name]
+    [(<= 8 ?rank 48)] [(get-else $ ?t :t/optional :datalevin-bench.core/sql-null) ?optional]])
+(def source-only-min
+  '[:find (min ?value) :where [?s :s/ref ?t] [?t :t/rank ?rank] [?s :s/value ?value]
+    [(<= 8 ?rank 48)]])
+(def empty-query
+  '[:find (min ?value) :where [?s :s/ref ?t] [?t :t/rank ?rank] [?s :s/value ?value]
+    [(< ?rank 0)]])
+
+(defn check [expected actual]
+  (assert (= expected actual) {:expected expected :actual actual}))
+
+(defn eligible [edited?]
+  (for [i (range (count source-ids))
+        :let [rank (if (and edited? (= i 1)) 0 (target-index i))]
+        :when (and (not (dangling i)) (not= 0 (mod i 5)) (<= 8 rank 48))]
+    [i rank]))
+
+(defn expected-minima [edited?]
+  (let [pairs (eligible edited?)
+        ranks (map second pairs)]
+    [[(reduce min ranks) (reduce min (map #(- (first %) 100) pairs))
+      (first (sort (map #(nth names (mod % 4)) ranks)))
+      (reduce min (map #(* 2 %) (remove #(zero? (mod % 3)) ranks)))]]))
+
+(defn check-queries [db edited?]
+  (let [expected (count (eligible edited?))]
+    (check expected (d/q count-query db))
+    (columns/with-read db
+      (fn []
+        (let [context (tree/bounded-tree db (semijoin/count-plan basis db))
+              packed (local/plan context 8 nil)
+              report (local/describe packed)]
+          (check 2 (:target-partitions report))
+          (check 9 (:target-selection-bytes report))
+          (check expected (local/run context packed (partial tree/select-window! (:columns context)) nil))
+          ;; A domain threshold above the covered row population retains the original plan.
+          (check nil (local/plan context 1000 nil))
+          (let [huge (-> context
+                         (assoc-in [:nodes '?t :hi] 3000000000)
+                         (assoc-in [:columns :t/rank]
+                                   {:lo 1 :hi 3000000000 :count 3000000000 :type "l" :width 8}))]
+            (check nil (local/plan huge 8 nil))))))
+    ;; Lower the internal window limit for this small differential fixture.
+    ;; The public query form and planner entry points are exactly ordinary d/q.
+    (with-redefs [tree/window-rows 8]
+      (let [report (:preferred-access-plan (d/explain {} minima db))]
+        (check :packed-reference-join (:method report))
+        (check true (:matched-targets? report)))
+      (check false (get-in (d/explain {} source-only-min db) [:preferred-access-plan :matched-targets?]))
+      (check (expected-minima edited?) (vec (d/q minima db)))
+      (check [[nil]] (vec (d/q
+        '[:find (datalevin-bench.core/sql-min ?optional)
+          :where [?s :s/ref ?t] [?t :t/rank ?rank] [(= ?rank 9)]
+                 [(get-else $ ?t :t/optional :datalevin-bench.core/sql-null) ?optional]] db)))
+      (check [[(reduce min (map #(- (first %) 100) (eligible edited?)))]]
+             (vec (d/q source-only-min db)))
+      (check [] (vec (d/q empty-query db)))
+      (let [measured (d/explain {:run? true} empty-query db)
+            event (last (filter #(= :columns-join (:operation %)) (get-in measured [:execution :events])))]
+        (check :packed-reference-join (get-in measured [:execution :route]))
+        (check 0 (:target-selected event))
+        (check 0 (:actual-rows event))
+        (check (:source-rows event) (:source-rows-pruned event))))))
+
+(let [root (first *command-line-args*)
+      path (str root "/db")
+      input (str root "/input")]
+  (d/with-conn [seed (d/create-conn nil schema)]
+    (d/transact! seed (into targets sources))
+    (check (count (eligible false)) (d/q count-query @seed))
+    (check (expected-minima false) (vec (d/q minima @seed)))
+    (let [facts (binding [columns/*segment-bytes* 128 columns/*segment-domain* 7]
+                  (d/export-columns! @seed input))]
+      (d/fill-columns-lazy! path schema input facts)))
+  (let [writer (d/open-column-writer path)]
+    (try
+      (d/with-transactional-columns path
+        (fn [before]
+          (check-queries before false)
+          (d/transact-columns! writer [[:db/add (nth source-ids 1) :s/ref (first target-ids)]])
+          (check-queries before false)
+          (d/with-transactional-columns path #(check-queries % true))))
+      (finally (d/close-column-writer! writer))))
+  (d/with-transactional-columns path #(check-queries % true)))
+(println "packed local join checks passed")

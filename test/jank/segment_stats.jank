@@ -1,0 +1,166 @@
+(ns segment-stats-test
+  (:require [javelin.core :as d]
+            [javelin.columns :as columns]
+            [javelin.columns.stats :as stats]
+            [javelin.columns.transactional :as transactional]
+            [javelin.int64 :as int64]
+            [javelin.lmdb :as lmdb]
+            [javelin.query.masks :as masks]
+            [javelin.query.text-scan :as text]))
+
+(def root (first *command-line-args*))
+(def schema {:n {:db/valueType :db.type/long}
+             :s {:db/valueType :db.type/string}
+             :r {:db/valueType :db.type/ref}
+             :tags {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})
+(def nul (str (char 0)))
+(def strings ["" "alpha" "beta-東京" "😀" (str "a" nul "z")
+              "0123456789012345-left" "0123456789012345-right"])
+(def edits [[:db/add 2 :n int64/maximum] [:db/add 3 :s "new-outside"]
+            [:db/retract 4 :n -40] [:db/add 17 :s (str "a" nul "z")]
+            [:db/add 4294967301 :n int64/minimum]])
+
+(defn mask-values [mask]
+  (let [p (cpp/unbox (:* char) (:ptr mask))]
+    (mapv #(cpp/cast cpp/uint8_t (cpp/aget p (cpp/long %))) (range (masks/size mask)))))
+
+(defn check-masks! [view]
+  (let [domain {:lo 1 :hi 45}
+        n (get-in view [:columns :n])
+        s (get-in view [:columns :s])]
+    (doseq [[lo hi invert?] [[-100 -50 false] [10000 20000 false]
+                            [int64/minimum int64/maximum false]
+                            [int64/minimum -41 true] [-40 -40 true]
+                            [0 -1 false] [0 -1 true] [int64/maximum int64/maximum false]]]
+      (let [mask (masks/allocate domain 1)]
+        (try
+          (masks/presence! mask n false)
+          (masks/numeric! mask n lo hi invert?)
+          (assert (= (mapv (fn [eid]
+                             (let [v (columns/probe view :n eid)]
+                               (if (and (some? v) (not= invert? (<= lo v hi))) 1 0)))
+                           (range 1 46))
+                     (mask-values mask)))
+          (finally (masks/release! mask)))))
+    (doseq [literal (conj strings "not-present" "new-outside")
+            op ['= 'not=]]
+      (let [mask (masks/allocate domain 1)]
+        (try
+          (masks/presence! mask s false)
+          (doseq [[slice physical] (masks/column-slices mask s)]
+            (text/restrict! slice physical (list op :s literal)))
+          (assert (= (mapv (fn [eid]
+                             (let [v (columns/probe view :s eid)]
+                               (if (and (some? v) (if (= op '=) (= v literal) (not= v literal))) 1 0)))
+                           (range 1 46))
+                     (mask-values mask)))
+          (finally (masks/release! mask)))))
+    (doseq [members [[] ["absent" "missing"] ["" "😀" (str "a" nul "z")]]
+            op ['in 'not-in]]
+      (let [mask (masks/allocate domain 1)]
+        (try
+          (masks/presence! mask s false)
+          (doseq [[slice physical] (masks/column-slices mask s)]
+            (text/restrict! slice physical (list op :s members)))
+          (assert (= (mapv (fn [eid]
+                             (let [v (columns/probe view :s eid)]
+                               (if (and (some? v) (= (= op 'in) (boolean (some #{v} members)))) 1 0)))
+                           (range 1 46))
+                     (mask-values mask)))
+          (finally (masks/release! mask)))))))
+
+(defn check-query! [expected actual]
+  (doseq [q ['[:find ?e ?n :where [?e :n ?n] [(>= ?n -40)]]
+             '[:find (min ?n) :where [?e :n ?n] [(< ?n 0)]]
+             '[:find ?e :where [?e :s ?s] [(= ?s "beta-東京")]]
+             '[:find ?e :where [?e :s ?s] [(not= ?s "absent")]]
+             '[:find ?e ?s :where [?e :tags ?s]]]]
+    (assert (= (d/q q expected) (d/q q actual)))))
+
+(defn check-pruning! [view]
+  (let [decisions (atom #{})
+        select stats/integer-selection
+        possible stats/possible-string?]
+    (with-redefs [stats/summarize! (fn [& _] (throw (ex-info "Query scanned statistics" {})))
+                  stats/integer-selection
+                  (fn [& args] (let [result (apply select args)] (swap! decisions conj result) result))
+                  stats/possible-string?
+                  (fn [& args] (let [result (apply possible args)]
+                                 (when-not result (swap! decisions conj :string-rejected)) result))]
+      (check-masks! view))
+    (assert (every? @decisions [:all :none :string-rejected]))
+    (let [counts (volatile! {})]
+      (binding [stats/*pruning-counts* counts] (check-masks! view))
+      (assert (every? #(pos? (get @counts % 0))
+                      [:numeric-none :numeric-all :numeric-read
+                       :string-none :string-all :string-read])))))
+
+(let [directory (str root "/columns")
+      db (str root "/store")
+      checkpoint (str root "/checkpoint")
+      journal (str root "/journal")
+      restored (str root "/restored")
+      rows (into [{:db/id 4294967301 :n int64/maximum :s "😀" :r 1}]
+                 (for [e (range 1 41) :when (not= 0 (rem e 9))]
+                   {:db/id e :n (* (- e 8) 10) :s (nth strings (mod (quot e 5) (count strings)))
+                    :r (+ 1 e) :tags [(nth strings (mod e (count strings))) "tag"]}))]
+  (binding [columns/*segment-domain* 8 columns/*segment-bytes* 128]
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source rows)
+      (d/export-columns! @source directory)
+      (d/with-conn [conn (d/create-conn db schema {:wal? true})]
+        (d/checkpoint! conn checkpoint)
+        (d/fill-transactional-columns! conn directory (count (d/datoms @source :eav)))
+        (d/with-transactional-columns db
+          (fn [pinned]
+            (let [physical (map #(nth % 2) (columns/pieces (get-in pinned [:columns :n])))]
+              (assert (> (count physical) 2))
+              (assert (every? #(= :integer (get-in % [:stats :kind])) physical)))
+            (assert (every? #(= :prefix (get-in (nth % 2) [:stats :kind]))
+                            (columns/pieces (get-in pinned [:columns :s]))))
+            (check-pruning! pinned)
+            (check-query! @source pinned)
+            (d/transact! conn edits)
+            (d/compact-transactional-columns! conn)
+            ;; The retained view continues to see its original bounds and data.
+            (check-masks! pinned)
+            (check-query! @source pinned)))
+        (d/transact! source edits)
+        (d/with-transactional-columns db
+          (fn [view]
+            (check-masks! view)
+            (check-query! @source view)
+            ;; Compacted pages have no stats, so they must scan normally.
+            (assert (some (fn [[_ _ page]] (and (:prefix page) (nil? (:stats page))))
+                          (columns/pieces (get-in view [:columns :n]))))))
+        (d/export-journal! conn checkpoint journal)
+        (d/restore-checkpoint! checkpoint journal restored))
+      (d/with-conn [recovered (d/get-conn restored schema {:wal? true})]
+        (check-query! @source @recovered)
+        (d/with-transactional-columns restored (fn [view] (check-masks! view)))))
+
+    ;; A missing, damaged or mismatched optional sidecar must not affect reads.
+    (let [env (lmdb/open nil 67108864 0x4200000 0)]
+      (try
+        (doseq [group [1 2 3 4]]
+          (let [receipt (lmdb/transact env true #(transactional/stage! % directory group))
+                header {:revision 1 :high-id (:high-id receipt)
+                        :transactional-base {:revision 1 :groups [group] :facts (:facts receipt)}}]
+            (when (= group 2) (lmdb/transact env true #(lmdb/store! % "column/2/stats.edn" nil)))
+            (when (= group 3) (lmdb/transact env true #(lmdb/store! % "column/3/stats.edn" "0\n{}")))
+            (when (= group 4)
+              (let [raw (columns/open-db directory)]
+                (try
+                  (let [physical (map #(update % :id + 1000) (columns/physical-columns raw))
+                        mismatched (stats/encode physical)]
+                    (lmdb/transact env true #(lmdb/store! % "column/4/stats.edn" mismatched)))
+                  (finally (columns/close-db raw)))))
+            (lmdb/transact env false
+              (fn [txn]
+                (transactional/with-snapshot txn header
+                  (fn [view]
+                    (assert (= (= group 1)
+                               (boolean (:stats (nth (nth (columns/pieces (get-in view [:columns :n])) 0) 2)))))
+                    (check-masks! view)))))))
+        (finally (lmdb/close-env env))))))
+(prn :segment-stats-passed)

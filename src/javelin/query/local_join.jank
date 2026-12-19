@@ -1,0 +1,301 @@
+(ns javelin.query.local-join
+  "Bounded packed target selections for large cardinality-one reference joins."
+  (:include "cstdint" "cstdlib" "cstring" "vector")
+  (:require [javelin.columns :as columns]
+            [javelin.query.masks :as masks]
+            [javelin.query.measurement :as measurement]))
+
+(cpp/raw "
+namespace javelin_local_join {
+struct interval {
+  uint64_t lo, hi;
+  size_t byte_offset;
+};
+inline interval make_interval(uint64_t lo, uint64_t hi, size_t offset) {
+  return {lo, hi, offset};
+}
+inline bool select(const interval *parts, size_t n, uint64_t key,
+                   size_t *last, const uint8_t *bits, uint8_t *matched) {
+  size_t at = *last;
+  if (key < parts[at].lo || key > parts[at].hi) {
+    size_t l = 0, r = n;
+    while (l < r) {
+      const size_t mid = l + (r-l)/2;
+      if (parts[mid].hi < key) l = mid + 1;
+      else r = mid;
+    }
+    if (l == n || key < parts[l].lo) return false;
+    at = *last = l;
+  }
+  const uint64_t offset = key - parts[at].lo;
+  const size_t byte = parts[at].byte_offset + offset/8;
+  const uint8_t flag = uint8_t(1u << (offset%8));
+  if (!(bits[byte] & flag)) return false;
+  if (matched) matched[byte] |= flag;
+  return true;
+}
+}")
+
+(def block-rows 1048576)
+(def ^:private intermediate-budget 268435456)
+(def ^:private max-partitions 65536)
+
+(defn- anchor-ranges [{:keys [attrs lo hi]} cols]
+  ;; Segments and overlay intervals are already disjoint. Merge adjacent
+  ;; owner ranges, keeping actual gaps out of the packed target domain.
+  (let [anchor (first (sort-by :count (map cols attrs)))
+        [sections begin limit] (columns/piece-range anchor lo hi)]
+    (loop [i begin out []]
+      (if (< i limit)
+        (let [[from through _] (nth sections i)
+              from (max lo from) through (min hi through)
+              prior (peek out)]
+          (cond
+            (and prior (<= from (inc' (second prior))))
+            (recur (inc i) (conj (pop out) [(first prior) through]))
+            (>= (count out) max-partitions) nil
+            :else (recur (inc i) (conj out [from through]))))
+        out))))
+
+(defn- range-rows [[lo hi]]
+  (inc' (-' hi lo)))
+
+(defn- covered-rows [ranges]
+  (reduce +' 0 (map range-rows ranges)))
+
+(defn- packed-bytes [range]
+  (quot (+' (range-rows range) 7) 8))
+
+(defn- predicate-scratch [[op & args]]
+  ;; or allocates hits and one branch mask; not allocates one removed mask.
+  ;; Multiple sibling predicates run sequentially.
+  (case op
+    or (+' 2 (reduce max 0 (map predicate-scratch args)))
+    and (reduce max 0 (map predicate-scratch args))
+    not (inc' (predicate-scratch (first args)))
+    in 2
+    0))
+
+(defn- scratch-bytes [nodes]
+  (let [additional (reduce max 0 (mapcat #(map predicate-scratch (:filters %)) nodes))]
+    ;; At most one current block plus predicate/optional-projection copies.
+    (*' block-rows (max 2 (inc' additional)))))
+
+(defn plan
+  "Select the one-edge locality reduction when both real alias domains would
+   require partitioned work. Return only owned range descriptors. The byte
+   estimate covers native selections, interval descriptors and mask scratch."
+  [{:keys [nodes graph columns]} former-budget minima]
+  (when (= 2 (count nodes))
+    (let [[source edge] (first (keep (fn [[alias edges]]
+                                      (when-let [out (first (filter :out? edges))]
+                                        [alias out]))
+                                    graph))
+          target (:other edge)
+          reference (:attr edge)
+          source-node (get nodes source)
+          target-node (get nodes target)]
+      (when (and source target reference
+                 (not (:synthetic? source-node)) (not (:synthetic? target-node))
+                 (<= 1 (:lo source-node) (:hi source-node))
+                 (<= 1 (:lo target-node) (:hi target-node))
+                 (= "r" (get-in columns [reference :type])))
+        (let [source-ranges (anchor-ranges source-node columns)
+              target-ranges (anchor-ranges target-node columns)]
+          (when (and (seq source-ranges) (seq target-ranges))
+            (let [source-rows (covered-rows source-ranges)
+                  target-rows (covered-rows target-ranges)
+                  threshold (quot former-budget 2)
+                  project-target? (boolean (some #(= target (first %)) minima))
+                  bytes (reduce +' 0 (map packed-bytes target-ranges))
+                  ;; Native interval entries plus a conservative allowance
+                  ;; for the two managed vectors and their range descriptors.
+                  metadata (*' 128 (+' (count source-ranges) (count target-ranges)))
+                  scratch (scratch-bytes [source-node target-node])
+                  total (+' metadata scratch (*' bytes (if project-target? 2 1)))]
+              (when (and (> source-rows threshold) (> target-rows threshold)
+                         (<= total intermediate-budget))
+                {:source source :target target :reference reference
+                 :source-ranges source-ranges :target-ranges target-ranges
+                 :source-rows source-rows :target-rows target-rows
+                 :target-selection-bytes bytes :matched-targets? project-target?
+                 :intermediate-bytes total :intermediate-limit intermediate-budget}))))))))
+
+(defn describe [plan]
+  {:method :packed-reference-join
+   :source (:source plan) :target (:target plan) :reference (:reference plan)
+   :source-rows (:source-rows plan) :target-rows (:target-rows plan)
+   :source-partitions (count (:source-ranges plan))
+   :target-partitions (count (:target-ranges plan))
+   :target-selection-bytes (:target-selection-bytes plan)
+   :matched-targets? (:matched-targets? plan)
+   :block-rows block-rows :intermediate-bytes (:intermediate-bytes plan)
+   :intermediate-limit (:intermediate-limit plan)})
+
+(defn- visit-blocks! [[lo hi] visit]
+  (loop [start lo]
+    (let [end (min hi (+' start (dec block-rows)))]
+      (visit start end)
+      (when (< end hi) (recur (inc' end))))))
+
+(defn- pack! [mask region-lo byte-offset bits]
+  (let [active (cpp/unbox (:* char) (:ptr mask))
+        out (cpp/+ (cpp/unbox (:* uint8_t) bits) (cpp/size_t byte-offset))
+        first-bit (cpp/size_t (-' (:lo mask) region-lo))
+        rows (cpp/long (masks/size mask))
+        hits (cpp/long 0)
+        first-row (cpp/long -1)
+        last-row (cpp/long 0)]
+    (masks/active-rows [i rows] active
+      (let [bit (cpp/+ first-bit i)
+            at (cpp/>> bit 3)
+            flag (cpp/cast cpp/uint8_t (cpp/<< 1 (cpp/& bit 7)))]
+        (cpp/= (cpp/aget out at) (cpp/| (cpp/aget out at) flag))
+        (when (cpp/== hits 0) (cpp/= first-row i) nil)
+        (cpp/= last-row i)
+        (cpp/= hits (cpp/+ hits 1))
+        nil))
+    (when (cpp/> hits 0)
+      {:count (long hits) :lo (+' (:lo mask) (long first-row))
+       :hi (+' (:lo mask) (long last-row))})))
+
+(defn- merge-selection [prior part]
+  (if part
+    (if prior
+      {:count (+' (:count prior) (:count part))
+       :lo (min (:lo prior) (:lo part)) :hi (max (:hi prior) (:hi part))}
+      part)
+    prior))
+
+(defn- select-target! [{:keys [target-ranges target] :as plan} nodes select! bits]
+  (loop [offset 0 ranges (seq target-ranges) selected nil]
+    (if-let [[lo hi :as range] (first ranges)]
+      (let [summary (volatile! selected)]
+        (visit-blocks! range
+          (fn [from through]
+            (select! (get nodes target) from through
+              (fn [mask]
+                (vswap! summary merge-selection (pack! mask lo offset bits))))))
+        (recur (+' offset (packed-bytes range)) (next ranges) @summary))
+      selected)))
+
+(defn- reference-may-match? [physical {:keys [lo hi]}]
+  (let [{:keys [kind min max]} (:stats physical)]
+    (or (not= :integer kind) (nil? min) (nil? max)
+        (and (<= min hi) (<= lo max)))))
+
+(defn- source-block-may-match? [reference lo hi selected]
+  (let [[sections first last] (columns/piece-range reference lo hi)]
+    (loop [at first]
+      (if (< at last)
+        (if (reference-may-match? (nth (nth sections at) 2) selected)
+          true
+          (recur (inc at)))
+        false))))
+
+(defn- join-source! [mask reference parts part-count bits matched selected]
+  (let [data (cpp/unbox (:* char) (:ptr mask))
+        parts (cpp/unbox (:* javelin_local_join.interval) parts)
+        n (cpp/size_t part-count)
+        bits (cpp/unbox (:* uint8_t) bits)
+        reached (if matched (cpp/unbox (:* uint8_t) matched)
+                             (cpp/cast (:* uint8_t) cpp/nullptr))
+        last (cpp/size_t 0)
+        hits (cpp/long 0)]
+    (masks/piece-intervals [start end physical offset] mask reference
+      (let [active (cpp/+ data (cpp/long offset))
+            length (inc' (-' end start))]
+        (if (reference-may-match? physical selected)
+          (masks/interval-values [i v] physical active start length
+            (let [keep? (cpp/javelin_local_join.select parts n (cpp/uint64_t v)
+                                                      (cpp/& last) bits reached)]
+              (cpp/= (cpp/aget active i) (cpp/char keep?))
+              (when keep? (cpp/= hits (cpp/+ hits 1)) nil)))
+          (do (cpp/memset active 0 (cpp/size_t length)) nil))))
+    (long hits)))
+
+(defn- unpack! [mask region-lo byte-offset bits]
+  (let [active (cpp/unbox (:* char) (:ptr mask))
+        input (cpp/+ (cpp/unbox (:* uint8_t) bits) (cpp/size_t byte-offset))
+        first-bit (cpp/size_t (-' (:lo mask) region-lo))]
+    (masks/rows [i (masks/size mask)]
+      (let [bit (cpp/+ first-bit i)]
+        (cpp/= (cpp/aget active i)
+               (cpp/cast cpp/char
+                 (cpp/& 1 (cpp/>> (cpp/aget input (cpp/>> bit 3)) (cpp/& bit 7)))))))))
+
+(defn- project-target! [ranges bits target project!]
+  (loop [offset 0 ranges (seq ranges)]
+    (when-let [[lo _ :as range] (first ranges)]
+      (visit-blocks! range
+        (fn [from through]
+          (let [mask (masks/allocate {:lo from :hi through} 0)]
+            (try
+              (unpack! mask lo offset bits)
+              (when (masks/nonempty? mask) (project! target mask))
+              (finally (masks/release! mask))))))
+      (recur (+' offset (packed-bytes range)) (next ranges)))))
+
+(defn- allocate! [bytes]
+  (let [p (cpp/calloc (cpp/size_t bytes) 1)]
+    (when (cpp/== p cpp/nullptr)
+      (throw (ex-info "Cannot allocate packed join selection" {:bytes bytes})))
+    (cpp/box (cpp/cast (:* uint8_t) p))))
+
+(defn- release! [bits]
+  (when bits (cpp/free (cpp/unbox (:* uint8_t) bits)))
+  nil)
+
+(defn run
+  "Stream the source once against a query-local packed target selection.
+   The caller holds the read lease; select! owns each temporary byte mask
+   and project! consumes it synchronously. Return the exact match count."
+  [{:keys [nodes columns]} {:keys [source target reference source-ranges target-ranges
+                                   target-selection-bytes matched-targets?] :as plan}
+   select! project!]
+  (let [observed? (measurement/active?)
+        start (when observed? (measurement/nanos))
+        bits (allocate! target-selection-bytes)]
+    (try
+      (let [matched (when matched-targets? (allocate! target-selection-bytes))]
+        (try
+          (let [parts (#cpp (std.vector javelin_local_join.interval))]
+            (.reserve parts (cpp/size_t (count target-ranges)))
+            (loop [offset 0 ranges (seq target-ranges)]
+              (when-let [[lo hi :as range] (first ranges)]
+                (.push_back parts (cpp/javelin_local_join.make_interval (cpp/uint64_t lo)
+                                                                        (cpp/uint64_t hi)
+                                                                        (cpp/size_t offset)))
+                (recur (+' offset (packed-bytes range)) (next ranges))))
+            (let [selected (select-target! plan nodes select! bits)
+                  total (volatile! 0)
+                  visited (when observed? (volatile! 0))
+                  skipped (when observed? (volatile! 0))
+                  reference (get columns reference)
+                  part-count (count target-ranges)
+                  packed (cpp/box (.data parts))]
+              (when selected
+                (doseq [range source-ranges]
+                  (visit-blocks! range
+                    (fn [lo hi]
+                      (if (source-block-may-match? reference lo hi selected)
+                        (do
+                          (when observed? (vswap! visited +' (range-rows [lo hi])))
+                          (select! (get nodes source) lo hi
+                            (fn [mask]
+                              (let [hits (join-source! mask reference packed part-count bits matched selected)]
+                                (when (pos? hits)
+                                  (vswap! total +' hits)
+                                  (when project! (project! source mask)))))))
+                        (when observed? (vswap! skipped +' (range-rows [lo hi])))))))
+                (when (and matched (pos? @total))
+                  (project-target! target-ranges matched target project!)))
+              (when observed?
+                (measurement/route! :packed-reference-join)
+                (measurement/record! (assoc (describe plan) :operation :columns-join
+                  :route :packed-reference-join :target-selected (get selected :count 0)
+                  :source-rows-visited @visited :source-rows-pruned (if selected @skipped (:source-rows plan))
+                  :actual-rows @total :elapsed-ns (-' (measurement/nanos) start))))
+              @total))
+          (finally (release! matched))))
+      (finally (release! bits)))))

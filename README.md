@@ -100,6 +100,15 @@ across four measured passes per build. On the original file the median
 rose 0.6%. When the runs switched between files, the median fell
 5.9% on segmented columns and rose 9.4% on the original layout.
 
+The [M41 study](benchmarks/JOB-bench/results/M41/README.md) loaded
+**10.78 billion synthetic facts** from prebuilt columns into an
+85.10 GiB store. With 152 million entities on each side of a join and
+shuffled references, a broad count fell from **7.94 s on M40** to
+**546 ms on M41** (median of two runs per build). Two full scans took
+1–3% longer in single runs. A separate 64-column join on M41 read **73.08 GiB**
+from disk on the 24 GiB machine and counted 144,875,020 matches
+in **418 s**.
+
 ## Run locally
 
 From the repository root on Apple silicon with the macOS command line tools
@@ -378,6 +387,12 @@ Each segment has its own value pool. A film's title and studio can
 fall in different segment ranges, so the join follows the film ID
 across both columns.
 
+When installing a group in DLMDB, the writer saves
+[value bounds](doc/adr/0053-query-locality.md#which-segments-can-a-query-skip)
+alongside the data. A query for films released since 2020 can skip
+a segment whose latest year is 1999. If a transaction changes a year
+to 2024, the reader checks the edited page separately.
+
 ### Reading columns after a transaction
 
 An edit records the changed entity. The [change manifest](doc/adr/0047-attribute-coverage.md)
@@ -406,6 +421,13 @@ result as well as the facts in `:where`. To find the first title with
 both an actor and a director, a [semijoin](src/javelin/query/reduce_tree.jank)
 can eliminate films missing either credit and take the minimum title
 among the survivors. The same join needs different work to count pairs.
+
+When both the film and credit tables span many windows, an eligible
+count or minimum can use a [packed reference join](doc/adr/0053-query-locality.md#when-to-use-the-packed-join).
+It filters films once, keeps one bit per film ID in the covered ranges,
+then scans credits in blocks. Each credit checks the bit for its film.
+`d/explain` reports `:packed-reference-join` and the estimated memory
+for that plan.
 
 For an ordinary snapshot of an imported store, a typed plan must first
 verify that the stored columns match the snapshot. If the writer has moved
