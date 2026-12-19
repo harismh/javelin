@@ -13,6 +13,26 @@
 (defn check [expected actual]
   (assert (= expected actual) {:expected expected :actual actual}))
 
+(defn check-mask! [col value n]
+  ;; Both clipped origins and the final physical row, with a presence
+  ;; filter and previously rejected dense or sparse candidates.
+  (doseq [[from through] [[2 (dec n)] [17 n]]
+          [lo hi] [[minimum maximum] [minimum -1] [-20 20] [maximum maximum] [1 0]]
+          inverted? [false true]
+          sparse? [false true]]
+    (let [mask (masks/allocate {:lo from :hi through} 0)
+          selected? (fn [eid] (if sparse? (zero? (mod eid 73)) (not (zero? (mod eid 5)))))]
+      (try
+        (doseq [eid (range from (inc through)) :when (selected? eid)]
+          (io/write-byte! (:ptr mask) (- eid from) 1))
+        (masks/presence! mask col false)
+        (masks/numeric! mask col lo hi inverted?)
+        (doseq [eid (range from (inc through))]
+          (let [expected (and (selected? eid) (not (zero? (mod (dec eid) 7)))
+                              (not= inverted? (<= lo (value (dec eid)) hi)))]
+            (check (if expected 1 0) (io/u8 (:ptr mask) (- eid from)))))
+        (finally (masks/release! mask))))))
+
 (defn exercise [name expected-kind value]
   (let [n 1025
         values (io/write-map (str root "/" name ".v") (* n 8))
@@ -25,7 +45,8 @@
             (io/write-byte! (:ptr bitmap) at (bit-or (io/u8 (:ptr bitmap) at) bit)))))
       (codec/with-encoded values bitmap n
         (fn [packed]
-          (let [col {:width 8 :values (or packed values) :encoding (when packed :integer-v1)}]
+          (let [col {:type "l" :lo 1 :hi n :count (- n (inc (quot (dec n) 7)))
+                     :width 8 :bitmap bitmap :values (or packed values) :encoding (when packed :integer-v1)}]
             (check expected-kind (codec/kind col))
             (when packed
               (assert (codec/valid? packed n))
@@ -44,10 +65,14 @@
                   (finally (io/write-byte! p 0 magic) (io/write-byte! p 28 kind)
                            (io/write-byte! p 29 bits))))
               (doseq [i (range n) :when (not (zero? (mod i 7)))]
-                (check (value i) (codec/value-at col i)))))))
+                (check (value i) (codec/value-at col i))))
+            (when (contains? #{"constant" "frame-seven" "frame-eight" "frame" "dictionary" "raw" "bits-17" "bits-56"} name)
+              (check-mask! col value n)))))
       (finally (io/unmap! bitmap) (io/unmap! values)))))
 
 (exercise "constant" :frame (constantly -17))
+(exercise "frame-seven" :frame #(- (mod % 97) 48))
+(exercise "frame-eight" :frame #(- (mod % 251) 125))
 (exercise "frame" :frame #(- (* % 37) 19000))
 (exercise "dictionary" :dictionary #(nth [minimum maximum -1 0 7] (mod % 5)))
 (exercise "raw" :raw #(let [delta (* (quot % 2) (quot maximum 512))]

@@ -1,0 +1,89 @@
+(ns job-encoding-profile
+  "Separate checked route and operator-cost diagnostics for the JOB suite."
+  (:include "stdio.h")
+  (:require [clojure.string :as str]
+            [job-bench :as job]
+            [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.masks :as masks]
+            [javelin.query.minimum :as minimum]
+            [javelin.query.semijoin :as semijoin]
+            [javelin.query.text-scan :as text]))
+
+(defn emit! [value]
+  (println (pr-str value))
+  (cpp/fflush cpp/nullptr))
+
+(defn checked! [db query expected]
+  (let [actual (vec (d/q query db))]
+    (assert (= expected actual))
+    actual))
+
+(defn- trace! [db id query expected]
+  (let [plan (d/explain {} query db)
+        selected (:selected-plan-alternative plan)
+        execution (:execution (d/explain {:run? true} query db))
+        shape (semijoin/plan query db)]
+    (assert (= expected (vec (:result execution))))
+    (emit! {:stage :trace :query id :method (:method selected) :route (:route execution)
+            :kernel (select-keys (:kernel selected) [:op :shape :implementation :encoded? :encoded-implementation])
+            :minima (:minima shape) :filters (select-keys shape [:filters :nodes])
+            :events (mapv #(select-keys % [:operation :route :method :elapsed-ns :fallback-reason]) (:events execution))})))
+
+(defn- tracked! [recorded operation mask col f]
+  (let [key [operation (:attr col) (boolean (codec/encoded? col))]
+        rows (masks/size mask)
+        start (job/nanos)
+        value (f)
+        elapsed (-' (job/nanos) start)]
+    (vswap! recorded update key
+      (fn [[calls previous-rows previous-ns]]
+        [(inc (or calls 0)) (+' (or previous-rows 0) rows) (+' (or previous-ns 0) elapsed)]))
+    value))
+
+(defn- profile! [db id query expected trial]
+  (let [numeric masks/numeric! min-number masks/minimum-number min-string minimum/string-value
+        presence masks/presence! gather masks/gather! scatter masks/scatter! text-restrict text/restrict!
+        recorded (volatile! {})
+        start (job/nanos)
+        actual (with-redefs [masks/numeric! (fn [mask col low high invert?]
+                                              (tracked! recorded :numeric mask col #(numeric mask col low high invert?)))
+                             masks/minimum-number (fn [mask col]
+                                                    (tracked! recorded :minimum-number mask col #(min-number mask col)))
+                             minimum/string-value (fn [mask col]
+                                                    (tracked! recorded :minimum-string mask col #(min-string mask col)))
+                             masks/presence! (fn [mask col missing?]
+                                               (tracked! recorded :presence mask col #(presence mask col missing?)))
+                             masks/gather! (fn [from col to]
+                                             (tracked! recorded :gather from col #(gather from col to)))
+                             masks/scatter! (fn [from col to]
+                                              (tracked! recorded :scatter from col #(scatter from col to)))
+                             text/restrict! (fn [mask col form]
+                                              (tracked! recorded :text mask col #(text-restrict mask col form)))]
+                 (vec (d/q query db)))
+        elapsed (-' (job/nanos) start)]
+    (assert (= expected actual))
+    (emit! {:stage :profile :query id :trial trial :elapsed-ns elapsed})
+    (doseq [[[operation attr encoded?] [calls rows nanos]] @recorded]
+      (emit! {:stage :operator :query id :trial trial :operation operation :attribute attr
+              :encoded? encoded? :calls calls :mask-rows rows :elapsed-ns nanos}))))
+
+(defn -main [mode store forms-path answers-path ids repeats]
+  (let [forms (edn/read-string (slurp forms-path))
+        answers (into {} (map (juxt :query :rows)) (edn/read-string (str "[" (slurp answers-path) "]")))
+        selected (when-not (= ids "-") (set (str/split ids #",")))
+        queries (filter #(or (nil? selected) (contains? selected (subs (name (first %)) 2))) forms)
+        n (parse-long repeats)]
+    (d/with-transactional-columns store
+      (fn [db]
+        (assert (= [21 277878454] [(:revision db) (:count db)]))
+        (doseq [[key query] queries]
+          (let [id (subs (name key) 2) expected (get answers id)]
+            (checked! db query expected)
+            (case mode
+              "trace" (trace! db id query expected)
+              "profile" (dotimes [i n] (profile! db id query expected i))
+              "loop" (dotimes [_ n] (checked! db query expected)))))))
+    (emit! {:stage :done :mode mode :queries (count queries) :repeats n})))

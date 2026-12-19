@@ -1,0 +1,41 @@
+(ns heldout-route
+  "Confirm that the independent drift predicate actually reads encoded frame masks."
+  (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
+            [javelin.columns.stats :as stats]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.masks :as masks]))
+
+(defn -main [store form-file expected-text]
+  (let [form (edn/read-string (slurp form-file))
+        expected (parse-long expected-text)
+        recorded (volatile! [])
+        pruning (volatile! {})
+        numeric masks/numeric!]
+    (d/with-transactional-columns store
+      (fn [db]
+        (let [plan (:selected-plan-alternative (d/explain {} form db))
+              actual (binding [stats/*pruning-counts* pruning]
+                       (with-redefs [masks/numeric!
+                                     (fn [mask col low high invert?]
+                                       (let [pieces (mapv
+                                                      (fn [[lo hi physical]]
+                                                        {:lo lo :hi hi :kind (codec/kind physical)
+                                                         :payload (when (:encoding physical)
+                                                                    (codec/payload-info physical))})
+                                                      (columns/pieces col))]
+                                         (vswap! recorded conj
+                                           {:attr (:attr col) :mask-rows (masks/size mask)
+                                            :bounds [low high] :invert? invert? :pieces pieces}))
+                                       (numeric mask col low high invert?))]
+                         (d/q form db)))]
+          (assert (= expected actual))
+          (assert (= :weighted-tree (:method plan)))
+          (assert (pos? (:numeric-read @pruning)))
+          (assert (seq @recorded))
+          (assert (every? #(= :heldout/drift (:attr %)) @recorded))
+          (assert (every? #(and (= :frame (:kind %)) (= [8 0] (:payload %)))
+                          (mapcat :pieces @recorded)))
+          (println (pr-str {:stage :checked-route :revision (:revision db) :result actual
+                           :method (:method plan) :calls @recorded :pruning @pruning})))))))

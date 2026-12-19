@@ -52,6 +52,28 @@ nine other answers differed under SQLite’s default `LIKE` semantics.
 The [layout experiment](JOB-bench/results/M40/README.md)
 measures the effect of switching between the two IMDb files.
 
+### Filtering compressed integers
+
+The [M45 build](JOB-bench/results/M45/README.md#final-relational-regression-check)
+matched all 113 JOB answers in 4.26 s and all 146 STATS-CEB answers
+in 0.506 s at the median. The compressed JOB run took 10.6% longer
+than the earlier M43 raw run. Those measurements came from separate
+sessions.
+
+The [JOB follow-up](JOB-bench/results/job-encoding/README.md) traced
+most of the gap to filters on production years. It tested each build
+on both layouts in six rounds, reversing the order each round. Each
+cell shows the median time for all 113 queries after warm-up.
+
+| Numeric filter | Raw integers | Compressed integers |
+| --- | ---: | ---: |
+| Compare decoded values | 3.912 s | 4.251 s |
+| Compare packed offsets where available | 3.908 s | 3.816 s |
+
+The compressed file was 8.0% smaller. With the new filter, the suite
+finished 69–126 ms sooner on that file in every round. On 25 of the
+113 queries the raw layout still had a lower median.
+
 ## Capacity and disk traffic
 
 The [capacity study](JOB-bench/results/M39/README.md)
@@ -101,12 +123,6 @@ the median fell from 4.95 s on one worker to 0.685 s on eight.
 Each pass counted 150,070,318 matches. For the larger raw scan,
 the [planner](../doc/adr/0057-parallel-scans.md) kept the windowed
 column loop because the input was still large after pruning.
-
-The [final build](JOB-bench/results/M45/README.md#final-relational-regression-check)
-matched all 113 JOB answers in 4.26 s and all 146 STATS-CEB answers
-in 0.506 s at the median. The encoded JOB run still took about 10.6%
-longer than the earlier M43 raw run. Those two measurements came
-from separate sessions.
 
 ## Record access and writes
 

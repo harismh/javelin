@@ -66,6 +66,25 @@ can still skip the presence check. For a sparse input, the kernel
 tests the bitmap before loading either value. Both versions evaluate
 the predicate and reduce the matching values in one pass.
 
+## Filter packed integers directly
+
+A frame stores the distance from its smallest value. If that value
+is 1900, the predicate `(>= ?year 2000)` selects offsets of 100 or
+more. The [numeric filter](../../src/javelin/query/masks.jank) can
+translate the bounds once per physical piece and compare offsets
+without reconstructing a signed year for every candidate.
+
+For widths of one through eight bits, the vector loop unpacks 16
+offsets at a time and intersects the result with the current selection.
+It handles the leading and trailing rows individually when a query
+reads only part of a piece. Wider frames use scalar comparisons.
+An offset must be safe to add to the base throughout the entire code
+range. Otherwise the filter uses the checked decoder. Dictionary
+codes also need the decoder because their order can differ from the
+order of the values.
+
+## Edit a page without changing earlier revisions
+
 Edits can introduce values outside the original range or dictionary.
 Keep the [overlay](0005-column-overlays.md) independent of the
 encoding below it. For in-range fixed-width edits, the
@@ -120,6 +139,16 @@ The [follow-up](0057-parallel-scans.md) also changes the reader.
 It loads a machine word when the payload has enough bytes left,
 copies only the available bytes at the end and returns a constant
 directly for a zero-bit frame. It uses the same stored format.
+
+The [JOB investigation](../../benchmarks/JOB-bench/results/job-encoding/README.md)
+traced most of the remaining cost to comparisons on production years.
+Those segments use seven or eight bits per value. Comparing packed
+offsets directly cut the median for all 113 queries from 4.251 s to
+3.816 s on the same compressed database. On the raw database, the
+corresponding times were 3.912 s and 3.908 s. Each build read both
+layouts in six alternating rounds. The [bounds test](../../benchmarks/JOB-bench/results/job-encoding/tools/frame_mask_oracle.cpp)
+compares each mask with signed integer comparisons and places an
+unreadable page immediately after the payload to catch overreads.
 
 The [search and join check](../../benchmarks/JOB-bench/results/M45/gather-repair.md)
 compares the fused reader with the earlier point lookup fallback.

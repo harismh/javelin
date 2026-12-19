@@ -5,6 +5,15 @@ on a read-only IMDb snapshot. The [original SQL queries](https://github.com/hari
 come from the workload described by Viktor Leis et al. in
 [How Good Are Query Optimizers, Really?](https://www.vldb.org/pvldb/vol9/p204-leis.pdf).
 
+- [Integer decoding on IMDb](results/job-encoding/README.md) compares
+  raw and compressed copies of the same 277,878,454 facts. Each build
+  runs the same 113 queries on both copies.
+- The [parallel scan study](results/M45/README.md#final-relational-regression-check)
+  checks JOB with compressed columns and STATS-CEB with raw columns.
+- [Column compression](results/M44/README.md#real-job-and-compatibility-controls)
+  measures the size and query costs of a fresh IMDb import.
+- The [scan window study](results/M43/README.md) includes IMDb
+  and STATS-CEB as controls for changes to large scans.
 - [Scans of data larger than RAM](results/M42/README.md) compares M41
   and M42 on the same 85.10 GiB synthetic database. It measures
   read-ahead and join block size, checks both IMDb layouts and runs

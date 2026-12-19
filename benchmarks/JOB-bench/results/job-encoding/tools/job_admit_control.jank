@@ -1,0 +1,13 @@
+(ns job-admit-control
+  "Benchmark-only raw admission control. The production query binary is identical."
+  (:require [admit-job :as admit]
+            [compression44 :as heldout]
+            [javelin.columns.integer-codec :as codec]))
+
+(defn -main [mode input database & [rows]]
+  (let [publish (if rows
+                  #(doseq [group heldout/groups] (heldout/-main "admit" database input rows group))
+                  #(admit/-main input database))]
+    (case mode
+      "raw" (with-redefs [codec/with-encoded (fn [_ _ _ persist] (persist nil))] (publish))
+      "encoded" (publish))))

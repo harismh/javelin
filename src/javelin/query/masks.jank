@@ -8,7 +8,8 @@
             [javelin.query.scan-access :as access]))
 
 ;; Bridge Clang vector operators which the jank analyzer cannot express.
-;; The row iteration, packed bitmap reads, and edge handling are in jank.
+;; General row iteration and packed bitmap reads remain in jank; the
+;; encoded frame predicate also uses a bounded native vector kernel.
 (codec/native!)
 
 (cpp/raw "
@@ -35,6 +36,115 @@ inline bool any(bytes candidates) {
 }
 inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
   return candidates & (((occupancy & lanes) != bytes{}) ^ invert);
+}
+
+// Frame offsets preserve the signed value order. Translate comparison
+// bounds once, and decode only offsets for the active candidates. Like
+// active-rows below, these scans consume canonical 0/1 candidate bytes;
+// transient scatter marks are finished before the mask is filtered.
+inline void frame_scalar(javelin_integer_codec::view v, char *mask, size_t first,
+                         size_t length, uint64_t low, uint64_t high, bool invert) {
+  size_t i=0;
+  while (i<length) {
+    if (!mask[i] && length-i>=8) {
+      uint64_t word;
+      memcpy(&word,mask+i,8);
+      if (word) i+=std::countr_zero(word)/8;
+      else {
+        auto next=static_cast<const char *>(memchr(mask+i,1,length-i));
+        if (!next) return;
+        i=size_t(next-mask);
+      }
+    }
+    if (mask[i]) {
+      auto code=javelin_integer_codec::read_bits(v.data,first+i,v.bits,v.payload_bytes);
+      mask[i]=char((code>=low && code<=high)!=invert);
+    }
+    ++i;
+  }
+}
+
+// Sixteen aligned small codes occupy exactly twice their bit width in
+// bytes. Every lane needs at most two adjacent payload bytes. Use a
+// bounded terminal load and unpack the lanes without per-row branches.
+template<unsigned Bits> inline bytes frame_codes(bytes packed) {
+  if constexpr (Bits==8) return packed;
+  using wide = uint16_t __attribute__((vector_size(32)));
+  auto lo=__builtin_shufflevector(packed,packed,
+      0*Bits/8,1*Bits/8,2*Bits/8,3*Bits/8,4*Bits/8,5*Bits/8,6*Bits/8,7*Bits/8,
+      8*Bits/8,9*Bits/8,10*Bits/8,11*Bits/8,12*Bits/8,13*Bits/8,14*Bits/8,15*Bits/8);
+  auto hi=__builtin_shufflevector(packed,packed,
+      0*Bits/8+1,1*Bits/8+1,2*Bits/8+1,3*Bits/8+1,4*Bits/8+1,5*Bits/8+1,6*Bits/8+1,7*Bits/8+1,
+      8*Bits/8+1,9*Bits/8+1,10*Bits/8+1,11*Bits/8+1,12*Bits/8+1,13*Bits/8+1,14*Bits/8+1,15*Bits/8+1);
+  constexpr wide shift{0*Bits%8,1*Bits%8,2*Bits%8,3*Bits%8,4*Bits%8,5*Bits%8,6*Bits%8,7*Bits%8,
+                       8*Bits%8,9*Bits%8,10*Bits%8,11*Bits%8,12*Bits%8,13*Bits%8,14*Bits%8,15*Bits%8};
+  auto words=__builtin_convertvector(lo,wide) | (__builtin_convertvector(hi,wide)<<8);
+  return __builtin_convertvector(words>>shift,bytes) & uint8_t((1u<<Bits)-1);
+}
+
+template<unsigned Bits> inline void frame_small(javelin_integer_codec::view v, char *mask,
+    size_t first, size_t length, uint64_t low, uint64_t high, bool invert) {
+  const bytes lower=zero()+uint8_t(low), upper=zero()+uint8_t(high);
+  const bytes flip=zero()-uint8_t(invert), one=zero()+uint8_t(1);
+  size_t prefix=std::min(length,(16-first%16)%16), i=prefix;
+  frame_scalar(v,mask,first,prefix,low,high,invert);
+  while (length-i>=16) {
+    bytes candidates;
+    memcpy(&candidates,mask+i,16);
+    if (!any(candidates)) {
+      auto next=static_cast<const char *>(memchr(mask+i+16,1,length-i-16));
+      if (!next) return;
+      i=prefix+((size_t(next-mask)-prefix)/16)*16;
+      continue;
+    }
+    const size_t byte=(first+i)*Bits/8;
+    bytes packed=zero();
+    memcpy(&packed,v.data+byte,std::min(size_t(16),v.payload_bytes-byte));
+    auto codes=frame_codes<Bits>(packed);
+    auto result=((candidates!=bytes{}) & one) & (((codes>=lower)&(codes<=upper))^flip);
+    memcpy(mask+i,&result,16);
+    i+=16;
+  }
+  frame_scalar(v,mask+i,first+i,length-i,low,high,invert);
+}
+
+// Only frames whose entire code range is a valid signed interval can
+// skip the decoder's per-value signed-overflow check. Other frames and
+// dictionaries use the existing checked scalar implementation.
+inline bool frame_filter(javelin_integer_codec::view v, char *mask, size_t first,
+    size_t length, int64_t low, int64_t high, bool invert) {
+  if (v.kind!=1 || v.bits>64 || std::endian::native!=std::endian::little) return false;
+  uint64_t max_code=v.bits==64 ? UINT64_MAX : (uint64_t(1)<<v.bits)-1;
+  if (max_code>uint64_t(INT64_MAX)-v.base) return false;
+  size_t needed;
+  if (length>SIZE_MAX-first || !javelin_integer_codec::payload(first+length,v.bits,0,&needed) ||
+      needed-javelin_integer_codec::header>v.payload_bytes)
+    throw std::runtime_error(\"Invalid integer frame interval\");
+  int64_t base=javelin_integer_codec::signed_bits(v.base);
+  uint64_t lower=low<=base ? 0 : uint64_t(low)-v.base;
+  if (high<base || low>high || lower>max_code) {
+    if (!invert) memset(mask,0,length);
+    return true;
+  }
+  uint64_t upper=std::min(max_code,uint64_t(high)-v.base);
+  if (lower==0 && upper==max_code) {
+    if (invert) memset(mask,0,length);
+    return true;
+  }
+  if (available) {
+    switch (v.bits) {
+      case 1: frame_small<1>(v,mask,first,length,lower,upper,invert); return true;
+      case 2: frame_small<2>(v,mask,first,length,lower,upper,invert); return true;
+      case 3: frame_small<3>(v,mask,first,length,lower,upper,invert); return true;
+      case 4: frame_small<4>(v,mask,first,length,lower,upper,invert); return true;
+      case 5: frame_small<5>(v,mask,first,length,lower,upper,invert); return true;
+      case 6: frame_small<6>(v,mask,first,length,lower,upper,invert); return true;
+      case 7: frame_small<7>(v,mask,first,length,lower,upper,invert); return true;
+      case 8: frame_small<8>(v,mask,first,length,lower,upper,invert); return true;
+    }
+  }
+  frame_scalar(v,mask,first,length,lower,upper,invert);
+  return true;
 }
 }")
 
@@ -545,10 +655,17 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
   (let [base (cpp/unbox (:* char) (:ptr mask))
         out (cpp/+ base (cpp/long (- start (:lo mask))))
         lo (cpp/long low) hi (cpp/long high)
-        flip (cpp/bool invert?)]
-    (interval-values [i v] col out start (inc (- end start))
-      (let [inside (cpp/& (cpp/>= v lo) (cpp/<= v hi))]
-        (cpp/= (cpp/aget out i) (cpp/!= inside flip))))))
+        flip (cpp/bool invert?)
+        length (inc (- end start))]
+    (when-not (and (:encoding col)
+                   (let [view (cpp/javelin_integer_codec.open
+                                (cpp/unbox (:* char) (get-in col [:values :ptr]))
+                                (cpp/uint32_t 8) (cpp/bool true))]
+                     (cpp/javelin_mask_simd.frame_filter view out
+                       (cpp/size_t (-' start (:lo col))) (cpp/size_t length) lo hi flip)))
+      (interval-values [i v] col out start length
+        (let [inside (cpp/& (cpp/>= v lo) (cpp/<= v hi))]
+          (cpp/= (cpp/aget out i) (cpp/!= inside flip)))))))
 
 (defn- numeric-pruned! [mask col start end low high invert?]
   (case (stats/integer-selection (:stats col) low high invert?)
