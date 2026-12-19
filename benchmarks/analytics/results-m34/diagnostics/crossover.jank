@@ -1,0 +1,54 @@
+(ns crossover
+  (:require [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.query.group-access :as access]))
+
+(def n 5000)
+(def cohorts [128 512 768 1024 2048 3200 5000])
+(defn cohort [size] (keyword (str "cohort" size)))
+(defn fixture []
+  (let [data (w/fixture n)]
+    (update data :movies
+      (fn [movies]
+        (reduce-kv (fn [out eid row]
+                     (assoc out eid (update row :movie/doc
+                       (fn [document]
+                         (reduce (fn [doc size] (assoc doc (cohort size) (<= eid size))) document cohorts)))))
+                   {} movies)))))
+(defn query-for [size shape]
+  (let [[find where] (case shape
+                       :forward ['[?e ?rating ?label] w/forward]
+                       :count ['[?genre (count ?c)] w/groups]
+                       :filtered ['[?genre (count ?c)] w/filtered-groups])]
+    {:find find :where (into [[(list 'idoc-match '$ :movie/doc {(cohort size) true}) '[[?e _ _]]]] where)}))
+(defn oracle [data size shape]
+  (if (= :forward shape)
+    (into #{} (keep (fn [eid]
+                      (let [{:keys [movie/rating movie/studio]} (get-in data [:movies eid])]
+                        (when (>= rating 30) [eid rating (get-in data [:studios studio :studio/name])]))))
+          (range 1 (inc size)))
+    (into #{} (frequencies
+                (keep (fn [{:keys [credit/movie credit/year]}]
+                        (when (and (<= movie size) (or (= :count shape) (>= year 2005)))
+                          (get-in data [:movies movie :movie/genre])))
+                      (vals (:credits data)))))))
+(defn sample! [db data size shape]
+  (let [query (query-for size shape)
+        expected (oracle data size shape)
+        root-query {:find '[?e] :where [(first (:where query))]}]
+    (w/check (into #{} (map vector (range 1 (inc size)))) (w/actual db root-query) [:roots size])
+    (w/check expected (w/actual db query) [:warm size shape])
+    (dotimes [i 8]
+      (let [[got ns] (w/measure #(w/actual db query))]
+        (w/check expected got [:sample size shape i])
+        (w/emit {:phase :sample :size size :shape shape :iteration i :ns ns :matches (count got)})))
+    (let [trace (volatile! nil)]
+      (w/check expected (binding [access/*trace* trace] (w/actual db query)) [:trace size shape])
+      (w/emit {:phase :trace :size size :shape shape :access @trace}))))
+(defn -main [path]
+  (let [data (fixture)]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path n data)
+      (doseq [size cohorts shape [:forward :count :filtered]]
+        (sample! @conn data size shape))))
+  (w/emit {:phase :passed}))

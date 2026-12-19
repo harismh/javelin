@@ -1,0 +1,459 @@
+{:stage :load}
+{:phase :load, :rows 1000, :ns 1351538000}
+{:phase :fixture-check, :movies 1000, :studios 16, :credits 2500, :facts 11016}
+{:stage :sealed}
+{:phase :query-check, :source :sealed, :shape :doc-small, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :doc-small, :step :warm}
+{:phase :plan, :shape :doc-small, :source :sealed, :method :idoc, :strategy :postings, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :sealed, :shape :doc-small, :iteration 0, :ns 258000, :matches 76}
+{:phase :sealed, :shape :doc-small, :iteration 1, :ns 253000, :matches 76}
+{:phase :sealed, :shape :doc-small, :iteration 2, :ns 272000, :matches 76}
+{:phase :sealed, :shape :doc-small, :iteration 3, :ns 216000, :matches 76}
+{:phase :sealed, :shape :doc-small, :iteration 4, :ns 227000, :matches 76}
+{:phase :sealed, :shape :doc-small, :iteration 5, :ns 214000, :matches 76}
+{:phase :sealed, :shape :doc-small, :iteration 6, :ns 2884000, :matches 76}
+{:phase :sealed, :shape :doc-small, :iteration 7, :ns 292000, :matches 76}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 76, :shape :doc-small, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :doc-broad, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :doc-broad, :step :warm}
+{:phase :plan, :shape :doc-broad, :source :sealed, :method :idoc, :strategy :postings, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :sealed, :shape :doc-broad, :iteration 0, :ns 4062000, :matches 924}
+{:phase :sealed, :shape :doc-broad, :iteration 1, :ns 1792000, :matches 924}
+{:phase :sealed, :shape :doc-broad, :iteration 2, :ns 4242000, :matches 924}
+{:phase :sealed, :shape :doc-broad, :iteration 3, :ns 1788000, :matches 924}
+{:phase :sealed, :shape :doc-broad, :iteration 4, :ns 1788000, :matches 924}
+{:phase :sealed, :shape :doc-broad, :iteration 5, :ns 4701000, :matches 924}
+{:phase :sealed, :shape :doc-broad, :iteration 6, :ns 2139000, :matches 924}
+{:phase :sealed, :shape :doc-broad, :iteration 7, :ns 4960000, :matches 924}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 924, :shape :doc-broad, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :doc-small-forward, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :doc-small-forward, :step :warm}
+{:phase :plan, :shape :doc-small-forward, :source :sealed, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 0, :ns 4939000, :stages {:hybrid-candidates 12000, :hybrid-dense 33000, :point-borrow-base 331000, :hybrid-match 1200000, :hybrid-probe-lease 1651000, :hybrid-finish 377000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 0, :ns 4939000, :matches 54}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 1, :ns 2045000, :stages {:hybrid-candidates 11000, :hybrid-dense 23000, :point-borrow-base 308000, :hybrid-match 1155000, :hybrid-probe-lease 1547000, :hybrid-finish 361000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 1, :ns 2045000, :matches 54}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 2, :ns 2084000, :stages {:hybrid-candidates 9000, :hybrid-dense 22000, :point-borrow-base 296000, :hybrid-match 1209000, :hybrid-probe-lease 1578000, :hybrid-finish 391000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 2, :ns 2084000, :matches 54}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 3, :ns 2085000, :stages {:hybrid-candidates 8000, :hybrid-dense 22000, :point-borrow-base 326000, :hybrid-match 1219000, :hybrid-probe-lease 1614000, :hybrid-finish 355000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 3, :ns 2085000, :matches 54}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 4, :ns 2228000, :stages {:hybrid-candidates 8000, :hybrid-dense 20000, :point-borrow-base 294000, :hybrid-match 1318000, :hybrid-probe-lease 1702000, :hybrid-finish 413000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 4, :ns 2228000, :matches 54}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 5, :ns 5439000, :stages {:hybrid-candidates 16000, :hybrid-dense 42000, :point-borrow-base 341000, :hybrid-match 4375000, :hybrid-probe-lease 4845000, :hybrid-finish 378000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 5, :ns 5439000, :matches 54}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 6, :ns 2105000, :stages {:hybrid-candidates 13000, :hybrid-dense 33000, :point-borrow-base 321000, :hybrid-match 1157000, :hybrid-probe-lease 1586000, :hybrid-finish 359000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 6, :ns 2105000, :matches 54}
+{:phase :profile, :source :sealed, :shape :doc-small-forward, :iteration 7, :ns 1984000, :stages {:hybrid-candidates 9000, :hybrid-dense 23000, :point-borrow-base 303000, :hybrid-match 1127000, :hybrid-probe-lease 1508000, :hybrid-finish 358000}}
+{:phase :sealed, :shape :doc-small-forward, :iteration 7, :ns 1984000, :matches 54}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 76, :shape :doc-small-forward, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :doc-broad-forward, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :doc-broad-forward, :step :warm}
+{:phase :plan, :shape :doc-broad-forward, :source :sealed, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 0, :ns 9956000, :stages {:collect-replacements 3660000, :hybrid-dense 8717000, :borrow-checked-base 323000, :hybrid-field-lease 8513000, :hybrid-finish 1147000, :derive-patches 2842000, :prepare-pages 2000, :hybrid-candidates 14000, :hybrid-select-rows 1562000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 0, :ns 9956000, :matches 646}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 1, :ns 10145000, :stages {:collect-replacements 3662000, :hybrid-dense 8898000, :borrow-checked-base 351000, :hybrid-field-lease 8687000, :hybrid-finish 1097000, :derive-patches 2998000, :prepare-pages 2000, :hybrid-candidates 15000, :hybrid-select-rows 1511000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 1, :ns 10145000, :matches 646}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 2, :ns 9253000, :stages {:collect-replacements 958000, :hybrid-dense 8035000, :borrow-checked-base 334000, :hybrid-field-lease 7841000, :hybrid-finish 1082000, :derive-patches 4905000, :prepare-pages 2000, :hybrid-candidates 14000, :hybrid-select-rows 1490000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 2, :ns 9253000, :matches 646}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 3, :ns 9088000, :stages {:collect-replacements 939000, :hybrid-dense 7886000, :borrow-checked-base 334000, :hybrid-field-lease 7693000, :hybrid-finish 1070000, :derive-patches 4859000, :prepare-pages 2000, :hybrid-candidates 14000, :hybrid-select-rows 1422000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 3, :ns 9088000, :matches 646}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 4, :ns 9328000, :stages {:collect-replacements 900000, :hybrid-dense 8096000, :borrow-checked-base 327000, :hybrid-field-lease 7886000, :hybrid-finish 1111000, :derive-patches 5044000, :prepare-pages 1000, :hybrid-candidates 13000, :hybrid-select-rows 1470000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 4, :ns 9328000, :matches 646}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 5, :ns 9299000, :stages {:collect-replacements 964000, :hybrid-dense 8061000, :borrow-checked-base 336000, :hybrid-field-lease 7856000, :hybrid-finish 1108000, :derive-patches 4942000, :prepare-pages 2000, :hybrid-candidates 13000, :hybrid-select-rows 1472000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 5, :ns 9299000, :matches 646}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 6, :ns 10169000, :stages {:collect-replacements 1037000, :hybrid-dense 8909000, :borrow-checked-base 345000, :hybrid-field-lease 8672000, :hybrid-finish 1122000, :derive-patches 5631000, :prepare-pages 1000, :hybrid-candidates 14000, :hybrid-select-rows 1506000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 6, :ns 10169000, :matches 646}
+{:phase :profile, :source :sealed, :shape :doc-broad-forward, :iteration 7, :ns 9625000, :stages {:collect-replacements 1018000, :hybrid-dense 8377000, :borrow-checked-base 365000, :hybrid-field-lease 8149000, :hybrid-finish 1120000, :derive-patches 5155000, :prepare-pages 1000, :hybrid-candidates 14000, :hybrid-select-rows 1461000}}
+{:phase :sealed, :shape :doc-broad-forward, :iteration 7, :ns 9625000, :matches 646}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 924, :shape :doc-broad-forward, :verify-count 0, :selection-access {:method :dense-forward, :candidates 924, :survivors 646, :selected 646, :pushed 1}, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :doc-small-group, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :doc-small-group, :step :warm}
+{:phase :plan, :shape :doc-small-group, :source :sealed, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :document, :deferred? true, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 0, :ns 1857000, :stages {:search-candidates 12000, :point-borrow-base 314000, :point-plan 28000, :point-aggregate 1258000, :point-count 1331000, :point-query 1751000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 0, :ns 1857000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 1, :ns 1765000, :stages {:search-candidates 8000, :point-borrow-base 309000, :point-plan 26000, :point-aggregate 1246000, :point-count 1297000, :point-query 1686000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 1, :ns 1765000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 2, :ns 1714000, :stages {:search-candidates 9000, :point-borrow-base 300000, :point-plan 24000, :point-aggregate 1211000, :point-count 1259000, :point-query 1636000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 2, :ns 1714000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 3, :ns 1686000, :stages {:search-candidates 6000, :point-borrow-base 292000, :point-plan 22000, :point-aggregate 1204000, :point-count 1250000, :point-query 1617000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 3, :ns 1686000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 4, :ns 1836000, :stages {:search-candidates 7000, :point-borrow-base 290000, :point-plan 21000, :point-aggregate 1351000, :point-count 1398000, :point-query 1766000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 4, :ns 1836000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 5, :ns 4712000, :stages {:search-candidates 14000, :point-borrow-base 347000, :point-plan 39000, :point-aggregate 4029000, :point-count 4117000, :point-query 4580000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 5, :ns 4712000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 6, :ns 2050000, :stages {:search-candidates 16000, :point-borrow-base 343000, :point-plan 44000, :point-aggregate 1348000, :point-count 1444000, :point-query 1909000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 6, :ns 2050000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-small-group, :iteration 7, :ns 1976000, :stages {:search-candidates 14000, :point-borrow-base 353000, :point-plan 38000, :point-aggregate 1309000, :point-count 1383000, :point-query 1852000}}
+{:phase :sealed, :shape :doc-small-group, :iteration 7, :ns 1976000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 76, :shape :doc-small-group, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access {:source :document, :size 76}}
+{:phase :query-check, :source :sealed, :shape :doc-broad-group, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :doc-broad-group, :step :warm}
+{:phase :plan, :shape :doc-broad-group, :source :sealed, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :document, :deferred? true, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 0, :ns 7396000, :stages {:collect-replacements 3398000, :branch-leaves 6000, :access-plan 18000, :borrow-checked-base 315000, :aggregate 1524000, :dense-leaf-scan 22000, :query-fields 7299000, :search-candidates 14000, :derive-patches 1855000, :prepare-pages 1000, :dense-group-projection 1185000, :plan 45000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 0, :ns 7396000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 1, :ns 6669000, :stages {:collect-replacements 698000, :branch-leaves 4000, :access-plan 13000, :borrow-checked-base 332000, :aggregate 3607000, :dense-leaf-scan 22000, :query-fields 6547000, :search-candidates 14000, :derive-patches 1726000, :prepare-pages 1000, :dense-group-projection 1136000, :plan 30000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 1, :ns 6669000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 2, :ns 4554000, :stages {:collect-replacements 710000, :branch-leaves 4000, :access-plan 14000, :borrow-checked-base 320000, :aggregate 1334000, :dense-leaf-scan 21000, :query-fields 4445000, :search-candidates 12000, :derive-patches 1911000, :prepare-pages 1000, :dense-group-projection 1036000, :plan 34000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 2, :ns 4554000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 3, :ns 6982000, :stages {:collect-replacements 2995000, :branch-leaves 5000, :access-plan 17000, :borrow-checked-base 304000, :aggregate 1545000, :dense-leaf-scan 23000, :query-fields 6889000, :search-candidates 10000, :derive-patches 1858000, :prepare-pages 1000, :dense-group-projection 1204000, :plan 40000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 3, :ns 6982000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 4, :ns 6922000, :stages {:collect-replacements 699000, :branch-leaves 6000, :access-plan 15000, :borrow-checked-base 335000, :aggregate 1450000, :dense-leaf-scan 22000, :query-fields 6789000, :search-candidates 16000, :derive-patches 4097000, :prepare-pages 1000, :dense-group-projection 1147000, :plan 41000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 4, :ns 6922000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 5, :ns 4420000, :stages {:collect-replacements 695000, :branch-leaves 3000, :access-plan 13000, :borrow-checked-base 322000, :aggregate 1280000, :dense-leaf-scan 20000, :query-fields 4305000, :search-candidates 13000, :derive-patches 1832000, :prepare-pages 0, :dense-group-projection 1008000, :plan 32000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 5, :ns 4420000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 6, :ns 7029000, :stages {:collect-replacements 2971000, :branch-leaves 6000, :access-plan 16000, :borrow-checked-base 303000, :aggregate 1618000, :dense-leaf-scan 23000, :query-fields 6934000, :search-candidates 12000, :derive-patches 1845000, :prepare-pages 1000, :dense-group-projection 1269000, :plan 42000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 6, :ns 7029000, :matches 4}
+{:phase :profile, :source :sealed, :shape :doc-broad-group, :iteration 7, :ns 7062000, :stages {:collect-replacements 680000, :branch-leaves 4000, :access-plan 15000, :borrow-checked-base 344000, :aggregate 1474000, :dense-leaf-scan 23000, :query-fields 6938000, :search-candidates 14000, :derive-patches 4237000, :prepare-pages 1000, :dense-group-projection 1170000, :plan 36000}}
+{:phase :sealed, :shape :doc-broad-group, :iteration 7, :ns 7062000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:index :vae, :method :fused-dense-block, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500, :seek-cost 4, :scanned-span 3997}], :phase :trace, :candidate-count 924, :shape :doc-broad-group, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access {:source :document, :size 924, :parent-limit 625, :bitmap-span 1000}}
+{:phase :query-check, :source :sealed, :shape :text-control, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :text-control, :step :warm}
+{:phase :plan, :shape :text-control, :source :sealed, :method :fulltext, :strategy :inverted-index, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :sealed, :shape :text-control, :iteration 0, :ns 195000, :matches 10}
+{:phase :sealed, :shape :text-control, :iteration 1, :ns 179000, :matches 10}
+{:phase :sealed, :shape :text-control, :iteration 2, :ns 183000, :matches 10}
+{:phase :sealed, :shape :text-control, :iteration 3, :ns 179000, :matches 10}
+{:phase :sealed, :shape :text-control, :iteration 4, :ns 174000, :matches 10}
+{:phase :sealed, :shape :text-control, :iteration 5, :ns 172000, :matches 10}
+{:phase :sealed, :shape :text-control, :iteration 6, :ns 169000, :matches 10}
+{:phase :sealed, :shape :text-control, :iteration 7, :ns 163000, :matches 10}
+{:phase :query-check, :source :sealed, :shape :vector-control, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :vector-control, :step :warm}
+{:phase :plan, :shape :vector-control, :source :sealed, :method :vector, :strategy :exact, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :sealed, :shape :vector-control, :iteration 0, :ns 843000, :matches 24}
+{:phase :sealed, :shape :vector-control, :iteration 1, :ns 3117000, :matches 24}
+{:phase :sealed, :shape :vector-control, :iteration 2, :ns 952000, :matches 24}
+{:phase :sealed, :shape :vector-control, :iteration 3, :ns 881000, :matches 24}
+{:phase :sealed, :shape :vector-control, :iteration 4, :ns 913000, :matches 24}
+{:phase :sealed, :shape :vector-control, :iteration 5, :ns 932000, :matches 24}
+{:phase :sealed, :shape :vector-control, :iteration 6, :ns 837000, :matches 24}
+{:phase :sealed, :shape :vector-control, :iteration 7, :ns 3192000, :matches 24}
+{:phase :query-check, :source :sealed, :shape :text-forward, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :text-forward, :step :warm}
+{:phase :plan, :shape :text-forward, :source :sealed, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 0, :ns 761000, :stages {:hybrid-candidates 66000, :hybrid-dense 78000, :point-borrow-base 304000, :hybrid-match 162000, :hybrid-probe-lease 541000, :hybrid-finish 64000}}
+{:phase :sealed, :shape :text-forward, :iteration 0, :ns 761000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 1, :ns 760000, :stages {:hybrid-candidates 62000, :hybrid-dense 75000, :point-borrow-base 306000, :hybrid-match 169000, :hybrid-probe-lease 546000, :hybrid-finish 64000}}
+{:phase :sealed, :shape :text-forward, :iteration 1, :ns 760000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 2, :ns 757000, :stages {:hybrid-candidates 59000, :hybrid-dense 72000, :point-borrow-base 305000, :hybrid-match 171000, :hybrid-probe-lease 545000, :hybrid-finish 62000}}
+{:phase :sealed, :shape :text-forward, :iteration 2, :ns 757000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 3, :ns 753000, :stages {:hybrid-candidates 60000, :hybrid-dense 72000, :point-borrow-base 303000, :hybrid-match 168000, :hybrid-probe-lease 543000, :hybrid-finish 59000}}
+{:phase :sealed, :shape :text-forward, :iteration 3, :ns 753000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 4, :ns 704000, :stages {:hybrid-candidates 56000, :hybrid-dense 68000, :point-borrow-base 289000, :hybrid-match 155000, :hybrid-probe-lease 506000, :hybrid-finish 57000}}
+{:phase :sealed, :shape :text-forward, :iteration 4, :ns 704000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 5, :ns 718000, :stages {:hybrid-candidates 56000, :hybrid-dense 68000, :point-borrow-base 299000, :hybrid-match 153000, :hybrid-probe-lease 515000, :hybrid-finish 65000}}
+{:phase :sealed, :shape :text-forward, :iteration 5, :ns 718000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 6, :ns 736000, :stages {:hybrid-candidates 55000, :hybrid-dense 68000, :point-borrow-base 311000, :hybrid-match 162000, :hybrid-probe-lease 536000, :hybrid-finish 58000}}
+{:phase :sealed, :shape :text-forward, :iteration 6, :ns 736000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-forward, :iteration 7, :ns 735000, :stages {:hybrid-candidates 55000, :hybrid-dense 66000, :point-borrow-base 309000, :hybrid-match 162000, :hybrid-probe-lease 539000, :hybrid-finish 56000}}
+{:phase :sealed, :shape :text-forward, :iteration 7, :ns 735000, :matches 8}
+{:phase :query-check, :source :sealed, :shape :rank-incoming, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :rank-incoming, :step :warm}
+{:phase :plan, :shape :rank-incoming, :source :sealed, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 0, :ns 651000, :stages {:hybrid-dense 1000, :hybrid-candidates 75000, :point-borrow-base 294000, :hybrid-match 39000, :hybrid-probe-lease 399000, :hybrid-finish 112000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 0, :ns 651000, :matches 16}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 1, :ns 645000, :stages {:hybrid-dense 1000, :hybrid-candidates 68000, :point-borrow-base 298000, :hybrid-match 36000, :hybrid-probe-lease 400000, :hybrid-finish 114000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 1, :ns 645000, :matches 16}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 2, :ns 649000, :stages {:hybrid-dense 1000, :hybrid-candidates 67000, :point-borrow-base 298000, :hybrid-match 38000, :hybrid-probe-lease 404000, :hybrid-finish 115000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 2, :ns 649000, :matches 16}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 3, :ns 640000, :stages {:hybrid-dense 1000, :hybrid-candidates 65000, :point-borrow-base 301000, :hybrid-match 36000, :hybrid-probe-lease 404000, :hybrid-finish 110000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 3, :ns 640000, :matches 16}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 4, :ns 628000, :stages {:hybrid-dense 1000, :hybrid-candidates 64000, :point-borrow-base 294000, :hybrid-match 36000, :hybrid-probe-lease 396000, :hybrid-finish 105000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 4, :ns 628000, :matches 16}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 5, :ns 643000, :stages {:hybrid-dense 1000, :hybrid-candidates 64000, :point-borrow-base 298000, :hybrid-match 34000, :hybrid-probe-lease 398000, :hybrid-finish 118000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 5, :ns 643000, :matches 16}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 6, :ns 672000, :stages {:hybrid-dense 0, :hybrid-candidates 69000, :point-borrow-base 308000, :hybrid-match 37000, :hybrid-probe-lease 417000, :hybrid-finish 121000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 6, :ns 672000, :matches 16}
+{:phase :profile, :source :sealed, :shape :rank-incoming, :iteration 7, :ns 664000, :stages {:hybrid-dense 1000, :hybrid-candidates 64000, :point-borrow-base 310000, :hybrid-match 37000, :hybrid-probe-lease 416000, :hybrid-finish 118000}}
+{:phase :sealed, :shape :rank-incoming, :iteration 7, :ns 664000, :matches 16}
+{:phase :query-check, :source :sealed, :shape :text-doc-broad, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :text-doc-broad, :step :warm}
+{:phase :plan, :shape :text-doc-broad, :source :sealed, :method :hybrid, :strategy :index-intersection, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 0, :ns 131000, :stages {:hybrid-candidates 75000, :hybrid-finish 16000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 0, :ns 131000, :matches 10}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 1, :ns 125000, :stages {:hybrid-candidates 74000, :hybrid-finish 16000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 1, :ns 125000, :matches 10}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 2, :ns 129000, :stages {:hybrid-candidates 73000, :hybrid-finish 16000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 2, :ns 129000, :matches 10}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 3, :ns 126000, :stages {:hybrid-candidates 73000, :hybrid-finish 15000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 3, :ns 126000, :matches 10}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 4, :ns 133000, :stages {:hybrid-candidates 80000, :hybrid-finish 14000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 4, :ns 133000, :matches 10}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 5, :ns 121000, :stages {:hybrid-candidates 70000, :hybrid-finish 15000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 5, :ns 121000, :matches 10}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 6, :ns 2828000, :stages {:hybrid-candidates 78000, :hybrid-finish 2711000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 6, :ns 2828000, :matches 10}
+{:phase :profile, :source :sealed, :shape :text-doc-broad, :iteration 7, :ns 158000, :stages {:hybrid-candidates 89000, :hybrid-finish 15000}}
+{:phase :sealed, :shape :text-doc-broad, :iteration 7, :ns 158000, :matches 10}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 10, :shape :text-doc-broad, :verify-count 0, :selection-access nil, :input-candidate-count 10, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :text-doc-forward, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :text-doc-forward, :step :warm}
+{:phase :plan, :shape :text-doc-forward, :source :sealed, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 0, :ns 768000, :stages {:hybrid-candidates 69000, :hybrid-dense 83000, :point-borrow-base 302000, :hybrid-match 164000, :hybrid-probe-lease 534000, :hybrid-finish 61000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 0, :ns 768000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 1, :ns 780000, :stages {:hybrid-candidates 67000, :hybrid-dense 79000, :point-borrow-base 309000, :hybrid-match 169000, :hybrid-probe-lease 548000, :hybrid-finish 62000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 1, :ns 780000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 2, :ns 790000, :stages {:hybrid-candidates 65000, :hybrid-dense 78000, :point-borrow-base 317000, :hybrid-match 169000, :hybrid-probe-lease 559000, :hybrid-finish 64000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 2, :ns 790000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 3, :ns 769000, :stages {:hybrid-candidates 69000, :hybrid-dense 80000, :point-borrow-base 312000, :hybrid-match 158000, :hybrid-probe-lease 541000, :hybrid-finish 59000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 3, :ns 769000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 4, :ns 761000, :stages {:hybrid-candidates 66000, :hybrid-dense 79000, :point-borrow-base 308000, :hybrid-match 163000, :hybrid-probe-lease 537000, :hybrid-finish 59000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 4, :ns 761000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 5, :ns 742000, :stages {:hybrid-candidates 64000, :hybrid-dense 76000, :point-borrow-base 301000, :hybrid-match 158000, :hybrid-probe-lease 525000, :hybrid-finish 57000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 5, :ns 742000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 6, :ns 745000, :stages {:hybrid-candidates 66000, :hybrid-dense 77000, :point-borrow-base 301000, :hybrid-match 156000, :hybrid-probe-lease 527000, :hybrid-finish 57000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 6, :ns 745000, :matches 8}
+{:phase :profile, :source :sealed, :shape :text-doc-forward, :iteration 7, :ns 743000, :stages {:hybrid-candidates 63000, :hybrid-dense 75000, :point-borrow-base 293000, :hybrid-match 162000, :hybrid-probe-lease 523000, :hybrid-finish 59000}}
+{:phase :sealed, :shape :text-doc-forward, :iteration 7, :ns 743000, :matches 8}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 10, :shape :text-doc-forward, :verify-count 0, :selection-access nil, :input-candidate-count 10, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :text-doc-incoming, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :text-doc-incoming, :step :warm}
+{:phase :plan, :shape :text-doc-incoming, :source :sealed, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 0, :ns 721000, :stages {:hybrid-dense 2000, :hybrid-candidates 96000, :point-borrow-base 309000, :hybrid-match 40000, :hybrid-probe-lease 423000, :hybrid-finish 119000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 0, :ns 721000, :matches 16}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 1, :ns 731000, :stages {:hybrid-dense 1000, :hybrid-candidates 85000, :point-borrow-base 317000, :hybrid-match 40000, :hybrid-probe-lease 432000, :hybrid-finish 130000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 1, :ns 731000, :matches 16}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 2, :ns 791000, :stages {:hybrid-dense 1000, :hybrid-candidates 85000, :point-borrow-base 327000, :hybrid-match 70000, :hybrid-probe-lease 476000, :hybrid-finish 142000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 2, :ns 791000, :matches 16}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 3, :ns 782000, :stages {:hybrid-dense 1000, :hybrid-candidates 108000, :point-borrow-base 315000, :hybrid-match 45000, :hybrid-probe-lease 454000, :hybrid-finish 115000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 3, :ns 782000, :matches 16}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 4, :ns 734000, :stages {:hybrid-dense 1000, :hybrid-candidates 87000, :point-borrow-base 322000, :hybrid-match 40000, :hybrid-probe-lease 436000, :hybrid-finish 118000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 4, :ns 734000, :matches 16}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 5, :ns 725000, :stages {:hybrid-dense 1000, :hybrid-candidates 85000, :point-borrow-base 317000, :hybrid-match 38000, :hybrid-probe-lease 427000, :hybrid-finish 126000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 5, :ns 725000, :matches 16}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 6, :ns 707000, :stages {:hybrid-dense 2000, :hybrid-candidates 82000, :point-borrow-base 312000, :hybrid-match 39000, :hybrid-probe-lease 420000, :hybrid-finish 123000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 6, :ns 707000, :matches 16}
+{:phase :profile, :source :sealed, :shape :text-doc-incoming, :iteration 7, :ns 700000, :stages {:hybrid-dense 1000, :hybrid-candidates 80000, :point-borrow-base 315000, :hybrid-match 38000, :hybrid-probe-lease 423000, :hybrid-finish 119000}}
+{:phase :sealed, :shape :text-doc-incoming, :iteration 7, :ns 700000, :matches 16}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 10, :shape :text-doc-incoming, :verify-count 0, :selection-access nil, :input-candidate-count 10, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :text-doc-group, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :text-doc-group, :step :warm}
+{:phase :plan, :shape :text-doc-group, :source :sealed, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 256, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 0, :ns 1005000, :stages {:search-candidates 125000, :point-borrow-base 361000, :point-plan 32000, :point-aggregate 202000, :point-count 252000, :point-query 749000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 0, :ns 1005000, :matches 4}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 1, :ns 817000, :stages {:search-candidates 80000, :point-borrow-base 327000, :point-plan 28000, :point-aggregate 180000, :point-count 217000, :point-query 639000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 1, :ns 817000, :matches 4}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 2, :ns 796000, :stages {:search-candidates 75000, :point-borrow-base 330000, :point-plan 26000, :point-aggregate 195000, :point-count 232000, :point-query 641000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 2, :ns 796000, :matches 4}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 3, :ns 785000, :stages {:search-candidates 80000, :point-borrow-base 325000, :point-plan 26000, :point-aggregate 176000, :point-count 213000, :point-query 621000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 3, :ns 785000, :matches 4}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 4, :ns 754000, :stages {:search-candidates 72000, :point-borrow-base 308000, :point-plan 24000, :point-aggregate 171000, :point-count 205000, :point-query 596000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 4, :ns 754000, :matches 4}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 5, :ns 752000, :stages {:search-candidates 73000, :point-borrow-base 314000, :point-plan 25000, :point-aggregate 180000, :point-count 214000, :point-query 602000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 5, :ns 752000, :matches 4}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 6, :ns 755000, :stages {:search-candidates 70000, :point-borrow-base 315000, :point-plan 23000, :point-aggregate 183000, :point-count 216000, :point-query 605000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 6, :ns 755000, :matches 4}
+{:phase :profile, :source :sealed, :shape :text-doc-group, :iteration 7, :ns 759000, :stages {:search-candidates 77000, :point-borrow-base 318000, :point-plan 24000, :point-aggregate 183000, :point-count 216000, :point-query 607000}}
+{:phase :sealed, :shape :text-doc-group, :iteration 7, :ns 759000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 10, :shape :text-doc-group, :verify-count 0, :selection-access nil, :input-candidate-count 10, :event-count 1, :root-access {:source :ranked, :size 10}}
+{:phase :query-check, :source :sealed, :shape :vector-doc-verify, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :vector-doc-verify, :step :warm}
+{:phase :plan, :shape :vector-doc-verify, :source :sealed, :method :hybrid, :strategy :index-intersection, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 0, :ns 867000, :stages {:hybrid-candidates 806000, :hybrid-finish 13000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 0, :ns 867000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 1, :ns 848000, :stages {:hybrid-candidates 789000, :hybrid-finish 11000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 1, :ns 848000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 2, :ns 783000, :stages {:hybrid-candidates 730000, :hybrid-finish 9000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 2, :ns 783000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 3, :ns 3252000, :stages {:hybrid-candidates 3189000, :hybrid-finish 20000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 3, :ns 3252000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 4, :ns 884000, :stages {:hybrid-candidates 791000, :hybrid-finish 11000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 4, :ns 884000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 5, :ns 835000, :stages {:hybrid-candidates 768000, :hybrid-finish 10000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 5, :ns 835000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 6, :ns 859000, :stages {:hybrid-candidates 801000, :hybrid-finish 11000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 6, :ns 859000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-verify, :iteration 7, :ns 835000, :stages {:hybrid-candidates 776000, :hybrid-finish 9000}}
+{:phase :sealed, :shape :vector-doc-verify, :iteration 7, :ns 835000, :matches 4}
+{:doc-fetch-count 24, :leaf-access nil, :phase :trace, :candidate-count 24, :shape :vector-doc-verify, :verify-count 24, :selection-access nil, :input-candidate-count 24, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :vector-doc-group, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :vector-doc-group, :step :warm}
+{:phase :plan, :shape :vector-doc-group, :source :sealed, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 24, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? false, :child-cost 12, :scan-rows 2500}]}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 0, :ns 2126000, :stages {:search-candidates 795000, :point-borrow-base 340000, :point-plan 40000, :point-aggregate 626000, :point-count 696000, :point-query 1166000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 0, :ns 2126000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 1, :ns 1946000, :stages {:search-candidates 750000, :point-borrow-base 324000, :point-plan 40000, :point-aggregate 582000, :point-count 642000, :point-query 1061000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 1, :ns 1946000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 2, :ns 1804000, :stages {:search-candidates 669000, :point-borrow-base 325000, :point-plan 34000, :point-aggregate 544000, :point-count 595000, :point-query 1011000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 2, :ns 1804000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 3, :ns 4772000, :stages {:search-candidates 859000, :point-borrow-base 342000, :point-plan 59000, :point-aggregate 617000, :point-count 709000, :point-query 1181000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 3, :ns 4772000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 4, :ns 2013000, :stages {:search-candidates 797000, :point-borrow-base 330000, :point-plan 39000, :point-aggregate 580000, :point-count 643000, :point-query 1075000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 4, :ns 2013000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 5, :ns 1986000, :stages {:search-candidates 798000, :point-borrow-base 323000, :point-plan 39000, :point-aggregate 577000, :point-count 636000, :point-query 1053000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 5, :ns 1986000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 6, :ns 4885000, :stages {:search-candidates 763000, :point-borrow-base 336000, :point-plan 63000, :point-aggregate 3449000, :point-count 3544000, :point-query 3992000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 6, :ns 4885000, :matches 4}
+{:phase :profile, :source :sealed, :shape :vector-doc-group, :iteration 7, :ns 2320000, :stages {:search-candidates 927000, :point-borrow-base 355000, :point-plan 60000, :point-aggregate 614000, :point-count 705000, :point-query 1186000}}
+{:phase :sealed, :shape :vector-doc-group, :iteration 7, :ns 2320000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 22, :shape :vector-doc-group, :verify-count 0, :selection-access nil, :input-candidate-count 24, :event-count 1, :root-access {:source :ranked, :size 22}}
+{:phase :query-check, :source :sealed, :shape :vector-doc-small, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :vector-doc-small, :step :warm}
+{:phase :plan, :shape :vector-doc-small, :source :sealed, :method :hybrid, :strategy :index-intersection, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 0, :ns 3597000, :stages {:hybrid-candidates 3531000, :hybrid-finish 20000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 0, :ns 3597000, :matches 2}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 1, :ns 963000, :stages {:hybrid-candidates 857000, :hybrid-finish 11000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 1, :ns 963000, :matches 2}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 2, :ns 878000, :stages {:hybrid-candidates 804000, :hybrid-finish 11000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 2, :ns 878000, :matches 2}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 3, :ns 894000, :stages {:hybrid-candidates 822000, :hybrid-finish 15000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 3, :ns 894000, :matches 2}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 4, :ns 892000, :stages {:hybrid-candidates 815000, :hybrid-finish 11000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 4, :ns 892000, :matches 2}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 5, :ns 3677000, :stages {:hybrid-candidates 3604000, :hybrid-finish 17000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 5, :ns 3677000, :matches 2}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 6, :ns 912000, :stages {:hybrid-candidates 819000, :hybrid-finish 10000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 6, :ns 912000, :matches 2}
+{:phase :profile, :source :sealed, :shape :vector-doc-small, :iteration 7, :ns 788000, :stages {:hybrid-candidates 727000, :hybrid-finish 10000}}
+{:phase :sealed, :shape :vector-doc-small, :iteration 7, :ns 788000, :matches 2}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 2, :shape :vector-doc-small, :verify-count 0, :selection-access nil, :input-candidate-count 24, :event-count 1, :root-access nil}
+{:phase :query-check, :source :sealed, :shape :three-search-group, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :three-search-group, :step :warm}
+{:phase :plan, :shape :three-search-group, :source :sealed, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 24, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 0, :ns 1571000, :stages {:search-candidates 917000, :point-borrow-base 323000, :point-plan 29000, :point-aggregate 35000, :point-count 74000, :point-query 516000}}
+{:phase :sealed, :shape :three-search-group, :iteration 0, :ns 1571000, :matches 1}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 1, :ns 1215000, :stages {:search-candidates 679000, :point-borrow-base 304000, :point-plan 24000, :point-aggregate 25000, :point-count 56000, :point-query 438000}}
+{:phase :sealed, :shape :three-search-group, :iteration 1, :ns 1215000, :matches 1}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 2, :ns 4181000, :stages {:search-candidates 3516000, :point-borrow-base 323000, :point-plan 38000, :point-aggregate 38000, :point-count 91000, :point-query 539000}}
+{:phase :sealed, :shape :three-search-group, :iteration 2, :ns 4181000, :matches 1}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 3, :ns 1373000, :stages {:search-candidates 783000, :point-borrow-base 311000, :point-plan 28000, :point-aggregate 27000, :point-count 63000, :point-query 460000}}
+{:phase :sealed, :shape :three-search-group, :iteration 3, :ns 1373000, :matches 1}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 4, :ns 1300000, :stages {:search-candidates 744000, :point-borrow-base 310000, :point-plan 26000, :point-aggregate 25000, :point-count 61000, :point-query 456000}}
+{:phase :sealed, :shape :three-search-group, :iteration 4, :ns 1300000, :matches 1}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 5, :ns 1296000, :stages {:search-candidates 763000, :point-borrow-base 308000, :point-plan 24000, :point-aggregate 24000, :point-count 56000, :point-query 438000}}
+{:phase :sealed, :shape :three-search-group, :iteration 5, :ns 1296000, :matches 1}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 6, :ns 3882000, :stages {:search-candidates 662000, :point-borrow-base 2928000, :point-plan 50000, :point-aggregate 43000, :point-count 106000, :point-query 3122000}}
+{:phase :sealed, :shape :three-search-group, :iteration 6, :ns 3882000, :matches 1}
+{:phase :profile, :source :sealed, :shape :three-search-group, :iteration 7, :ns 1592000, :stages {:search-candidates 914000, :point-borrow-base 340000, :point-plan 37000, :point-aggregate 31000, :point-count 80000, :point-query 535000}}
+{:phase :sealed, :shape :three-search-group, :iteration 7, :ns 1592000, :matches 1}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 1, :shape :three-search-group, :verify-count 0, :selection-access nil, :input-candidate-count 1, :event-count 1, :root-access {:source :ranked, :size 1}}
+{:phase :query-check, :source :sealed, :shape :ranked-group, :step :oracle}
+{:phase :query-check, :source :sealed, :shape :ranked-group, :step :warm}
+{:phase :plan, :shape :ranked-group, :source :sealed, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 256, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 0, :ns 805000, :stages {:search-candidates 80000, :point-borrow-base 319000, :point-plan 27000, :point-aggregate 181000, :point-count 221000, :point-query 641000}}
+{:phase :sealed, :shape :ranked-group, :iteration 0, :ns 805000, :matches 4}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 1, :ns 707000, :stages {:search-candidates 60000, :point-borrow-base 302000, :point-plan 25000, :point-aggregate 167000, :point-count 201000, :point-query 580000}}
+{:phase :sealed, :shape :ranked-group, :iteration 1, :ns 707000, :matches 4}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 2, :ns 695000, :stages {:search-candidates 59000, :point-borrow-base 300000, :point-plan 22000, :point-aggregate 175000, :point-count 205000, :point-query 577000}}
+{:phase :sealed, :shape :ranked-group, :iteration 2, :ns 695000, :matches 4}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 3, :ns 696000, :stages {:search-candidates 60000, :point-borrow-base 306000, :point-plan 22000, :point-aggregate 166000, :point-count 196000, :point-query 576000}}
+{:phase :sealed, :shape :ranked-group, :iteration 3, :ns 696000, :matches 4}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 4, :ns 679000, :stages {:search-candidates 55000, :point-borrow-base 300000, :point-plan 21000, :point-aggregate 167000, :point-count 195000, :point-query 565000}}
+{:phase :sealed, :shape :ranked-group, :iteration 4, :ns 679000, :matches 4}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 5, :ns 704000, :stages {:search-candidates 57000, :point-borrow-base 313000, :point-plan 21000, :point-aggregate 175000, :point-count 205000, :point-query 589000}}
+{:phase :sealed, :shape :ranked-group, :iteration 5, :ns 704000, :matches 4}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 6, :ns 705000, :stages {:search-candidates 56000, :point-borrow-base 310000, :point-plan 23000, :point-aggregate 176000, :point-count 206000, :point-query 590000}}
+{:phase :sealed, :shape :ranked-group, :iteration 6, :ns 705000, :matches 4}
+{:phase :profile, :source :sealed, :shape :ranked-group, :iteration 7, :ns 723000, :stages {:search-candidates 57000, :point-borrow-base 332000, :point-plan 22000, :point-aggregate 169000, :point-count 198000, :point-query 606000}}
+{:phase :sealed, :shape :ranked-group, :iteration 7, :ns 723000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 0, :shape :ranked-group, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 0, :root-access {:source :ranked, :size 10}}
+{:stage :reversal}
+{:stage :update}
+{:phase :update, :ns 581000}
+{:phase :query-check, :source :updated, :shape :doc-small, :step :oracle}
+{:phase :query-check, :source :updated, :shape :doc-small, :step :warm}
+{:phase :plan, :shape :doc-small, :source :updated, :method :idoc, :strategy :postings, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :updated, :shape :doc-small, :iteration 0, :ns 239000, :matches 77}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 77, :shape :doc-small, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :doc-broad, :step :oracle}
+{:phase :query-check, :source :updated, :shape :doc-broad, :step :warm}
+{:phase :plan, :shape :doc-broad, :source :updated, :method :idoc, :strategy :postings, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :updated, :shape :doc-broad, :iteration 0, :ns 1788000, :matches 923}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 923, :shape :doc-broad, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :doc-small-forward, :step :oracle}
+{:phase :query-check, :source :updated, :shape :doc-small-forward, :step :warm}
+{:phase :plan, :shape :doc-small-forward, :source :updated, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :doc-small-forward, :iteration 0, :ns 2009000, :stages {:hybrid-candidates 9000, :hybrid-dense 21000, :point-borrow-base 304000, :hybrid-match 1169000, :hybrid-probe-lease 1545000, :hybrid-finish 353000}}
+{:phase :updated, :shape :doc-small-forward, :iteration 0, :ns 2009000, :matches 55}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 77, :shape :doc-small-forward, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :doc-broad-forward, :step :oracle}
+{:phase :query-check, :source :updated, :shape :doc-broad-forward, :step :warm}
+{:phase :plan, :shape :doc-broad-forward, :source :updated, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :doc-broad-forward, :iteration 0, :ns 9475000, :stages {:collect-replacements 930000, :hybrid-dense 5804000, :borrow-checked-base 299000, :hybrid-field-lease 5592000, :hybrid-finish 3584000, :derive-patches 2645000, :prepare-pages 101000, :hybrid-candidates 12000, :hybrid-select-rows 1510000}}
+{:phase :updated, :shape :doc-broad-forward, :iteration 0, :ns 9475000, :matches 645}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 923, :shape :doc-broad-forward, :verify-count 0, :selection-access {:method :dense-forward, :candidates 923, :survivors 645, :selected 645, :pushed 1}, :input-candidate-count 0, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :doc-small-group, :step :oracle}
+{:phase :query-check, :source :updated, :shape :doc-small-group, :step :warm}
+{:phase :plan, :shape :doc-small-group, :source :updated, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :document, :deferred? true, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :updated, :shape :doc-small-group, :iteration 0, :ns 2021000, :stages {:search-candidates 16000, :point-borrow-base 347000, :point-plan 36000, :point-aggregate 1301000, :point-count 1387000, :point-query 1894000}}
+{:phase :updated, :shape :doc-small-group, :iteration 0, :ns 2021000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 77, :shape :doc-small-group, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access {:source :document, :size 77}}
+{:phase :query-check, :source :updated, :shape :doc-broad-group, :step :oracle}
+{:phase :query-check, :source :updated, :shape :doc-broad-group, :step :warm}
+{:phase :plan, :shape :doc-broad-group, :source :updated, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :document, :deferred? true, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :updated, :shape :doc-broad-group, :iteration 0, :ns 10224000, :stages {:collect-replacements 736000, :branch-leaves 5000, :access-plan 16000, :borrow-checked-base 327000, :aggregate 1612000, :dense-leaf-scan 25000, :query-fields 10116000, :search-candidates 14000, :derive-patches 1838000, :prepare-pages 5386000, :dense-group-projection 1277000, :plan 43000}}
+{:phase :updated, :shape :doc-broad-group, :iteration 0, :ns 10224000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:index :vae, :method :fused-dense-block, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500, :seek-cost 4, :scanned-span 3997}], :phase :trace, :candidate-count 923, :shape :doc-broad-group, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 1, :root-access {:source :document, :size 923, :parent-limit 625, :bitmap-span 1000}}
+{:phase :query-check, :source :updated, :shape :text-control, :step :oracle}
+{:phase :query-check, :source :updated, :shape :text-control, :step :warm}
+{:phase :plan, :shape :text-control, :source :updated, :method :fulltext, :strategy :inverted-index, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :updated, :shape :text-control, :iteration 0, :ns 161000, :matches 9}
+{:phase :query-check, :source :updated, :shape :vector-control, :step :oracle}
+{:phase :query-check, :source :updated, :shape :vector-control, :step :warm}
+{:phase :plan, :shape :vector-control, :source :updated, :method :vector, :strategy :exact, :fallback :unsupported-query-shape, :root-access nil, :leaf-access nil}
+{:phase :updated, :shape :vector-control, :iteration 0, :ns 1046000, :matches 24}
+{:phase :query-check, :source :updated, :shape :text-forward, :step :oracle}
+{:phase :query-check, :source :updated, :shape :text-forward, :step :warm}
+{:phase :plan, :shape :text-forward, :source :updated, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :text-forward, :iteration 0, :ns 1002000, :stages {:hybrid-candidates 91000, :hybrid-dense 108000, :point-borrow-base 430000, :hybrid-match 182000, :hybrid-probe-lease 706000, :hybrid-finish 83000}}
+{:phase :updated, :shape :text-forward, :iteration 0, :ns 1002000, :matches 7}
+{:phase :query-check, :source :updated, :shape :rank-incoming, :step :oracle}
+{:phase :query-check, :source :updated, :shape :rank-incoming, :step :warm}
+{:phase :plan, :shape :rank-incoming, :source :updated, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :rank-incoming, :iteration 0, :ns 3314000, :stages {:hybrid-dense 1000, :hybrid-candidates 2635000, :point-borrow-base 325000, :hybrid-match 49000, :hybrid-probe-lease 485000, :hybrid-finish 117000}}
+{:phase :updated, :shape :rank-incoming, :iteration 0, :ns 3314000, :matches 14}
+{:phase :query-check, :source :updated, :shape :text-doc-broad, :step :oracle}
+{:phase :query-check, :source :updated, :shape :text-doc-broad, :step :warm}
+{:phase :plan, :shape :text-doc-broad, :source :updated, :method :hybrid, :strategy :index-intersection, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :text-doc-broad, :iteration 0, :ns 135000, :stages {:hybrid-candidates 78000, :hybrid-finish 16000}}
+{:phase :updated, :shape :text-doc-broad, :iteration 0, :ns 135000, :matches 9}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 9, :shape :text-doc-broad, :verify-count 0, :selection-access nil, :input-candidate-count 9, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :text-doc-forward, :step :oracle}
+{:phase :query-check, :source :updated, :shape :text-doc-forward, :step :warm}
+{:phase :plan, :shape :text-doc-forward, :source :updated, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :text-doc-forward, :iteration 0, :ns 746000, :stages {:hybrid-candidates 66000, :hybrid-dense 79000, :point-borrow-base 297000, :hybrid-match 146000, :hybrid-probe-lease 512000, :hybrid-finish 64000}}
+{:phase :updated, :shape :text-doc-forward, :iteration 0, :ns 746000, :matches 7}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 9, :shape :text-doc-forward, :verify-count 0, :selection-access nil, :input-candidate-count 9, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :text-doc-incoming, :step :oracle}
+{:phase :query-check, :source :updated, :shape :text-doc-incoming, :step :warm}
+{:phase :plan, :shape :text-doc-incoming, :source :updated, :method :hybrid, :strategy :candidate-probes, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :text-doc-incoming, :iteration 0, :ns 3703000, :stages {:hybrid-dense 4000, :hybrid-candidates 138000, :point-borrow-base 379000, :hybrid-match 64000, :hybrid-probe-lease 597000, :hybrid-finish 139000}}
+{:phase :updated, :shape :text-doc-incoming, :iteration 0, :ns 3703000, :matches 14}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 9, :shape :text-doc-incoming, :verify-count 0, :selection-access nil, :input-candidate-count 9, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :text-doc-group, :step :oracle}
+{:phase :query-check, :source :updated, :shape :text-doc-group, :step :warm}
+{:phase :plan, :shape :text-doc-group, :source :updated, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 256, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :updated, :shape :text-doc-group, :iteration 0, :ns 879000, :stages {:search-candidates 103000, :point-borrow-base 329000, :point-plan 29000, :point-aggregate 182000, :point-count 227000, :point-query 664000}}
+{:phase :updated, :shape :text-doc-group, :iteration 0, :ns 879000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 9, :shape :text-doc-group, :verify-count 0, :selection-access nil, :input-candidate-count 9, :event-count 1, :root-access {:source :ranked, :size 9}}
+{:phase :query-check, :source :updated, :shape :vector-doc-verify, :step :oracle}
+{:phase :query-check, :source :updated, :shape :vector-doc-verify, :step :warm}
+{:phase :plan, :shape :vector-doc-verify, :source :updated, :method :hybrid, :strategy :index-intersection, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :vector-doc-verify, :iteration 0, :ns 3311000, :stages {:hybrid-candidates 3241000, :hybrid-finish 18000}}
+{:phase :updated, :shape :vector-doc-verify, :iteration 0, :ns 3311000, :matches 4}
+{:doc-fetch-count 24, :leaf-access nil, :phase :trace, :candidate-count 24, :shape :vector-doc-verify, :verify-count 24, :selection-access nil, :input-candidate-count 24, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :vector-doc-group, :step :oracle}
+{:phase :query-check, :source :updated, :shape :vector-doc-group, :step :warm}
+{:phase :plan, :shape :vector-doc-group, :source :updated, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 24, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? false, :child-cost 12, :scan-rows 2500}]}
+{:phase :profile, :source :updated, :shape :vector-doc-group, :iteration 0, :ns 2040000, :stages {:search-candidates 823000, :point-borrow-base 322000, :point-plan 37000, :point-aggregate 565000, :point-count 628000, :point-query 1059000}}
+{:phase :updated, :shape :vector-doc-group, :iteration 0, :ns 2040000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 21, :shape :vector-doc-group, :verify-count 0, :selection-access nil, :input-candidate-count 24, :event-count 1, :root-access {:source :ranked, :size 21}}
+{:phase :query-check, :source :updated, :shape :vector-doc-small, :step :oracle}
+{:phase :query-check, :source :updated, :shape :vector-doc-small, :step :warm}
+{:phase :plan, :shape :vector-doc-small, :source :updated, :method :hybrid, :strategy :index-intersection, :fallback nil, :root-access nil, :leaf-access nil}
+{:phase :profile, :source :updated, :shape :vector-doc-small, :iteration 0, :ns 803000, :stages {:hybrid-candidates 746000, :hybrid-finish 10000}}
+{:phase :updated, :shape :vector-doc-small, :iteration 0, :ns 803000, :matches 3}
+{:doc-fetch-count 0, :leaf-access nil, :phase :trace, :candidate-count 3, :shape :vector-doc-small, :verify-count 0, :selection-access nil, :input-candidate-count 24, :event-count 1, :root-access nil}
+{:phase :query-check, :source :updated, :shape :three-search-group, :step :oracle}
+{:phase :query-check, :source :updated, :shape :three-search-group, :step :warm}
+{:phase :plan, :shape :three-search-group, :source :updated, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 24, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :updated, :shape :three-search-group, :iteration 0, :ns 1702000, :stages {:search-candidates 990000, :point-borrow-base 362000, :point-plan 31000, :point-aggregate 15000, :point-count 57000, :point-query 555000}}
+{:phase :updated, :shape :three-search-group, :iteration 0, :ns 1702000, :matches 0}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 0, :shape :three-search-group, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 0, :root-access {:source :ranked, :size 0}}
+{:phase :query-check, :source :updated, :shape :ranked-group, :step :oracle}
+{:phase :query-check, :source :updated, :shape :ranked-group, :step :warm}
+{:phase :plan, :shape :ranked-group, :source :updated, :method :grouped-count, :strategy nil, :fallback nil, :root-access {:source :ranked, :deferred? true, :upper-bound 256, :parent-limit 625}, :leaf-access [{:seek-cost 4, :index :vae, :method :adaptive, :leaf ?c, :parent-limit 625, :reference :credit/movie, :count-only? true, :child-cost 0, :scan-rows 2500}]}
+{:phase :profile, :source :updated, :shape :ranked-group, :iteration 0, :ns 913000, :stages {:search-candidates 110000, :point-borrow-base 339000, :point-plan 35000, :point-aggregate 182000, :point-count 237000, :point-query 697000}}
+{:phase :updated, :shape :ranked-group, :iteration 0, :ns 913000, :matches 4}
+{:doc-fetch-count 0, :leaf-access [{:reference :credit/movie, :method :point-probe}], :phase :trace, :candidate-count 0, :shape :ranked-group, :verify-count 0, :selection-access nil, :input-candidate-count 0, :event-count 0, :root-access {:source :ranked, :size 9}}
+{:stage :vector-edit}
+{:phase :passed, :rows 1000}

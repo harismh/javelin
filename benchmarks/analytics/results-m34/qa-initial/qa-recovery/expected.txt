@@ -1,0 +1,10 @@
+/opt/homebrew/opt/python@3.15/bin/python3.15 test/jank/recovery.py --binary $REPO/target/jank/m34/luna/qa/recovery/recovery-driver
+script/jank run test/jank/sparse.jank -- SCRATCH/sparse
+script/jank run test/jank/history.jank -- SCRATCH/history
+script/jank run test/jank/reduction.jank -- SCRATCH/columns
+/opt/homebrew/opt/python@3.15/bin/python3.15 test/jank/remote.py
+script/jank run examples/jank/sales.jank -- seed SCRATCH/sales
+script/jank run examples/jank/sales.jank -- check SCRATCH/sales examples/jank/sales17.edn
+/opt/homebrew/opt/python@3.15/bin/python3.15 test/jank/columns.py
+script/jank run test/jank/job.jank -- $REPO/test/reference/job/expected.edn
+script/jank run test/jank/job_store.jank -- $REPO/test/reference/job/expected.edn SCRATCH/job

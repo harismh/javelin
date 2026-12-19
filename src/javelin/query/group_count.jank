@@ -4,6 +4,7 @@
   (:require [javelin.query :as query]
             [javelin.query.block-branch :as branch]
             [javelin.query.block-counts :as blocks]
+            [javelin.query.dense-group :as dense]
             [javelin.query.group-access :as access]
             [javelin.query.group-plan :as plan]
             [javelin.query.grouped :as grouped]
@@ -92,6 +93,7 @@
   (let [shape (when (and point-enabled? ranked) (point-shape db plan))
         point? (and shape (postings/available? db (:reference shape)))
         ref (:reference shape)
+        dense-shape (when (= :auto access/*strategy*) (dense/shape db plan))
         scans (apply dissoc leaves (keys (:indexes access)))
         report (cond-> (assoc (:report access)
                          :method :grouped-count :root root :aggregate aggregate
@@ -102,6 +104,7 @@
                                                      :child-limit point-child-limit
                                                      :filtered-child-limit point-filtered-child-limit
                                                      :reference ref :deferred? true})
+                 dense-shape (assoc :fused-dense-block (dense/describe dense-shape))
                  ranked (assoc :searches (:reports ranked))
                  (or ranked (:vae db)) (assoc :index-revision (:revision db)))]
     (selected plan report)))
@@ -124,14 +127,23 @@
       [:result (finish request count? #(many/execute db physical %1 %2))])
     [:fallback :unsupported-multivalued-group]))
 
-(defn- reduce-groups [db {:keys [root mode group-fields]} leaves {:keys [tree ids] :as access} rf init]
+(defn- reduce-groups [db {:keys [root mode group-fields] :as physical} leaves {:keys [tree ids] :as access} rf init]
   (if (and ids (empty? ids))
     init
-    (grouped/aggregate db group-fields mode
-      (fn [emit!]
-        (let [scan! (branch/executor leaves (:columns db))]
-          (blocks/produce! db tree root ids (access/executor db access scan!) emit!)))
-      rf init)))
+    (let [fused (when (and (= :auto access/*strategy*)
+                           (= :block-scan (get-in access [:report :leaf-access 0 :method])))
+                  (when-let [shape (dense/shape db physical)]
+                    (dense/plan db shape ids)))]
+      (if fused
+        (do
+          (when access/*trace*
+            (vreset! access/*trace* (access/dense-report access fused)))
+          (dense/aggregate db group-fields mode fused rf init))
+        (grouped/aggregate db group-fields mode
+          (fn [emit!]
+            (let [scan! (branch/executor leaves (:columns db))]
+              (blocks/produce! db tree root ids (access/executor db access scan!) emit!)))
+          rf init)))))
 
 (defn dispatch [mode count? form inputs binder source]
   (let [database (first inputs)

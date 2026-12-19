@@ -107,6 +107,16 @@
   {:root-access (dissoc selection :ids)
    :leaf-access [{:reference reference :method :point-probe}]})
 
+(defn dense-report [access {:keys [domain scan-rows] :as physical}]
+  (-> (:report access)
+      (assoc-in [:root-access :bitmap-span] (inc (-' (:hi domain) (:lo domain))))
+      (update :leaf-access
+        (fn [leaves]
+          (mapv (fn [leaf]
+                  (-> leaf
+                      (dissoc :reason)
+                      (assoc :method :fused-dense-block :scanned-span scan-rows))) leaves)))))
+
 (defn- weighted-work [index ids seek-cost count-only? scan-rows]
   (let [seeks (*' (count ids) seek-cost)]
     (if count-only? seeks

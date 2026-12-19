@@ -1,0 +1,52 @@
+(ns javelin.query.selection
+  "Query-local bounded selections over an immutable column revision."
+  (:include "cstdint")
+  (:require [javelin.query.masks :as masks]
+            [javelin.query.reduce-tree :as tree]))
+
+(def max-span 65536)
+
+(defn domain
+  "Return a bounded dense ID domain, or nil when a block would be wasteful.
+   IDs must be a set so cardinality measures actual density."
+  [_db ids]
+  (when (and (set? ids) (seq ids) (<= (count ids) max-span))
+    (let [bounds (reduce (fn [[lo hi] id]
+                           (if (and (integer? id) (<= 0 id 9223372036854775807))
+                             [(min lo id) (max hi id)]
+                             (reduced nil)))
+                         [9223372036854775807 0] ids)]
+      (when bounds
+        (let [[lo hi] bounds span (inc' (-' hi lo))]
+          (when (and (<= span max-span) (<= span (* 8 (count ids))))
+            {:lo lo :hi hi :ids ids}))))))
+
+(defn select!
+  "Apply required attributes and lowered predicates to a bounded interval.
+   The callback consumes the mask synchronously while its storage is live.
+   Caller holds the column read scope. Optional candidates restrict membership."
+  [db {:keys [attrs filters]} lo hi candidates accept]
+  (when-not (and (integer? lo) (integer? hi) (<= 0 lo hi 9223372036854775807)
+                 (< (-' hi lo) max-span))
+    (throw (ex-info "Selection exceeds bounded interval" {:lo lo :hi hi})))
+  (let [cols (if (and (:pool db) (seq filters))
+               (reduce (fn [cols attr]
+                         (let [col (get cols attr)]
+                           (if (and (= "s" (:type col)) (not (:pool col)))
+                             (assoc-in cols [attr :pool] (:pool db))
+                             cols)))
+                       (:columns db) attrs)
+               (:columns db))
+        mask (masks/allocate {:lo lo :hi hi} (if candidates 0 1))]
+    (try
+      (when candidates
+        (let [active (cpp/unbox (:* char) (:ptr mask))]
+          (doseq [eid candidates :when (and (integer? eid) (<= lo eid hi))]
+            (cpp/= (cpp/aget active (cpp/long (-' eid lo))) (cpp/char 1)))))
+      (doseq [attr attrs]
+        (masks/presence! mask (get cols attr) false))
+      (doseq [predicate filters]
+        (when (masks/nonempty? mask)
+          (tree/restrict! mask cols predicate true)))
+      (accept mask)
+      (finally (masks/release! mask)))))

@@ -199,7 +199,7 @@
 (defn- ascii? [value]
   (and (string? value) (every? #(< (int %) 128) value)))
 
-(defn restrict!
+(defn- restrict-interval!
   "Clear failing active rows from a domain of present values of one string column."
   [domain col [op a b :as form]]
   (case op
@@ -216,3 +216,13 @@
                     (scan-generic! domain col form)))
     (scan-generic! domain col form))
   nil)
+
+(defn restrict!
+  "Restrict only the physical overlap of a present-value domain."
+  [domain col form]
+  (let [lo (max (:lo domain) (:lo col))
+        hi (min (:hi domain) (:hi col))]
+    (when (<= lo hi)
+      (let [p (cpp/unbox (:* char) (:ptr domain))
+            part {:lo lo :hi hi :ptr (cpp/box (cpp/+ p (cpp/long (- lo (:lo domain)))))}]
+        (restrict-interval! part col form)))))

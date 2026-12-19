@@ -3,7 +3,7 @@
   (:include "cstdint" "cstdlib")
   (:require [javelin.columns :as columns]
             [javelin.query.masks :as masks]
-            [javelin.query.reduce-tree :as tree]))
+            [javelin.query.selection :as selection]))
 
 ;; The budget counts live parent entries across all simultaneously retained
 ;; branches. Row masks never exceed one block, regardless of entity ID span.
@@ -61,20 +61,7 @@
 (defn- scan-interval!
   [db charge! {:keys [attrs filters]} start end candidates accept]
   (charge! (inc (-' end start)))
-  (let [cols (:columns db)
-        mask (masks/allocate {:lo start :hi end} (if candidates 0 1))]
-    (try
-      (when candidates
-        (let [active (cpp/unbox (:* char) (:ptr mask))]
-          (doseq [eid candidates]
-            (cpp/= (cpp/aget active (cpp/long (-' eid start))) (cpp/char 1)))))
-      (doseq [attr attrs]
-        (masks/presence! mask (get cols attr) false))
-      (doseq [predicate filters]
-        (when (masks/nonempty? mask)
-          (tree/restrict! mask cols predicate true)))
-      (accept mask)
-      (finally (masks/release! mask)))))
+  (selection/select! db {:attrs attrs :filters filters} start end candidates accept))
 
 (defn- scan-node!
   "Visit each bounded mask while its storage is live."

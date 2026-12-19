@@ -62,6 +62,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M31 | [0043 · Document index allocation](0043-document-index-allocation.md) | 0041, 0042 |
 | M32 | [0044 · Unified search and analytical execution](0044-unified-search-and-analytics.md) | 0041–0043 |
 | M33 | [0045 · Bound selective grouped counts](0045-bounded-grouped-point-probes.md) | 0044 |
+| M34 | [0046 · Select dense search joins in bounded blocks](0046-dense-search-selections.md) | 0045 |
 
 ## Reviewing a proposal
 

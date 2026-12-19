@@ -1,0 +1,95 @@
+(ns javelin.query.dense-group
+  "Reduce a search-selected root and one incoming reference in typed blocks."
+  (:include "cstdint" "cstdlib")
+  (:require [javelin.columns :as columns]
+            [javelin.query.block-counts :as blocks]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.masks :as masks]
+            [javelin.query.selection :as selection]))
+
+(defn shape
+  "Use the grouped planner's already-proven count basis."
+  [db {:keys [root tree ranked group-fields]}]
+  (let [{:keys [nodes edges]} tree
+        [[child ref parent]] edges
+        r (get nodes root) c (get nodes child)]
+    (when (and ranked (= 2 (count nodes)) (= 1 (count edges)) (= root parent)
+               (not (:synthetic? r)) (not (:synthetic? c))
+               (= "r" (get-in db [:columns ref :type]))
+               (contains? (:attrs c) ref)
+               (every? #(or (= :db/id %) (contains? (:attrs r) %)) group-fields))
+      {:reference ref :leaf child :root-node r :child-node c})))
+
+(defn describe [shape]
+  {:reference (:reference shape) :root-span-limit selection/max-span
+   :minimum-root-density 1/8 :batch-rows blocks/block-rows
+   :deferred? true})
+
+(defn plan [db shape ids]
+  (when-let [domain (selection/domain db ids)]
+    (let [{:keys [reference child-node root-node]} shape
+          lo (max (:lo domain) (:lo root-node))
+          hi (min (:hi domain) (:hi root-node))
+          child-column (get-in db [:columns reference])
+          pieces (columns/pieces-between child-column (:lo child-node) (:hi child-node))
+          rows (reduce (fn [n [from through _]]
+                         (+' n (inc (-' (min through (:hi child-node))
+                                        (max from (:lo child-node)))))) 0 pieces)]
+      ;; Only the bounded reference intervals are scanned. A single parent
+      ;; cannot have more incoming leaves than this global scan budget.
+      (when (and (<= lo hi) (<= (+' rows (inc (-' hi lo))) (:scanned-rows blocks/limits)))
+        (assoc shape :domain (assoc domain :lo lo :hi hi) :pieces pieces :scan-rows rows)))))
+
+(defn- accumulate! [mask col root weights]
+  (let [base (cpp/int64_t (:lo root))
+        length (cpp/uint64_t (masks/size root))
+        selected (cpp/unbox (:* char) (:ptr root))
+        counts (cpp/unbox (:* uint64_t) weights)]
+    (masks/values [i v] col mask
+      (let [offset (cpp/- (cpp/uint64_t v) (cpp/uint64_t base))]
+        (when (cpp/< offset length)
+          (when (cpp/!= 0 (cpp/aget selected offset))
+            (cpp/= (cpp/aget counts offset) (cpp/+ (cpp/aget counts offset) 1))
+            nil))))))
+
+(defn- scan-leaf! [db {:keys [child-node pieces]} root weights]
+  (doseq [[from through physical] pieces]
+    (let [end (min through (:hi child-node))]
+      (loop [start (max from (:lo child-node))]
+        (when (<= start end)
+          (let [stop (min end (+' start (dec blocks/block-rows)))]
+            (selection/select! db child-node start stop nil
+              #(accumulate! % physical root weights))
+            (when (< stop end) (recur (inc stop)))))))))
+
+(defn- project! [db group-fields mode shape root weights emit!]
+  (let [base (cpp/int64_t (:lo root))
+        counts (cpp/unbox (:* uint64_t) weights)
+        active (cpp/unbox (:* char) (:ptr root))
+        distinct? (or (= :distinct-root mode) (get-in shape [:child-node :exists-only?]))
+        fields (mapv #(if (= :db/id %) % (get-in db [:columns %])) group-fields)]
+    ;; Each qualifying root has exactly one accumulator slot, so a
+    ;; distinct-root/existential branch emits once without a second basis set.
+    (masks/active-rows [i (masks/size root)] active
+      (let [n (cpp/aget counts i)]
+        (when (cpp/> n 0)
+          (let [eid (long (cpp/+ base i))
+                key (mapv #(if (= :db/id %) eid (columns/cell-at (:pool db) % eid)) fields)]
+            (when (every? some? key) (emit! key (if distinct? 1 (long n))))))))))
+
+(defn aggregate [db group-fields mode {:keys [domain root-node] :as physical} rf init]
+  (grouped/reduce-groups
+    (fn [emit!]
+      (columns/with-read db
+        #(selection/select! db root-node (:lo domain) (:hi domain) (:ids domain)
+           (fn [root]
+             (when (masks/nonempty? root)
+               (let [p (cpp/calloc (cpp/size_t (masks/size root)) 8)]
+                 (when (cpp/== p cpp/nullptr)
+                   (throw (ex-info "Cannot allocate dense group weights" {})))
+                 (let [weights (cpp/box (cpp/cast (:* uint64_t) p))]
+                   (try
+                     (scan-leaf! db physical root weights)
+                     (project! db group-fields mode physical root weights emit!)
+                     (finally (cpp/free p))))))))))
+    rf init))

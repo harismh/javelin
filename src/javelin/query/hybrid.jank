@@ -2,9 +2,13 @@
   "Join bounded, independently ranked relations by entity, then follow
    forward references with point probes into the same column revision."
   (:require [javelin.columns :as columns]
+            [javelin.int64 :as int64]
+            [javelin.columns.delta :as delta]
             [javelin.query :as query]
             [javelin.query.expression :as expr]
             [javelin.query.postings :as postings]
+            [javelin.query.masks :as masks]
+            [javelin.query.selection :as selection]
             [javelin.store :as store]))
 
 (def ^:private operators '#{idoc-match fulltext vec-neighbors})
@@ -166,7 +170,9 @@
               (recur (rest pending) expanded))
             rows))))))
 
-(defn- describe [{:keys [reports searches steps prepared]}]
+(declare dense-shape)
+
+(defn- describe [database {:keys [reports searches steps prepared] :as plan}]
   (let [report {:method :hybrid
                 :strategy (if (seq steps) :candidate-probes :index-intersection)
                 :index-revision (:index-revision (first reports)) :searches reports
@@ -175,27 +181,167 @@
                                          {:direction :incoming :source e :attribute a :target v}
                                          step)) steps)
                 :first-clause (:form (first (search-order searches)))
-                :clauses (mapv :form (:clauses prepared))}]
+                :clauses (mapv :form (:clauses prepared))}
+        shape (dense-shape database plan)
+        report (cond-> report
+                 shape (assoc :bounded-forward-selection
+                              {:max-span selection/max-span :minimum-density 1/8
+                               :root-filters (count (get-in shape [:node :filters]))
+                               :dirty-min-coverage [1 4] :deferred? true}))]
     {:access-path-selected? true
      :preferred-access-plan report :selected-plan-alternative report}))
 
+;; Trace the route actually consumed, independently of the static explain plan.
+(def ^:dynamic *selection-trace* nil)
+
+(defn- scalar-literal? [type x]
+  (case type
+    "l" (int64/fits? x)
+    "r" (and (integer? x) (<= 0 x 9223372036854775807))
+    "s" (string? x)
+    false))
+
+(defn- dense-shape
+  [database {:keys [entity searches steps prepared remaining]}]
+  (let [input (first (get-in prepared [:context :rows]))
+        schema (:schema database)]
+    ;; Search projections can carry scores or documents and may unify with
+    ;; inputs. Only the root-only, unbound case is a set of entity IDs.
+    (when (and (not (or (:limit (:query prepared)) (:offset (:query prepared))))
+               (seq steps) (every? root-only? searches)
+               (not (contains? input entity))
+               (every? (fn [[e a v incoming?]]
+                         (let [col (get schema a)
+                               type (case (:db/valueType col)
+                                      :db.type/long "l"
+                                      :db.type/ref "r"
+                                      :db.type/string "s" nil)]
+                           (and (not incoming?) (expr/variable? e)
+                                (not (contains? input e))
+                                (not (contains? input v))
+                                col (not= :db.cardinality/many (:db/cardinality col))
+                                (some? type)
+                                (or (= '_ v) (expr/variable? v)
+                                    (scalar-literal? type v))))) steps))
+      (let [variables (vec (distinct (cons entity
+                                  (filter expr/variable? (map #(nth % 2) steps)))))
+            slots (zipmap variables (range))
+            root-steps (filter #(= entity (first %)) steps)
+            bindings (into {} (keep (fn [[_ a v]] (when (expr/variable? v) [v a])) root-steps))
+            pushed (keep (fn [{:keys [binding form]}]
+                           (let [[[op a b :as call]] form
+                                 [var literal] (if (contains? bindings a) [a b] [b a])
+                                 attr (get bindings var)
+                                 literal (if (and (expr/variable? literal) (contains? input literal))
+                                           (get input literal) literal)]
+                             (when (and (nil? binding) (= 3 (count call))
+                                        (contains? '#{= not= < <= > >=} op)
+                                        attr (integer? literal)
+                                        (int64/fits? literal)
+                                        (contains? #{:db.type/long :db.type/ref}
+                                                   (get-in schema [attr :db/valueType])))
+                               (if (= a var) (list op attr literal) (list op literal attr)))))
+                         remaining)
+            root-node {:attrs (set (map second root-steps))
+                       :filters (into (vec pushed) (keep (fn [[_ a v]]
+                                                  (when (and (not= '_ v) (not (expr/variable? v)))
+                                                    (list '= a v)))) root-steps)}
+            code (mapv (fn [[e a v]]
+                         [(get slots e) a (get slots v) v]) steps)]
+        ;; Do not move a filter ahead of an arbitrary expression, which may
+        ;; have effects or depend on evaluation order.
+        (when (= (count pushed) (count remaining))
+          {:variables variables :slots slots :node root-node :code code
+           :attrs (set (map second steps))})))))
+
+(defn- read-dense-row
+  [db {:keys [variables code]} input eid]
+  (let [cols (:columns db)
+        initial (assoc (vec (repeat (count variables) nil)) 0 eid)]
+    (loop [pending (seq code) values initial]
+      (if-let [[source attr target term] (first pending)]
+        (let [id (when (some? source) (nth values source))
+              value (when (integer? id) (columns/cell-at (:pool db) (get cols attr) id))]
+          (when (some? value)
+            (cond
+              (= '_ term) (recur (next pending) values)
+              (some? target)
+              (let [prior (nth values target)]
+                (when (or (nil? prior) (= prior value))
+                  (recur (next pending) (assoc values target value))))
+              (= term value) (recur (next pending) values))))
+        (reduce (fn [row i] (assoc row (nth variables i) (nth values i)))
+                input (range (count variables)))))))
+
+(defn forward-coverage?
+  "Avoid preparing a full overlay for a small part of a dirty base.
+   Clean views and complete fixed-width deltas do not need this restriction."
+  [db attrs n]
+  (or (and (some? (:transactional-base db))
+           (= (:revision db) (get-in db [:transactional-base :revision])))
+      (some? (delta/current db))
+      (let [sizes (mapv #(get-in db [:transactional-base :attributes %]) attrs)]
+        (and (seq sizes) (every? #(and (integer? %) (pos? %)) sizes)
+             (>= (*' 4 n) (apply min sizes))))))
+
+(defn- dense-join
+  [database plan]
+  (when-let [{:keys [attrs node] :as shape} (dense-shape database plan)]
+    (let [ids (candidate-ids plan)
+          domain (when (and (> (count ids) 512)
+                            (forward-coverage? database (:attrs node) (count ids)))
+                   (selection/domain database ids))
+          input (first (get-in plan [:prepared :context :rows]))]
+      (if-not domain
+        [:ids ids]
+        (or (store/with-query-fields database attrs (constantly nil)
+          (fn [db]
+            (when (every? #(let [col (get-in db [:columns %])]
+                             (and col (not (:many? col)) (contains? #{"l" "r" "s"} (:type col)))) attrs)
+            (selection/select! db node (:lo domain) (:hi domain) ids
+              (fn [{:keys [lo ptr] :as mask}]
+                (let [active (cpp/unbox (:* char) ptr)
+                      rows (volatile! (transient []))
+                      selected (volatile! 0)]
+                  (masks/active-rows [i (masks/size mask)] active
+                    (when *selection-trace* (vswap! selected inc))
+                    (when-let [row (read-dense-row db shape input (+' lo (long i)))]
+                      (vswap! rows conj! row)))
+                  (let [result (persistent! @rows)]
+                    (when *selection-trace*
+                      (vreset! *selection-trace* {:method :dense-forward :candidates (count ids)
+                                                 :survivors (count result)
+                                                 :selected @selected
+                                                 :pushed (count (:filters node))}))
+                    [:rows result])))))))
+            [:ids ids])))))
+
 (defn run [mode count? database {:keys [prepared remaining steps] :as plan} fallback]
-  ;; Rank before borrowing pages. Only the matched column reads need a
-  ;; native lease. User functions and result projection run after release.
+  ;; Rank before borrowing pages. Only matched column reads use a native lease.
   (let [explain? (= mode :explain)
-        rows (when-not explain? (candidates plan))
+        dense (when (and (not explain?) (seq steps)) (dense-join database plan))
+        rows (when (and (not explain?) (not= :rows (first dense)))
+               (if (= :ids (first dense))
+                 (mapv #(assoc (first (get-in prepared [:context :rows])) (:entity plan) %) (second dense))
+                 (candidates plan)))
         finish #(query/execute-candidates prepared remaining % count?)
         reverse-attrs (when-not explain?
                         (into #{} (keep (fn [[_ a _ rev?]] (when rev? a))) steps))
         indexes (into {} (map (fn [a] [a (postings/open-index database a)])) reverse-attrs)]
-    (if (seq steps)
+    (cond
+      (= :rows (first dense))
+      (query/execute-candidates prepared [] (second dense) count?)
+
+      (seq steps)
       (if (some nil? (vals indexes))
         (fallback :hybrid-reference-index-unavailable)
         (let [[status result]
               (store/with-query-probes database (fn [reason] [:fallback reason])
                 (fn [probe]
-                  (if explain? [:plan (describe plan)]
+                  (if explain? [:plan (describe database plan)]
                     (if-some [matched (match-steps steps indexes probe rows)]
                       [:rows matched] [:fallback :hybrid-fanout-limit]))))]
           (case status :fallback (fallback result) :plan result :rows (finish result))))
-      (if explain? (describe plan) (finish rows)))))
+
+      explain? (describe database plan)
+      :else (finish rows))))

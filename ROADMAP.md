@@ -95,6 +95,7 @@ M30 [saves document postings](#m30-save-document-postings).
 M31 [reduces document index allocation](#m31-reduce-document-index-allocation).
 M32 [unifies search and analytical execution](#m32-unified-search-and-analytical-execution).
 M33 [bounds selective grouped counts](#m33-bounded-selective-grouped-counts).
+M34 [selects dense search joins in bounded blocks](#m34-dense-search-selections).
 
 ## M0 Measure contention
 
@@ -831,6 +832,24 @@ fell from 21.273 to 1.529 ms, and three-search grouping from 25.991 to
 
 See [ADR-0045](doc/adr/0045-bounded-grouped-point-probes.md) and the
 [M33 study](benchmarks/analytics/M33.md).
+
+## M34 Dense search selections
+
+Select dense search results in bounded masks, push supported root predicates
+into typed scans and defer bindings and group keys until qualification.
+Fuse eligible incoming grouped counts using bounded per-root counters.
+Retain sparse point probes, including low-coverage dirty views without
+current fixed-width deltas. Preserve independent search ranking and ordinary
+evaluation for unsupported shapes.
+
+At 5,000 films, the scored broad forward join fell from 136.341 to
+51.718 ms and broad grouping from 84.888 to 31.371 ms. Datalevin measured
+8.780 and 9.538 ms respectively. Sealed process peak fell from 256.704 to
+206.290 MiB, compared with 862.330 MiB for Datalevin. Broad document search
+alone was slightly slower at 18.286 ms versus 17.419 ms on M33.
+
+See [ADR-0046](doc/adr/0046-dense-search-selections.md) and the
+[M34 study](benchmarks/analytics/M34.md).
 
 ## How to evaluate a change
 

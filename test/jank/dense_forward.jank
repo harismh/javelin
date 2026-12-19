@@ -1,0 +1,124 @@
+(ns dense-forward-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.selection :as selection]
+            [javelin.query.masks :as masks]
+            [javelin.store :as store]))
+
+(def path (first *command-line-args*))
+(def base 1000)
+(def typed {:root/rank {:db/valueType :db.type/long}
+            :root/team {:db/valueType :db.type/ref}
+            :team/name {:db/valueType :db.type/string}})
+(def schema (assoc typed :root/doc {:db/valueType :db.type/idoc :db/domain "root"}))
+(def rows
+  (vec (concat
+    (for [i (range 900) :when (and (> i 8) (< i 890) (not= 0 (mod i 17)))]
+      {:db/id (+ base i) :root/rank (mod i 10) :root/team (+ base 2000 (mod i 4))})
+    (for [i (range 2000)] {:db/id (+ base 10000 i) :root/rank (mod i 10)
+                           :root/team (+ base 2000 (mod i 4))})
+    (for [i (range 4)] {:db/id (+ base 2000 i) :team/name (str "team" i)}))))
+(def docs (mapv (fn [i] {:db/id (+ base i) :root/doc (cond-> {:state "open"} (< i 12) (assoc :small true)
+                                           (< i 640) (assoc :cohort true))}) (range 900)))
+(def forward
+  '[:find ?r ?name ?rank :in $ ?min
+    :where [(idoc-match $ :root/doc {:state "open"}) [[?r _ _]]]
+           [?r :root/rank ?rank] [(>= ?rank ?min)]
+           [?r :root/team ?team] [?team :team/name ?name]
+    :order-by [?r]])
+(def reversed
+  (update (query/sections forward) :where
+          #(mapv (fn [x] (if (= x '[(>= ?rank ?min)]) '[(<= ?min ?rank)] x)) %)))
+
+(defn general [db]
+  (dissoc db :transactional-base :columns :vae :vae-revision))
+
+(defn check-overlap [db]
+  (store/with-query-fields db #{:root/rank :team/name} (fn [reason] (throw (ex-info "No columns" {:reason reason})))
+    (fn [view]
+      (doseq [[attr predicate expected] [[:team/name '(= :team/name "team2") 1]
+                                         [:root/rank '(>= :root/rank 3)
+                                          (count (filter #(and (< (:db/id %) (+ base 2010))
+                                                               (contains? % :root/rank)
+                                                               (>= (:root/rank %) 3)) rows))]]]
+        (let [n (volatile! 0)]
+          (selection/select! view {:attrs #{attr} :filters [predicate]} (- base 5) (+ base 2010) nil
+            (fn [{:keys [ptr] :as mask}]
+              (let [active (cpp/unbox (:* char) ptr)]
+                (masks/active-rows [i (masks/size mask)] active (vswap! n inc)))))
+          (assert (= expected @n) [attr expected @n]))))))
+
+(defn check [db live?]
+  (doseq [form [forward reversed] minimum [0 3 7 10]]
+    (let [trace (volatile! nil)
+          expected (with-redefs [selection/domain (constantly nil)]
+                     (binding [hybrid/*selection-trace* trace] (d/q form db minimum)))
+          prepared (d/prepare-q db form)
+          _ (assert (nil? @trace) @trace)
+          actual (binding [hybrid/*selection-trace* trace] (prepared db [minimum]))]
+      (assert (= expected actual) [minimum expected actual])
+      (assert (= (count expected) ((d/prepare-q db form {:result :count}) db [minimum])))
+      (when (and live? (< minimum 10))
+        (assert (= :dense-forward (:method @trace)) @trace)
+        (assert (pos? (:pushed @trace)) @trace))))
+  (doseq [form [(assoc (query/sections forward) :limit 7 :offset 3)
+                (dissoc (query/sections forward) :order-by)]]
+    (assert (= (frequencies (with-redefs [selection/domain (constantly nil)] (d/q form db 4)))
+               (frequencies (d/q form db 4))))))
+
+(d/with-conn [source (d/create-conn nil typed)]
+  (d/transact! source rows)
+  (let [dir (str path "-columns")]
+    (d/with-conn [conn (d/create-conn path schema {:wal? true})]
+      (d/fill-transactional-columns! conn dir (d/export-columns! @source dir))
+      (d/transact! conn docs)
+      (let [old @conn
+            expected (->> rows
+                          (filter #(and (< (:db/id %) (+ base 900))
+                                        (contains? % :root/rank) (>= (:root/rank %) 3)))
+                          (sort-by :db/id)
+                          (mapv (fn [r] [(:db/id r) (str "team" (- (:root/team r) (+ base 2000)))
+                                          (:root/rank r)])))]
+        (check-overlap old)
+        (assert (= expected (d/q forward old 3)))
+        (let [small (update (query/sections forward) :where
+                            #(mapv (fn [clause]
+                                     (if (and (vector? clause) (seq? (first clause))
+                                              (= 'idoc-match (ffirst clause)))
+                                       (assoc clause 0 (list 'idoc-match '$ :root/doc {:small true})) clause)) %))]
+          (assert (= (d/q small (general old) 3) (d/q small old 3))))
+        (let [cohort (update (query/sections forward) :where
+                             #(mapv (fn [clause]
+                                      (if (and (vector? clause) (seq? (first clause))
+                                               (= 'idoc-match (ffirst clause)))
+                                        (assoc clause 0 (list 'idoc-match '$ :root/doc {:cohort true})) clause)) %))
+              trace (volatile! nil)]
+          (assert (= (with-redefs [selection/domain (constantly nil)] (d/q cohort old 3))
+                     (binding [hybrid/*selection-trace* trace] (d/q cohort old 3))))
+          (assert (nil? @trace) @trace))
+        (check old true)
+        (d/transact! conn [[:db/add (+ base 20) :root/rank 9]
+                           [:db/retract (+ base 22) :root/team (+ base 2002)]
+                           {:db/id (+ base 7000) :root/rank 8 :root/team (+ base 2001)
+                            :root/doc {:state "open"}}])
+        (check @conn true)
+        (check old false)))))
+(assert (nil? (selection/domain nil #{0 9223372036854775807})))
+(assert (nil? (selection/domain nil (set (map #(* 1000 %) (range 1000))))))
+(assert (= {:lo 9223372036854775806 :hi 9223372036854775807
+            :ids #{9223372036854775806 9223372036854775807}}
+           (selection/domain nil #{9223372036854775806 9223372036854775807})))
+(assert (= {:lo 0 :hi 1 :ids #{0 1}} (selection/domain nil #{0 1})))
+
+(let [base-db {:revision 2 :transactional-base {:revision 1 :attributes {:a 4000 :b 8000}}}
+      clean (assoc-in base-db [:transactional-base :revision] 2)
+      delta (assoc base-db :column-delta {:version 1 :base 1 :through 2})
+      missing (update-in base-db [:transactional-base :attributes] dissoc :b)]
+  (assert (not (hybrid/forward-coverage? base-db #{:a :b} 999)))
+  (assert (hybrid/forward-coverage? base-db #{:a :b} 1000))
+  (assert (hybrid/forward-coverage? clean #{:a :b} 1))
+  (assert (hybrid/forward-coverage? delta #{:a :b} 1))
+  (assert (not (hybrid/forward-coverage? missing #{:a :b} 10000))))
+
+(println :dense-forward-passed)

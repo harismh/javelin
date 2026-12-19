@@ -1,0 +1,40 @@
+(ns forward-crossover
+  (:require [crossover :as cohort]
+            [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.selection :as selection]))
+
+(defn with-route [route f]
+  (if (= route :point)
+    (with-redefs [selection/domain (constantly nil)] (f))
+    (f)))
+
+(defn sample! [db label query expected]
+  (doseq [route [:auto :point]]
+    (with-route route #(w/check expected (w/actual db query) [:warm label route])))
+  (dotimes [i 12]
+    (doseq [route (if (even? i) [:auto :point] [:point :auto])]
+      (with-route route
+        (fn []
+          (let [[got ns] (w/measure #(w/actual db query))]
+            (w/check expected got [:sample label route i])
+            (w/emit {:phase :sample :size label :route route :iteration i :ns ns :matches (count got)}))))))
+  (doseq [route [:auto :point]]
+    (let [trace (volatile! nil)
+          got (with-route route #(binding [hybrid/*selection-trace* trace] (w/actual db query)))]
+      (w/check expected got [:trace label route])
+      (w/emit {:phase :trace :size label :route route :access @trace}))))
+
+(defn -main [path]
+  (let [data (cohort/fixture)]
+    (d/with-conn [conn (d/create-conn (str path "-cohorts") w/schema w/options)]
+      (w/ingest! conn (str path "-cohorts") cohort/n data)
+      (doseq [size cohort/cohorts]
+        (sample! @conn size (cohort/query-for size :forward) (cohort/oracle data size :forward)))))
+  (let [n 1000 data (w/fixture n)
+        item (w/scenario :doc-broad-forward :broad false false :forward)]
+    (d/with-conn [conn (d/create-conn (str path "-small") w/schema w/options)]
+      (w/ingest! conn (str path "-small") n data)
+      (sample! @conn :small-fixture (:query item) (w/expected data item))))
+  (w/emit {:phase :passed}))

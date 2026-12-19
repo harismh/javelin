@@ -1,0 +1,103 @@
+(ns dense-group-checks
+  (:require [javelin.core :as d]
+            [javelin.int64 :as int64]
+            [javelin.query :as query]
+            [javelin.query.group-access :as access]
+            [javelin.query.grouped :as grouped]
+            [javelin.query.spill :as spill]))
+
+(def path (first *command-line-args*))
+(def typed {:root/label {:db/valueType :db.type/string}
+            :root/rank {:db/valueType :db.type/long}
+            :root/code {:db/valueType :db.type/long}
+            :child/root {:db/valueType :db.type/ref}
+            :child/score {:db/valueType :db.type/long}
+            :child/color {:db/valueType :db.type/string}})
+(def schema (assoc typed :root/doc {:db/valueType :db.type/idoc :db/domain "root"}))
+(def base 4294967311)
+(def ids (range base (+ base 900)))
+(def rows (vec
+  (concat (for [i ids :when (not= 0 (mod i 17))]
+            {:db/id i :root/label (nth ["Red" "Blue" "" "青🧪"] (mod i 4))
+             :root/rank (mod i 9)
+             :root/code (* (- i base 450) 8192)})
+          (for [i ids j (range (inc (mod i 3))) :when (not= 0 (mod i 19))]
+            {:db/id (+ base 3000 (* 4 (- i base)) j) :child/root i
+             :child/score j :child/color (if (zero? j) "Indigo" "Blue")}))))
+(def docs (mapv (fn [i] {:db/id i :root/doc {:state "open"}}) ids))
+(def groups
+  '[:find ?label (count ?c) :where [(idoc-match $ :root/doc {:state "open"}) [[?r _ _]]]
+    [?r :root/label ?label] [?c :child/root ?r]])
+(def filtered (update (query/sections groups) :where into
+                      '[[?r :root/rank ?rank] [(>= ?rank 3)]
+                        [?c :child/score ?score] [(<= ?score 1)]
+                        [?c :child/color ?color] [(like ?color "B%")]]))
+(def distinct-roots (assoc (query/sections groups) :find '[?label (count-distinct ?r)]))
+(def observed-roots (assoc (query/sections groups) :find '[?label (count ?r)] :with '[?c]))
+(def multiple (assoc filtered :find '[?label ?rank (count-distinct ?c)]))
+(def signed-groups (-> (query/sections groups)
+                       (assoc :find '[?code (count ?c)])
+                       (update :where conj '[?r :root/code ?code])))
+(def by-root (assoc (query/sections filtered) :find '[?r (count ?c)] :order-by '[?r :desc] :limit 8 :offset 2))
+
+(defn- verify [db form expected-route]
+  (let [trace (volatile! nil)
+        general (dissoc db :transactional-base :columns :search-indexes :vae :vae-revision)
+        expected (d/q form general)
+        compare-results (if (:order-by (query/sections form)) vec frequencies)
+        run (d/prepare-q db form)
+        result (binding [access/*trace* trace] (run db []))]
+    (assert (= (compare-results expected) (compare-results result)) [form expected result])
+    (assert (= (count expected) ((d/prepare-q db form {:result :count}) db [])))
+    (assert (= (compare-results expected)
+               (compare-results (binding [access/*strategy* :scan] (run db [])))))
+    (when expected-route (assert (= expected-route (get-in @trace [:leaf-access 0 :method])) @trace))
+    result))
+
+(defn- run-dense [db]
+  (doseq [q [groups filtered distinct-roots observed-roots multiple by-root signed-groups]]
+    (verify db q :fused-dense-block))
+  (let [trace (volatile! nil) spills (volatile! [])
+        result (binding [access/*trace* trace
+                         grouped/*observe-spill* #(vswap! spills conj %)
+                         spill/*options* {:budget-bytes 512 :fan-in 3}]
+                 (d/q multiple db))]
+    (assert (= (frequencies (d/q multiple db)) (frequencies result)))
+    (assert (some #(pos? (:runs %)) @spills) @spills)
+    (assert (= :fused-dense-block (get-in @trace [:leaf-access 0 :method])))))
+
+(d/with-conn [source (d/create-conn nil typed)]
+  (d/transact! source rows)
+  (let [dir (str path "-columns")]
+    (d/with-conn [conn (d/create-conn path schema {:wal? true})]
+      (d/fill-transactional-columns! conn dir (d/export-columns! @source dir))
+      (d/transact! conn docs)
+      (let [before @conn]
+        (run-dense before)
+        (assert (get-in (d/explain {} groups before)
+                        [:selected-plan-alternative :fused-dense-block :deferred?]))
+        ;; A replacement page can own a different string pool, and a
+        ;; document-only root in a hole can become typed after publication.
+        (let [hole (first (filter #(zero? (mod % 17)) ids))
+              child (+ base 3000 4)]
+          (d/transact! conn [{:db/id hole :root/label "青🧪" :root/rank 8 :root/code int64/minimum}
+                             {:db/id base :root/label "Blue" :root/rank 8 :root/code int64/maximum}
+                             {:db/id child :child/root hole :child/color "Blue" :child/score 1}
+                             [:db/retract (+ base 5) :root/label "Red"]
+                             {:db/id (+ base 8000) :child/root hole :child/color "Blue" :child/score 1}])
+          (run-dense @conn)
+          (let [minimum int64/minimum
+                group (first (filter #(= minimum (first %)) (d/q signed-groups @conn)))
+                forced (first (filter #(= minimum (first %))
+                                      (binding [access/*strategy* :scan] (d/q signed-groups @conn))))]
+            ;; The first physical hole has three children. The edit rewrites
+            ;; one of them and adds a fourth.
+            (assert (= [minimum 4] group forced))))
+        ;; The prior read cannot borrow the newer revision's pages.
+        (verify before multiple nil)
+        (d/transact! conn [{:db/id (+ base 1000000) :root/label "Far" :root/rank 7
+                            :root/doc {:state "open"}}
+                           {:db/id (+ base 1000001) :child/root (+ base 1000000) :child/color "Blue" :child/score 1}])
+        (verify @conn groups :block-scan)))))
+
+(println "JANK-DENSE-GROUP-PASSED")

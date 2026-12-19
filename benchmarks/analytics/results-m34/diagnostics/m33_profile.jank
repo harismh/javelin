@@ -1,0 +1,16 @@
+(ns javelin.m33-profile (:include "time.h"))
+(def ^:dynamic *samples* nil)
+(defn now []
+  (let [t (cpp/timespec)]
+    (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& t))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec t)) 1000000000) (.-tv_nsec t)))))
+(defn record! [k t]
+  (when *samples*
+    (let [dt (- (now) t)]
+      (vswap! *samples* update k (fnil + 0) dt))))
+(defn timed [k f]
+  (if *samples*
+    (let [t (now) out (f)]
+      (record! k t)
+      out)
+    (f)))

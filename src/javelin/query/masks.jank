@@ -467,7 +467,9 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
   (if (:pages col)
     (doseq [[from through physical] (columns/pieces-between col lo hi)]
       (numeric-interval! mask physical (max lo from) (min hi through) low high invert?))
-    (numeric-interval! mask col lo hi low high invert?)))
+    (let [start (max lo (:lo col)) end (min hi (:hi col))]
+      (when (<= start end)
+        (numeric-interval! mask col start end low high invert?)))))
 
 (defn minimum-number [mask col]
   (let [best (cpp/long 9223372036854775807)]
