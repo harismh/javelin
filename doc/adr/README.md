@@ -61,6 +61,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M30 | [0042 · Durable document postings](0042-durable-document-postings.md) | 0041 |
 | M31 | [0043 · Document index allocation](0043-document-index-allocation.md) | 0041, 0042 |
 | M32 | [0044 · Unified search and analytical execution](0044-unified-search-and-analytics.md) | 0041–0043 |
+| M33 | [0045 · Bound selective grouped counts](0045-bounded-grouped-point-probes.md) | 0044 |
 
 ## Reviewing a proposal
 

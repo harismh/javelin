@@ -126,7 +126,7 @@
     (assert (= [[2 8]] (run (assoc before :vae {}) [2])))
     (with-redefs [hybrid/candidate-ids (fn [_] (throw (ex-info "Explain ran search" {})))]
       (assert (= :adaptive (get-in (explain before ranked ["rare"]) [:leaf-access 0 :method]))))
-    (assert (= {:vote/user :index-probe} (leaf-methods (verify before ref ranked ["rare"]))))
+    (assert (= {:vote/user :point-probe} (leaf-methods (verify before ref ranked ["rare"]))))
     (assert (= [] (d/q ranked before "absent")))
     (let [filtered (-> (query/sections ranked)
                        (update :in conj '?id)

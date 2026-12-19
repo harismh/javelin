@@ -1,0 +1,48 @@
++ $REPO/target/jank/m33/luna/qa/qa-front/jank -O 3 --module-path $REPO/src:$REPO/test/jank --target-dir /benchmark-tmp/javelin-jank-rhbc2j61 --name signed-bounds compile signed-bounds
+:aot-signed-bounds-passed
++ script/jank run test/jank/transaction.jank
+:jank-transaction-checks-passed
++ script/jank run test/jank/index_build.jank
+:jank-index-build-passed
++ script/jank run test/jank/generation.jank
+:jank-generation-passed
++ script/jank run test/jank/query.jank
+JANK-QUERY-PASSED
++ script/jank run test/jank/query_planner.jank
+:jank-query-planner-passed
++ script/jank run test/jank/scalar_count.jank
+scalar count passed
++ script/jank run test/jank/projection.jank
+:jank-projection-passed
++ script/jank run test/jank/semijoin.jank
+JANK-SEMIJOIN-PLAN-PASSED
++ script/jank run test/jank/branch.jank
+:jank-branch-checks-passed
++ script/jank run test/jank/count_kernel.jank
+{:jank-count-kernel-checks-passed true, :dynamic-runtime true}
++ script/jank run test/jank/count_tree.jank
+:jank-column-count-checks-passed
++ script/jank run test/jank/grouped.jank
+:jank-grouped-passed
++ script/jank run test/jank/block_counts.jank
+:jank-block-counts-passed
++ script/jank run test/jank/postings.jank
+:jank-postings-passed
++ script/jank run test/jank/probe_leaf.jank
+:jank-probe-leaf-passed
++ script/jank run test/jank/many_columns.jank
+:jank-many-columns-passed
++ script/jank run test/jank/many_count.jank
+:jank-many-count-passed
++ script/jank run test/jank/spill.jank
+:jank-spill-passed
++ script/jank run test/jank/group_spill.jank
+:jank-group-spill-passed
++ script/jank run test/jank/top_k.jank
+:jank-top-k-passed
++ script/jank run test/jank/external_sort.jank
+external sort passed
++ script/jank run test/jank/spill_codec.jank
+spill codec passed
++ script/jank run test/jank/join_spill.jank
+:jank-join-spill-passed

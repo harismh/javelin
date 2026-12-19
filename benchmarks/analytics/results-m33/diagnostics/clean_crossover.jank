@@ -1,0 +1,81 @@
+(ns clean-crossover
+  (:require [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.query.group-count :as groups]
+            [javelin.query.group-access :as access]))
+(def n 5000)
+(def sizes [128 256 384 512 768 1024])
+(defn cohort [n] (keyword (str "cohort" n)))
+(defn query-for [k filtered?]
+  {:find '[?genre (count ?c)]
+   :where (into [[(list 'idoc-match '$ :movie/doc {k true}) '[[?e _ _]]]]
+                (if filtered? w/filtered-groups w/groups))})
+(defn want [data size filtered?]
+  (into #{} (frequencies
+             (keep (fn [{:keys [credit/movie credit/year]}]
+                     (when (and (<= movie size) (or (not filtered?) (>= year 2005)))
+                       (get-in data [:movies movie :movie/genre])))
+                   (vals (:credits data))))))
+(defn observe! [db name query expected limit iteration]
+  (binding [groups/*point-root-limit* limit]
+    (let [[got dt] (w/measure #(w/actual db query))]
+      (w/check expected got [:crossover name limit iteration])
+      (w/emit {:phase :sample :shape name :limit limit :iteration iteration :ns dt :matches (count got)}))))
+(defn trace! [db name query expected limit]
+  (binding [groups/*point-root-limit* limit]
+    (let [trace (volatile! nil)
+          got (binding [access/*trace* trace] (w/actual db query))]
+      (w/check expected got [:crossover-trace name limit])
+      (w/emit (merge {:phase :trace :shape name :limit limit} @trace)))))
+(defn sample! [db name query expected]
+  (doseq [limit [0 1024]]
+    (binding [groups/*point-root-limit* limit]
+      (w/check expected (w/actual db query) [:crossover-warm name limit])))
+  (dotimes [i 12]
+    (doseq [limit (if (even? i) [0 1024] [1024 0])]
+      (observe! db name query expected limit i)))
+  (doseq [limit [0 1024]] (trace! db name query expected limit)))
+(defn fixture []
+  (let [data (w/fixture n)]
+    (assoc data :movies
+      (reduce-kv
+       (fn [out eid row]
+         (assoc out eid (update row :movie/doc
+                           (fn [document]
+                             (reduce (fn [doc size]
+                                       (assoc doc (cohort size) (<= eid size)))
+                                     document sizes)))))
+       {} (:movies data)))))
+(defn batch! [conn rows]
+  (doseq [from (range 0 (count rows) 500)]
+    (d/transact! conn (subvec rows from (min (count rows) (+ from 500))))))
+(defn clean-control! [path data]
+  (d/with-conn [conn (d/create-conn path w/typed w/options)]
+    (d/with-conn [seed (d/create-conn nil w/typed)]
+      (batch! seed (mapv #(get-in data [:studios (+ n 1 %)]) (range 16)))
+      (batch! seed
+        (mapv (fn [eid]
+                (update (dissoc (get-in data [:movies eid]) :movie/vector :movie/doc)
+                        :movie/title
+                        (fn [title]
+                          (reduce (fn [out size]
+                                    (if (<= eid size) (str out " cohortterm" size) out))
+                                  title sizes))))
+              (range 1 (inc n))))
+      (batch! seed (reduce (fn [out eid]
+                            (reduce (fn [out j] (conj out (get-in data [:credits (w/credit-id n eid j)])))
+                                    out (range (inc (mod eid 4))))) [] (range 1 (inc n))))
+      (let [dir (str path "-columns")]
+        (d/fill-transactional-columns! conn dir (d/export-columns! @seed dir))))
+    (let [db @conn]
+      (w/emit {:phase :fixture :shape :clean :facts (d/count-datoms db nil nil nil)})
+      (doseq [size sizes filtered? [false true]]
+        (let [search [(list 'fulltext '$ :movie/title (str "cohortterm" size) {:top 1024}) '[[?e _ _]]]
+              q {:find '[?genre (count ?c)] :where (into [search] (if filtered? w/filtered-groups w/groups))}
+              ids (w/actual db {:find '[?e] :where [search]})]
+          (w/check (into #{} (map vector (range 1 (inc size)))) ids [:clean-root size])
+          (sample! db (keyword (str (if filtered? "clean-filtered-" "clean-count-") size))
+                   q (want data size filtered?)))))))
+(defn -main [path]
+  (clean-control! path (fixture))
+  (w/emit {:phase :passed}))

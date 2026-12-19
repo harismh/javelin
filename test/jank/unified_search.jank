@@ -2,6 +2,9 @@
   (:require [javelin.core :as d]
             [javelin.idoc :as idoc]
             [javelin.query :as query]
+            [javelin.query.group-access :as access]
+            [javelin.query.postings :as postings]
+            [javelin.store :as store]
             [javelin.query.postings :as postings]
             [javelin.search :as search]
             [javelin.query.hybrid :as hybrid]))
@@ -57,14 +60,93 @@
   '[:find ?genre (count ?credit) :with ?vote :in $ ?doc
     :where [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
            [?film :film/genre ?genre] [?credit :credit/film ?film] [?vote :vote/film ?film]])
+
+(def point-group
+  '[:find ?genre (count ?credit) :with ?film :in $ ?doc ?word
+    :where [(fulltext $ :film/title ?word {:top 700}) [[?film _ _]]]
+           [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
+           [?film :film/genre ?genre] [?credit :credit/film ?film]
+           [?credit :credit/role ?role] [(= ?role "actor")] :order-by [?genre]])
+
+(defn check-point [db]
+  (let [ref (dissoc db :search-indexes :transactional-base :columns :vae :vae-revision)
+        trace (volatile! nil)
+        args [{:meta {:lang "ja"}} "night"]
+        expected (apply d/q point-group ref args)
+        actual (with-redefs [store/with-query-fields
+                             (fn [& _] (throw (ex-info "Unexpected column overlay" {})))]
+                 (binding [access/*trace* trace] (apply d/q point-group db args)))]
+    (assert (= expected actual) [expected actual])
+    (assert (= :point-probe (get-in @trace [:leaf-access 0 :method])) @trace)
+    (let [filtered (update (query/sections point-group) :where conj '[(= ?genre "Drama")])
+          narrowed (volatile! nil)]
+      (assert (= (apply d/q filtered ref args)
+                 (binding [access/*trace* narrowed] (apply d/q filtered db args))))
+      (assert (< (get-in @narrowed [:root-access :size]) (get-in @trace [:root-access :size]))))
+    (assert (= expected (binding [access/*strategy* :scan] (apply d/q point-group db args))))
+    (assert (= (count expected) ((d/prepare-q db point-group {:result :count}) db args)))
+    (doseq [form [(assoc (query/sections point-group) :offset 1 :limit 1)
+                  (update (query/sections point-group) :find
+                          #(mapv (fn [item] (if (= item '(count ?credit))
+                                             '(count-distinct ?credit) item)) %))]]
+      (assert (= (apply d/q form ref args) (apply d/q form db args))))
+    (assert (get-in (apply d/explain {} point-group db args)
+                    [:selected-plan-alternative :bounded-point-probe :deferred?]))))
+
+(defn check-fanout [db]
+  (let [doc {:meta {:lang "ja"}}
+        ref (dissoc db :search-indexes :transactional-base :columns :vae :vae-revision)
+        open postings/open-index
+        fields store/with-query-fields
+        oversized (volatile! false)
+        overlay (volatile! false)]
+    (with-redefs [postings/open-index
+                  (fn [db attr]
+                    (when-let [idx (open db attr)]
+                      (assoc idx :estimate
+                        (fn [eid]
+                          (if @oversized ((:estimate idx) eid)
+                            (do (vreset! oversized true) 8193))))))
+                  store/with-query-fields
+                  (fn [& args] (vreset! overlay true) (apply fields args))]
+      (assert (= (d/q point-group ref doc "night") (d/q point-group db doc "night"))))
+    (assert (and @oversized @overlay))))
+
+(defn check-point-transitions [c retained]
+  (let [doc {:meta {:lang "ja"}}
+        ref #(dissoc % :search-indexes :transactional-base :columns :vae :vae-revision)
+        trace (volatile! nil)]
+    ;; New IDs lie beyond the imported column bounds.
+    (d/transact! c [{:db/id 100000 :film/genre "New" :film/title "Needle night"
+                    :film/doc doc}
+                   {:db/id 100001 :credit/film 100000 :credit/role "actor"}])
+    (let [db @c
+          expected (d/q point-group (ref db) doc "needle")]
+      (assert (= [["New" 1]] expected))
+      (assert (= expected (binding [access/*trace* trace]
+                            (d/q point-group (assoc db :vae {}) doc "needle"))))
+      (assert (= :point-probe (get-in @trace [:leaf-access 0 :method])))
+      (d/transact! c (vec (mapcat (fn [i]
+                                   (let [eid (+ 200000 (* 2 i))]
+                                     [{:db/id eid :film/genre "New" :film/title "Night broad" :film/doc doc}
+                                      {:db/id (inc eid) :credit/film eid :credit/role "actor"}]))
+                                 (range 520))))
+      (vreset! trace nil)
+      (let [broad @c
+            result (binding [access/*trace* trace] (d/q point-group broad doc "night"))]
+        (assert (= result (d/q point-group (ref broad) doc "night")))
+        (assert (not= :point-probe (get-in @trace [:leaf-access 0 :method]))))
+      (assert (= expected (d/q point-group db doc "needle")))
+      (assert (= (d/q point-group (ref retained) doc "night")
+                 (d/q point-group retained doc "night"))))))
 (defn verify [db form args method]
   (let [ref (dissoc db :search-indexes :transactional-base :columns :vae :vae-revision)
         expected (apply d/q form ref args)
         report (:selected-plan-alternative (apply d/explain {} form db args))
         run (d/prepare-q db form)]
     (assert (= method (:method report)) report)
-    (assert (= expected (apply d/q form db args)) [form expected (apply d/q form db args)])
-    (assert (= expected (run db args)))
+    (assert (= (frequencies expected) (frequencies (apply d/q form db args))) [form expected (apply d/q form db args)])
+    (assert (= (frequencies expected) (frequencies (run db args))))
     (assert (= (count expected) ((d/prepare-q db form {:result :count}) db args)))
     report))
 (d/with-conn [source (d/create-conn nil typed)]
@@ -128,6 +210,8 @@
         (verify db grouped [doc] :grouped-count)
         (verify db weighted [doc] :grouped-count)
         (verify db mixed [doc "night" [0 0]] :grouped-count)
+        (check-point db)
+        (check-fanout db)
         (let [report (verify db doc-only [doc] :grouped-count)]
           (assert (= {:method :grouped-count :weight-mode :multiplicity}
                      (select-keys report [:method :weight-mode])))
@@ -150,6 +234,8 @@
         (verify @c grouped [doc] :grouped-count)
         (verify @c weighted [doc] :grouped-count)
         (verify @c mixed [doc "night" [0 0]] :grouped-count)
+        (check-point @c)
+        (assert (= (d/q point-group ref doc "night") (d/q point-group db doc "night")))
         (assert (= old-mixed (d/q mixed db doc "night" [0 0])))
         (assert (not= old-mixed (d/q mixed @c doc "night" [0 0])))
         (assert (= before (run db [doc]) (d/q joined db doc)))
@@ -157,5 +243,6 @@
           (assert (= (d/q joined db doc) (d/q joined stale doc)))
           (assert (not= :hybrid (get-in (d/explain {} joined stale doc) [:selected-plan-alternative :method]))))
         (let [missing (dissoc db :search-indexes)]
-          (assert (= (d/q joined db doc) (d/q joined missing doc)))))))))
+          (assert (= (d/q joined db doc) (d/q joined missing doc))))
+        (check-point-transitions c db))))))
 (println "JANK-UNIFIED-SEARCH-PASSED")

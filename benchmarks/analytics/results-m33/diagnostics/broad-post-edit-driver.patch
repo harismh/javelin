@@ -1,0 +1,8 @@
+--- a/unified_search.cljc
++++ b/unified_search.cljc
+@@ -239 +239,4 @@
+-    (compare-engine phase (:name item) #(run-query db data phase iterations item))))
++    (compare-engine phase (:name item)
++      #(run-query db data phase
++         (if (and (= :updated phase) (= :doc-broad-group (:name item))) 12 iterations)
++         item))))

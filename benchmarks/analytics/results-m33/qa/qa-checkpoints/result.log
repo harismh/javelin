@@ -1,0 +1,36 @@
++ script/jank run test/jank/checkpoint.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/checkpoint
+:jank-checkpoint-passed
++ script/jank run test/jank/journal_columns.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/journal_columns
+:jank-journal-columns-passed
++ script/jank run test/jank/journal_writer.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/journal_writer
+:jank-journal-writer-passed
++ script/jank run test/jank/recovery_workloads.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/recovery_workloads
+:jank-recovery-workloads-passed
++ script/jank run test/jank/journal_segments.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/journal_segments
+:journal-segments-passed
++ script/jank run test/jank/journal_archives.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/journal_archives
+:jank-journal-archives-passed
++ script/jank run test/jank/replica_bootstrap.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_bootstrap
+:jank-replica-bootstrap-passed
++ script/jank run test/jank/replica_replay.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_replay
+:jank-replica-replay-passed
++ script/jank run test/jank/replica.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica
+:replica-passed
++ script/jank run test/jank/replica_incremental.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_incremental
+:replica-incremental-passed
++ script/jank run test/jank/replica_retention.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_retention
+:replica-retention-passed
++ script/jank run test/jank/replica_cursor.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_cursor
+:replica-cursor-passed
++ script/jank run test/jank/store_isolation.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/store_isolation
+:store-isolation-passed
++ script/jank run test/jank/replica_batch.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_batch
+:replica-batch-passed
++ script/jank run test/jank/replica_columns.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_columns
+:replica-columns-passed
++ script/jank run test/jank/replica_pressure.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_pressure
+:replica-pressure-passed
++ script/jank run test/jank/replica_pressure_limits.jank -- /benchmark-tmp/javelin-jank-bchvqm7_/replica_pressure_limits
+{:checkpoint-lsn 2, :recovered-lsn 3, :minimum-bytes 16384, :local-map-bytes 1228800, :wal-body-bytes 1049600, :pool-bytes 1048580, :scenario :existing, :page-bytes 16384, :tail-bytes 65536}
+{:checkpoint-lsn 2, :recovered-lsn 4, :minimum-bytes 65537, :local-map-bytes 1228800, :wal-body-bytes 1050689, :pool-bytes 1048580, :scenario :late, :page-bytes 16384, :tail-bytes 65536}
+:replica-pressure-limits-passed

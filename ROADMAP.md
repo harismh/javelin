@@ -94,6 +94,7 @@ M29 [indexes transactional documents](#m29-index-transactional-documents).
 M30 [saves document postings](#m30-save-document-postings).
 M31 [reduces document index allocation](#m31-reduce-document-index-allocation).
 M32 [unifies search and analytical execution](#m32-unified-search-and-analytical-execution).
+M33 [bounds selective grouped counts](#m33-bounded-selective-grouped-counts).
 
 ## M0 Measure contention
 
@@ -809,6 +810,27 @@ probes is a possible contributor. The study did not time individual stages.
 
 See [ADR-0044](doc/adr/0044-unified-search-and-analytics.md) and the
 [M32 study](benchmarks/analytics/M32.md).
+
+## M33 Bounded selective grouped counts
+
+Reduce small search-selected groups through snapshot-scoped point reads and
+exact incoming postings before preparing a full column overlay. Reuse the
+grouped count-basis proof and equality narrowing. Bound root and child work
+and retain the block path for broad or unsupported queries.
+
+The clean-column crossover favored point reads through 512 roots in the
+tested count-only and filtered cases. Filtered probes lost their advantage
+at 768 roots. The mixed replacement workload also favored the selective
+path by avoiding full replacement inspection and patch derivation.
+
+At 5,000 films, text/document grouping fell from 21.422 to 1.491 ms and
+filtered vector/document grouping from 28.954 to 4.766 ms. Ranked grouping
+fell from 21.273 to 1.529 ms, and three-search grouping from 25.991 to
+4.344 ms. Broad document grouping retained the block path and measured
+86.445 and 78.671 ms. At 1,000 films it measured 8.399 and 8.523 ms.
+
+See [ADR-0045](doc/adr/0045-bounded-grouped-point-probes.md) and the
+[M33 study](benchmarks/analytics/M33.md).
 
 ## How to evaluate a change
 

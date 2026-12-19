@@ -184,7 +184,7 @@
                 {:actual (:count db) :expected (:facts transactional-base)})
       (f db (= revision (:revision transactional-base))))))
 
-(defn with-probes
+(defn with-probe-view
   "Probe only the requested entities. A replacement shadows the entire base
    row, even for an absent attribute or a deleted entity. The caller supplies
    the immutable rows from the same published revision."
@@ -200,11 +200,14 @@
                               (let [present? (some? (lmdb/borrowed txn (str "e/" eid)))]
                                 (vswap! changed assoc eid present?)
                                 present?)))]
-            (f (fn [eid attr]
+            (f db (fn [eid attr]
                  (if (and (not clean?) (replaced? eid))
                    (first (get (get entities eid) attr))
                    (when-let [col (get columns attr)]
                      (columns/cell-at pool col eid)))))))))))
+
+(defn with-probes [txn header entities f]
+  (with-probe-view txn header entities (fn [_ probe] (f probe))))
 
 (defn with-fields
   "Borrow a private typed projection for a grouped join. Unrelated search

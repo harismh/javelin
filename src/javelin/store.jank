@@ -197,6 +197,15 @@
                                     (when-not (and @active (owner?))
                                       (throw (ex-info "Column probe outside its reader scope" {})))
                                     (probe eid attr)))))]
+                  (= :group-probes mode)
+                  [:result (transactional/with-probe-view txn h (:entities lease)
+                             (fn [raw probe]
+                               (f (with-meta (merge h raw (:indexes lease))
+                                    {::scope active ::column-owner? owner?})
+                                  (fn [eid attr]
+                                    (when-not (and @active (owner?))
+                                      (throw (ex-info "Column probe outside its reader scope" {})))
+                                    (probe eid attr)))))]
                   :else
                   (or (transactional/with-snapshot txn h
                         (fn [raw]
@@ -874,7 +883,7 @@
                           ;; from another connection dereference or the caller.
                           {:handle handle :scopes scopes :replica-id replica-id
                            :entities (:entities published)
-                           :indexes (when (set? mode)
+                           :indexes (when (or (set? mode) (= :group-probes mode))
                                       (select-keys published [:ave :vae :vae-revision]))}))))))]
     (if lease
       (let [[status x] (with-column-lease lease
@@ -899,6 +908,11 @@
    The callback must consume its probes before returning."
   [database fallback f]
   (with-current-columns database :probes fallback f))
+
+(defn with-group-probes
+  "Run a bounded grouped query with snapshot-checked metadata and point reads."
+  [database fallback f]
+  (with-current-columns database :group-probes fallback f))
 
 (defn- vector-backlog-error [detail]
   (ex-info "Vector maintenance required before accepting these edits"

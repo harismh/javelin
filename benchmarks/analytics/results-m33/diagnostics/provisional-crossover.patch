@@ -1,0 +1,145 @@
+--- a/src/javelin/query/group_count.jank
++++ b/src/javelin/query/group_count.jank
+@@ -18 +18 @@
+-(def ^:private point-root-limit 512)
++(def ^:dynamic *point-root-limit* 256)
+@@ -20 +19,0 @@
+-(def ^:private point-filtered-child-limit 2048)
+@@ -24,37 +22,0 @@
+-(defn- point-shape
+-  [db {:keys [root tree group-fields]}]
+-  (let [{:keys [nodes edges]} tree
+-        [[child ref parent]] edges
+-        child-node (get nodes child)
+-        root-match (probe/point-matcher (get nodes root) (:columns db))
+-        child-match (when child-node (probe/point-matcher child-node (:columns db)))]
+-    (when (and (= 2 (count nodes)) (= 1 (count edges)) (= root parent)
+-               root-match child-match (= "r" (get-in db [:columns ref :type]))
+-               (every? #(or (= :db/id %) (contains? (:columns db) %)) group-fields))
+-      {:root-match root-match :child-match child-match :child-node child-node :reference ref})))
+-
+-(defn- bounded-fanout? [index ids limit]
+-  (<= (reduce (fn [n eid]
+-                (let [n (+' n ((:estimate index) eid))]
+-                  (if (> n limit) (reduced n) n)))
+-              0 ids)
+-      limit))
+-
+-(defn- child-weight [read! {:keys [child-match child-node reference]} index eid]
+-  (let [exists? (:exists-only? child-node)
+-        n (if (probe/count-only? child-node reference)
+-            ((:estimate index) eid)
+-            (reduce (fn [n child-id]
+-                      (if (child-match read! child-id)
+-                        (if exists? (reduced 1) (inc n))
+-                        n))
+-                    0 ((:ids index) eid)))]
+-    (if (and exists? (pos? n)) 1 n)))
+-
+-(defn- point-produce! [read! {:keys [root-match] :as shape} index ids group-fields add!]
+-  (doseq [eid ids :when (root-match read! eid)]
+-    (let [key (mapv #(if (= :db/id %) eid (read! eid %)) group-fields)]
+-      (when (every? some? key)
+-        (let [n (child-weight read! shape index eid)]
+-          (when (pos? n) (add! key n)))))))
+-
+@@ -62 +24,2 @@
+-  "Reduce a proven bounded incoming leaf inside the checked snapshot lease."
++  "Return a result only for a proven, bounded incoming leaf. All reads and
++   index lookups are consumed inside the checked snapshot lease."
+@@ -64,18 +27,39 @@
+-  (when-let [physical (try (plan/plan db request)
+-                           (catch cpp/jank.runtime.object_ref e
+-                             (when-not (plan/rejection e) (throw e))))]
+-    (when-let [{:keys [child-node reference] :as shape} (point-shape db physical)]
+-      (let [selection (access/point-selection db (get-in physical [:tree :nodes (:root physical)])
+-                                               (:ranked request) ids point-root-limit)
+-            ids (:ids selection)
+-            limit (if (probe/count-only? child-node reference)
+-                    point-child-limit point-filtered-child-limit)]
+-        (when-let [index (postings/open-index db reference)]
+-          (when (bounded-fanout? index ids limit)
+-            (when access/*trace*
+-              (vreset! access/*trace* (access/point-report selection reference)))
+-            [:result
+-             (finish request count?
+-               #(grouped/reduce-groups
+-                  (partial point-produce! read! shape index ids (:group-fields physical))
+-                  %1 %2))]))))))
++  (when-let [{:keys [root tree group-fields]} (try (plan/plan db request)
++                                                  (catch cpp/jank.runtime.object_ref e
++                                                    (when-not (plan/rejection e) (throw e))))]
++    (let [{:keys [nodes edges]} tree
++          [[child ref parent]] edges
++          root-match (probe/point-matcher (get nodes root) (:columns db))
++          child-node (get nodes child)
++          child-match (when child-node (probe/point-matcher child-node (:columns db)))]
++      (when (and (= 2 (count nodes)) (= 1 (count edges)) (= root parent)
++                 root-match child-match (= "r" (get-in db [:columns ref :type]))
++                 (every? #(or (= :db/id %) (contains? (:columns db) %)) group-fields))
++        (when-let [index (postings/open-index db ref)]
++          ;; Bound total fan-out before reading any child rows or emitting groups.
++          (when (<= (reduce (fn [n eid]
++                              (let [n (+' n ((:estimate index) eid))]
++                                (if (> n point-child-limit) (reduced n) n)))
++                            0 ids)
++                    point-child-limit)
++            (let [produce!
++                  (fn [add!]
++                    (doseq [eid ids :when (root-match read! eid)]
++                      (let [key (mapv #(if (= :db/id %) eid (read! eid %)) group-fields)]
++                        (when (every? some? key)
++                          (let [n (if (probe/count-only? child-node ref)
++                                    ((:estimate index) eid)
++                                    (reduce (fn [n child-id]
++                                              (if (child-match read! child-id)
++                                                (if (:exists-only? child-node)
++                                                  (reduced 1) (inc n))
++                                                n))
++                                            0 ((:ids index) eid)))
++                                n (if (and (:exists-only? child-node) (pos? n)) 1 n)]
++                            (when (pos? n) (add! key n)))))))]
++              (when access/*trace*
++                (vreset! access/*trace* {:root-access {:source (if (some :top (get-in request [:ranked :reports]))
++                                                                :ranked :document)
++                                                     :size (count ids)}
++                                         :leaf-access [{:reference ref :method :point-probe}]}))
++              [:result (finish request count? #(grouped/reduce-groups produce! %1 %2))])))))))
+@@ -91,4 +75,7 @@
+-(defn- describe [db {:keys [tree root mode aggregate group-fields exists-only ranked] :as plan} leaves access point-enabled?]
+-  (let [shape (when (and point-enabled? ranked) (point-shape db plan))
+-        point? (and shape (postings/available? db (:reference shape)))
+-        ref (:reference shape)
++(defn- describe [db {:keys [tree root mode aggregate group-fields exists-only ranked] :as plan} leaves access]
++  (let [edges (:edges tree)
++        [[child ref parent]] edges
++        point? (and ranked (= 2 (count (:nodes tree))) (= 1 (count edges))
++                    (= root parent) (postings/available? db ref)
++                    (probe/point-matcher (get-in tree [:nodes root]) (:columns db))
++                    (probe/point-matcher (get-in tree [:nodes child]) (:columns db)))
+@@ -101 +88 @@
+-                 point? (assoc :bounded-point-probe {:root-limit point-root-limit
++                 point? (assoc :bounded-point-probe {:root-limit *point-root-limit*
+@@ -103 +89,0 @@
+-                                                     :filtered-child-limit point-filtered-child-limit
+@@ -155,3 +141 @@
+-                            [:result (describe db physical leaves selected
+-                                       (and (not (:columns database)) (not= :scan access/*strategy*)
+-                                            (some? (store/connection database))))]
++                            [:result (describe db physical leaves selected)]
+@@ -167 +151 @@
+-                           (<= (count ids) point-root-limit) (not= :scan access/*strategy*))
++                           (<= (count ids) *point-root-limit*) (not= :scan access/*strategy*))
+--- a/src/javelin/query/group_access.jank
++++ b/src/javelin/query/group_access.jank
+@@ -100,10 +99,0 @@
+-(defn point-selection
+-  "Narrow completed search IDs with the same exact equality posting as the
+-   block planner. The caller still checks remaining root predicates."
+-  [db node ranked hits limit]
+-  (select-roots db node ranked hits false limit))
+-
+-(defn point-report [selection reference]
+-  {:root-access (dissoc selection :ids)
+-   :leaf-access [{:reference reference :method :point-probe}]})
+-

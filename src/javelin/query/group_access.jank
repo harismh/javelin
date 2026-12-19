@@ -97,6 +97,16 @@
 
       :else {:source :all})))
 
+(defn point-selection
+  "Narrow completed search IDs with the same exact equality posting as the
+   block planner. The caller still checks remaining root predicates."
+  [db node ranked hits limit]
+  (select-roots db node ranked hits false limit))
+
+(defn point-report [selection reference]
+  {:root-access (dissoc selection :ids)
+   :leaf-access [{:reference reference :method :point-probe}]})
+
 (defn- weighted-work [index ids seek-cost count-only? scan-rows]
   (let [seeks (*' (count ids) seek-cost)]
     (if count-only? seeks

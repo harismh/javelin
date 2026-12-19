@@ -1,0 +1,24 @@
++ /opt/homebrew/opt/python@3.15/bin/python3.15 test/jank/recovery.py --binary $REPO/target/jank/m33/luna/qa/recovery/recovery-driver
+Verified 96 abrupt exits, damaged segments and repeated restores
++ script/jank run test/jank/sparse.jank -- /benchmark-tmp/javelin-jank-082i1d5w/sparse
+JANK-SPARSE-PASSED
++ script/jank run test/jank/history.jank -- /benchmark-tmp/javelin-jank-082i1d5w/history
+JANK-HISTORY-PASSED
++ script/jank run test/jank/reduction.jank -- /benchmark-tmp/javelin-jank-082i1d5w/columns
+JANK-REDUCTION-PASSED 31
++ /opt/homebrew/opt/python@3.15/bin/python3.15 test/jank/remote.py
+JANK-REMOTE-PASSED
++ script/jank run examples/jank/sales.jank -- seed /benchmark-tmp/javelin-jank-082i1d5w/sales
++ script/jank run examples/jank/sales.jank -- check /benchmark-tmp/javelin-jank-082i1d5w/sales examples/jank/sales17.edn
+{:facts 54, :rows [[6 "Customer-3" 12] [10 "Customer-1" 16] [14 "Customer-2" 20] [18 "Customer-3" 24]]}
++ /opt/homebrew/opt/python@3.15/bin/python3.15 test/jank/columns.py
+14 facts
+14 facts
+:jank-column-checks-passed
++ script/jank run test/jank/job.jank -- $REPO/test/reference/job/expected.edn
+JANK-JOB-PASSED 113 POPULATED-NONEMPTY 26
++ script/jank run test/jank/job_store.jank -- $REPO/test/reference/job/expected.edn /benchmark-tmp/javelin-jank-082i1d5w/job
+JANK-JOB-PASSED 113 POPULATED-NONEMPTY 26
+JANK-JOB-PASSED 113 POPULATED-NONEMPTY 26
+JANK-JOB-PASSED 113 POPULATED-NONEMPTY 26
+JANK-JOB-OVERLAY-PASSED 113

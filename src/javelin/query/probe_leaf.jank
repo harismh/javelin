@@ -78,6 +78,26 @@
   (let [attrs (:attrs node)]
     (mapv #(predicate attrs cols %) (:filters node))))
 
+(defn point-matcher
+  "Compile a real node for exact entity point reads. Bounds from a physical
+   base cannot constrain replacement-only entities."
+  [node cols]
+  (let [attrs (:attrs node)
+        tests (predicates node cols)]
+    (when (and (not (:synthetic? node)) (seq attrs)
+               (every? #(and (not (get-in cols [% :many?]))
+                             (contains? #{"l" "r" "s"} (get-in cols [% :type]))) attrs)
+               (every? some? tests))
+      (fn [probe eid]
+        (let [cache (volatile! {})
+              read (fn [attr]
+                     (if (contains? @cache attr) (get @cache attr)
+                       (let [v (probe eid attr)]
+                         (vswap! cache assoc attr v)
+                         v)))]
+          (and (every? #(some? (read %)) attrs)
+               (every? #(% read) tests)))))))
+
 (defn eligible?
   "Whether a lowered real incoming leaf can be probed without changing its predicates."
   [node ref-attr cols]
