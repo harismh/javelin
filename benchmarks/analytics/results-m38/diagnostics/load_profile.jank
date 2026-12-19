@@ -1,0 +1,85 @@
+(ns load-profile
+  "Measure original unified-search ingestion with nested engine stage timers."
+  (:require [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.transaction :as tx]
+            [javelin.index :as index]
+            [javelin.wal :as wal]
+            [javelin.columns.ingest :as ingest]
+            [javelin.columns.transactional :as transactional]
+            [javelin.search.snapshot :as snapshot]
+            [javelin.search.fulltext :as text]
+            [javelin.search.idoc :as idoc]
+            [javelin.search.vector-index :as vectors]
+            [javelin.search.generation :as generation]))
+
+(def ^:dynamic *stage* :outside)
+(defn observed [events label f]
+  (fn [& args]
+    (let [[result duration] (w/measure #(apply f args))]
+      (vswap! events conj
+              (cond-> {:scope *stage* :stage label :ns duration}
+                (= label :vector-compact)
+                (assoc :before-nodes (count (:values (first args)))
+                       :pending-edits (count (:delta (first args)))
+                       :after-nodes (count (:values result))
+                       :after-overlay (count (:delta result)))
+                (= label :vector-update)
+                (assoc :after-nodes (count (:values result))
+                       :after-overlay (count (:delta result)))))
+      result)))
+
+(defn observe! [conn path n data]
+  (let [events (volatile! [])
+        transact d/transact!
+        export d/export-columns!
+        fill d/fill-transactional-columns!
+        [result ns]
+        (with-redefs [d/transact! (fn [target rows]
+                                    (binding [*stage* (if (identical? target conn) :search-rows :typed-rows)]
+                                      ((observed events :transact (fn [] (transact target rows nil))))))
+                      d/export-columns! (fn [db directory]
+                                          (binding [*stage* :export]
+                                            ((observed events :columns-export export) db directory)))
+                      d/fill-transactional-columns! (fn [target directory expected]
+                                                      (binding [*stage* :fill]
+                                                        ((observed events :columns-fill fill) target directory expected)))
+                      d/datoms (observed events :datoms d/datoms)
+                      ingest/export! (observed events :export-format ingest/export!)
+                      d/count-datoms (observed events :count-datoms d/count-datoms)
+                      store/changes (observed events :tx-changes (deref #'store/changes))
+                      store/persist-result! (observed events :persist-rows (deref #'store/persist-result!))
+                      store/materialize (observed events :materialize (deref #'store/materialize))
+                      store/publish! (observed events :publish (deref #'store/publish!))
+                      tx/apply-tx (observed events :apply-tx tx/apply-tx)
+                      index/apply-changes (observed events :apply-ave index/apply-changes)
+                      index/apply-vae (observed events :apply-vae index/apply-vae)
+                      index/persist-all! (observed events :persist-ave index/persist-all!)
+                      index/build (observed events :index-build index/build)
+                      index/build-vae (observed events :build-vae index/build-vae)
+                      wal/transact-growing (observed events :wal-growing wal/transact-growing)
+                      wal/transact (observed events :wal-transact wal/transact)
+                      transactional/stage! (observed events :typed-stage transactional/stage!)
+                      snapshot/advance (observed events :search-advance snapshot/advance)
+                      text/build (observed events :text-build text/build)
+                      text/apply-updates (observed events :text-update text/apply-updates)
+                      idoc/build (observed events :idoc-build idoc/build)
+                      idoc/apply-updates (observed events :idoc-update idoc/apply-updates)
+                      vectors/build (observed events :vector-build vectors/build)
+                      vectors/apply-updates (observed events :vector-update vectors/apply-updates)
+                      vectors/compact (observed events :vector-compact vectors/compact)
+                      generation/advance! (observed events :persist-search generation/advance!)]
+          (w/measure #(w/ingest! conn path n data)))]
+    (doseq [event @events] (w/emit event))
+    (w/emit {:stage :load :ns ns :rows n})))
+
+(defn -main [path size]
+  (let [n (parse-long size)
+        data ((deref #'w/oracle-state) (w/fixture n))]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (observe! conn path n data)
+      (assert (= (+ (* 6 n) 16 (* 2 (count (:credits data)))) (d/count-datoms @conn nil nil nil)))
+      (doseq [item w/scenarios]
+        (w/check (w/expected data item) (w/actual @conn (:query item)) [:load-profile (:name item)]))))
+  (w/emit {:phase :passed :rows (parse-long size)}))

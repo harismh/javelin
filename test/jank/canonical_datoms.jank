@@ -1,0 +1,84 @@
+(ns canonical-datoms-test
+  (:include "cstring")
+  (:require [javelin.core :as d]
+            [javelin.columns :as columns]
+            [javelin.columns.ingest :as ingest]
+            [javelin.columns.io :as io]
+            [javelin.index :as index]
+            [javelin.int64 :as int64]
+            [javelin.query :as query]))
+
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Canonical datoms mismatch" {:expected expected :actual actual}))))
+
+(def schema
+  {:a/text {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+   :b/raw {:db/valueType :db.type/string :db/noindex true}
+   :z/é {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+   :x/ref {:db/valueType :db.type/ref}
+   :x/flag {:db/valueType :db.type/boolean}
+   :x/key {:db/valueType :db.type/keyword :db/unique :db.unique/identity}
+   :x/double {:db/valueType :db.type/double}})
+
+(defn old-rows [db]
+  (vec (sort-by (partial index/key-of (:schema db) :eav) index/compare-keys
+                (query/facts db nil nil nil))))
+
+(defn rows [db]
+  (mapv (fn [{:keys [e a v]}] [e a v]) (d/datoms db :eav)))
+
+(defn check-files [left right]
+  (let [a (io/read-map left) b (io/read-map right)]
+    (try
+      (check (:size a) (:size b))
+      (check 0 (cpp/memcmp (cpp/unbox (:* char) (:ptr a))
+                           (cpp/unbox (:* char) (:ptr b)) (cpp/cast cpp/size_t (:size a))))
+      (finally (io/unmap! a) (io/unmap! b)))))
+
+(let [[dir] *command-line-args*
+      conn (d/create-conn nil schema)]
+  (try
+    (d/transact! conn [{:db/id 17 :a/text ["😀" "\u0000" "é" "z" "" "𐀀" "a"]
+                       :b/raw "raw" :z/é [int64/maximum int64/minimum -1 0 1]
+                       :x/ref 4294967297 :x/flag false :x/key :a/😀 :x/double -1.25}
+                      {:db/id 1 :a/text ["b" "a"] :x/key :other :x/double 0.0}
+                      {:db/id 4294967297 :b/raw "zürich" :x/flag true}
+                      {:db/id 9007199254740992 :b/raw "even"}
+                      {:db/id 9007199254740993 :b/raw "odd"}])
+    (let [before (d/db conn)
+          expected (old-rows before)]
+      ;; Prove the unfiltered typed snapshot took the component-order path.
+      (check expected (with-redefs [index/key-of (fn [& _] (throw (ex-info "Unexpected full key sort" {})))]
+                        (rows before)))
+      (let [schema (select-keys (:schema before) [:a/text :b/raw :z/é :x/ref :x/double])
+            expected (filterv (fn [[_ a]] (contains? schema a)) expected)
+            file1 (str dir "/old.bin") manifest1 (str dir "/old.tsv")
+            file2 (str dir "/new.bin") manifest2 (str dir "/new.tsv")]
+        (ingest/write-facts! file1 manifest1 schema
+          (map (fn [[e a v]] {:e e :a a :v v :added true}) expected))
+        (ingest/write-facts! file2 manifest2 schema
+          (filter (fn [{:keys [a]}] (contains? schema a)) (d/datoms before :eav)))
+        (check-files file1 file2)
+        (check-files manifest1 manifest2)
+        (check expected (columns/reduce-facts file1 manifest1 conj []))
+        (check expected (columns/reduce-facts file2 manifest2 conj [])))
+      (d/transact! conn [[:db/add 17 :a/text "new"] [:db/retract 17 :a/text "z"]
+                         [:db/add 1 :b/raw "changed"]])
+      (check expected (rows before))
+      (check (old-rows (d/db conn)) (rows (d/db conn)))
+      (check (filter #(= 17 (first %)) expected)
+             (map (fn [{:keys [e a v]}] [e a v]) (d/datoms before :eav 17))))
+    (finally (d/close conn))))
+
+(let [schema {:thing/data {:db/valueType :db.type/edn}
+              :thing/tuple {:db/valueType :db.type/tuple
+                            :db/tupleTypes [:db.type/long :db.type/string]}}
+      conn (d/create-conn nil schema)]
+  (try
+    (d/transact! conn [{:db/id 1 :thing/data {:a [1 2]} :thing/tuple [-1 "é"]}
+                       {:db/id 2 :thing/data ["😀"] :thing/tuple [2 "z"]}])
+    (let [db (d/db conn)]
+      (check (old-rows db) (rows db)))
+    (finally (d/close conn))))
+(prn :canonical-datoms-passed)

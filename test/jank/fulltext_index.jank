@@ -1,7 +1,22 @@
 (ns javelin-fulltext-index-checks
   (:require [javelin.query :as query]
+            [javelin.search.analyzer :as analyzer]
             [javelin.search.fulltext :as text]
             [javelin.search.ranked-text :as ranked]))
+
+;; The ASCII scanner uses the same separator table and token-width limit
+;; as the Unicode analyzer. Check all byte values in the fast domain.
+(let [reference (deref #'analyzer/unicode-tokens)]
+  (doseq [code (range 128)]
+    (let [word (str "Aa" (char code) "Zz")]
+      (assert (= (vec (reference word)) (vec (analyzer/tokens word))) code)))
+  (doseq [word ["" "the THE cat-cat+Dog" "İSTANBUL ΟΣ 𐐀, a Cat cat"
+                "A B word" "北京 CAFÉ"
+                (str (apply str (repeat 127 "A")) " " (apply str (repeat 128 "B")) " CAT")
+                (str (apply str (repeat 129 "x")) "/Fox")
+                (str (apply str (repeat 65532 "x")) " Cat")
+                (str (apply str (repeat 65533 "x")) " Cat")]]
+    (assert (= (vec (reference word)) (vec (analyzer/tokens word))) word)))
 
 (def attr :doc/body)
 (def schema {attr {:db/valueType :db.type/string

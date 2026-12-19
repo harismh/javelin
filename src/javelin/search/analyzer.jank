@@ -1,4 +1,6 @@
 (ns javelin.search.analyzer
+  (:include "cstdint" "jtl/immutable_string.hpp" "jank/runtime/core/make_box.hpp"
+            "jank/runtime/obj/persistent_vector.hpp")
   (:require [clojure.string :as str]))
 
 (def ^:private punctuation
@@ -16,7 +18,49 @@
 (defn- utf16-width [character]
   (if (> (long character) 65535) 2 1))
 
-(defn tokens [text]
+(def ^:private ascii-separators
+  (reduce (fn [masks code]
+            (if (separator? (char code))
+              (update masks (quot code 64) bit-or (bit-shift-left 1 (mod code 64)))
+              masks))
+          [0 0] (range 128)))
+
+(cpp/raw "
+namespace javelin_ascii_analyzer {
+inline jank::runtime::object_ref tokens(jtl::immutable_string const &text, uint64_t lo, uint64_t hi) {
+  using namespace jank::runtime;
+  auto p = reinterpret_cast<unsigned char const *>(text.data());
+  auto size = text.size();
+  // Keep the eager token vector bounded. Very large documents use the
+  // streaming sequence analyzer below.
+  if (size > 65536) return jank_nil;
+  for (size_t i = 0; i < size; ++i) {
+    if (p[i] >= 128) return jank_nil;
+  }
+  auto separator = [lo,hi](unsigned char c) {
+    return ((c < 64 ? lo : hi) >> (c & 63)) & 1;
+  };
+  obj::persistent_vector::value_type out;
+  size_t i = 0;
+  while (i < size) {
+    while (i < size && separator(p[i])) ++i;
+    auto start = i;
+    while (i < size && !separator(p[i])) ++i;
+    auto n = i - start;
+    if (n && n < 128) {
+      char word[127];
+      for (size_t j = 0; j < n; ++j) {
+        auto c = p[start+j];
+        word[j] = char(c >= 'A' && c <= 'Z' ? c + ('a'-'A') : c);
+      }
+      out = out.push_back(make_box(jtl::immutable_string_view{word,n}));
+    }
+  }
+  return make_box<obj::persistent_vector>(out);
+}
+}")
+
+(defn- unicode-tokens [text]
   (->> (seq text)
        (partition-by separator?)
        (remove #(separator? (first %)))
@@ -28,3 +72,13 @@
                      (str/lower-case (apply str word))
                      (apply str (map #(if (= 1 (utf16-width %)) (str/lower-case (str %)) %)
                                      word)))))))))
+
+(defn tokens [text]
+  ;; ASCII bytes match UTF-16 code units. Derive separators from the same
+  ;; analyzer; preserve its existing Unicode and supplementary-character
+  ;; behavior for every non-ASCII input.
+  (if (string? text)
+    (or (cpp/javelin_ascii_analyzer.tokens (cpp/cast cpp/jtl.immutable_string text)
+          (cpp/uint64_t (first ascii-separators)) (cpp/uint64_t (second ascii-separators)))
+        (unicode-tokens text))
+    (unicode-tokens text)))

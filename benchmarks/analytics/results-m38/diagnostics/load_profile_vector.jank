@@ -1,0 +1,9 @@
+(ns load-profile-vector
+  "Add actual canonical graph work to the original ingestion stage profile."
+  (:require [load-profile :as profile]
+            [unified-search :as w]
+            [javelin.search.vector-index :as vectors]))
+
+(defn -main [& args]
+  (binding [vectors/*build-trace* #(w/emit (assoc % :phase :graph-work))]
+    (apply profile/-main args)))

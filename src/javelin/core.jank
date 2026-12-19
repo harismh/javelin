@@ -631,6 +631,32 @@
     :vae [z y x]
     (throw (ex-info "Expected :eav, :ave or :vae" {:index idx}))))
 
+(def ^:private ordered-eav-types
+  #{:db.type/string :db.type/boolean :db.type/keyword :db.type/long
+    :db.type/ref :db.type/double})
+
+(defn- entity-eav [entities schema]
+  ;; EAV keys begin with a fixed-width, signed-order entity ID, followed
+  ;; by a self-delimiting attribute key and the ordered value. Sort each
+  ;; component once instead of re-encoding complete keys in the comparator.
+  (let [attrs (sort-by index/attr-key index/compare-keys (keys schema))
+        ranks (zipmap attrs (range))]
+    (persistent!
+      (reduce
+        (fn [out e]
+          (let [row (get entities e)]
+            (reduce
+              (fn [out a]
+                (let [values (get row a)
+                      values (if (< 1 (count values))
+                               (map second
+                                 (sort (fn [[left] [right]] (index/compare-keys left right))
+                                       (map (fn [v] [(index/ordered-value schema a v) v]) values)))
+                               values)]
+                  (reduce (fn [out v] (conj! out (datom e a v))) out values)))
+              out (sort-by ranks (keys row)))))
+        (transient []) (sort (keys entities))))))
+
 (defn- local-datoms [database idx components]
   (let [database (readable database)
         [e a v] (index-coordinates idx components)
@@ -639,14 +665,18 @@
     (when (> (count components) 3)
       (throw (ex-info "Expected up to three index components" {:index idx})))
     (when ave? (index/check-indexed! schema a))
-    (as-datoms
-      (or (when ave? (seek-ave database a v e))
-          (sort-by (partial index/key-of schema idx) index/compare-keys
-                   (case idx
-                     :vae (query/reference-facts database v a e)
-                     :ave (remove (fn [[_ attr]] (get-in schema [attr :db/noindex]))
-                                  (triples database e a v))
-                     :eav (triples database e a v)))))))
+    (if (and (= :eav idx) (nil? e) (nil? a) (nil? v)
+             (:entities database) (not (:scan database)) (not (:columns database))
+             (every? #(ordered-eav-types (:db/valueType % :db.type/edn)) (vals schema)))
+      (entity-eav (:entities database) schema)
+      (as-datoms
+        (or (when ave? (seek-ave database a v e))
+            (sort-by (partial index/key-of schema idx) index/compare-keys
+                     (case idx
+                       :vae (query/reference-facts database v a e)
+                       :ave (remove (fn [[_ attr]] (get-in schema [attr :db/noindex]))
+                                    (triples database e a v))
+                       :eav (triples database e a v))))))))
 
 (defn- remote-datoms [database op args]
   (mapv #(apply datom %) (apply remote/call! database op args)))

@@ -1,0 +1,139 @@
+
+# front
+signed_bounds SCRATCH
+script/jank run test/jank/transaction.jank
+script/jank run test/jank/index_build.jank
+script/jank run test/jank/generation.jank
+script/jank run test/jank/query.jank
+script/jank run test/jank/query_planner.jank
+script/jank run test/jank/scalar_count.jank
+script/jank run test/jank/projection.jank
+script/jank run test/jank/semijoin.jank
+script/jank run test/jank/branch.jank
+script/jank run test/jank/count_kernel.jank
+script/jank run test/jank/count_tree.jank
+script/jank run test/jank/grouped.jank
+script/jank run test/jank/block_counts.jank
+script/jank run test/jank/postings.jank
+script/jank run test/jank/probe_leaf.jank
+script/jank run test/jank/many_columns.jank
+script/jank run test/jank/many_count.jank
+script/jank run test/jank/spill.jank
+script/jank run test/jank/group_spill.jank
+script/jank run test/jank/top_k.jank
+script/jank run test/jank/external_sort.jank
+script/jank run test/jank/spill_codec.jank
+script/jank run test/jank/join_spill.jank
+
+# queries
+script/jank run test/jank/mask_simd.jank
+script/jank run test/jank/minimum.jank
+script/jank run test/jank/paged_minimum.jank
+script/jank run test/jank/filtered_sum.jank
+script/jank run test/jank/group_exists.jank
+script/jank run test/jank/aggregate.jank
+script/jank run test/jank/row_source.jank
+script/jank run test/jank/fused_aggregate.jank
+script/jank run test/jank/typed_spill.jank
+script/jank run test/jank/fused_rows.jank
+script/jank run test/jank/snapshot_sharing.jank
+script/jank run test/jank/csv.jank
+script/jank run test/jank/wal.jank
+script/jank run test/jank/lmdb_readers.jank
+script/jank run test/jank/writer_batch.jank
+script/jank run test/jank/search.jank
+script/jank run test/jank/idoc_query.jank
+script/jank run test/jank/fulltext_index.jank
+script/jank run test/jank/vector_index.jank
+script/jank run test/jank/vector_generation.jank
+script/jank run test/jank/vector_patch.jank
+script/jank run test/jank/vector_replay_shape.jank
+script/jank run test/jank/vector_rebase.jank
+script/jank run test/jank/vector_incremental.jank
+script/jank run test/jank/wire.jank
+script/jank run test/jank/remote_client.jank
+
+# vector
+script/jank run test/jank/kv.jank -- SCRATCH/kv
+script/jank run test/jank/kv_codec.jank -- SCRATCH/kv-codec
+script/jank run test/jank/core.jank -- SCRATCH/core
+script/jank run test/jank/canonical_datoms.jank -- SCRATCH/canonical-datoms
+script/jank run test/jank/range_concurrency.jank -- SCRATCH/range-concurrency
+script/jank run test/jank/datalog_batch.jank -- SCRATCH/datalog-batch
+script/jank run test/jank/disk_rows.jank -- SCRATCH/disk-rows
+script/jank run test/jank/reverse_index.jank -- SCRATCH/reverse-index
+script/jank run test/jank/binary_keys.jank -- SCRATCH/binary-keys
+script/jank run test/jank/search_snapshot.jank -- SCRATCH/search-snapshot
+script/jank run test/jank/idoc_index.jank -- SCRATCH/idoc-index
+script/jank run test/jank/search_persistence.jank -- SCRATCH/search-persistence
+script/jank run test/jank/vector_publication.jank -- SCRATCH/vector_publication
+script/jank run test/jank/vector_rebuild.jank -- SCRATCH/vector_rebuild
+script/jank run test/jank/vector_bounded.jank -- SCRATCH/vector_bounded
+script/jank run test/jank/vector_patches.jank -- SCRATCH/vector_patches
+script/jank run test/jank/vector_append.jank -- SCRATCH/vector_append
+script/jank run test/jank/search_hybrid.jank -- SCRATCH/search-hybrid
+script/jank run test/jank/unified_search.jank -- SCRATCH/unified-search
+
+# columns
+script/jank run test/jank/group_count.jank -- SCRATCH/group-count
+script/jank run test/jank/dense_group.jank -- SCRATCH/dense-group
+script/jank run test/jank/dense_forward.jank -- SCRATCH/dense-forward
+script/jank run test/jank/candidate_relation.jank
+script/jank run test/jank/forward_gather.jank -- SCRATCH/forward-gather
+script/jank run test/jank/measured_explain.jank -- SCRATCH/measured-explain
+script/jank run test/jank/costed_access.jank -- SCRATCH/costed-access
+script/jank run test/jank/group_access.jank -- SCRATCH/group-access
+script/jank run test/jank/many_transactions.jank -- SCRATCH/many-transactions
+script/jank run test/jank/cyclic.jank -- SCRATCH/cyclic
+script/jank run test/jank/triangle.jank -- SCRATCH/triangle
+script/jank run test/jank/pipeline.jank -- SCRATCH/pipeline
+script/jank run test/jank/compiler_plans.jank -- SCRATCH/compiler_plans
+script/jank run test/jank/compiler_properties.jank -- SCRATCH/compiler_properties
+script/jank run test/jank/project_rows.jank -- SCRATCH/project_rows
+script/jank run test/jank/anti_join.jank -- SCRATCH/anti_join
+script/jank run test/jank/logical_branches.jank -- SCRATCH/logical_branches
+script/jank run test/jank/composable_branches.jank -- SCRATCH/composable_branches
+script/jank run test/jank/branch_dependencies.jank -- SCRATCH/branch_dependencies
+script/jank run test/jank/branch_liveness.jank -- SCRATCH/branch_liveness
+
+# columns-late
+script/jank run test/jank/kv_batch.jank -- SCRATCH/kv-batch
+script/jank run test/jank/snapshot_concurrency.jank -- SCRATCH/snapshots
+script/jank run test/jank/column_overlay.jank -- SCRATCH/overlay
+script/jank run test/jank/column_overlay_delta.jank
+script/jank run test/jank/reference_patches.jank
+script/jank run test/jank/attribute_coverage.jank -- SCRATCH/attribute-coverage
+script/jank run test/jank/column_writer.jank -- SCRATCH/writer
+script/jank run test/jank/column_compact.jank -- SCRATCH/compact
+script/jank run test/jank/column_pages.jank -- SCRATCH/pages
+
+# checkpoints
+script/jank run test/jank/checkpoint.jank -- SCRATCH/checkpoint
+script/jank run test/jank/journal_columns.jank -- SCRATCH/journal_columns
+script/jank run test/jank/journal_writer.jank -- SCRATCH/journal_writer
+script/jank run test/jank/recovery_workloads.jank -- SCRATCH/recovery_workloads
+script/jank run test/jank/journal_segments.jank -- SCRATCH/journal_segments
+script/jank run test/jank/journal_archives.jank -- SCRATCH/journal_archives
+script/jank run test/jank/replica_bootstrap.jank -- SCRATCH/replica_bootstrap
+script/jank run test/jank/replica_replay.jank -- SCRATCH/replica_replay
+script/jank run test/jank/replica.jank -- SCRATCH/replica
+script/jank run test/jank/replica_incremental.jank -- SCRATCH/replica_incremental
+script/jank run test/jank/replica_retention.jank -- SCRATCH/replica_retention
+script/jank run test/jank/replica_cursor.jank -- SCRATCH/replica_cursor
+script/jank run test/jank/store_isolation.jank -- SCRATCH/store_isolation
+script/jank run test/jank/replica_batch.jank -- SCRATCH/replica_batch
+script/jank run test/jank/replica_columns.jank -- SCRATCH/replica_columns
+script/jank run test/jank/replica_pressure.jank -- SCRATCH/replica_pressure
+script/jank run test/jank/replica_pressure_limits.jank -- SCRATCH/replica_pressure_limits
+
+# recovery
+python3 test/jank/recovery.py --binary $REPO/target/jank/m38/luna/qa/recovery/recovery-driver
+script/jank run test/jank/sparse.jank -- SCRATCH/sparse
+script/jank run test/jank/history.jank -- SCRATCH/history
+script/jank run test/jank/reduction.jank -- SCRATCH/columns
+python3 test/jank/remote.py
+script/jank run examples/jank/sales.jank -- seed SCRATCH/sales
+script/jank run examples/jank/sales.jank -- check SCRATCH/sales examples/jank/sales17.edn
+python3 test/jank/columns.py
+script/jank run test/jank/job.jank -- $REPO/test/reference/job/expected.edn
+script/jank run test/jank/job_store.jank -- $REPO/test/reference/job/expected.edn SCRATCH/job

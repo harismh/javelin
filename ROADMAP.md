@@ -907,6 +907,25 @@ See [ADR-0049](doc/adr/0049-costed-search-access.md), the
 [M37 study](benchmarks/analytics/M37.md) and the
 [M34–M37 benchmark report](benchmarks/analytics/M34-M37.md).
 
+## M38 Bulk ingestion
+
+Export an eligible snapshot in entity, attribute and value order.
+Sort entity IDs and rank the schema's attributes once. Only
+multivalued fields need a value sort. During search ingestion,
+extend an HNSW graph if its existing nodes form the exact prefix
+of a fresh build. Use the same token boundaries for the bounded
+ASCII scanner and the Unicode analyzer.
+
+At 5,000 films, median load time fell from 12.82 s to 2.96 s and
+peak footprint during loading fell from 233 MiB to 203 MiB.
+Datalevin took 0.84 s and peaked at 799 MiB. Graph construction
+still accounted for 44% of a separate instrumented load. Across
+the 14 document and text queries, the sum of the warmed medians
+fell from 28.76 ms to 27.56 ms.
+
+See [ADR-0050](doc/adr/0050-bulk-ingestion.md) and the
+[M38 study](benchmarks/analytics/M38.md).
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on

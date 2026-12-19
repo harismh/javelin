@@ -109,6 +109,7 @@ int level(uint64_t id) {
 
 (def ^:private degree 8)
 (def ^:private construction-width 64)
+(def ^:dynamic *build-trace* nil)
 
 (defn- level-for [eid]
   (long (cpp/javelin_vector_index.level (cpp/uint64_t eid))))
@@ -232,8 +233,13 @@ int level(uint64_t id) {
                      :level (max new-level level)))))))
 
 (defn- graph [vectors]
-  (reduce insert-node {:vectors vectors :links {} :entry nil :level -1}
-          (sort (keys vectors))))
+  (let [ids (vec (sort (keys vectors)))
+        built (reduce insert-node {:vectors vectors :links {} :entry nil :level -1} ids)]
+    (when *build-trace*
+      (*build-trace* {:method :full-build :inserted (count ids) :reused 0}))
+    ;; This watermark proves that the graph was built in ID order.
+    ;; Metadata stays local to the graph and is absent on thaw/repair.
+    (with-meta built {::canonical-max (peek ids)})))
 
 (defn- repair-node
   "Rewire a moved node while retaining incoming edges for navigation."
@@ -291,12 +297,37 @@ int level(uint64_t id) {
                (if (nil? value) (dissoc out eid) (assoc out eid value)))
              values delta))
 
+(defn- append-only? [{:keys [graph delta]}]
+  (let [provenance (meta graph)
+        last-id (::canonical-max provenance)]
+    (and (contains? provenance ::canonical-max)
+         (every? (fn [[eid value]]
+                   (and (some? value) (or (nil? last-id) (> eid last-id))))
+                 delta))))
+
+(defn- append-suffix [{:keys [attr dimensions values graph delta]}]
+  ;; Canonical construction inserts IDs in sorted order. All existing
+  ;; links are precisely the prefix of the full build when every delta
+  ;; member is a higher, previously absent ID. Extend immutable maps.
+  (let [ids (vec (sort (keys delta)))
+        vectors (reduce-kv (fn [out eid value] (assoc out eid (mapv as-float value)))
+                           (:vectors graph) delta)
+        extended (reduce insert-node (assoc graph :vectors vectors) ids)]
+    (when *build-trace*
+      (*build-trace* {:method :append-suffix :inserted (count ids) :reused (count values)}))
+    {:attr attr :dimensions dimensions
+     :values (into values delta)
+     :graph (with-meta extended {::canonical-max (peek ids)})
+     :delta {}}))
+
 (defn compact
   "Rebuild from the live vectors, dropping superseded graph nodes."
   [index]
   (when index
-    (if (empty? (:delta index)) index
-      (make-index (:attr index) (:dimensions index) (live-vectors index)))))
+    (cond
+      (empty? (:delta index)) index
+      (append-only? index) (append-suffix index)
+      :else (make-index (:attr index) (:dimensions index) (live-vectors index)))))
 
 (defn maintenance-strategy
   "Choose incremental repair for small insert/replacement windows. Deletions
@@ -325,7 +356,7 @@ int level(uint64_t id) {
                 {:values (assoc values eid value) :graph graph}))
             {:values (:values index) :graph (:graph index)}
             (sort-by key (:delta index)))]
-      (with-meta (assoc index :values values :graph graph :delta {})
+      (with-meta (assoc index :values values :graph (with-meta graph nil) :delta {})
         {::patch {:source-graph (:graph index) :touched @touched}}))))
 
 (defn rebuild-needed?

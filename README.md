@@ -79,6 +79,13 @@ compares four Javelin revisions with Datalevin on the same 19 queries.
 It separates document and text queries from vector search and shows
 how the cost of a join changes after a transaction.
 
+In the [M38 bulk ingestion study](benchmarks/analytics/M38.md), loading
+55,016 facts for 5,000 films and building the search indexes took
+**2.96 seconds**, down from **12.82 seconds** in M37. Datalevin loaded
+the same data in **0.84 seconds**. Peak physical footprint during loading
+was 203 MiB for Javelin and 799 MiB for Datalevin. Each figure is the
+median of two fresh runs.
+
 ## Run locally
 
 From the repository root on Apple silicon with the macOS command line tools
@@ -538,8 +545,12 @@ Vector search defaults to exact squared Euclidean distance over float32
 components. With `:approximate? true`, Javelin searches an HNSW graph and
 checks recent edits exactly. The graph search can miss a neighbor.
 
-By default, a large vector update rebuilds the graph before the write
-returns. With [deferred rebuilds](examples/jank/README.md#rebuilding-vector-graphs),
+By default, once enough edits accumulate, Javelin updates the graph
+before the write returns. If the graph was built in ID order in memory
+and every pending edit adds a higher ID, Javelin [extends the graph](doc/adr/0050-bulk-ingestion.md#extend-a-vector-graph-built-in-id-order).
+Otherwise it rebuilds the graph from the current vectors.
+
+With [deferred rebuilds](examples/jank/README.md#rebuilding-vector-graphs),
 the write commits the edits and you schedule `d/rebuild-vector-index!`.
 Queries see those edits immediately. In a [two-writer test](benchmarks/search/rebuild.md#a-second-writer-on-the-same-store),
 the slowest competing write fell from 1.48 s to 2.60 ms at the median

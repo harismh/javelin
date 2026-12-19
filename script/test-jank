@@ -53,6 +53,8 @@ def main():
         jank("test/jank/kv.jank", tmp / "kv")
         jank("test/jank/kv_codec.jank", tmp / "kv-codec")
         jank("test/jank/core.jank", tmp / "core")
+        (tmp / "canonical-datoms").mkdir()
+        jank("test/jank/canonical_datoms.jank", tmp / "canonical-datoms")
         jank("test/jank/range_concurrency.jank", tmp / "range-concurrency")
         jank("test/jank/datalog_batch.jank", tmp / "datalog-batch")
         jank("test/jank/disk_rows.jank", tmp / "disk-rows")
@@ -62,7 +64,7 @@ def main():
         jank("test/jank/idoc_index.jank", tmp / "idoc-index")
         (tmp / "search-persistence").mkdir()
         jank("test/jank/search_persistence.jank", tmp / "search-persistence")
-        for name in ("vector_publication", "vector_rebuild", "vector_bounded", "vector_patches"):
+        for name in ("vector_publication", "vector_rebuild", "vector_bounded", "vector_patches", "vector_append"):
             (tmp / name).mkdir()
             jank(f"test/jank/{name}.jank", tmp / name)
         (tmp / "search-hybrid").mkdir()

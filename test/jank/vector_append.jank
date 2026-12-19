@@ -1,0 +1,112 @@
+(ns vector-append-checks
+  (:require [javelin.core :as d]
+            [javelin.search.vector-index :as vi]))
+
+(def attr :embedding)
+(def schema {attr {:db/valueType :db.type/vec}})
+(def opts {:wal? true :vector-opts {:dimensions 3}})
+(def deferred {:vector-opts {:dimensions 3 :rebuild :deferred}})
+(defn value [eid]
+  [(mod eid 11) (- (mod eid 7) 3) (* 0.125 (mod eid 5))])
+(defn database [values options]
+  {:schema schema :opts options
+   :entities (into {} (map (fn [[eid v]] [eid {attr #{v}}])) values)})
+(defn put [eid v] {:e eid :a attr :v v :added true})
+(defn remove-value [eid] {:e eid :a attr :added false})
+(defn datoms [values] (mapv (fn [[eid v]] (put eid v)) values))
+(defn build [values] (vi/build (database values deferred) attr))
+(defn edit [idx updates] (vi/apply-updates idx (database {} deferred) attr updates))
+(defn freeze [idx] (vi/freeze idx))
+
+(defn compare-index [actual expected]
+  (assert (= expected actual))
+  (assert (= (freeze expected) (freeze actual)))
+  (doseq [q [[0 0 0] [1 -1 0] [10 -3 0.5] [4 0 0.125]]
+          top [1 8 44 300] approximate? [false true]]
+    (let [opts {:top top :approximate? approximate? :ef-search 32}]
+      (assert (= (vi/hits expected q opts) (vi/hits actual q opts))
+              [q top approximate?]))))
+
+(def prefix (into {} (map (fn [i] [(* 3 i) (value i)])) (range 90)))
+(def suffix (into {} (map (fn [i] [(+ 4294967296 (* 11 i)) (value i)])) (range 70)))
+
+(let [base (build prefix)
+      before (freeze base)
+      graph (:graph base)
+      source (edit base (reverse (datoms suffix)))
+      trace (volatile! [])
+      actual (binding [vi/*build-trace* #(vswap! trace conj %)] (vi/compact source))
+      expected (build (merge prefix suffix))]
+  (assert (= [{:method :append-suffix :inserted (count suffix) :reused (count prefix)}] @trace))
+  (assert (identical? graph (:graph source)))
+  (assert (= before (freeze base)))
+  (compare-index actual expected)
+  ;; Persisted graphs have no local canonical provenance. A full
+  ;; build after restoring produces the same canonical bytes.
+  (let [restored (vi/thaw (freeze base) attr 3)
+        restored-source (edit restored (datoms suffix))]
+    (vreset! trace [])
+    (let [actual (binding [vi/*build-trace* #(vswap! trace conj %)] (vi/compact restored-source))]
+      (assert (= [{:method :full-build :inserted (+ (count prefix) (count suffix)) :reused 0}] @trace))
+      (compare-index actual expected)))
+  ;; Insertions into a gap, replacements and deletions cannot claim
+  ;; the original graph is a prefix of the sorted build.
+  (doseq [[edits values] [[[(put 2 [9 9 9])] (assoc prefix 2 [9 9 9])]
+                           [[(put 3 [9 9 9])] (assoc prefix 3 [9 9 9])]
+                           [[(remove-value 0)] (dissoc prefix 0)]]]
+    (vreset! trace [])
+    (let [actual (binding [vi/*build-trace* #(vswap! trace conj %)] (vi/compact (edit base edits)))]
+      (assert (= :full-build (:method (first @trace))) @trace)
+      (compare-index actual (build values))))
+  ;; A repair may have insertion history other than sorted graph build.
+  (let [repaired (vi/maintain (edit base [(put 3 [9 9 9])]))
+        later (edit repaired (datoms suffix))]
+    (vreset! trace [])
+    (let [actual (binding [vi/*build-trace* #(vswap! trace conj %)] (vi/compact later))]
+      (assert (= :full-build (:method (first @trace))) @trace)
+      (compare-index actual (build (merge (assoc prefix 3 [9 9 9]) suffix))))))
+
+;; The maximum signed EID leaves no legal higher suffix. A gap insert
+;; requires rebuilding even when it is greater than every other ID.
+(let [values {1 [0 0 0] 9223372036854775807 [0 0 0]}
+      trace (volatile! [])
+      actual (binding [vi/*build-trace* #(vswap! trace conj %)]
+               (vi/compact (edit (build values) [(put 4294967296 [0 0 0])])))]
+  (assert (= :full-build (:method (first @trace))))
+  (compare-index actual (build (assoc values 4294967296 [0 0 0]))))
+
+(def path (first *command-line-args*))
+(defn rows [values] (mapv (fn [[eid v]] {:db/id eid attr v}) (sort-by key values)))
+(defn snapshot-index [db] (get-in db [:search-indexes attr :index]))
+(def persisted
+  (d/with-conn [conn (d/create-conn path schema opts)]
+    ;; Each batch exceeds the synchronous automatic rebuild threshold.
+    (let [prefix (into {} (remove (fn [[eid _]] (zero? eid))) prefix)]
+      (d/transact! conn (rows prefix))
+      (d/persist-search-indexes! conn)
+      (let [old @conn
+            old-index (snapshot-index old)
+            before (freeze old-index)
+            trace (volatile! [])]
+        (binding [vi/*build-trace* #(vswap! trace conj %)]
+          (d/transact! conn (rows suffix)))
+        (assert (= [{:method :append-suffix :inserted (count suffix) :reused (count prefix)}] @trace))
+        (assert (= before (freeze (snapshot-index old))))
+        (compare-index (snapshot-index @conn) (vi/build @conn attr))
+        (assert (= (count prefix) (:documents (vi/describe old-index {}))))
+        (snapshot-index @conn)))))
+(d/with-conn [conn (d/create-conn path)]
+  (let [idx (snapshot-index @conn)]
+    (assert (= :generation (get-in @conn [:search-indexes attr :origin])))
+    (compare-index idx persisted)
+    ;; Reopening clears the proof conservatively; exact and approximate
+    ;; results after another automatic append still equal a full build.
+    (let [extra (into {} (map (fn [i] [(+ 8589934592 i) (value i)])) (range 90))
+          old @conn
+          before (freeze idx)
+          trace (volatile! [])]
+      (binding [vi/*build-trace* #(vswap! trace conj %)] (d/transact! conn (rows extra)))
+      (assert (= :full-build (:method (first @trace))) @trace)
+      (assert (= before (freeze (snapshot-index old))))
+      (compare-index (snapshot-index @conn) (vi/build @conn attr)))))
+(println :vector-append-passed)

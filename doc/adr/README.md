@@ -66,6 +66,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M35 | [0047 · Track column changes by attribute](0047-attribute-coverage.md) | 0005, 0014, 0046 |
 | M36 | [0048 · Project search results from typed relations](0048-search-relations.md) | 0030, 0033, 0044, 0046, 0047 |
 | M37 | [0049 · Choose search access paths at execution time](0049-costed-search-access.md) | 0010, 0045, 0046, 0047, 0048 |
+| M38 | [0050 · Reuse ordering during bulk ingestion](0050-bulk-ingestion.md) | 0002, 0011, 0023, 0025, 0027 |
 
 ## Reviewing a proposal
 
