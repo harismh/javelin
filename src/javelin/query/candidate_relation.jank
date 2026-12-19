@@ -1,0 +1,64 @@
+(ns javelin.query.candidate-relation
+  "Internal synchronous relations with ordered slots and a proven unique key."
+  (:require [clojure.set :as set]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]))
+
+(defn relation
+  "Construct a source whose producer emits owned vectors in variable order.
+   The basis identifies variables that uniquely determine every emitted row."
+  [variables basis produce!]
+  (when (and (vector? variables) (= (count variables) (count (set variables)))
+             (every? expr/variable? variables) (set? basis) (seq basis)
+             (set/subset? basis (set variables)) (ifn? produce!))
+    {:variables variables :basis basis :produce! produce!}))
+
+(defn- document? [search] (= 'idoc-match (:operator search)))
+
+(defn search-source
+  "Plan an ID-only search intersection. Ranking is always evaluated at its
+   original scope. Nil declines when bindings or multiplicity are unproven."
+  [{:keys [context]} searches entity]
+  (let [input (first (:rows context))]
+    (when (and (expr/variable? entity) (= 1 (count (:rows context)))
+               (not (contains? input entity)) (seq searches)
+               (every? (fn [{:keys [source operator terms requires]}]
+                         (and (= '$ source)
+                              (contains? '#{idoc-match fulltext vec-neighbors} operator)
+                              (= entity (first terms))
+                              (every? #{'_} (rest terms))
+                              (every? #(contains? input %) requires)))
+                       searches))
+      (let [ordered (concat (remove document? searches) (filter document? searches))
+            select-ids (fn []
+                         ;; Each ranked relation computes its own complete window.
+                         ;; Document sets already have unique IDs.
+                         (let [initial (query/search-ids context input (first ordered) nil)
+                               ids (if (set? initial) initial (distinct initial))]
+                           (reduce
+                            (fn [ids search]
+                              (if (empty? ids) (reduced ids)
+                                (let [matches (set (query/search-ids
+                                                    context input search
+                                                    (when (document? search) ids)))]
+                                  (filterv #(contains? matches %) ids))))
+                            ids (rest ordered))))]
+        (assoc (relation [entity] #{entity}
+                 (fn [emit!]
+                   (doseq [id (select-ids)] (emit! [id]))))
+               :select-ids select-ids
+               :ids! #(vec (select-ids)))))))
+
+(defn ids
+  "Materialize the ID slot of a search-source in its original rank order."
+  [{:keys [produce! ids!]}]
+  (if ids! (ids!)
+    (let [out (volatile! (transient []))]
+      (produce! (fn [row] (vswap! out conj! (nth row 0))))
+      (persistent! @out))))
+
+(defn id-set
+  "Materialize membership without copying an existing document ID set."
+  [{:keys [select-ids] :as source}]
+  (let [selected (if select-ids (select-ids) (ids source))]
+    (if (set? selected) selected (into #{} selected))))

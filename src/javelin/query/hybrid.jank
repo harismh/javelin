@@ -6,8 +6,11 @@
             [javelin.columns.delta :as delta]
             [javelin.query :as query]
             [javelin.query.expression :as expr]
+            [javelin.query.candidate-relation :as candidate]
+            [javelin.query.forward-gather :as gather]
             [javelin.query.postings :as postings]
             [javelin.query.masks :as masks]
+            [javelin.query.project-rows :as project]
             [javelin.query.selection :as selection]
             [javelin.store :as store]))
 
@@ -60,22 +63,25 @@
 (defn plan [database form inputs source]
   (when (:search-indexes database)
     (let [{:keys [where in]} (query/sections form)]
-      (when (and (next where)
-                 (or (nil? in) (and (= '$ (first in)) (every? expr/variable? (rest in))))
+      (when (and (or (nil? in) (and (= '$ (first in)) (every? expr/variable? (rest in))))
                  (some #(and (vector? %) (seq? (first %)) (operators (ffirst %))) where))
         (let [{:keys [clauses] :as prepared}
               (query/prepare form (cons (source database) (rest inputs)))
               {:keys [search pattern expression]} (group-by :kind clauses)
               entity (first (:terms (first search)))
               columns? (and (seq pattern) (:transactional-base database) (:entities database)
-                            (not (neg? (:revision database))))]
+                            (not (neg? (:revision database))))
+              ids-source (when (and (empty? pattern) (empty? expression))
+                           (candidate/search-source prepared search entity))
+              ids-projection (when ids-source (project/plan (:query prepared) ids-source))]
           (when (and (expr/variable? entity)
                      (= (count clauses) (+ (count search) (count pattern) (count expression)))
-                     (or columns? (> (count search) 1)))
+                     (or columns? (> (count search) 1) ids-projection))
             (let [steps (when columns? (probe-order database entity pattern))]
-              (when (or (seq steps) (> (count search) 1))
+              (when (or (seq steps) (> (count search) 1) ids-projection)
                 (when-let [plan (ranked-plan prepared)]
                   (assoc plan :steps steps
+                              :ids-projection ids-projection :ids-source ids-source
                               :remaining (if (seq steps) (vec expression)
                                            (filterv #(not= :search (:kind %)) clauses))))))))))))
 
@@ -119,17 +125,8 @@
             (vec (hits (first ordered))) (rest ordered))))
 
 (defn candidate-ids [{:keys [entity searches prepared] :as plan}]
-  (if (every? root-only? searches)
-    (let [ctx (:context prepared)
-          input (first (:rows ctx))
-          ordered (search-order searches)
-          hits #(query/search-ids ctx input %1 %2)]
-      (reduce (fn [ids search]
-                (cond
-                  (empty? ids) (reduced ids)
-                  (document-search? search) (id-set (hits search ids))
-                  :else (into #{} (filter #(contains? ids %)) (hits search nil))))
-              (id-set (hits (first ordered) nil)) (rest ordered)))
+  (if-let [source (candidate/search-source prepared searches entity)]
+    (candidate/id-set source)
     (into #{} (map #(get % entity)) (candidates plan))))
 
 (defn- match-columns [steps probe rows]
@@ -170,10 +167,11 @@
               (recur (rest pending) expanded))
             rows))))))
 
-(declare dense-shape)
+(declare dense-shape typed-shape)
 
-(defn- describe [database {:keys [reports searches steps prepared] :as plan}]
-  (let [report {:method :hybrid
+(defn- describe [database {:keys [reports searches steps prepared ids-projection] :as plan}]
+  (let [report (merge (if (= 1 (count searches)) (first reports) {})
+                {:method :hybrid
                 :strategy (if (seq steps) :candidate-probes :index-intersection)
                 :index-revision (:index-revision (first reports)) :searches reports
                 :column-probes (mapv (fn [[e a v incoming? :as step]]
@@ -181,18 +179,28 @@
                                          {:direction :incoming :source e :attribute a :target v}
                                          step)) steps)
                 :first-clause (:form (first (search-order searches)))
-                :clauses (mapv :form (:clauses prepared))}
-        shape (dense-shape database plan)
+                :clauses (mapv :form (:clauses prepared))})
+        report (if (and ids-projection (= 1 (count searches)))
+                 (merge report (first reports)) report)
+        typed (typed-shape database plan)
+        shape (or typed (dense-shape database plan))
         report (cond-> report
                  shape (assoc :bounded-forward-selection
-                              {:max-span selection/max-span :minimum-density 1/8
+                              {:max-span selection/max-span :minimum-density 1/8 :minimum-candidates 513
                                :root-filters (count (get-in shape [:node :filters]))
-                               :dirty-min-coverage [1 4] :deferred? true}))]
+                               :dirty-min-coverage [1 4] :deferred? true})
+                 typed (assoc :typed-forward-projection
+                              (assoc (project/describe (:projection typed))
+                                     :registers (count (:registers (:gather typed)))
+                                     :deferred? true))
+                 ids-projection (assoc :typed-candidate-projection
+                                       (assoc (project/describe ids-projection) :deferred? true)))]
     {:access-path-selected? true
      :preferred-access-plan report :selected-plan-alternative report}))
 
 ;; Trace the route actually consumed, independently of the static explain plan.
 (def ^:dynamic *selection-trace* nil)
+(def ^:dynamic *forward-trace* nil)
 
 (defn- scalar-literal? [type x]
   (case type
@@ -202,12 +210,14 @@
     false))
 
 (defn- dense-shape
-  [database {:keys [entity searches steps prepared remaining]}]
+  ([database plan] (dense-shape database plan false))
+  ([database {:keys [entity searches steps prepared remaining]} allow-window?]
   (let [input (first (get-in prepared [:context :rows]))
         schema (:schema database)]
     ;; Search projections can carry scores or documents and may unify with
     ;; inputs. Only the root-only, unbound case is a set of entity IDs.
-    (when (and (not (or (:limit (:query prepared)) (:offset (:query prepared))))
+    (when (and (or allow-window? (not (or (:limit (:query prepared)) (:offset (:query prepared)))))
+               (= 1 (count (get-in prepared [:context :rows])))
                (seq steps) (every? root-only? searches)
                (not (contains? input entity))
                (every? (fn [[e a v incoming?]]
@@ -240,10 +250,12 @@
                                         (int64/fits? literal)
                                         (contains? #{:db.type/long :db.type/ref}
                                                    (get-in schema [attr :db/valueType])))
-                               (if (= a var) (list op attr literal) (list op literal attr)))))
+                               (if (= a var)
+                                 [(list op attr literal) (list op var literal)]
+                                 [(list op literal attr) (list op literal var)]))))
                          remaining)
             root-node {:attrs (set (map second root-steps))
-                       :filters (into (vec pushed) (keep (fn [[_ a v]]
+                       :filters (into (mapv first pushed) (keep (fn [[_ a v]]
                                                   (when (and (not= '_ v) (not (expr/variable? v)))
                                                     (list '= a v)))) root-steps)}
             code (mapv (fn [[e a v]]
@@ -252,7 +264,13 @@
         ;; have effects or depend on evaluation order.
         (when (= (count pushed) (count remaining))
           {:variables variables :slots slots :node root-node :code code
-           :attrs (set (map second steps))})))))
+           :checks (mapv second pushed) :attrs (set (map second steps))}))))))
+
+(defn- typed-shape [database {:keys [entity steps prepared] :as plan}]
+  (when-let [shape (dense-shape database plan true)]
+    (when-let [program (gather/plan database entity steps (:checks shape) (:query prepared))]
+      (when-let [projection (project/plan (:query prepared) program)]
+        (assoc shape :gather program :projection projection)))))
 
 (defn- read-dense-row
   [db {:keys [variables code]} input eid]
@@ -283,6 +301,76 @@
       (let [sizes (mapv #(get-in db [:transactional-base :attributes %]) attrs)]
         (and (seq sizes) (every? #(and (integer? %) (pos? %)) sizes)
              (>= (*' 4 n) (apply min sizes))))))
+
+(defn- typed-result [shape ids route count? produce!]
+  (let [trace? (or *forward-trace* (and (= route :dense-forward) *selection-trace*))
+        selected (volatile! 0)
+        survivors (volatile! 0)
+        value (project/execute (:projection shape) count?
+                (fn [emit!]
+                  (produce! (when trace? #(vswap! selected inc))
+                            (if trace?
+                              (fn [row] (vswap! survivors inc) (emit! row))
+                              emit!))))
+        report (when trace?
+                 {:method route :candidates (count ids) :survivors @survivors
+                  :selected (if (= route :point-forward) (count ids) @selected)
+                  :pushed (if (= route :dense-forward) (count (get-in shape [:node :filters])) 0)
+                  :projection :typed-slots
+                  :registers (count (get-in shape [:gather :registers]))
+                  :output-slots (count (get-in shape [:gather :variables]))})]
+    (when *forward-trace* (vreset! *forward-trace* report))
+    (when (and *selection-trace* (= route :dense-forward))
+      (vreset! *selection-trace* report))
+    [:value value]))
+
+(defn- typed-dense [database {:keys [attrs node gather] :as shape} ids domain count?]
+  (try
+    (store/with-query-fields database attrs (constantly nil)
+      (fn [db]
+        (typed-result shape ids :dense-forward count?
+          (fn [selected! emit!]
+            (gather/produce-selected! db gather
+              (fn [visit!]
+                (selection/select! db node (:lo domain) (:hi domain) ids
+                  (fn [{:keys [lo ptr] :as mask}]
+                    (let [active (cpp/unbox (:* char) ptr)]
+                      (masks/active-rows [i (masks/size mask)] active
+                        (when selected! (selected!))
+                        (visit! (+' lo (long i))))))))
+              emit!)))))
+    (catch cpp/jank.runtime.object_ref ex
+      (if (:javelin.query.fusion/retry (ex-data ex)) nil (throw ex)))))
+
+(defn- typed-join [database {:keys [prepared entity searches] :as plan} count?]
+  (when-let [shape (typed-shape database plan)]
+    (when-let [source (candidate/search-source prepared searches entity)]
+      ;; Search owns no page borrows. Complete each ranked input before
+      ;; applying any typed membership or scalar predicate.
+      (let [ids (candidate/id-set source)
+            domain (when (and (> (count ids) 512)
+                              (forward-coverage? database (get-in shape [:node :attrs]) (count ids)))
+                     (selection/domain database ids))]
+        (or (when domain (typed-dense database shape ids domain count?))
+            (store/with-query-probes database (fn [reason] [:fallback reason])
+              (fn [probe]
+                (typed-result shape ids :point-forward count?
+                  (fn [_ emit!]
+                    (gather/produce-points! probe (:gather shape) ids emit!))))))))))
+
+(defn- typed-search [{:keys [ids-projection ids-source]} count?]
+  (when ids-projection
+    (let [produce! (:produce! ids-source)
+          n (volatile! 0)
+          value (project/execute ids-projection count?
+                  (if *forward-trace*
+                    (fn [emit!]
+                      (produce! (fn [row] (vswap! n inc) (emit! row))))
+                    produce!))]
+      (when *forward-trace*
+        (vreset! *forward-trace* {:method :candidate-relation :projection :typed-slots
+                                  :survivors @n :registers 1 :output-slots 1}))
+      [:value value])))
 
 (defn- dense-join
   [database plan]
@@ -318,7 +406,12 @@
 
 (defn run [mode count? database {:keys [prepared remaining steps] :as plan} fallback]
   ;; Rank before borrowing pages. Only matched column reads use a native lease.
-  (let [explain? (= mode :explain)
+  (if-let [[status value] (when-not (= mode :explain)
+                            (if (seq steps)
+                              (typed-join database plan count?)
+                              (typed-search plan count?)))]
+    (if (= status :fallback) (fallback value) value)
+    (let [explain? (= mode :explain)
         dense (when (and (not explain?) (seq steps)) (dense-join database plan))
         rows (when (and (not explain?) (not= :rows (first dense)))
                (if (= :ids (first dense))
@@ -344,4 +437,4 @@
           (case status :fallback (fallback result) :plan result :rows (finish result))))
 
       explain? (describe database plan)
-      :else (finish rows))))
+      :else (finish rows)))))

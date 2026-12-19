@@ -1,0 +1,14 @@
+# Run from repository root with native database access and a fresh SCRATCH.
+script/jank run test/jank/candidate_relation.jank
+script/jank run test/jank/forward_gather.jank -- SCRATCH/forward_gather
+script/jank run test/jank/dense_forward.jank -- SCRATCH/dense_forward
+script/jank run test/jank/dense_group.jank -- SCRATCH/dense_group
+script/jank run test/jank/group_count.jank -- SCRATCH/group_count
+script/jank run test/jank/group_access.jank -- SCRATCH/group_access
+script/jank run test/jank/unified_search.jank -- SCRATCH/unified_search
+script/jank run test/jank/search_hybrid.jank -- SCRATCH/search_hybrid
+script/jank run test/jank/project_rows.jank -- SCRATCH/project_rows
+script/jank run test/jank/fused_rows.jank -- SCRATCH/fused_rows
+script/jank run test/jank/query_planner.jank
+script/jank run test/jank/compiler_plans.jank -- SCRATCH
+script/jank run test/jank/compiler_properties.jank -- SCRATCH all-disk 5000 6 SCRATCH/failure.edn

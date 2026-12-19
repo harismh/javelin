@@ -1,0 +1,63 @@
+(ns typed-candidates
+  "Alternating typed and binding-based query controls on the original fixture."
+  (:require [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.project-rows :as project]
+            [javelin.query.selection :as selection]))
+
+(def cases #{:doc-small :doc-broad :doc-small-forward :doc-broad-forward :text-control
+             :vector-control :text-forward :text-doc-broad :text-doc-forward
+             :vector-doc-verify :vector-doc-small})
+
+(defn with-route [route f]
+  (case route
+    :bindings (with-redefs [project/plan (constantly nil)] (f))
+    :points (with-redefs [selection/domain (constantly nil)] (f))
+    (f)))
+
+(defn observe! [db data phase item route iteration]
+  (let [name (:name item)
+        q (:query item)
+        expected (w/expected data item)
+        [got ns] (with-route route #(w/measure (fn [] (w/actual db q))))]
+    (w/check expected got [phase name route iteration])
+    (w/emit {:phase phase :shape name :route route :iteration iteration
+             :query-ns ns :matches (count got)})))
+
+(defn sample! [db data phase item]
+  (let [routes (if (= :doc-broad-forward (:name item)) [:typed :bindings :points] [:typed :bindings])]
+    (doseq [route routes]
+      ;; Route evidence is gathered separately from the timed observations.
+      (let [trace (volatile! nil)
+            old-trace (volatile! nil)
+            q (:query item)
+            got (with-route route
+                  #(binding [hybrid/*forward-trace* trace hybrid/*selection-trace* old-trace]
+                     (w/actual db q)))
+            report (with-route route #(get (d/explain {} q db) :selected-plan-alternative))]
+        (w/check (w/expected data item) got [phase (:name item) route :warm])
+        (w/emit {:phase phase :shape (:name item) :route route :actual @trace
+                 :selection @old-trace :explain (select-keys report [:method :strategy
+                                                                    :typed-forward-projection
+                                                                    :typed-candidate-projection
+                                                                    :bounded-forward-selection])})))
+    (dotimes [i 12]
+      (doseq [route (let [n (count routes) at (mod i n)]
+                      (concat (drop at routes) (take at routes)))]
+        (observe! db data phase item route i)))))
+
+(defn -main [path size]
+  (let [oracle (deref #'w/oracle-state)
+        n (parse-long size) data (oracle (w/fixture n))
+        items (filter #(contains? cases (:name %)) w/scenarios)]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path n data)
+      (let [sealed @conn [edits updated] (w/updates n data)
+            updated (oracle updated)]
+        (doseq [item items] (sample! sealed data :sealed item))
+        (d/transact! conn edits)
+        (doseq [item items]
+          (sample! @conn updated :updated item)
+          (w/check (w/expected data item) (w/actual sealed (:query item)) [:retained (:name item)]))))
+    (w/emit {:phase :passed :rows n})))

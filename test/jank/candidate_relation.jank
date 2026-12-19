@@ -1,0 +1,124 @@
+(ns candidate-relation-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.candidate-relation :as candidates]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.project-rows :as project]))
+
+(defn check-source []
+  (let [root '?e
+        clause (fn [op] {:source '$ :operator op :terms [root '_ '_] :requires #{}})
+        ranked (clause 'fulltext)
+        vector (clause 'vec-neighbors)
+        doc (clause 'idoc-match)
+        prepared {:context {:rows [{}]}}
+        calls (atom [])
+        search (fn [_ _ {:keys [operator]} domain]
+                 (swap! calls conj [operator (when domain (set domain))])
+                 (case operator
+                   fulltext [4 2 3 1]
+                   vec-neighbors [3 4]
+                   idoc-match (if domain (filter #{2 4} domain) #{2 4})))]
+    (with-redefs [query/search-ids search]
+      (let [source (candidates/search-source prepared [doc ranked vector] root)]
+        (assert (empty? @calls))
+        (assert (= [4] (candidates/ids source)))
+        (assert (= [['fulltext nil] ['vec-neighbors nil] ['idoc-match #{3 4}]] @calls)))
+      (reset! calls [])
+      (assert (= #{2 4} (set (candidates/ids (candidates/search-source prepared [doc] root)))))
+      (assert (= [['idoc-match nil]] @calls)))
+    (assert (nil? (candidates/search-source {:context {:rows [{root 1}]}} [doc] root)))
+    (assert (nil? (candidates/search-source prepared [(assoc doc :terms [root '?score '_])] root)))
+    (assert (nil? (candidates/search-source prepared [(assoc doc :requires #{'?input})] root)))
+    (assert (nil? (candidates/search-source prepared [doc (assoc ranked :terms ['?other '_ '_])] root)))))
+
+(defn check-projection []
+  (let [facts [[1 :v 7] [2 :v 7] [3 :v 9] [1 :t 1] [2 :t 1] [3 :t 2]]
+        rows [[1 7 1] [2 7 1] [3 9 2]]
+        source (candidates/relation ['?e '?v '?t] #{'?e} #(doseq [row rows] (% row)))
+        forms ['[:find ?v :where [?e :v ?v] [?e :t ?t]]
+               '[:find ?v :with ?e :where [?e :v ?v] [?e :t ?t]]
+               '[:find ?v :with ?t :where [?e :v ?v] [?e :t ?t]]
+               '[:find ?v ?v :where [?e :v ?v] [?e :t ?t] :keys a b]
+               '[:find ?v ?e :where [?e :v ?v] [?e :t ?t] :order-by [?v :desc ?e] :limit 2 :offset 1]
+               '[:find ?v :with ?e :where [?e :v ?v] [?e :t ?t] :order-by [?v] :limit 2]]]
+    (doseq [form forms]
+      (let [q (query/sections form)
+            plan (project/plan q source)]
+        (assert plan form)
+        (assert (= (frequencies (query/q form facts))
+                   (frequencies (project/execute plan false (:produce! source)))) form)
+        (assert (= (query/count-query form facts)
+                   (project/execute plan true (:produce! source))) form)))
+    (assert (nil? (project/plan (assoc (query/sections (first forms)) :having '[(> ?v 0)]) source)))
+    (assert (nil? (project/plan (assoc (query/sections (first forms)) :limit '?n) source)))
+    (assert (nil? (candidates/relation ['?e '?e] #{'?e} (constantly nil))))))
+
+(defn check-projection-properties []
+  (let [forms ['[:find ?v :where [?e :v ?v] [?e :t ?t]]
+               '[:find ?t ?v :where [?e :v ?v] [?e :t ?t] :keys t v]
+               '[:find ?v :with ?t :where [?e :v ?v] [?e :t ?t]]
+               '[:find ?v :with ?e :where [?e :v ?v] [?e :t ?t]]
+               '[:find ?v ?e :where [?e :v ?v] [?e :t ?t]
+                 :order-by [?v :desc ?e] :offset 2 :limit 5]]]
+    (doseq [n [0 1 2 7 64] salt [0 3 11]]
+      (let [rows (mapv (fn [e] [e (mod (+ (* e 7) salt) 5) (mod (+ e salt) 3)])
+                       (range 1 (inc n)))
+            facts (vec (mapcat (fn [[e v t]] [[e :v v] [e :t t]]) rows))
+            source (candidates/relation ['?e '?v '?t] #{'?e} #(doseq [row rows] (% row)))]
+        (doseq [form forms]
+          (let [plan (project/plan (query/sections form) source)
+                expected (query/q form facts)
+                actual (project/execute plan false (:produce! source))]
+            (assert (= (frequencies expected) (frequencies actual)) [n salt form])
+            (when (:order-by (query/sections form))
+              (assert (= expected actual) [n salt form expected actual]))
+            (assert (= (query/count-query form facts)
+                       (project/execute plan true (:produce! source))) [n salt form])))))))
+
+(def schema {:doc {:db/valueType :db.type/idoc :db/domain "doc"}
+             :text {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+             :vec {:db/valueType :db.type/vec}})
+(def rows [{:db/id 1 :doc {:tag "x"} :text "red red" :vec [0 0]}
+           {:db/id 2 :doc {:tag "y"} :text "red blue" :vec [1 0]}
+           {:db/id 3 :doc {:tag "x"} :text "red" :vec [2 0]}
+           {:db/id 4 :doc {:tag "x"} :text "blue" :vec [3 0]}])
+(def forms
+  ['[:find ?e :where [(idoc-match $ :doc {:tag "x"}) [[?e _ _]]]]
+   '[:find ?e :where [(fulltext $ :text "red" {:top 2}) [[?e _ _]]]]
+   '[:find ?e :where [(vec-neighbors $ :vec [0 0] {:top 2}) [[?e _ _]]]]
+   '[:find ?e :where [(idoc-match $ :doc {:tag "x"}) [[?e _ _]]]
+                     [(fulltext $ :text "red" {:top 2}) [[?e _ _]]]]
+   '[:find ?e :where [(idoc-match $ :doc {:tag "x"}) [[?e _ _]]]
+                     [(vec-neighbors $ :vec [0 0] {:top 2}) [[?e _ _]]]]
+   '[:find ?e :where [(fulltext $ :text "red" {:top 2}) [[?e _ _]]]
+                     [(vec-neighbors $ :vec [0 0] {:top 2}) [[?e _ _]]]]
+   '[:find ?e ?e :with ?e :where [(idoc-match $ :doc {:tag "x"}) [[?e _ _]]]
+     :keys a b :order-by [?e :desc] :limit 2 :offset 1]
+   '[:find ?e :where [(fulltext $ :text "red" {:top 3 :display :refs+scores}) [[?e _ _ ?score]]]
+     :order-by [?e]]])
+
+(defn check-db [db]
+  (doseq [[i form] (map-indexed vector forms)]
+    (let [expected (with-redefs [hybrid/plan (fn [& _] nil)] (d/q form db))
+          trace (volatile! nil)
+          actual (binding [hybrid/*forward-trace* trace] (d/q form db))
+          count-query (d/prepare-q db form {:result :count})]
+      (assert (= expected actual) [form expected actual])
+      (when (< i 7)
+        (assert (= :candidate-relation (:method @trace)) [form @trace]))
+      (assert (= (count expected) (count-query db [])) form)
+      (assert (with-redefs [query/search-ids (fn [& _] (throw (ex-info "Explain executed search" {})))]
+                (d/explain {} form db))))))
+
+(check-source)
+(check-projection)
+(check-projection-properties)
+(d/with-conn [conn (d/create-conn nil schema {:vector-opts {:dimensions 2}})]
+  (d/transact! conn rows)
+  (let [old @conn]
+    (check-db old)
+    (d/transact! conn [[:db/add 2 :doc {:tag "x"}] [:db/add 4 :text "red"] [:db/retractEntity 3]])
+    (check-db @conn)
+    (check-db old)))
+(println :candidate-relation-passed)

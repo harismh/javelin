@@ -1,0 +1,116 @@
+(ns forward-gather-checks
+  (:require [javelin.core :as d]
+            [javelin.int64 :as int64]
+            [javelin.query :as query]
+            [javelin.query.forward-gather :as gather]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.selection :as selection]))
+
+(def path (first *command-line-args*))
+(def typed {:root/rank {:db/valueType :db.type/long}
+            :root/copy {:db/valueType :db.type/long}
+            :root/self {:db/valueType :db.type/ref}
+            :root/team {:db/valueType :db.type/ref}
+            :root/note {:db/valueType :db.type/string}
+            :team/name {:db/valueType :db.type/string}})
+(def schema (assoc typed :root/doc {:db/valueType :db.type/idoc :db/domain "root"}))
+(def labels ["" "café" "北京" "café"])
+(defn rank [i] (if (= i 3) int64/minimum (- (mod i 13) 6)))
+(def rows
+  (vec (concat
+        (for [i (range 800) :when (not= 0 (mod i 17))]
+          (cond-> {:db/id (+ 10 i) :root/rank (rank i)
+                   :root/copy (if (= 0 (mod i 5)) 99 (rank i))
+                   :root/self (if (= 0 (mod i 7)) 1 (+ 10 i))
+                   :root/team (+ 1000 (mod i 4))
+                   :root/note (nth labels (mod i 4))}
+            (= 0 (mod i 19)) (dissoc :root/team)))
+        (mapv (fn [i] {:db/id (+ 1000 i) :team/name (nth labels i)}) (range 4)))))
+(def docs
+  (mapv (fn [i] {:db/id (+ 10 i) :root/doc (cond-> {:visible true} (< i 30) (assoc :small true))})
+        (range 800)))
+
+(def base-query
+  '[:find ?e ?rank ?name :in $ ?minimum
+    :where [(idoc-match $ :root/doc {:visible true}) [[?e _ _]]]
+           [?e :root/rank ?rank] [(>= ?rank ?minimum)]
+           [?e :root/team ?t] [?t :team/name ?name]
+           [?e :root/note ?unused]
+    :order-by [?e]])
+(def q (query/sections base-query))
+(def small (assoc q :where (assoc (:where q) 0
+                                 '[(idoc-match $ :root/doc {:small true}) [[?e _ _]]])))
+(defn add-clauses [form & clauses] (update form :where into clauses))
+(def cases
+  [q small
+   (assoc q :find '[?name ?rank ?name] :order-by '[?name ?rank])
+   (assoc q :find '[?name] :with '[?e] :order-by '[?name])
+   (-> q (assoc :find '[?name] :with '[?rank] :order-by '[?name]))
+   (assoc q :find '[?e ?rank] :order-by '[?e] :limit 9 :offset 7)
+   (assoc q :keys '[id number label])
+   (dissoc q :order-by)
+   (add-clauses q '[?e :root/copy ?rank] '[?e :root/self ?e])
+   (add-clauses q '[?e :root/note ?name])
+   (add-clauses q '[?e :root/note "café"])
+   (add-clauses q '[?e :root/note _])])
+
+(defn same-result [form expected actual]
+  (if (and (seq (:order-by form)) (not (:with form)))
+    (= expected actual)
+    (= (frequencies expected) (frequencies actual))))
+
+(defn check [db current?]
+  (doseq [form cases minimum [int64/minimum 0 7]]
+    (let [expected (with-redefs [gather/plan (constantly nil)] (d/q form db minimum))
+          trace (volatile! nil)
+          actual (binding [hybrid/*forward-trace* trace] (d/q form db minimum))
+          point (with-redefs [selection/domain (constantly nil)] (d/q form db minimum))]
+      (assert (same-result form expected actual) [form minimum expected actual])
+      (assert (same-result form expected point) [form minimum expected point])
+      (assert (= (count expected) ((d/prepare-q db form {:result :count}) db [minimum]))
+              [form minimum expected])
+      (when current?
+        (assert (= :typed-slots (:projection @trace)) [form @trace])
+        (assert (= (if (= form small) :point-forward :dense-forward) (:method @trace)) @trace))))
+  (when current?
+    (let [trace (volatile! nil)]
+      (binding [hybrid/*forward-trace* trace] (d/q q db 0))
+      ;; ?unused is existential, ?t remains a reference register but is
+      ;; never boxed into an output row.
+      (assert (= 4 (:registers @trace)) @trace)
+      (assert (= 3 (:output-slots @trace)) @trace)
+      (binding [hybrid/*forward-trace* trace]
+        (with-redefs [selection/domain (constantly nil)] (d/q q db 0)))
+      (assert (= :point-forward (:method @trace)) @trace)
+      (assert (zero? (:pushed @trace)) @trace)
+      (assert (= 513 (get-in (d/explain {} (assoc q :limit 7 :offset 3) db 0)
+                             [:selected-plan-alternative :bounded-forward-selection :minimum-candidates])))
+      (let [unsupported (add-clauses q '[(identity ?rank) ?extra])]
+        (vreset! trace nil)
+        (assert (= (d/q q db 0)
+                   (binding [hybrid/*forward-trace* trace] (d/q unsupported db 0))))
+        (assert (nil? @trace) @trace)))))
+
+(d/with-conn [source (d/create-conn nil typed)]
+  (d/transact! source rows)
+  (d/with-conn [conn (d/create-conn path schema {:wal? true})]
+    (d/fill-transactional-columns! conn (str path "-columns")
+                                  (d/export-columns! @source (str path "-columns")))
+    (d/transact! conn docs)
+    (let [old @conn
+          expected (->> rows
+                        (filter #(and (:root/team %) (:root/rank %) (>= (:root/rank %) 0)))
+                        (sort-by :db/id)
+                        (mapv (fn [r] [(:db/id r) (:root/rank r) (:root/note r)])))]
+      (assert (= expected (d/q base-query old 0)))
+      (check old true)
+      ;; Repeated strings now cross the base and edit-page pools. The
+      ;; replacement ref widens from u32 to i64 without moving the roots.
+      (d/transact! conn [{:db/id 4294967296 :team/name "café"}
+                         [:db/add 11 :root/team 4294967296]
+                         [:db/add 12 :root/note "café"]
+                         [:db/add 13 :root/rank -8]
+                         [:db/retract 14 :root/note ""]])
+      (check @conn true)
+      (check old false))))
+(println :forward-gather-passed)

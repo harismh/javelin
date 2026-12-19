@@ -405,6 +405,29 @@ inline int copy_row(void *p,int n) {
   return 1;
 }
 inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); }
+// A scalar program has at most one assignment per selected root. Reuse the
+// checked column pieces, literal comparisons and registers of a full scan.
+inline int selected(void *p,int64_t root) {
+  auto &e=*static_cast<engine *>(p);
+  e.row[0]=root;
+  for (auto const &s:e.steps) {
+    cursor f;
+    auto status=open(f,e.cols[s.col],e.row[s.owner]);
+    if (status<=0) return status;
+    if (s.kind!=0) {
+      int64_t v;
+      if (value(f.p,f.at,v)<0) return -1;
+      if (s.kind==1 && compare(v,s.literal,f.p->text)!=0) return 0;
+      if (s.kind==3 && compare(v,e.row[s.dest],f.p->text)!=0) return 0;
+      if (s.kind==2) e.row[s.dest]=v;
+    }
+    for (auto const &t:s.tests) if (!matches(e,t)) return 0;
+  }
+  return 1;
+}
+inline int64_t *registers_data(void *p) {
+  return static_cast<engine *>(p)->row.data();
+}
 }")
 
 (def ^:private op-codes {'= 0 'not= 1 '< 2 '<= 3 '> 4 '>= 5})
@@ -624,6 +647,43 @@ inline int64_t *batch(void *p) { return static_cast<engine *>(p)->batch.data(); 
               (bytes/owned (cpp/javelin_fused_rows.text_data v) (cpp/javelin_fused_rows.text_length v))
               (long v))))
         (range) texts))
+
+(defn produce-selected!
+  "Execute a scalar program over caller-selected roots under a read lease.
+   Copy only the output registers before passing the row to the consumer."
+  [db {:keys [schema variables types] :as source} outputs visit! emit!]
+  (when-not (every? (fn [[a [type many?]]]
+                      (let [c (get-in db [:columns a])]
+                        (and (= type (:type c)) (not many?) (not (:many? c)))))
+                    schema)
+    (retry!))
+  (if-let [program (plan db source)]
+    (let [attrs (vec (keys schema))
+          slots (zipmap variables (range))
+          indexes (mapv slots outputs)
+          texts (mapv #(= "s" (types %)) outputs)
+          engine (cpp/box (cpp/javelin_fused_rows.create (cpp/int (count attrs))
+                            (cpp/int (count (:instructions program))) (cpp/int (count variables)) 0))]
+      (try
+        (configure! engine db program attrs)
+        (let [buffer (cpp/box (cpp/javelin_fused_rows.registers_data (cpp/unbox (:* void) engine)))
+              read-slot (fn [j]
+                          (let [v (cpp/aget (cpp/unbox (:* int64_t) buffer) (cpp/size_t (nth indexes j)))]
+                            (if (nth texts j)
+                              (bytes/owned (cpp/javelin_fused_rows.text_data v) (cpp/javelin_fused_rows.text_length v))
+                              (long v))))
+              read-row (case (count outputs)
+                         1 (fn [] [(read-slot 0)])
+                         2 (fn [] [(read-slot 0) (read-slot 1)])
+                         3 (fn [] [(read-slot 0) (read-slot 1) (read-slot 2)])
+                         4 (fn [] [(read-slot 0) (read-slot 1) (read-slot 2) (read-slot 3)])
+                         (fn [] (mapv read-slot (range (count outputs)))))]
+          (visit! (fn [eid]
+                    (let [status (cpp/javelin_fused_rows.selected (cpp/unbox (:* void) engine) (cpp/int64_t eid))]
+                      (when (cpp/< status 0) (retry!))
+                      (when (cpp/> status 0) (emit! (read-row)))))))
+        (finally (cpp/javelin_fused_rows.destroy (cpp/unbox (:* void) engine)))))
+    (retry!)))
 
 (defn produce-owned!
   "Adapt the same extension program to ordinary spilling row consumers."

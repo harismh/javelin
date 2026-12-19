@@ -1,0 +1,87 @@
+(ns javelin.query.forward-gather
+  "Compile cardinality-one forward candidate joins into a fixed register
+   program. Only projection variables and the source key leave the gather."
+  (:require [javelin.columns :as columns]
+            [javelin.query.expression :as expr]
+            [javelin.query.fused-rows :as fused]))
+
+(defn plan
+  [db entity steps checks q]
+  (let [refs (set (concat [entity] (:find q) (:with q)))
+        needed (into refs (concat (map first steps)
+                                  (keep (fn [[v n]] (when (> n 1) v))
+                                        (frequencies (map #(nth % 2) steps)))
+                                  (mapcat expr/variables checks)))
+        schema (into {} (map (fn [[_ a]]
+                               [a [(columns/type-codes (get-in db [:schema a :db/valueType]))
+                                   false]]) steps))]
+    (loop [pending steps types {entity "r"} variables [entity] instructions []]
+      (if-let [[e a v] (first pending)]
+        (let [type (first (schema a))
+              term (if (and (expr/variable? v) (not (contains? needed v))) '_ v)
+              bind? (expr/variable? term)
+              match? (contains? types term)
+              prior (get types term)]
+          ;; A numeric reference and signed long can unify. String slots
+          ;; carry pool addresses in the native program and cannot unify
+          ;; with a numeric slot.
+          (when (and (contains? #{"l" "r" "s"} type)
+                     (contains? #{"l" "r"} (get types e))
+                     (or (not match?) (= (= "s" type) (= "s" prior))))
+            (recur (next pending)
+                   (if (and bind? (not match?)) (assoc types term type) types)
+                   (if (and bind? (not match?)) (conj variables term) variables)
+                   (conj instructions [[e a term] [] match?]))))
+        (when (every? (set variables) refs)
+          {:variables (filterv refs variables) :basis #{entity}
+           :registers variables :checks checks
+           :native {:variables variables :types types :root entity
+                    :anchor (second (first steps)) :steps instructions :schema schema}})))))
+
+(defn- test-reader [slots term]
+  (if (expr/variable? term)
+    (let [i (slots term)] #(nth % i))
+    (constantly term)))
+
+(defn- compile-test [slots [op a b]]
+  (let [left (test-reader slots a)
+        right (test-reader slots b)
+        test (case op = = not= not= < < <= <= > > >= >=)]
+    (fn [row] (test (left row) (right row)))))
+
+(defn- compile-step [probe slots emit! [[e a term] _ match?]]
+  (let [owner (slots e)
+        target (slots term)
+        match-value (cond
+                      (= '_ term) (constantly true)
+                      match? (fn [row value] (= (nth row target) value))
+                      (expr/variable? term) (constantly true)
+                      :else (fn [_ value] (= term value)))
+        accept (if (and (expr/variable? term) (not match?))
+                 (fn [row value] (emit! (conj row value)))
+                 (fn [row _] (emit! row)))]
+    (fn [row]
+      (when-some [value (probe (nth row owner) a)]
+        (when (match-value row value)
+          (accept row value))))))
+
+(defn produce-points!
+  "Gather scalar slots from a snapshot-checked point probe."
+  [probe {:keys [variables registers native checks]} ids emit!]
+  (let [slots (zipmap registers (range))
+        indexes (mapv slots variables)
+        tests (mapv (partial compile-test slots) checks)
+        output (if (= variables registers)
+                 identity
+                 (fn [row] (mapv #(nth row %) indexes)))
+        accept! (fn [row]
+                  (when (every? #(% row) tests)
+                    (emit! (output row))))
+        consume! (reduce (partial compile-step probe slots)
+                         accept! (reverse (:steps native)))]
+    (doseq [eid ids] (consume! [eid]))))
+
+(defn produce-selected!
+  "Gather live slots via the native typed register engine for selected roots."
+  [db {:keys [variables native]} visit! emit!]
+  (fused/produce-selected! db native variables visit! emit!))

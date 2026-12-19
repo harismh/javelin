@@ -868,6 +868,22 @@ broad document IDs alone still took 19.289 ms.
 See [ADR-0047](doc/adr/0047-attribute-coverage.md) and the
 [M35 study](benchmarks/analytics/M35.md).
 
+## M36 Typed search relations
+
+Feed search-selected IDs directly into projection or use them to gather
+single-valued attributes from the same revision. The producer identifies
+which variables uniquely determine a row. That lets the consumer omit
+redundant work while preserving Datalog distinctness, `:with`, ordering
+and limits. Ranked sources finish their own windows before filtering.
+
+On 5,000 films, returning 4,616 document matches took 1.613 ms,
+down from 19.294 ms on M35. The forward join fell from 24.507 to
+3.468 ms. Broad grouping still took 14.930 ms. Selecting between
+points and typed reads after a transaction remains important.
+
+See [ADR-0048](doc/adr/0048-search-relations.md) and the
+[M36 study](benchmarks/analytics/M36.md).
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on

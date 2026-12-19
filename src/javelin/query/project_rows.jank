@@ -12,13 +12,15 @@
   (let [indexes (mapv slots vars)
         a (nth indexes 0 nil) b (nth indexes 1 nil)
         c (nth indexes 2 nil) d (nth indexes 3 nil)]
-    (case (count indexes)
-      0 (constantly [])
-      1 (fn [row] [(nth row a)])
-      2 (fn [row] [(nth row a) (nth row b)])
-      3 (fn [row] [(nth row a) (nth row b) (nth row c)])
-      4 (fn [row] [(nth row a) (nth row b) (nth row c) (nth row d)])
-      (fn [row] (mapv #(nth row %) indexes)))))
+    (if (= indexes (vec (range (count slots))))
+      identity
+      (case (count indexes)
+        0 (constantly [])
+        1 (fn [row] [(nth row a)])
+        2 (fn [row] [(nth row a) (nth row b)])
+        3 (fn [row] [(nth row a) (nth row b) (nth row c)])
+        4 (fn [row] [(nth row a) (nth row b) (nth row c) (nth row d)])
+        (fn [row] (mapv #(nth row %) indexes))))))
 
 (defn- window-number [value]
   (if (sequential? value) (first value) value))
@@ -29,7 +31,10 @@
   [q {:keys [variables basis] :as source}]
   (let [find (:find q)
         with (:with q)]
-    (when (and (vector? find) (seq find) (every? expr/variable? find)
+    (when (and (every? #{:find :where :in :with :order-by :limit :offset :keys :strs :syms}
+                        (keys q))
+               (every? #(or (nil? %) (integer? (window-number %))) [(:limit q) (:offset q)])
+               (vector? find) (seq find) (every? expr/variable? find)
                (every? expr/variable? with)
                (set? basis) (set/subset? basis (set variables)))
       (let [slots (zipmap variables (range))
@@ -96,7 +101,9 @@
         distinct? (and (not unique?) (not with?))
         small-top? (small-window query)]
     (cond
-      count? nil
+      ;; Row order and labels cannot change the size of a requested window.
+      count? (query/reduce-relation (dissoc query :order-by :keys :strs :syms) {} distinct? fold
+                                    (fn [n _] (inc' n)) 0 true)
       small-top? (query/finish-relation query {} false distinct? fold)
       :else
       (let [labels? (some #(contains? query %) [:keys :strs :syms])
