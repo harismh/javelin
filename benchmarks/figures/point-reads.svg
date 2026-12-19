@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220" viewBox="0 0 400 220"
+     role="img" aria-labelledby="title desc">
+  <title id="title">YCSB C prepared reads by worker count</title>
+  <desc id="desc">At 4, 8 and 14 workers, Javelin returned 2.04, 2.76 and 2.16 million ten-field records per second. Datalevin returned 1.04, 1.69 and 2.08 million.</desc>
+  <!-- ycsb/m0.md, Datalog C. Mean of two runs. 28 px per worker, 40 px per million reads/s. -->
+  <rect width="400" height="220" fill="#fff"/>
+  <g font-family="system-ui, sans-serif" fill="#202a31" font-size="12">
+    <text x="16" y="24" font-size="16" font-weight="700">YCSB C · Ten-field reads</text>
+    <text x="16" y="43" fill="#475762">Million reads per second · Higher is faster</text>
+    <path d="M48 70H380 M48 110H380 M48 150H380 M48 190H380" stroke="#d4dade"/>
+    <g text-anchor="end" fill="#475762">
+      <text x="38" y="74">3</text><text x="38" y="114">2</text>
+      <text x="38" y="154">1</text><text x="38" y="194">0</text>
+    </g>
+    <g text-anchor="middle" fill="#475762">
+      <text x="76" y="209">4 workers</text><text x="188" y="209">8 workers</text>
+      <text x="356" y="209">14 workers</text>
+    </g>
+    <g fill="#c52e49">
+      <path d="M76 108.52L188 79.44 356 103.65" fill="none" stroke="#c52e49" stroke-width="2.5"/>
+      <circle cx="76" cy="108.52" r="3.5"/><circle cx="188" cy="79.44" r="3.5"/>
+      <circle cx="356" cy="103.65" r="3.5"/>
+    </g>
+    <g fill="#a7223b" font-weight="600">
+      <text x="55" y="93">Javelin 2.04</text><text x="175" y="66">2.76</text>
+      <text x="343" y="90">2.16</text>
+    </g>
+    <path d="M76 148.33L188 122.54 356 106.71" fill="none" stroke="#218321" stroke-width="2.5" stroke-dasharray="6 3"/>
+    <g fill="#196b25" font-weight="600">
+      <text x="55" y="169">Datalevin 1.04</text><text x="175" y="142">1.69</text>
+      <text x="343" y="127">2.08</text>
+    </g>
+  </g>
+</svg>

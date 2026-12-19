@@ -18,7 +18,8 @@ at call time. Key compiled functions by shape, types, widths and relevant
 semantics. Keep an ahead-of-time or general path for a cold, unsupported
 or incompatible plan.
 
-Start with a grouped count over the [film join](../../README.md#query-planner).
+Start with a grouped count over a film join, which has the same shape
+as the [Pokémon and item pairings](../../README.md#grouped-counts-across-blocks).
 Two directors and 20 actors contribute 40 pairs but only one distinct
 film. Prove which variables determine multiplicity before reusing
 branch weights. Then test three extensions.
