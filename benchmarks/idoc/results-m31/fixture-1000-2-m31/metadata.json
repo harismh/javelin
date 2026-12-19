@@ -1,0 +1,187 @@
+{
+  "arm": "m31",
+  "trial": 2,
+  "fixture": "fixture-1000.edn",
+  "fixture_sha256": "7c86adb54020d86c849fd3ea6bf13dbc810d48379fed0b5a737a817bd7c8bacc",
+  "seconds": 0.5155562916770577,
+  "counts": {
+    "load": 1,
+    "sealed": 72,
+    "trace": 122,
+    "save": 1,
+    "mixed": 120,
+    "post-update": 10,
+    "close": 1,
+    "reopen": 1,
+    "origin": 1,
+    "reopen-check": 10,
+    "passed": 1
+  },
+  "returncode": 0,
+  "process_footprint_samples": {
+    "startup": {
+      "samples": 9,
+      "peak_bytes": 72385016
+    },
+    "load": {
+      "samples": 10,
+      "peak_bytes": 110117416
+    },
+    "sealed": {
+      "samples": 9,
+      "peak_bytes": 129483328
+    },
+    "save": {
+      "samples": 3,
+      "peak_bytes": 129548864
+    },
+    "mixed": {
+      "samples": 5,
+      "peak_bytes": 129679936
+    },
+    "post-update": {
+      "samples": 3,
+      "peak_bytes": 129679936
+    },
+    "close": {
+      "samples": 2,
+      "peak_bytes": 129679936
+    },
+    "reopen": {
+      "samples": 7,
+      "peak_bytes": 129761856
+    },
+    "reopen-check": {
+      "samples": 2,
+      "peak_bytes": 139133504
+    }
+  },
+  "footprint_samples": {
+    "load": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1130496,
+          "physical_bytes": 1130496
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 607111,
+          "physical_bytes": 610304
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 0
+        }
+      ],
+      "logical_bytes": 1745799,
+      "physical_bytes": 1740800
+    },
+    "save": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1261568,
+          "physical_bytes": 1261568
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 708336,
+          "physical_bytes": 708608
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 0
+        }
+      ],
+      "logical_bytes": 1978096,
+      "physical_bytes": 1970176
+    },
+    "close": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1261568,
+          "physical_bytes": 1261568
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 780053,
+          "physical_bytes": 782336
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 8192
+        }
+      ],
+      "logical_bytes": 2049813,
+      "physical_bytes": 2052096
+    },
+    "reopen": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1261568,
+          "physical_bytes": 1261568
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 780053,
+          "physical_bytes": 782336
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 8192
+        }
+      ],
+      "logical_bytes": 2049813,
+      "physical_bytes": 2052096
+    },
+    "passed": {
+      "files": [
+        {
+          "path": "data.mdb",
+          "logical_bytes": 1261568,
+          "physical_bytes": 1261568
+        },
+        {
+          "path": "javelin.wal",
+          "logical_bytes": 780053,
+          "physical_bytes": 782336
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 8192,
+          "physical_bytes": 8192
+        }
+      ],
+      "logical_bytes": 2049813,
+      "physical_bytes": 2052096
+    }
+  },
+  "after_exit": {
+    "files": [
+      {
+        "path": "data.mdb",
+        "logical_bytes": 1261568,
+        "physical_bytes": 1261568
+      },
+      {
+        "path": "javelin.wal",
+        "logical_bytes": 780053,
+        "physical_bytes": 782336
+      },
+      {
+        "path": "lock.mdb",
+        "logical_bytes": 8192,
+        "physical_bytes": 8192
+      }
+    ],
+    "logical_bytes": 2049813,
+    "physical_bytes": 2052096
+  }
+}

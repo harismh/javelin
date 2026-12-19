@@ -179,7 +179,11 @@
 (defn advance! [txn before after updates]
   (let [manifest (:search-generation before)
         entries (:entries manifest)
-        edits (group-by :a (filter #(contains? entries (:a %)) updates))
+        edits (reduce (fn [out {:keys [a e]}]
+                        (if (contains? entries a)
+                          (update out a (fnil conj #{}) e)
+                          out))
+                      {} updates)
         changed
         (reduce-kv
           (fn [out attr descriptor]
@@ -194,7 +198,7 @@
                 (do (retire! txn descriptor)
                     (assoc out attr (encode! txn after attr entry)))
                 (get edits attr)
-                (assoc out attr (mark-ids! txn descriptor (into #{} (map :e) (get edits attr))))
+                (assoc out attr (mark-ids! txn descriptor (get edits attr)))
                 :else out)))
           entries entries)]
     (if (seq changed)

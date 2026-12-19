@@ -112,15 +112,6 @@
                 (invalid "Unsupported Idoc patch operation" form))))
           document operations))
 
-(defn leaves [document]
-  (letfn [(walk [out path node]
-            (cond
-              (map? node) (reduce-kv (fn [out key value] (walk out (conj path key) value)) out node)
-              (vector? node) (reduce-kv (fn [out key value] (walk out (conj path key) value)) out node)
-              (some? node) (conj! out [path node])
-              :else out))]
-    (persistent! (walk (transient []) [] document))))
-
 (defn- path-matches? [pattern path]
   (let [count-path (count path)
         count-pattern (count pattern)]

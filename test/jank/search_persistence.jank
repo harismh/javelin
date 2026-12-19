@@ -243,4 +243,25 @@
 (d/with-conn [c (d/create-conn (str root "/plain") {:tag (:tag schema)})]
   (assert (rejected #(d/persist-search-indexes! c))))
 
+;; A fixed JID1 string posting exposes zero IDs and distinct deltas.
+;; Keep this byte sequence stable to check the previous on-disk format.
+(let [prefix (str "JID1" (char 1) (char 4) "[:v]"
+                  (char 1) (char 7) ":string" (char 1)
+                  (char 3) "\"x\"")
+      valid (str prefix (char 3) (char 0) (char 127) (char 2))
+      singleton (str prefix (char 1) (char 0))
+      rows {:entities {0 {:doc #{{:v "x"}}}
+                       127 {:doc #{{:v "x"}}}
+                       129 {:doc #{{:v "x"}}}}}
+      original (idoc/build rows :doc)]
+  (assert (= valid (idoc/freeze original)))
+  (assert (= valid (idoc/freeze (idoc/thaw valid :doc))))
+  (assert (= #{0 127 129} (set (keys (:docs (idoc/thaw valid :doc))))))
+  (assert (= singleton (idoc/freeze (idoc/thaw singleton :doc))))
+  (doseq [bad [(str prefix (char 0))
+               (str prefix (char 2) (char 1) (char 0))
+               (str prefix (char 2) (char 0))
+               (str valid "x")]]
+    (assert (rejected #(idoc/thaw bad :doc)))))
+
 (println :search-persistence-passed)

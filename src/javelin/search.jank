@@ -30,19 +30,23 @@
     (throw (ex-info "Unsupported idoc-match options" {:options options})))
   (idoc/compile-match form))
 
-(defn- doc-matches [database attr form options document? entity]
+(defn- doc-matches [database attr form options projection entity]
   (let [{:keys [matches?] :as compiled} (compile-doc-match database attr form options)
         index (snapshot/current database 'idoc-match attr)
         candidate-plan (when index (docs/candidates index compiled entity))
         exact? (boolean (:exact? candidate-plan))
         ids (:ids candidate-plan)
-        fetch? (and candidate-plan (or document? (not exact?)))
+        ids-only? (= :ids projection)
+        fetch? (and candidate-plan (or (= true projection) (not exact?)))
         candidates (cond
                      fetch? (vec (mapcat #(query/facts database % attr nil) ids))
+                     (and candidate-plan ids-only?) ids
                      candidate-plan (mapv #(vector % attr nil) ids)
                      :else (vec (facts database attr)))
         results (if exact? candidates
                     (into [] (filter (fn [[_ _ document]] (matches? document))) candidates))
+        results (if (and ids-only? (or fetch? (nil? candidate-plan)))
+                  (map first results) results)
         n (count candidates)]
     (when-let [trace idoc/*trace*]
       (trace {:event :idoc-match-domain :domain (get-in database [:schema attr :db/domain])

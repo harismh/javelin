@@ -1,0 +1,345 @@
+{
+  "arm": "datalevin",
+  "trial": 1,
+  "fixture": "fixture-10000.edn",
+  "fixture_sha256": "c031e70aef60ba59adae386592265a015b434fd27ebfb548845410746a973c52",
+  "seconds": 7.485939499922097,
+  "counts": {
+    "load": 1,
+    "sealed": 72,
+    "trace": 122,
+    "mixed": 120,
+    "post-update": 10,
+    "close": 1,
+    "reopen": 1,
+    "reopen-check": 10,
+    "passed": 1
+  },
+  "returncode": 0,
+  "process_footprint_samples": {
+    "startup": {
+      "samples": 371,
+      "peak_bytes": 832505464
+    },
+    "load": {
+      "samples": 64,
+      "peak_bytes": 873481968
+    },
+    "sealed": {
+      "samples": 42,
+      "peak_bytes": 910182152
+    },
+    "mixed": {
+      "samples": 19,
+      "peak_bytes": 887293704
+    },
+    "post-update": {
+      "samples": 5,
+      "peak_bytes": 887129888
+    },
+    "close": {
+      "samples": 3,
+      "peak_bytes": 887179040
+    },
+    "reopen": {
+      "samples": 7,
+      "peak_bytes": 885901040
+    },
+    "reopen-check": {
+      "samples": 5,
+      "peak_bytes": 892290872
+    }
+  },
+  "footprint_samples": {
+    "load": {
+      "files": [
+        {
+          "path": "VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "data.mdb",
+          "logical_bytes": 33849344,
+          "physical_bytes": 33849344
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 65664,
+          "physical_bytes": 0
+        },
+        {
+          "path": "txlog/recovery.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        },
+        {
+          "path": "txlog/segment-0000000000000001.wal",
+          "logical_bytes": 22984163,
+          "physical_bytes": 22986752
+        },
+        {
+          "path": "write-protocol.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        }
+      ],
+      "logical_bytes": 56899177,
+      "physical_bytes": 56840192
+    },
+    "close": {
+      "files": [
+        {
+          "path": "VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "data.mdb",
+          "logical_bytes": 33849344,
+          "physical_bytes": 33849344
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 65664,
+          "physical_bytes": 69632
+        },
+        {
+          "path": "txlog/meta",
+          "logical_bytes": 136,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "txlog/recovery.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        },
+        {
+          "path": "txlog/segment-0000000000000001.wal",
+          "logical_bytes": 23109094,
+          "physical_bytes": 24035328
+        },
+        {
+          "path": "write-protocol.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        }
+      ],
+      "logical_bytes": 57024244,
+      "physical_bytes": 57962496
+    },
+    "reopen": {
+      "files": [
+        {
+          "path": "VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "data.mdb",
+          "logical_bytes": 33849344,
+          "physical_bytes": 33849344
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 65664,
+          "physical_bytes": 69632
+        },
+        {
+          "path": "snapshots/current/VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "snapshots/current/data.mdb",
+          "logical_bytes": 19382272,
+          "physical_bytes": 19382272
+        },
+        {
+          "path": "snapshots/current/snapshot.edn",
+          "logical_bytes": 360,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "snapshots/previous/VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "snapshots/previous/data.mdb",
+          "logical_bytes": 19382272,
+          "physical_bytes": 19382272
+        },
+        {
+          "path": "snapshots/previous/snapshot.edn",
+          "logical_bytes": 361,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "txlog/meta",
+          "logical_bytes": 136,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "txlog/recovery.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        },
+        {
+          "path": "txlog/segment-0000000000000001.wal",
+          "logical_bytes": 23109094,
+          "physical_bytes": 24035328
+        },
+        {
+          "path": "write-protocol.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        }
+      ],
+      "logical_bytes": 95789521,
+      "physical_bytes": 96743424
+    },
+    "passed": {
+      "files": [
+        {
+          "path": "VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "data.mdb",
+          "logical_bytes": 33849344,
+          "physical_bytes": 33849344
+        },
+        {
+          "path": "lock.mdb",
+          "logical_bytes": 65664,
+          "physical_bytes": 69632
+        },
+        {
+          "path": "snapshots/current/VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "snapshots/current/data.mdb",
+          "logical_bytes": 19382272,
+          "physical_bytes": 19382272
+        },
+        {
+          "path": "snapshots/current/snapshot.edn",
+          "logical_bytes": 360,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "snapshots/previous/VERSION",
+          "logical_bytes": 6,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "snapshots/previous/data.mdb",
+          "logical_bytes": 19382272,
+          "physical_bytes": 19382272
+        },
+        {
+          "path": "snapshots/previous/snapshot.edn",
+          "logical_bytes": 361,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "txlog/meta",
+          "logical_bytes": 136,
+          "physical_bytes": 4096
+        },
+        {
+          "path": "txlog/recovery.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        },
+        {
+          "path": "txlog/segment-0000000000000001.wal",
+          "logical_bytes": 23109094,
+          "physical_bytes": 24035328
+        },
+        {
+          "path": "write-protocol.lock",
+          "logical_bytes": 0,
+          "physical_bytes": 0
+        }
+      ],
+      "logical_bytes": 95789521,
+      "physical_bytes": 96743424
+    }
+  },
+  "after_exit": {
+    "files": [
+      {
+        "path": "VERSION",
+        "logical_bytes": 6,
+        "physical_bytes": 4096
+      },
+      {
+        "path": "data.mdb",
+        "logical_bytes": 33849344,
+        "physical_bytes": 33849344
+      },
+      {
+        "path": "lock.mdb",
+        "logical_bytes": 65664,
+        "physical_bytes": 69632
+      },
+      {
+        "path": "snapshots/current/VERSION",
+        "logical_bytes": 6,
+        "physical_bytes": 4096
+      },
+      {
+        "path": "snapshots/current/data.mdb",
+        "logical_bytes": 19382272,
+        "physical_bytes": 19382272
+      },
+      {
+        "path": "snapshots/current/snapshot.edn",
+        "logical_bytes": 360,
+        "physical_bytes": 4096
+      },
+      {
+        "path": "snapshots/previous/VERSION",
+        "logical_bytes": 6,
+        "physical_bytes": 4096
+      },
+      {
+        "path": "snapshots/previous/data.mdb",
+        "logical_bytes": 19382272,
+        "physical_bytes": 19382272
+      },
+      {
+        "path": "snapshots/previous/snapshot.edn",
+        "logical_bytes": 361,
+        "physical_bytes": 4096
+      },
+      {
+        "path": "txlog/meta",
+        "logical_bytes": 136,
+        "physical_bytes": 4096
+      },
+      {
+        "path": "txlog/recovery.lock",
+        "logical_bytes": 0,
+        "physical_bytes": 0
+      },
+      {
+        "path": "txlog/segment-0000000000000001.wal",
+        "logical_bytes": 23109094,
+        "physical_bytes": 24035328
+      },
+      {
+        "path": "write-protocol.lock",
+        "logical_bytes": 0,
+        "physical_bytes": 0
+      }
+    ],
+    "logical_bytes": 95789521,
+    "physical_bytes": 96743424
+  }
+}

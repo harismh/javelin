@@ -1,0 +1,33 @@
++ script/jank run test/jank/kv.jank -- $SCRATCH/kv
+Note: Looks like your first run with these flags. Building pre-compiled header… done!
+:jank-kv-checks-passed
++ script/jank run test/jank/kv_codec.jank -- $SCRATCH/kv-codec
+:jank-kv-codec-passed
++ script/jank run test/jank/core.jank -- $SCRATCH/core
+JANK-CORE-PASSED
++ script/jank run test/jank/range_concurrency.jank -- $SCRATCH/range-concurrency
+:jank-range-concurrency-passed
++ script/jank run test/jank/datalog_batch.jank -- $SCRATCH/datalog-batch
+:jank-datalog-batch-passed
++ script/jank run test/jank/disk_rows.jank -- $SCRATCH/disk-rows
+:jank-disk-rows-passed
++ script/jank run test/jank/reverse_index.jank -- $SCRATCH/reverse-index
+JANK-REVERSE-INDEX-PASSED
++ script/jank run test/jank/binary_keys.jank -- $SCRATCH/binary-keys
+JANK-BINARY-KEYS-PASSED
++ script/jank run test/jank/search_snapshot.jank -- $SCRATCH/search-snapshot
+JANK-SEARCH-SNAPSHOT-PASSED
++ script/jank run test/jank/idoc_index.jank -- $SCRATCH/idoc-index
+JANK-IDOC-INDEX-PASSED
++ script/jank run test/jank/search_persistence.jank -- $SCRATCH/search-persistence
+:search-persistence-passed
++ script/jank run test/jank/vector_publication.jank -- $SCRATCH/vector_publication
+:vector-publication-passed
++ script/jank run test/jank/vector_rebuild.jank -- $SCRATCH/vector_rebuild
+:vector-rebuild-passed
++ script/jank run test/jank/vector_bounded.jank -- $SCRATCH/vector_bounded
+:jank-vector-bounded-passed
++ script/jank run test/jank/vector_patches.jank -- $SCRATCH/vector_patches
+:vector-patches-passed
++ script/jank run test/jank/search_hybrid.jank -- $SCRATCH/search-hybrid
+JANK-SEARCH-HYBRID-PASSED

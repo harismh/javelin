@@ -73,6 +73,20 @@
   (assert (= #{1 2} (:ids (index/candidates two compiled))))
   (assert (= #{1} (:ids (index/candidates again compiled)))))
 
+;; Removing a structural path must preserve other array depths in the directory.
+(let [rows {1 {:doc #{{:a [{:b 7}]}}}
+            2 {:doc #{{:a [[{:b 7}]]}}}
+            3 {:doc #{{:a {:b 7}}}}}
+      original (index/build {:entities rows} :doc)
+      without-one (index/apply-updates original {:entities (dissoc rows 1)} :doc [{:e 1 :a :doc}])
+      without-two (index/apply-updates without-one {:entities {3 (get rows 3)}} :doc [{:e 2 :a :doc}])
+      empty-index (index/apply-updates without-two {:entities {}} :doc [{:e 3 :a :doc}])
+      compiled (idoc/compile-match {:a {:b 7}})]
+  (doseq [[idx expected] [[original #{1 2 3}] [without-one #{2 3}]
+                          [without-two #{3}] [empty-index #{}]]]
+    (assert (= expected (:ids (index/candidates idx compiled))))
+    (assert (= (count expected) (count (get (:paths idx) [:a :b]))))))
+
 ;; Ordered insertion and removal exercise AVL rotations and successor deletion.
 (let [rows (into {} (map (fn [i] [i {:doc #{{:n i}}}]) (range 256)))
       db {:entities rows}

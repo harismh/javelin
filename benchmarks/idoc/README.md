@@ -1,6 +1,6 @@
 # Indexed document benchmark
 
-The follow-up [M30 document generation benchmark](M30.md) compares saved and unsaved document indexes with fresh M29 and original Datalevin controls.
+The follow-up [M30 document generation benchmark](M30.md) compares saved and unsaved document indexes with fresh M29 and original Datalevin controls. The [M31 document index regression pass](M31.md) compares both M30 and M31 saved and unsaved arms with original Datalevin.
 
 This focused port of the Datalevin idoc-bench workload at [fc56446e29e0384e4ce5e373c29b6c524c263255](https://github.com/datalevin/datalevin/tree/fc56446e29e0384e4ce5e373c29b6c524c263255/benchmarks/idoc-bench) compares original Datalevin, Javelin M28 (`99f76365`) and the transactional document index in M29. The sealed fixture retains the original document generator, language/entity/city/tag vocabularies and seed 42, with an additional deterministic seed 43 for queries and operations. All engines receive identical fixture bytes at each scale.
 

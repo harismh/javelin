@@ -70,7 +70,7 @@ def cell(runs, shape):
 def format_table(groups, arms=ARMS):
     for size in sorted({size for size, _ in groups}):
         print(f"### {size:,} documents\n")
-        labels = {"m28": "M28", "m29": "M29", "datalevin": "Datalevin", "m30": "M30 saved", "m30-unsaved": "M30 unsaved"}
+        labels = {"m28": "M28", "m29": "M29", "datalevin": "Datalevin", "m30": "M30 saved", "m30-unsaved": "M30 unsaved", "m31": "M31 saved", "m31-unsaved": "M31 unsaved"}
         head = " | " + " | ".join(labels[a] for a in arms) + " |"
         divider = "|---|" + "---:|" * len(arms)
         print("| Sealed query shape" + head)
@@ -83,21 +83,21 @@ def format_table(groups, arms=ARMS):
         for operation in ("read", "query", "patch", "replace"):
             print("| Mixed " + operation + " ms | " + " | ".join(
                 time_ms(values(groups[size, arm], ":mixed", "ns", op=":" + operation)) for arm in arms) + " |")
-        phases = ("load", "save", "close", "reopen") if "m30" in arms else ("load", "close", "reopen")
+        phases = ("load", "save", "close", "reopen") if ("m30" in arms or "m31" in arms) else ("load", "close", "reopen")
         for phase in phases:
             print("| " + phase + " ms | " + " | ".join(
                 time_ms(times) if (times := values(groups[size, arm], ":" + phase, "ns")) else "—" for arm in arms) + " |")
-        if "m30" in arms:
+        if ("m30" in arms or "m31" in arms):
             print("| encoded save bytes | " + " | ".join(
                 f"{median(sizes):,.0f}" if (sizes := values(groups[size, arm], ":save", "bytes")) else "—"
                 for arm in arms) + " |")
             print("| saved dirty marker count | " + " | ".join(
                 f"{median(markers):,.0f}" if (markers := values(groups[size, arm], ":origin", "dirty-entities")) else "—"
                 for arm in arms) + " |")
-        stages = ("load", "sealed", "save", "mixed", "reopen", "reopen-check") if "m30" in arms else ("load", "sealed", "mixed", "reopen", "reopen-check")
+        stages = ("load", "sealed", "save", "mixed", "reopen", "reopen-check") if ("m30" in arms or "m31" in arms) else ("load", "sealed", "mixed", "reopen", "reopen-check")
         for stage in stages:
-            print("| peak process " + stage + " MiB | " + " | ".join(f"{median([r['process_footprint_samples'][stage]['peak_bytes'] / 2**20 for r, _ in groups[size, arm]]):.1f}" if all(stage in r["process_footprint_samples"] for r, _ in groups[size, arm]) else ("—" if stage == "save" and arm != "m30" else "unavailable") for arm in arms) + " |")
-        if "m30" in arms:
+            print("| peak process " + stage + " MiB | " + " | ".join(f"{median([r['process_footprint_samples'][stage]['peak_bytes'] / 2**20 for r, _ in groups[size, arm]]):.1f}" if all(stage in r["process_footprint_samples"] for r, _ in groups[size, arm]) else ("—" if stage == "save" and arm not in ("m30", "m31") else "unavailable") for arm in arms) + " |")
+        if ("m30" in arms or "m31" in arms):
             for phase in ("load", "save", "reopen"):
                 print("| physical disk " + phase + " MiB | " + " | ".join(
                     f"{median(sizes):.2f}" if (sizes := [r["footprint_samples"][phase]["physical_bytes"] / 2**20
@@ -114,7 +114,8 @@ def main():
     parser.add_argument("results", type=Path)
     args = parser.parse_args()
     groups = read_runs(args.results)
-    arms = ("m29", "m30-unsaved", "m30", "datalevin") if any(arm == "m30" for _, arm in groups) else ARMS
+    arms = tuple(arm for arm in ("m28", "m29", "m30-unsaved", "m30", "m31-unsaved", "m31", "datalevin")
+                 if any(a == arm for _, a in groups))
     format_table(groups, arms)
 
 

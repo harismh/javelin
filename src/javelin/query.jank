@@ -420,7 +420,12 @@
                   [attr spec options] (mapv #(term-value row %) (:arguments clause))]
               (when-not relation
                 (throw (ex-info "Query database source does not provide search" {:operator operator :source source})))
-              (keep (fn [tuple]
+              (if (and (= operator 'idoc-match) relation-projection
+                       (= '_ (nth terms 1)) (= '_ (nth terms 2)))
+                (keep #(bind-value row (first terms) %)
+                      (relation-projection operator attr spec options :ids
+                                           (term-value row (first terms))))
+                (keep (fn [tuple]
                       (when (< (count tuple) (count terms))
                         (throw (ex-info "Search result tuple has too few columns"
                                         {:operator operator :expected (count terms) :actual (count tuple)})))
@@ -428,7 +433,7 @@
                     (if (and (= operator 'idoc-match) relation-projection)
                       (relation-projection operator attr spec options (not= '_ (nth terms 2))
                                            (term-value row (first terms)))
-                      (relation operator attr spec options))))
+                      (relation operator attr spec options)))))
     :expression (let [value (invoke row (:scans ctx))]
                   (if binding
                     (when (some? value) (bind row binding value))

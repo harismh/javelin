@@ -47,6 +47,25 @@
           (assert (:exact? event))
           (assert (= 2 (:candidate-count event)))
           (assert (= 0 (:verify-count event) (:doc-fetch-count event)))))
+      ;; ID-only bindings still honor bound IDs and joins.
+      (assert (= #{[1] [2]}
+                 (d/q '[:find ?e :in $ ?q
+                         :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]
+                                [?e :active _]] db predicate)))
+      (assert (= #{[2]}
+                 (d/q '[:find ?e :in $ ?e ?q
+                         :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]]
+                      db 2 predicate)))
+      (assert (= #{} (d/q '[:find ?e :in $ ?e ?q
+                            :where [(idoc-match $ :mem/doc ?q nil) [[?e _ _]]]]
+                         db 3 predicate)))
+      (assert (= #{[1 :mem/doc] [2 :mem/doc]}
+                 (d/q '[:find ?e ?attr :in $ ?q
+                         :where [(idoc-match $ :mem/doc ?q nil) [[?e ?attr _]]]]
+                      db predicate)))
+      (assert (= #{} (d/q '[:find ?e :in $ ?q
+                            :where [(idoc-match $ :mem/doc ?q nil) [[?e ?e _]]]]
+                         db predicate)))
       ;; Both wildcard forms use exact postings for single leaves.
       (doseq [[form expected] [[{:events {:? {:tags "a"}}} #{[1] [2] [4]}]
                                [{:* {:kind "note"}} #{[1] [2] [3]}]]]

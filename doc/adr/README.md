@@ -59,6 +59,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M28 | [0040 · Spill distinct bases as typed runs](0040-typed-spill.md) | 0028, 0039 |
 | M29 | [0041 · Transactional document indexes](0041-transactional-documents.md) | 0016, 0022 |
 | M30 | [0042 · Durable document postings](0042-durable-document-postings.md) | 0041 |
+| M31 | [0043 · Document index allocation](0043-document-index-allocation.md) | 0041, 0042 |
 
 ## Reviewing a proposal
 

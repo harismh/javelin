@@ -11,7 +11,7 @@ import threading
 import time
 
 HERE = Path(__file__).resolve().parent
-ARMS = ("m28", "m29", "datalevin", "m30", "m30-unsaved")
+ARMS = ("m28", "m29", "datalevin", "m30", "m30-unsaved", "m31", "m31-unsaved")
 
 sampler_spec = spec_from_file_location("bounded_sampler", HERE.parent / "bounded" / "run.py")
 sampler_module = module_from_spec(sampler_spec)
@@ -51,11 +51,11 @@ def check_trace(line, arm, rows, previous):
         raise RuntimeError(f"Trace count does not match previous oracle-checked timing: {line}")
     if not 0 <= matches <= candidate <= rows:
         raise RuntimeError(f"Invalid candidate/match count: {line}")
-    if arm in ("m29", "m30", "m30-unsaved"):
+    if arm == "m29" or arm.startswith(("m30", "m31")):
         if trace_field(line, "indexed?") != "true":
             raise RuntimeError(f"Expected indexed route: {line}")
         expected_exact = (shape in (":nested", ":range", ":array")
-                          or (arm.startswith("m30") and shape in (":wildcard-one", ":wildcard-depth")))
+                          or (arm.startswith(("m30", "m31")) and shape in (":wildcard-one", ":wildcard-depth")))
         if exact != expected_exact:
             raise RuntimeError(f"Unexpected exactness: {line}")
         if exact and (fetch or verifier or candidate != matches):
@@ -77,8 +77,8 @@ def run(arm, trial, fixture, output, binaries, datalevin):
     else:
         cmd = [str(binaries[arm]), str(db), str(fixture)]
         cwd = HERE
-        if arm.startswith("m30"):
-            cmd.append("save" if arm == "m30" else "unsaved")
+        if arm.startswith(("m30", "m31")):
+            cmd.append("save" if arm in ("m30", "m31") else "unsaved")
     t = time.monotonic()
     checkpoints = {}
     counts = {}
@@ -140,9 +140,9 @@ def run(arm, trial, fixture, output, binaries, datalevin):
             observer.join()
     expected = {"load": 1, "sealed": 72, "trace": 122, "mixed": 120,
                 "post-update": 10, "close": 1, "reopen": 1, "reopen-check": 10, "passed": 1}
-    if arm.startswith("m30"):
+    if arm.startswith(("m30", "m31")):
         expected["origin"] = 1
-        if arm == "m30":
+        if arm in ("m30", "m31"):
             expected["save"] = 1
     record = {"arm": arm, "trial": trial, "fixture": fixture.name,
               "fixture_sha256": hashlib.sha256(fixture.read_bytes()).hexdigest(),
@@ -158,8 +158,9 @@ def run(arm, trial, fixture, output, binaries, datalevin):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--m28", type=Path)
-    parser.add_argument("--m29", type=Path, required=True)
+    parser.add_argument("--m29", type=Path)
     parser.add_argument("--m30", type=Path)
+    parser.add_argument("--m31", type=Path)
     parser.add_argument("--datalevin", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, nargs="+", required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -170,11 +171,17 @@ def main():
         parser.error("--m28 is required for the m28 arm")
     if any(arm.startswith("m30") for arm in args.arms) and args.m30 is None:
         parser.error("--m30 is required for the M30 arms")
-    binaries = {"m29": args.m29.resolve()}
+    if any(arm.startswith("m31") for arm in args.arms) and args.m31 is None:
+        parser.error("--m31 is required for the M31 arms")
+    if "m29" in args.arms and args.m29 is None:
+        parser.error("--m29 is required for the m29 arm")
+    binaries = {"m29": args.m29.resolve()} if args.m29 else {}
     if args.m28:
         binaries["m28"] = args.m28.resolve()
     if args.m30:
         binaries.update({arm: args.m30.resolve() for arm in ("m30", "m30-unsaved")})
+    if args.m31:
+        binaries.update({arm: args.m31.resolve() for arm in ("m31", "m31-unsaved")})
     for fixture in args.fixture:
         for trial in range(args.trials):
             arms = args.arms[trial % len(args.arms):] + args.arms[:trial % len(args.arms)]

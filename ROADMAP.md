@@ -770,6 +770,26 @@ Patches and replacements cost 15% and 11% more.
 See [ADR-0042](doc/adr/0042-durable-document-postings.md) and the
 [M30 document study](benchmarks/idoc/M30.md).
 
+## M31 Reduce document index allocation
+
+Build structural paths directly while walking documents. Preserve unchanged
+reverse terms and update the path directory only when structural paths enter
+or leave the index. Project ID-only search bindings without constructing
+unused result tuples. Keep the existing document matching and snapshot contract.
+Traverse numeric postings in order during saving, reuse the ID sorting buffer,
+and publish decoded construction data only after making it persistent.
+
+At 10,000 documents, the saved-arm load median fell from 1,782 to 1,458 ms
+and array matching from 4.98 to 3.15 ms. Saving fell from 851 to 27 ms for
+964 KB, with sampled save footprint falling from 1,046 to 771 MiB.
+Saved reopen fell from 912 to 758 ms. Patch and replacement medians fell
+from 0.427 to 0.385 ms and 0.589 to 0.512 ms. These results use two trials
+per configuration. Datalevin remained faster for load, array matching and
+reopen. Correlated conjunction timings changed little.
+
+See [ADR-0043](doc/adr/0043-document-index-allocation.md) and the
+[M31 document study](benchmarks/idoc/M31.md).
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on
