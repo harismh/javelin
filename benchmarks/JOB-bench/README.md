@@ -5,6 +5,9 @@ on a read-only IMDb snapshot. The [original SQL queries](https://github.com/hari
 come from the workload described by Viktor Leis et al. in
 [How Good Are Query Optimizers, Really?](https://www.vldb.org/pvldb/vol9/p204-leis.pdf).
 
+- [Segment traversal](results/M40/README.md) compares M39 and M40 on
+  the same two IMDb files. Separate runs alternate builds on a fixed
+  file to measure how switching layouts affects the comparison.
 - [Segmented columns](results/M39/README.md) compares the original and
   segmented IMDb layouts on all 113 queries. A separate synthetic test
   exercises columns larger than one DLMDB value.

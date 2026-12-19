@@ -949,6 +949,22 @@ physical slices. The original layout allowed direct access.
 See [ADR-0051](doc/adr/0051-segmented-columns.md) and the
 [M39 study](benchmarks/JOB-bench/results/M39/README.md).
 
+## M40 Segment traversal
+
+Scans and joins now walk the snapshot's interval vector by index.
+Reference joins reuse the same candidate masks across segments.
+Tests cover gaps, edits, clipped intervals and mixed reference widths.
+
+On a fixed IMDb file, the median for all 113 queries fell from
+4.123 s to 3.862 s on segmented columns. The original layout went
+from 3.899 s to 3.923 s. Segmentation cost 5.7% in M39 and saved
+1.6% in M40 in this comparison. A separate schedule that switched
+files saw longer pauses on the original layout. All 4,520 answers
+across both schedules matched the archive, including warm-ups.
+
+See [ADR-0052](doc/adr/0052-segment-traversal.md) and the
+[M40 comparison](benchmarks/JOB-bench/results/M40/README.md).
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on

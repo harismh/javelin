@@ -128,12 +128,12 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
       (gather-weights! parent weights col child child-weights)
       (with-sums! parent weights #(scatter-sums! child child-weights col parent %)))
     out?
-    (doseq [[slice physical offset] (masks/column-slices parent col)]
+    (masks/piece-masks [slice physical offset] parent col
       (gather-weights! slice (weights-at weights offset) physical child child-weights))
     :else
     (with-sums! parent weights
       (fn [sums]
-        (doseq [[slice physical offset] (masks/column-slices child col)]
+        (masks/piece-masks [slice physical offset] child col
           (scatter-sums! slice (weights-at child-weights offset) physical parent sums))))))
 
 (defn- leaf-branches [{:keys [graph nodes columns root]}]

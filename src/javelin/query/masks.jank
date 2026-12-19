@@ -263,6 +263,33 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
   [col]
   (or (:pages col) (:segments col)))
 
+(defmacro piece-intervals
+  "Walk intersecting physical intervals without constructing a sliced sequence.
+   The callback receives clipped owner bounds and an offset into the caller's mask."
+  [[start end physical offset] mask col & body]
+  `(let [mask# ~mask
+         col# ~col
+         base# (:lo mask#)
+         high# (:hi mask#)
+         [sections# first# last#] (columns/piece-range col# base# high#)]
+     (loop [at# first#]
+       (when (< at# last#)
+         (let [[from# through# ~physical] (nth sections# at#)
+               ~start (max base# from#)
+               ~end (min high# through#)
+               ~offset (-' ~start base#)]
+           ~@body)
+         (recur (inc at#))))))
+
+(defmacro piece-masks
+  "Walk physical slices whose borrowed mask addresses remain valid in this scope."
+  [[slice physical offset] mask col & body]
+  `(let [mask# ~mask
+         data# (cpp/unbox (:* char) (:ptr mask#))]
+     (piece-intervals [start# end# ~physical ~offset] mask# ~col
+       (let [~slice {:lo start# :hi end# :ptr (cpp/box (cpp/+ data# (cpp/long ~offset)))}]
+         ~@body))))
+
 (defn column-slices [mask col]
   (let [{base :lo high :hi ptr :ptr} mask
         data (cpp/unbox (:* char) ptr)]
@@ -274,16 +301,18 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
          (columns/pieces-between col base high))))
 
 (defn presence! [{base :lo high :hi ptr :ptr :as mask} col missing?]
-  (if (sectioned? col)
-    (loop [lo base slices (seq (columns/pieces-between col base high))]
-      (if-let [[from through physical] (first slices)]
-        (let [start (max base from)
-              end (min high through)]
-          (when-not missing? (zero-interval! ptr base lo (dec start)))
-          (presence-interval! ptr (- start base) (inc (- end start)) start physical missing?)
-          (when (< end high)
-            (recur (inc' end) (next slices))))
-        (when-not missing? (zero-interval! ptr base lo high))))
+  (if (and (sectioned? col) (not (and (not (:many? col)) (= (:count col) (size col)))))
+    (let [[sections first last] (columns/piece-range col base high)]
+      (loop [lo base at first]
+        (if (< at last)
+          (let [[from through physical] (nth sections at)
+                start (max base from)
+                end (min high through)]
+            (when-not missing? (zero-interval! ptr base lo (dec start)))
+            (presence-interval! ptr (- start base) (inc (- end start)) start physical missing?)
+            (when (< end high)
+              (recur (inc' end) (inc at))))
+          (when-not missing? (zero-interval! ptr base lo high)))))
     (presence-dense! mask col missing?)))
 
 ;; Read through memcpy for borrowed columns whose addresses need not be aligned.
@@ -334,31 +363,36 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
               {:lo 9223372036854775807 :hi 0} (columns/pieces col))
       (ref-range col col))))
 
+(defmacro ^:private gather-scalar-interval! [src col start length allowed base n]
+  `(interval-values [i# v#] ~col ~src ~start ~length
+     (let [index# (cpp/- (cpp/size_t v#) (cpp/size_t ~base))]
+       (if (cpp/< index# ~n)
+         (do (cpp/= (cpp/aget ~src i#) (cpp/aget ~allowed index#)) nil)
+         (do (cpp/= (cpp/aget ~src i#) (cpp/char 0)) nil)))))
+
 (defn- gather-scalar! [from col to]
   (let [src (cpp/unbox (:* char) (:ptr from))
         allowed (cpp/unbox (:* char) (:ptr to))
         base (cpp/long (:lo to))
         n (cpp/size_t (size to))]
-    (values [i v] col from
-      (let [index (cpp/- (cpp/size_t v) (cpp/size_t base))]
-        (if (cpp/< index n)
-          (do (cpp/= (cpp/aget src i) (cpp/aget allowed index)) nil)
-          (do (cpp/= (cpp/aget src i) (cpp/char 0)) nil))))))
+    (gather-scalar-interval! src col (:lo from) (size from) allowed base n)))
+
+(defmacro ^:private dense-sample-pointer? [p length]
+  `(let [step# (cpp/long (quot (- ~length 8) 3))
+         at# (cpp/long 0)
+         hits# (cpp/int 0)]
+     (loop []
+       (when (cpp/< at# 4)
+         (let [sample# (cpp/uint64_t 0)]
+           (cpp/memcpy (cpp/& sample#) (cpp/+ ~p (cpp/* at# step#)) 8)
+           (cpp/= hits# (cpp/+ hits# (cpp/std.popcount sample#))))
+         (cpp/= at# (cpp/+ at# 1))
+         (recur)))
+     (cpp/>= hits# 20)))
 
 (defn- dense-sample? [from]
-  (let [p (cpp/unbox (:* char) (:ptr from))
-        length (size from)
-        step (cpp/long (quot (- length 8) 3))
-        at (cpp/long 0)
-        hits (cpp/int 0)]
-    (loop []
-      (when (cpp/< at 4)
-        (let [sample (cpp/uint64_t 0)]
-          (cpp/memcpy (cpp/& sample) (cpp/+ p (cpp/* at step)) 8)
-          (cpp/= hits (cpp/+ hits (cpp/std.popcount sample))))
-        (cpp/= at (cpp/+ at 1))
-        (recur)))
-    (cpp/>= hits 20)))
+  (let [p (cpp/unbox (:* char) (:ptr from))]
+    (dense-sample-pointer? p (size from))))
 
 (defmacro ^:private gather-four! [out allowed offsets previous]
   `(do
@@ -371,6 +405,42 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
                  nil))
             (range 4))))
 
+(defmacro ^:private gather-u32-interval! [src allowed refs base limit length]
+  `(let [blocks-end# (cpp/& ~length -4)
+         cursor# (cpp/long 0)
+         input# (cpp/javelin_mask_simd.zero_keys)
+         slots# (#cpp (std.array uint32_t 4))
+         offsets# (.data slots#)]
+     (loop []
+       (when (cpp/< cursor# blocks-end#)
+         (let [out# (cpp/+ ~src cursor#)
+               previous# (cpp/uint32_t 0)]
+           (cpp/memcpy (cpp/& previous#) out# 4)
+           (if (cpp/!= previous# 0)
+             (let [at# (cpp/+ ~refs (cpp/* cursor# 4))]
+               (cpp/memcpy (cpp/& input#) at# 16)
+               (let [selected# (cpp/javelin_mask_simd.reachable_offsets input# ~base ~limit)]
+                 (cpp/memcpy offsets# (cpp/& selected#) 16)
+                 (gather-four! out# ~allowed offsets# previous#))
+               (cpp/= cursor# (cpp/+ cursor# 4))
+               nil)
+             (let [next# (cpp/memchr out# 1 (cpp/size_t (cpp/- blocks-end# cursor#)))]
+               (if (cpp/== next# cpp/nullptr)
+                 (do (cpp/= cursor# blocks-end#) nil)
+                 (do (cpp/= cursor# (cpp/+ cursor# (cpp/& (cpp/- (cpp/cast (:* char) next#) out#) -4))) nil)))))
+         (recur)))
+     (loop []
+       (when (cpp/< cursor# ~length)
+         (when (cpp/!= (cpp/aget ~src cursor#) 0)
+           (let [ref# (cpp/uint32_t 0)]
+             (cpp/memcpy (cpp/& ref#) (cpp/+ ~refs (cpp/* cursor# 4)) 4)
+             (let [index# (cpp/- ref# ~base)]
+               (if (cpp/< index# ~limit)
+                 (do (cpp/= (cpp/aget ~src cursor#) (cpp/aget ~allowed index#)) nil)
+                 (do (cpp/= (cpp/aget ~src cursor#) (cpp/char 0)) nil)))))
+         (cpp/= cursor# (cpp/+ cursor# 1))
+         (recur)))))
+
 (defn- gather-u32! [from col to limit]
   (let [src (cpp/unbox (:* char) (:ptr from))
         allowed (cpp/unbox (:* char) (:ptr to))
@@ -378,41 +448,8 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
         refs (cpp/+ values (cpp/long (*' 4 (-' (:lo from) (:lo col)))))
         base (cpp/uint32_t (:lo to))
         limit (cpp/uint32_t limit)
-        length (cpp/long (size from))
-        blocks-end (cpp/& length -4)
-        cursor (cpp/long 0)
-        input (cpp/javelin_mask_simd.zero_keys)
-        slots (#cpp (std.array uint32_t 4))
-        offsets (.data slots)]
-    (loop []
-      (when (cpp/< cursor blocks-end)
-        (let [out (cpp/+ src cursor)
-              previous (cpp/uint32_t 0)]
-          (cpp/memcpy (cpp/& previous) out 4)
-          (if (cpp/!= previous 0)
-            (let [at (cpp/+ refs (cpp/* cursor 4))]
-              (cpp/memcpy (cpp/& input) at 16)
-              (let [selected (cpp/javelin_mask_simd.reachable_offsets input base limit)]
-                (cpp/memcpy offsets (cpp/& selected) 16)
-                (gather-four! out allowed offsets previous))
-              (cpp/= cursor (cpp/+ cursor 4))
-              nil)
-            (let [next (cpp/memchr out 1 (cpp/size_t (cpp/- blocks-end cursor)))]
-              (if (cpp/== next cpp/nullptr)
-                (do (cpp/= cursor blocks-end) nil)
-                (do (cpp/= cursor (cpp/+ cursor (cpp/& (cpp/- (cpp/cast (:* char) next) out) -4))) nil)))))
-        (recur)))
-    (loop []
-      (when (cpp/< cursor length)
-        (when (cpp/!= (cpp/aget src cursor) 0)
-          (let [ref (cpp/uint32_t 0)]
-            (cpp/memcpy (cpp/& ref) (cpp/+ refs (cpp/* cursor 4)) 4)
-            (let [index (cpp/- ref base)]
-              (if (cpp/< index limit)
-                (do (cpp/= (cpp/aget src cursor) (cpp/aget allowed index)) nil)
-                (do (cpp/= (cpp/aget src cursor) (cpp/char 0)) nil)))))
-        (cpp/= cursor (cpp/+ cursor 1))
-        (recur)))))
+        length (cpp/long (size from))]
+    (gather-u32-interval! src allowed refs base limit length)))
 
 (defn- gather-dense! [from col to]
   (let [base (:lo to)
@@ -430,20 +467,43 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
 
 (defn gather! [from col to]
   (if (sectioned? col)
-    (doseq [[slice physical] (column-slices from col)]
-      (gather-dense! slice physical to))
+    (let [data (cpp/unbox (:* char) (:ptr from))
+          allowed (cpp/unbox (:* char) (:ptr to))
+          base-id (:lo to)
+          target-length (size to)
+          base (cpp/long base-id)
+          n (cpp/size_t target-length)
+          simd? (and cpp/javelin_mask_simd.available
+                     (<= 0 base-id 0xffffffff)
+                     (<= 1 target-length 0x7fffffff))]
+      (piece-intervals [start end physical offset] from col
+        (let [src (cpp/+ data (cpp/long offset))
+              length (inc (- end start))]
+          (if (and simd? (= (:width physical) 4) (>= length 512)
+                   (dense-sample-pointer? src length))
+            (let [values (cpp/unbox (:* char) (get-in physical [:values :ptr]))
+                  refs (cpp/+ values (cpp/long (*' 4 (-' start (:lo physical)))))
+                  base32 (cpp/uint32_t base-id)
+                  limit (cpp/uint32_t (min target-length (- 0x100000000 base-id)))
+                  rows (cpp/long length)]
+              (gather-u32-interval! src allowed refs base32 limit rows))
+            (gather-scalar-interval! src physical start length allowed base n)))))
     (gather-dense! from col to)))
 
+(defmacro ^:private mark-reference-interval! [src col start length out base n]
+  `(interval-values [i# v#] ~col ~src ~start ~length
+     (let [index# (cpp/- (cpp/size_t v#) ~base)]
+       (when (cpp/< index# ~n)
+         (let [mark# (cpp/aget ~out index#)]
+           (cpp/= (cpp/aget ~out index#) (cpp/| mark# (cpp/<< (cpp/& mark# 1) 1))))
+         nil))))
+
 (defn- mark-references! [from col out base n]
-  (let [out (cpp/unbox (:* char) out)
+  (let [src (cpp/unbox (:* char) (:ptr from))
+        out (cpp/unbox (:* char) out)
         base (cpp/size_t base)
         n (cpp/size_t n)]
-    (values [i v] col from
-      (let [index (cpp/- (cpp/size_t v) base)]
-        (when (cpp/< index n)
-          (let [mark (cpp/aget out index)]
-            (cpp/= (cpp/aget out index) (cpp/| mark (cpp/<< (cpp/& mark 1) 1))))
-          nil)))))
+    (mark-reference-interval! src col (:lo from) (size from) out base n)))
 
 (defn scatter-block!
   "Mark surviving targets as 3. Repeated references are idempotent.
@@ -451,8 +511,13 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
   [from col to]
   (let [length (size to)]
     (if (sectioned? col)
-      (doseq [[slice physical] (column-slices from col)]
-        (mark-references! slice physical (:ptr to) (:lo to) length))
+      (let [data (cpp/unbox (:* char) (:ptr from))
+            out (cpp/unbox (:* char) (:ptr to))
+            base (cpp/size_t (:lo to))
+            n (cpp/size_t length)]
+        (piece-intervals [start end physical offset] from col
+          (let [src (cpp/+ data (cpp/long offset))]
+            (mark-reference-interval! src physical start (inc (- end start)) out base n))))
       (mark-references! from col (:ptr to) (:lo to) length))))
 
 (defn finish-scatter! [to]
@@ -477,8 +542,8 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
   "Filter candidates with known presence. Reuse the mask across physical pages."
   [{:keys [lo hi] :as mask} col low high invert?]
   (if (sectioned? col)
-    (doseq [[from through physical] (columns/pieces-between col lo hi)]
-      (numeric-interval! mask physical (max lo from) (min hi through) low high invert?))
+    (piece-intervals [start end physical _] mask col
+      (numeric-interval! mask physical start end low high invert?))
     (let [start (max lo (:lo col)) end (min hi (:hi col))]
       (when (<= start end)
         (numeric-interval! mask col start end low high invert?)))))

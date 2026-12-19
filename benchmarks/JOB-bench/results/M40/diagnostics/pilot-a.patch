@@ -1,0 +1,81 @@
+--- a/src/javelin/columns.jank
++++ b/src/javelin/columns.jank
+@@ -728,7 +728 @@
+-    (let [sections (pieces col)
+-          start (first-piece-ending-at-or-after sections lo)
+-          end (first-piece-ending-at-or-after sections hi)
+-          end (if (and (< end (count sections))
+-                       (<= (nth (nth sections end) 0) hi))
+-                (inc end)
+-                end)]
++    (let [[sections start end] (piece-range col lo hi)]
+--- a/src/javelin/query/masks.jank
++++ b/src/javelin/query/masks.jank
+@@ -410,33 +410,34 @@
+-         cursor# (cpp/long 0)
+-         input# (cpp/javelin_mask_simd.zero_keys)
+-         slots# (#cpp (std.array uint32_t 4))
+-         offsets# (.data slots#)]
+-     (loop []
+-       (when (cpp/< cursor# blocks-end#)
+-         (let [out# (cpp/+ ~src cursor#)
+-               previous# (cpp/uint32_t 0)]
+-           (cpp/memcpy (cpp/& previous#) out# 4)
+-           (if (cpp/!= previous# 0)
+-             (let [at# (cpp/+ ~refs (cpp/* cursor# 4))]
+-               (cpp/memcpy (cpp/& input#) at# 16)
+-               (let [selected# (cpp/javelin_mask_simd.reachable_offsets input# ~base ~limit)]
+-                 (cpp/memcpy offsets# (cpp/& selected#) 16)
+-                 (gather-four! out# ~allowed offsets# previous#))
+-               (cpp/= cursor# (cpp/+ cursor# 4))
+-               nil)
+-             (let [next# (cpp/memchr out# 1 (cpp/size_t (cpp/- blocks-end# cursor#)))]
+-               (if (cpp/== next# cpp/nullptr)
+-                 (do (cpp/= cursor# blocks-end#) nil)
+-                 (do (cpp/= cursor# (cpp/+ cursor# (cpp/& (cpp/- (cpp/cast (:* char) next#) out#) -4))) nil)))))
+-         (recur)))
+-     (loop []
+-       (when (cpp/< cursor# ~length)
+-         (when (cpp/!= (cpp/aget ~src cursor#) 0)
+-           (let [ref# (cpp/uint32_t 0)]
+-             (cpp/memcpy (cpp/& ref#) (cpp/+ ~refs (cpp/* cursor# 4)) 4)
+-             (let [index# (cpp/- ref# ~base)]
+-               (if (cpp/< index# ~limit)
+-                 (do (cpp/= (cpp/aget ~src cursor#) (cpp/aget ~allowed index#)) nil)
+-                 (do (cpp/= (cpp/aget ~src cursor#) (cpp/char 0)) nil)))))
+-         (cpp/= cursor# (cpp/+ cursor# 1))
+-         (recur)))))
++        cursor# (cpp/long 0)
++        input# (cpp/javelin_mask_simd.zero_keys)
++        slots# (#cpp (std.array uint32_t 4))
++        offsets# (.data slots#)]
++    (loop []
++      (when (cpp/< cursor# blocks-end#)
++        (let [out# (cpp/+ ~src cursor#)
++              previous# (cpp/uint32_t 0)]
++          (cpp/memcpy (cpp/& previous#) out# 4)
++          (if (cpp/!= previous# 0)
++            (let [at# (cpp/+ ~refs (cpp/* cursor# 4))]
++              (cpp/memcpy (cpp/& input#) at# 16)
++              (let [selected# (cpp/javelin_mask_simd.reachable_offsets input# ~base ~limit)]
++                (cpp/memcpy offsets# (cpp/& selected#) 16)
++                (gather-four! out# ~allowed offsets# previous#))
++              (cpp/= cursor# (cpp/+ cursor# 4))
++              nil)
++            (let [next# (cpp/memchr out# 1 (cpp/size_t (cpp/- blocks-end# cursor#)))]
++              (if (cpp/== next# cpp/nullptr)
++                (do (cpp/= cursor# blocks-end#) nil)
++                (do (cpp/= cursor# (cpp/+ cursor# (cpp/& (cpp/- (cpp/cast (:* char) next#) out#) -4))) nil)))))
++        (recur)))
++    (loop []
++      (when (cpp/< cursor# ~length)
++        (when (cpp/!= (cpp/aget ~src cursor#) 0)
++          (let [ref# (cpp/uint32_t 0)]
++            (cpp/memcpy (cpp/& ref#) (cpp/+ ~refs (cpp/* cursor# 4)) 4)
++            (let [index# (cpp/- ref# ~base)]
++              (if (cpp/< index# ~limit)
++                (do (cpp/= (cpp/aget ~src cursor#) (cpp/aget ~allowed index#)) nil)
++                (do (cpp/= (cpp/aget ~src cursor#) (cpp/char 0)) nil)))))
++        (cpp/= cursor# (cpp/+ cursor# 1))
++        (recur)))))
++

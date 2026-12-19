@@ -30,6 +30,19 @@
                            (range slots) candidates)
             actual (mapv #(cpp/cast cpp/uint8_t (cpp/aget active (cpp/long %))) (range slots))]
         (assert (= expected actual))
+        (when (and (> rows 3) (every? true? occupancy))
+          ;; Dense logical occupancy may span several physical intervals.
+          ;; Each slice retains the original physical bitmap origin.
+          (let [hi (+ column-lo rows -1)
+                mid (+ column-lo (quot rows 2))
+                segmented (assoc column :segments [[column-lo (dec mid) column]
+                                                   [mid hi column]])]
+            (doseq [[i value] (map-indexed vector candidates)]
+              (cpp/= (cpp/aget active (cpp/long i)) (cpp/int value)))
+            (masks/presence! mask segmented missing?)
+            (assert (= expected
+                       (mapv #(cpp/cast cpp/uint8_t (cpp/aget active (cpp/long %)))
+                             (range slots))))))
         (assert (cpp/== (cpp/aget buffer 0) 121))
         (assert (cpp/== (cpp/aget buffer (cpp/long (inc slots))) 121)))
       (finally (cpp/free packed) (cpp/free buffer)))))
@@ -86,5 +99,81 @@
               candidates (mapv #(if (and (not (<= 100 % 180)) (zero? (rem % stride))) 1 0)
                                (range n))]]
   (check-gather! width base references hits candidates))
+
+;; The visible intervals are clipped at both ends of their backing columns.
+;; Their gaps and physical widths differ, and all three can reach the same
+;; target. Scatter must finish only once after all source blocks contribute.
+(defn- check-sectioned! [stride]
+  (let [target-base 0xffffff80
+        source-lo 1003 source-hi 3029
+        layout [[1000 1700 995 1710 4]
+                [1705 2350 1699 2355 8]
+                [2353 3040 2350 3055 4]]
+        ref-at (fn [width eid]
+                 (if (zero? (rem eid 23)) 1
+                   (min (if (= width 4) 0xffffffff 0x1ffffffff)
+                        (+ target-base (rem (+ (* eid 19) 7) 320) -20))))
+        parts (mapv (fn [[lo hi physical-lo physical-hi width]]
+                      (let [size (+ 1 (* width (inc (- physical-hi physical-lo))))
+                            allocation (cpp/cast (:* char) (cpp/malloc (cpp/size_t size)))
+                            data (cpp/+ allocation 1)]
+                        (doseq [eid (range physical-lo (inc physical-hi))]
+                          (let [at (cpp/+ data (cpp/long (* width (- eid physical-lo))))
+                                ref (ref-at width eid)]
+                            (if (= width 4)
+                              (let [v (cpp/uint32_t ref)] (cpp/memcpy at (cpp/& v) 4) nil)
+                              (let [v (cpp/int64_t ref)] (cpp/memcpy at (cpp/& v) 8) nil))))
+                        [lo hi {:lo physical-lo :hi physical-hi :width width
+                                :values {:ptr (cpp/box data)}} (cpp/box allocation)]))
+                    layout)
+        col {:lo 1000 :hi 3040 :count 2035
+             :segments (mapv (fn [[lo hi physical _]] [lo hi physical]) parts)}
+        source (masks/allocate {:lo source-lo :hi source-hi} 0)
+        target (masks/allocate {:lo target-base :hi (+ target-base 269)} 0)
+        active (cpp/unbox (:* char) (:ptr source))
+        allowed (cpp/unbox (:* char) (:ptr target))
+        selected (fn [eid] (and (some (fn [[lo hi]] (<= lo eid hi)) layout)
+                                (zero? (rem eid stride))))
+        hit? (fn [ref] (and (<= target-base ref (+ target-base 269))
+                            (not (zero? (rem (- ref target-base) 4)))))]
+    (try
+      (doseq [i (range (inc (- source-hi source-lo)))]
+        (cpp/= (cpp/aget active (cpp/long i))
+               (cpp/int (if (selected (+ source-lo i)) 1 0))))
+      (doseq [i (range 270)]
+        (cpp/= (cpp/aget allowed (cpp/long i)) (cpp/int (if (hit? (+ target-base i)) 1 0))))
+      (masks/gather! source col target)
+      (doseq [eid (range source-lo (inc source-hi))]
+        (let [part (first (filter (fn [[lo hi]] (<= lo eid hi)) layout))
+              expected (if (and (selected eid) (hit? (ref-at (last part) eid))) 1 0)]
+          (assert (= expected (cpp/cast cpp/uint8_t (cpp/aget active (cpp/long (- eid source-lo))))))))
+      ;; Reset source and accumulate two independently clipped source blocks.
+      (doseq [eid (range source-lo (inc source-hi))]
+        (cpp/= (cpp/aget active (cpp/long (- eid source-lo)))
+               (cpp/int (if (selected eid) 1 0))))
+      (doseq [i (range 270)]
+        (cpp/= (cpp/aget allowed (cpp/long i)) (cpp/int (if (hit? (+ target-base i)) 1 0))))
+      (let [mid 2011
+            second {:lo mid :hi source-hi
+                    :ptr (cpp/box (cpp/+ active (cpp/long (- mid source-lo))))}]
+        (masks/scatter-block! (assoc source :hi (dec mid)) col target)
+        (masks/scatter-block! second col target)
+        (masks/finish-scatter! target))
+      (let [reachable (into #{}
+                        (mapcat (fn [[lo hi _ _ width]]
+                                  (map #(ref-at width %)
+                                       (filter selected
+                                         (range (max lo source-lo) (inc (min hi source-hi)))))))
+                        layout)]
+        (doseq [i (range 270)]
+          (let [ref (+ target-base i)
+                expected (if (and (hit? ref) (contains? reachable ref)) 1 0)]
+            (assert (= expected (cpp/cast cpp/uint8_t (cpp/aget allowed (cpp/long i))))))))
+      (finally
+        (masks/release! source)
+        (masks/release! target)
+        (doseq [[_ _ _ allocation] parts] (cpp/free (cpp/unbox (:* char) allocation)))))))
+
+(doseq [stride [1 2 17 2000]] (check-sectioned! stride))
 
 (println :jank-mask-simd-passed)

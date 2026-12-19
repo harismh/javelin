@@ -1,0 +1,7 @@
+{:stage :layout, :facts 20006, :revision 2, :high-id 10003, :attributes {:root/name {:facts 10003, :segments 81, :max-values-bytes 500, :max-pool-bytes 2000, :values-bytes 40012, :pool-bytes 160048, :bitmap-bytes 1281}, :root/rank {:facts 10003, :segments 79, :max-values-bytes 1016, :max-pool-bytes 0, :values-bytes 80024, :pool-bytes 0, :bitmap-bytes 1261}}}
+{:query :rank-count, :elapsed-ns 208000, :method :weighted-tree, :kernel nil, :window-rows nil, :result 10003, :form [:find (count ?e) . :where [?e :root/rank ?rank]]}
+{:query :rank-tail-min, :elapsed-ns 302000, :method :semijoin-minima, :kernel :paged, :window-rows nil, :result [[9903]], :form [:find (min ?rank) :where [?e :root/rank ?rank] [(>= ?rank 9903)]]}
+{:query :full-name-min, :elapsed-ns 1505000, :method :semijoin-minima, :kernel nil, :window-rows nil, :result [["rd0000000001"]], :form [:find (min ?name) :where [?e :root/name ?name]]}
+{:query :tail-name-min, :elapsed-ns 1422000, :method :semijoin-minima, :kernel nil, :window-rows nil, :result [["rd0000009903"]], :form [:find (min ?name) :where [?e :root/name ?name] [?e :root/rank ?rank] [(>= ?rank 9903)]]}
+{:query :tail-name-equality, :elapsed-ns 5517000, :method :semijoin-minima, :kernel nil, :window-rows nil, :result [[10003]], :form [:find (min ?rank) :where [?e :root/name ?name] [?e :root/rank ?rank] [(= ?name "rd0000010003")]]}
+{:stage :done, :mode "check-one", :roots 10003}

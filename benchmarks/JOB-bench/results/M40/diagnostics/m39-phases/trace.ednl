@@ -1,0 +1,49 @@
+{:kind :plan, :arm :legacy, :query "25a", :method :semijoin-minima, :aliases 9, :domain-rows 62347821, :attributes 16, :physical-intervals 16}
+{:kind :plan, :arm :legacy, :query "31c", :method :semijoin-minima, :aliases 11, :domain-rows 66658304, :attributes 18, :physical-intervals 18}
+{:kind :plan, :arm :legacy, :query "10a", :method :semijoin-minima, :aliases 6, :domain-rows 28635422, :attributes 11, :physical-intervals 11}
+{:kind :plan, :arm :legacy, :query "10c", :method :semijoin-minima, :aliases 5, :domain-rows 28635410, :attributes 9, :physical-intervals 9}
+{:kind :plan, :arm :legacy, :query "12a", :method :semijoin-minima, :aliases 8, :domain-rows 21588409, :attributes 15, :physical-intervals 15}
+{:kind :plan, :arm :legacy, :query "16a", :method :semijoin-minima, :aliases 8, :domain-rows 51343691, :attributes 12, :physical-intervals 12}
+{:kind :plan, :arm :segmented, :query "25a", :method :semijoin-minima, :aliases 9, :domain-rows 62347821, :attributes 16, :physical-intervals 178}
+{:kind :plan, :arm :segmented, :query "31c", :method :semijoin-minima, :aliases 11, :domain-rows 66658304, :attributes 18, :physical-intervals 182}
+{:kind :plan, :arm :segmented, :query "10a", :method :semijoin-minima, :aliases 6, :domain-rows 28635422, :attributes 11, :physical-intervals 142}
+{:kind :plan, :arm :segmented, :query "10c", :method :semijoin-minima, :aliases 5, :domain-rows 28635410, :attributes 9, :physical-intervals 106}
+{:kind :plan, :arm :segmented, :query "12a", :method :semijoin-minima, :aliases 8, :domain-rows 21588409, :attributes 15, :physical-intervals 70}
+{:kind :plan, :arm :segmented, :query "16a", :method :semijoin-minima, :aliases 8, :domain-rows 51343691, :attributes 12, :physical-intervals 96}
+{:kind :phases, :arm :legacy, :query "25a", :elapsed-ns 405257000, :phases {:text [6 77109000], :gather [8 120439000], :scatter [6 198045000], :presence [1 2934000], :string-min [3 2534000]}}
+{:kind :phases, :arm :segmented, :query "25a", :elapsed-ns 77316000, :phases {:text [56 9500000], :gather [8 46544000], :scatter [6 12475000], :presence [1 2897000], :string-min [7 650000]}}
+{:kind :phases, :arm :legacy, :query "31c", :elapsed-ns 50764000, :phases {:text [6 9236000], :gather [11 30397000], :scatter [7 5089000], :presence [1 1015000], :string-min [4 707000]}}
+{:kind :phases, :arm :segmented, :query "31c", :elapsed-ns 52033000, :phases {:text [54 5492000], :gather [11 32529000], :scatter [7 6795000], :presence [1 1109000], :string-min [10 353000]}}
+{:kind :phases, :arm :legacy, :query "10a", :elapsed-ns 62549000, :phases {:presence [4 6144000], :text [4 4749000], :gather [5 31024000], :scatter [5 14397000], :numeric [1 3419000], :string-min [2 269000]}}
+{:kind :phases, :arm :segmented, :query "10a", :elapsed-ns 56270000, :phases {:presence [4 6138000], :text [42 4024000], :gather [5 27266000], :scatter [5 13226000], :numeric [1 2213000], :string-min [4 105000]}}
+{:kind :phases, :arm :legacy, :query "10c", :elapsed-ns 70802000, :phases {:presence [4 5648000], :numeric [1 1487000], :text [2 37980000], :gather [3 17165000], :scatter [3 3932000], :string-min [2 110000]}}
+{:kind :phases, :arm :segmented, :query "10c", :elapsed-ns 66209000, :phases {:presence [4 5679000], :numeric [1 1545000], :text [21 35679000], :gather [3 16215000], :scatter [3 4604000], :string-min [3 55000]}}
+{:kind :phases, :arm :legacy, :query "12a", :elapsed-ns 21329000, :phases {:presence [2 135000], :numeric [1 1498000], :text [6 8266000], :gather [8 8697000], :scatter [4 942000], :string-min [3 351000]}}
+{:kind :phases, :arm :segmented, :query "12a", :elapsed-ns 21611000, :phases {:presence [2 142000], :numeric [1 1501000], :text [21 5029000], :gather [8 11451000], :scatter [4 1346000], :string-min [6 239000]}}
+{:kind :phases, :arm :legacy, :query "16a", :elapsed-ns 34798000, :phases {:presence [2 166000], :numeric [2 2494000], :gather [9 22230000], :text [2 4223000], :scatter [6 2460000], :string-min [2 279000]}}
+{:kind :phases, :arm :segmented, :query "16a", :elapsed-ns 45077000, :phases {:presence [2 143000], :numeric [2 1585000], :gather [9 33280000], :text [2 2518000], :scatter [6 4315000], :string-min [3 95000]}}
+{:kind :phases, :arm :segmented, :query "25a", :elapsed-ns 69943000, :phases {:text [56 9773000], :gather [8 40610000], :scatter [6 10876000], :presence [1 3130000], :string-min [7 648000]}}
+{:kind :phases, :arm :legacy, :query "25a", :elapsed-ns 63088000, :phases {:text [6 9177000], :gather [8 37948000], :scatter [6 8346000], :presence [1 2987000], :string-min [3 675000]}}
+{:kind :phases, :arm :segmented, :query "31c", :elapsed-ns 54475000, :phases {:text [54 5458000], :gather [11 32387000], :scatter [7 9531000], :presence [1 1099000], :string-min [10 353000]}}
+{:kind :phases, :arm :legacy, :query "31c", :elapsed-ns 46586000, :phases {:text [6 6301000], :gather [11 29485000], :scatter [7 4826000], :presence [1 1133000], :string-min [4 581000]}}
+{:kind :phases, :arm :segmented, :query "10a", :elapsed-ns 56551000, :phases {:presence [4 5969000], :text [42 4176000], :gather [5 27434000], :scatter [5 13228000], :numeric [1 2236000], :string-min [4 104000]}}
+{:kind :phases, :arm :legacy, :query "10a", :elapsed-ns 53705000, :phases {:presence [4 6015000], :text [4 4256000], :gather [5 26258000], :scatter [5 12140000], :numeric [1 2283000], :string-min [2 143000]}}
+{:kind :phases, :arm :segmented, :query "10c", :elapsed-ns 65970000, :phases {:presence [4 5689000], :numeric [1 1535000], :text [21 35722000], :gather [3 16027000], :scatter [3 4578000], :string-min [3 51000]}}
+{:kind :phases, :arm :legacy, :query "10c", :elapsed-ns 64196000, :phases {:presence [4 5676000], :numeric [1 1535000], :text [2 36226000], :gather [3 15076000], :scatter [3 3900000], :string-min [2 103000]}}
+{:kind :phases, :arm :segmented, :query "12a", :elapsed-ns 17955000, :phases {:presence [2 143000], :numeric [1 1514000], :text [21 4321000], :gather [8 8747000], :scatter [4 1212000], :string-min [6 236000]}}
+{:kind :phases, :arm :legacy, :query "12a", :elapsed-ns 17687000, :phases {:presence [2 130000], :numeric [1 1472000], :text [6 5440000], :gather [8 8161000], :scatter [4 920000], :string-min [3 243000]}}
+{:kind :phases, :arm :segmented, :query "16a", :elapsed-ns 36060000, :phases {:presence [2 149000], :numeric [2 1754000], :gather [9 24426000], :text [2 2494000], :scatter [6 4071000], :string-min [3 94000]}}
+{:kind :phases, :arm :legacy, :query "16a", :elapsed-ns 33235000, :phases {:presence [2 134000], :numeric [2 1534000], :gather [9 22264000], :text [2 3862000], :scatter [6 2444000], :string-min [2 108000]}}
+{:kind :phases, :arm :legacy, :query "25a", :elapsed-ns 62677000, :phases {:text [6 9147000], :gather [8 37576000], :scatter [6 8306000], :presence [1 2947000], :string-min [3 687000]}}
+{:kind :phases, :arm :segmented, :query "25a", :elapsed-ns 73451000, :phases {:text [56 9550000], :gather [8 40421000], :scatter [6 11481000], :presence [1 2902000], :string-min [7 642000]}}
+{:kind :phases, :arm :legacy, :query "31c", :elapsed-ns 47932000, :phases {:text [6 6754000], :gather [11 30016000], :scatter [7 4994000], :presence [1 1140000], :string-min [4 596000]}}
+{:kind :phases, :arm :segmented, :query "31c", :elapsed-ns 53108000, :phases {:text [54 5498000], :gather [11 33514000], :scatter [7 6865000], :presence [1 1064000], :string-min [10 354000]}}
+{:kind :phases, :arm :legacy, :query "10a", :elapsed-ns 53424000, :phases {:presence [4 5954000], :text [4 4284000], :gather [5 26373000], :scatter [5 11957000], :numeric [1 2143000], :string-min [2 149000]}}
+{:kind :phases, :arm :segmented, :query "10a", :elapsed-ns 56354000, :phases {:presence [4 6076000], :text [42 3857000], :gather [5 27776000], :scatter [5 13152000], :numeric [1 2171000], :string-min [4 108000]}}
+{:kind :phases, :arm :legacy, :query "10c", :elapsed-ns 64563000, :phases {:presence [4 5596000], :numeric [1 1576000], :text [2 36096000], :gather [3 15480000], :scatter [3 3927000], :string-min [2 111000]}}
+{:kind :phases, :arm :segmented, :query "10c", :elapsed-ns 68992000, :phases {:presence [4 5719000], :numeric [1 1500000], :text [21 35449000], :gather [3 16221000], :scatter [3 7694000], :string-min [3 49000]}}
+{:kind :phases, :arm :legacy, :query "12a", :elapsed-ns 18046000, :phases {:presence [2 130000], :numeric [1 1466000], :text [6 5668000], :gather [8 8170000], :scatter [4 954000], :string-min [3 242000]}}
+{:kind :phases, :arm :segmented, :query "12a", :elapsed-ns 19206000, :phases {:presence [2 148000], :numeric [1 1549000], :text [21 4372000], :gather [8 9592000], :scatter [4 1266000], :string-min [6 239000]}}
+{:kind :phases, :arm :legacy, :query "16a", :elapsed-ns 34325000, :phases {:presence [2 137000], :numeric [2 1611000], :gather [9 22288000], :text [2 4272000], :scatter [6 2583000], :string-min [2 108000]}}
+{:kind :phases, :arm :segmented, :query "16a", :elapsed-ns 36484000, :phases {:presence [2 136000], :numeric [2 1600000], :gather [9 24409000], :text [2 2422000], :scatter [6 4638000], :string-min [3 95000]}}
+{:kind :done, :queries 6, :rounds 3}

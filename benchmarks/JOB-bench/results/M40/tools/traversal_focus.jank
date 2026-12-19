@@ -1,0 +1,99 @@
+(ns traversal-focus
+  "Separate paired warm-query control for legacy and segmented M40 JOB."
+  (:include "time.h" "cstdio")
+  (:require [javelin.columns :as columns]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.masks :as masks]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.semijoin :as semijoin]))
+
+(def queries ["25a" "31c" "10a" "10c" "12a" "16a"])
+
+(defn nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (= 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn emit [value]
+  (println (pr-str value))
+  (cpp/fflush cpp/nullptr))
+
+(defn observe-plan! [arm db id form]
+  (let [plan (d/explain {} form db)
+        method (get-in plan [:preferred-access-plan :method])
+        shape (semijoin/plan form db)]
+    (assert (and shape (= :semijoin-minima method)))
+    (let [{:keys [nodes columns]} (tree/bounded-tree db shape)
+          attrs (into (set (mapcat :attrs (vals nodes))) (map second (:minima shape)))
+          intervals (reduce +' 0 (map #(count (columns/pieces (get columns %))) attrs))
+          rows (tree/domain-rows nodes)]
+      (emit {:kind :plan :arm arm :query id :method method :aliases (count nodes)
+             :domain-rows rows :attributes (count attrs) :physical-intervals intervals}))))
+
+(defn observe! [db form expected]
+  (let [start (nanos)
+        rows (vec (d/q form db))
+        elapsed (-' (nanos) start)]
+    (assert (= expected rows))
+    [elapsed rows]))
+
+(defn observe-work! [arm db id form expected]
+  ;; Separate unmeasured trace. Each callback returns the original value and
+  ;; records scalar counters only; no borrowed pointer leaves the read scope.
+  (let [pieces columns/piece-range
+        between columns/pieces-between
+        allocate masks/allocate
+        calls (volatile! 0)
+        slices (volatile! 0)
+        allocations (volatile! 0)
+        rows (volatile! 0)]
+    (let [answer (with-redefs [columns/piece-range
+                               (fn [col lo hi]
+                                 (let [[_ start end :as range] (pieces col lo hi)]
+                                   (vswap! calls inc)
+                                   (vswap! slices +' (- end start))
+                                   range))
+                               columns/pieces-between
+                               (fn [col lo hi]
+                                 (let [before @calls
+                                       parts (between col lo hi)]
+                                   ;; A range lookup inside pieces-between,
+                                   ;; if present, has already been counted.
+                                   (when (= before @calls)
+                                     (vswap! calls inc)
+                                     (vswap! slices +' (count parts)))
+                                   parts))
+                               masks/allocate
+                               (fn [domain initial]
+                                 (vswap! allocations inc)
+                                 (vswap! rows +' (masks/size domain))
+                                 (allocate domain initial))]
+                   (vec (d/q form db)))]
+      (assert (= expected answer))
+      (emit {:kind :work :arm arm :query id :piece-requests @calls :piece-slices @slices
+             :mask-allocations @allocations :mask-rows @rows}))))
+
+(defn -main [legacy segmented forms-file answers-file]
+  (let [forms (into {} (map (fn [[key form]] [(subs (name key) 2) form]))
+                    (edn/read-string (slurp forms-file)))
+        answers (into {} (map (juxt :query :rows))
+                      (edn/read-string (str "[" (slurp answers-file) "]")))]
+    (d/with-transactional-columns legacy
+      (fn [v1]
+        (d/with-transactional-columns segmented
+          (fn [v2]
+            (let [arms [[:legacy v1] [:segmented v2]]]
+              (doseq [[arm db] arms
+                      id queries]
+                (observe-plan! arm db id (get forms id))
+                (observe-work! arm db id (get forms id) (get answers id))
+                (observe! db (get forms id) (get answers id)))
+              (dotimes [round 12]
+                (doseq [id queries
+                        [arm db] (if (even? round) arms (reverse arms))]
+                  (let [[elapsed rows] (observe! db (get forms id) (get answers id))]
+                    (emit {:kind :timing :round round :arm arm :query id
+                           :elapsed-ns elapsed :rows rows})))))))))
+    (emit {:kind :done :queries (count queries) :rounds 12})))

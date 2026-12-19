@@ -25,6 +25,29 @@
   (assert (= 2200000000
              (:a (overlay/attribute-counts base {:a {:page-starts [] :net 700000000}})))))
 (defn facts [db] (d/datoms db :eav))
+(defn check-piece-ranges! [col]
+  (let [all (columns/pieces col)
+        bounds [[-1 0] [0 1] [1 1] [2 6] [6 8] [7 7] [8 14]
+                [14 17] [20 40] [45 100] [46 4294967300]
+                [4294967301 4294967301] [4294967302 9223372036854775807]
+                [10 9] [-9223372036854775807 9223372036854775807]]]
+    (doseq [[lo hi] bounds]
+      (let [expected (if (> lo hi) []
+                       (filterv (fn [[a b _]] (and (<= a hi) (<= lo b))) all))
+            [sections start end] (columns/piece-range col lo hi)]
+        (assert (<= 0 start end (count sections)))
+        (assert (= expected (subvec sections start end)))
+        (assert (= expected (columns/pieces-between col lo hi)))))))
+
+;; Gaps, exact endpoints, empty columns and clipped intervals exercise the
+;; descriptor-only cursor without requiring any mapped data.
+(let [col {:count 5 :lo 1 :hi 50
+           :segments [[1 2 :first] [7 9 :second] [20 21 :third] [50 50 :last]]}]
+  (check-piece-ranges! col)
+  (check-piece-ranges! (columns/cache-pieces col))
+  (check-piece-ranges! {:count 0 :lo 0 :hi 0})
+  (check-piece-ranges! {:count 2 :lo 7 :hi 9}))
+
 (defn check-view! [expected view]
   (assert (= (facts expected) (facts view)))
   (doseq [e [1 6 7 8 14 15 16 17 31 32 33 40 45 4294967301]]
@@ -59,6 +82,7 @@
       (let [raw (columns/open-db directory)]
         (try
           (assert (:segmented? raw))
+          (doseq [col (vals (:columns raw))] (check-piece-ranges! col))
           (assert (> (count (columns/pieces (get-in raw [:columns :s]))) 2))
           (assert (= (count (facts @source)) (:facts (columns/summary raw))))
           (doseq [e [1 7 8 14 15 45 4294967301]]
@@ -74,6 +98,7 @@
         (d/with-transactional-columns store
           (fn [pinned]
             (let [old (facts pinned)]
+              (doseq [col (vals (:columns pinned))] (check-piece-ranges! col))
               ;; The compacted 16-ID page crosses multiple 7-ID base segments.
               (d/transact! conn [[:db/add 7 :n 777] [:db/add 8 :s "changed-東京"]
                                   [:db/retract 15 :tags "tag-0"]
@@ -89,7 +114,9 @@
         (assert (= #{"tag-1" "😀-16" "new"} (:tags (d/entity @conn 16))))
         (assert (= #{1 108 4294967301} (:refs (d/entity @conn 8))))
         (d/with-transactional-columns store
-          (fn [view] (check-view! @conn view)))
+          (fn [view]
+            (doseq [col (vals (:columns view))] (check-piece-ranges! col))
+            (check-view! @conn view)))
         (d/transact! conn [[:db/add 4294967301 :s "later"]])
         (d/compact-transactional-columns! conn)
         (d/export-journal! conn checkpoint journal)

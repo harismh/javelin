@@ -91,9 +91,14 @@ In the [M39 capacity test](benchmarks/JOB-bench/results/M39/README.md),
 Javelin loaded **2,167,649,107 synthetic facts** from prebuilt columns
 in **58.25 seconds** across two stages. After reopening the 20.75 GiB
 store, it joined 550 million records to a table of 1,024 entities and
-counted 129,411,915 matches in **5.65 seconds**. On IMDb, the median
-time for all 113 queries across six passes rose from 3.98 s with the
-original layout to 4.26 s with segmented columns.
+counted 129,411,915 matches in **5.65 seconds**.
+
+The [M40 traversal study](benchmarks/JOB-bench/results/M40/README.md)
+ran all 113 IMDb queries on M39 and M40. On the same segmented
+file, the median suite time fell from **4.123 s to 3.862 s**
+across four measured passes per build. On the original file the median
+rose 0.6%. When the runs switched between files, the median fell
+5.9% on segmented columns and rose 9.4% on the original layout.
 
 ## Run locally
 

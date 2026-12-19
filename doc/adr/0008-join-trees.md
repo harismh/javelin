@@ -28,16 +28,19 @@ Simple reference cycles can use a separate [intersection operator](0017-compiled
 Other unsupported projections and join graphs use the general evaluator.
 
 The executors budget memory by entity ID **span**, including holes.
-The count planner caps the sum of real node spans at 16,777,216 IDs
-and checks each reference column against that limit. It checks the
-total again after resolving synthetic nodes. The minimum planner allows
-536,870,912 IDs across resolved nodes for plans that require masks.
-Single-column signed minima and eligible filtered pairs can scan
-overlapping physical intervals directly, including sparse edited pages.
-Exceeding a mask budget sends the query to the general evaluator.
+On the original layout the count planner checks the sum of real node
+spans and each reference column against a limit of 16,777,216 IDs. It
+checks the total again after resolving synthetic nodes. The minimum
+planner allows 536,870,912 IDs across resolved nodes for a single set
+of masks. Eligible signed minima can scan overlapping intervals directly.
 
-The [block execution proposal](0017-compiled-operators.md) must bound
-parent weights and masks across the join before these guards can change.
+On [segmented columns](0051-segmented-columns.md#bound-work-in-the-tree-operators),
+eligible trees can split the work into disjoint windows. The count
+executor shares a budget of 16,777,216 IDs across the aliases in one
+window. The minimum executor uses 134,217,728 IDs. A window can cross
+several [physical intervals](0052-segment-traversal.md), including
+pages from later transactions. Trees outside the supported bounds
+fall back to the general evaluator.
 
 [Count tests](../../test/jank/count_tree.jank) exercise multiplicity
 and overflow. The [SIMD comparison](../../benchmarks/JOB-bench/results/2026-12-12-jank-simd/README.md)

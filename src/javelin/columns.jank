@@ -696,6 +696,28 @@
           (recur l mid)))
       l)))
 
+(defn piece-range
+  "Return [sections start end] for whole physical intervals intersecting
+   [lo, hi]. Indices are half-open into the immutable pieces vector. The
+   caller must keep the column's read lease open while using the sections."
+  [{from :lo through :hi cnt :count :as col} lo hi]
+  (cond
+    (or (zero? (or cnt 0)) (> lo hi) (> lo through) (< hi from)) [[] 0 0]
+    (<= lo from through hi)
+    (let [sections (pieces col)] [sections 0 (count sections)])
+    :else
+    (let [sections (pieces col)
+          start (first-piece-ending-at-or-after sections lo)
+          n (count sections)]
+      (if (or (= start n) (> (nth (nth sections start) 0) hi))
+        [sections start start]
+        (if (>= (nth (nth sections start) 1) hi)
+          [sections start (inc start)]
+          (let [end (first-piece-ending-at-or-after sections hi)
+                end (if (and (< end n) (<= (nth (nth sections end) 0) hi))
+                      (inc end) end)]
+            [sections start end]))))))
+
 (defn pieces-between
   "Return whole physical intervals that intersect the inclusive range."
   [{from :lo through :hi cnt :count :as col} lo hi]
