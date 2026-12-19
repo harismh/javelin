@@ -2,6 +2,7 @@
   (:require [javelin.core :as d]
             [javelin.query :as query]
             [javelin.query.hybrid :as hybrid]
+            [javelin.columns.delta :as delta]
             [javelin.query.selection :as selection]
             [javelin.query.masks :as masks]
             [javelin.store :as store]))
@@ -30,6 +31,13 @@
 (def reversed
   (update (query/sections forward) :where
           #(mapv (fn [x] (if (= x '[(>= ?rank ?min)]) '[(<= ?min ?rank)] x)) %)))
+
+(def cohort
+  (update (query/sections forward) :where
+          #(mapv (fn [clause]
+                   (if (and (vector? clause) (seq? (first clause))
+                            (= 'idoc-match (ffirst clause)))
+                     (assoc clause 0 (list 'idoc-match '$ :root/doc {:cohort true})) clause)) %)))
 
 (defn general [db]
   (dissoc db :transactional-base :columns :vae :vae-revision))
@@ -88,22 +96,26 @@
                                               (= 'idoc-match (ffirst clause)))
                                        (assoc clause 0 (list 'idoc-match '$ :root/doc {:small true})) clause)) %))]
           (assert (= (d/q small (general old) 3) (d/q small old 3))))
-        (let [cohort (update (query/sections forward) :where
-                             #(mapv (fn [clause]
-                                      (if (and (vector? clause) (seq? (first clause))
-                                               (= 'idoc-match (ffirst clause)))
-                                        (assoc clause 0 (list 'idoc-match '$ :root/doc {:cohort true})) clause)) %))
-              trace (volatile! nil)]
+        (let [trace (volatile! nil)]
           (assert (= (with-redefs [selection/domain (constantly nil)] (d/q cohort old 3))
                      (binding [hybrid/*selection-trace* trace] (d/q cohort old 3))))
-          (assert (nil? @trace) @trace))
+          ;; Search-only writes leave these root attributes covered.
+          (assert (= :dense-forward (:method @trace)) @trace))
         (check old true)
         (d/transact! conn [[:db/add (+ base 20) :root/rank 9]
                            [:db/retract (+ base 22) :root/team (+ base 2002)]
                            {:db/id (+ base 7000) :root/rank 8 :root/team (+ base 2001)
                             :root/doc {:state "open"}}])
         (check @conn true)
-        (check old false)))))
+        (check old false)
+        ;; A legacy dirty view has no complete coverage. The same cohort
+        ;; now takes the point route because it covers less than a quarter.
+        (with-redefs [delta/record! (fn [_ _ after _] (dissoc after :column-delta))]
+          (d/transact! conn [[:db/add (+ base 800) :root/rank 99]]))
+        (let [db @conn trace (volatile! nil)]
+          (assert (= (with-redefs [selection/domain (constantly nil)] (d/q cohort db 3))
+                     (binding [hybrid/*selection-trace* trace] (d/q cohort db 3))))
+          (assert (nil? @trace) @trace))))))
 (assert (nil? (selection/domain nil #{0 9223372036854775807})))
 (assert (nil? (selection/domain nil (set (map #(* 1000 %) (range 1000))))))
 (assert (= {:lo 9223372036854775806 :hi 9223372036854775807
@@ -113,7 +125,7 @@
 
 (let [base-db {:revision 2 :transactional-base {:revision 1 :attributes {:a 4000 :b 8000}}}
       clean (assoc-in base-db [:transactional-base :revision] 2)
-      delta (assoc base-db :column-delta {:version 1 :base 1 :through 2})
+      delta (assoc base-db :column-delta {:version 1 :base 1 :through 2 :next-id 0 :attributes {}})
       missing (update-in base-db [:transactional-base :attributes] dissoc :b)]
   (assert (not (hybrid/forward-coverage? base-db #{:a :b} 999)))
   (assert (hybrid/forward-coverage? base-db #{:a :b} 1000))

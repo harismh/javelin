@@ -19,9 +19,9 @@
 
 (defn- candidate-catalog [database]
   (let [attrs (get-in database [:transactional-base :attributes])
-        changes (:attributes (delta/current database) {})
+        changes (:attributes (delta/coverage database) {})
         counts (reduce-kv (fn [counts attr {:keys [net]}]
-                            (update counts attr (fnil + 0) net))
+                            (if (some? net) (update counts attr (fnil + 0) net) counts))
                           attrs changes)]
     {:columns
      (into {}

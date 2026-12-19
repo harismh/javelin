@@ -63,6 +63,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M32 | [0044 · Unified search and analytical execution](0044-unified-search-and-analytics.md) | 0041–0043 |
 | M33 | [0045 · Bound selective grouped counts](0045-bounded-grouped-point-probes.md) | 0044 |
 | M34 | [0046 · Select dense search joins in bounded blocks](0046-dense-search-selections.md) | 0045 |
+| M35 | [0047 · Track column changes by attribute](0047-attribute-coverage.md) | 0005, 0014, 0046 |
 
 ## Reviewing a proposal
 

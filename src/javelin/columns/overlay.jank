@@ -283,41 +283,51 @@ inline int64_t population(char const *bits, size_t n) {
 
 (defn- copy-fixed! [allocations physical attr type at size changes]
   ;; In-range fixed-width edits need no decoded map of the old page.
-  ;; Keep pooled values, widening and sparse extensions on the encoder.
-  (when (and (pos? (:count physical 0)) (= 8 (:width physical)) (#{"l" "r" "d"} type))
-    (let [lo (max at (:lo physical))
-          hi (min (+' at (dec size)) (:hi physical))
-          offset (- lo (:lo physical))]
-      (when (and (zero? (mod offset 8))
-                 (or (:apply! changes) (every? #(<= lo % hi) (keys changes))))
-        (let [span (inc (- hi lo))
-              cells (allocate! allocations (* 8 span))
-              bitmap (allocate! allocations (quot (+ span 7) 8))
-              bits (:ptr bitmap)]
-          (copy-slice! cells (:values physical) (* 8 offset))
-          (copy-slice! bitmap (:bitmap physical) (quot offset 8))
-          (if-let [apply! (:apply! changes)]
-            (apply! lo hi cells bitmap)
-            (doseq [[eid {:keys [values]}] changes]
-              (let [i (- eid lo) byte (quot i 8)
-                    flag (bit-shift-left 1 (bit-and i 7))
-                    old (io/u8 bits byte)]
-                (if-let [v (first values)]
-                  (do (io/write-value! (:ptr cells) (* 8 i) 8 (if (= type "d") (double-bits v) v))
-                      (io/write-byte! bits byte (bit-or old flag)))
-                  (io/write-byte! bits byte (bit-and old (bit-not flag)))))))
-          (let [last-byte (dec (:size bitmap))
-                keep (inc (bit-and (dec span) 7))]
-            (io/write-byte! bits last-byte
-                            (bit-and (io/u8 bits last-byte) (dec (bit-shift-left 1 keep)))))
-          (let [n (long (cpp/javelin_overlay.population (cpp/unbox (:* char) bits)
-                                                        (cpp/size_t (:size bitmap))))]
-            {:attr attr :type type :width 8 :count n :lo (if (pos? n) lo 0)
-             :hi (if (pos? n) hi 0) :patched? true :pool {:size 0}
-             ;; Even an empty result needed both scratch buffers.
-             :copied-value-bytes (:size cells) :copied-bitmap-bytes (:size bitmap)
-             :values (if (pos? n) cells {:size 0})
-             :bitmap (if (pos? n) bitmap {:size 0})}))))))
+  ;; Compact references remain narrow while every replacement fits.
+  (let [width (:width physical)
+        narrow? (= 4 width)
+        apply! (:apply! changes)]
+    (when (and (pos? (:count physical 0))
+               (or (and (= width 8) (#{"l" "r" "d"} type))
+                   (and narrow? (= type "r")
+                        (if apply! (:fits-u32? changes)
+                          (every? (fn [[_ {:keys [values]}]]
+                                    (every? #(and (int64/fits? %) (<= 1 % u32-max)) values))
+                                  changes)))))
+      (let [lo (max at (:lo physical))
+            hi (min (+' at (dec size)) (:hi physical))
+            offset (- lo (:lo physical))]
+        (when (and (<= lo hi) (zero? (mod offset 8))
+                   (or apply! (every? #(<= lo % hi) (keys changes))))
+          (let [span (inc (- hi lo))
+                cells (allocate! allocations (* width span))
+                bitmap (allocate! allocations (quot (+ span 7) 8))
+                bits (:ptr bitmap)]
+            (copy-slice! cells (:values physical) (* width offset))
+            (copy-slice! bitmap (:bitmap physical) (quot offset 8))
+            (if apply!
+              (apply! lo hi cells bitmap width)
+              (doseq [[eid {:keys [values]}] changes]
+                (let [i (- eid lo) byte (quot i 8)
+                      flag (bit-shift-left 1 (bit-and i 7))
+                      old (io/u8 bits byte)]
+                  (if-let [v (first values)]
+                    (do (io/write-value! (:ptr cells) (* width i) width
+                                         (if (= type "d") (double-bits v) v))
+                        (io/write-byte! bits byte (bit-or old flag)))
+                    (io/write-byte! bits byte (bit-and old (bit-not flag)))))))
+            ;; A slice may end in the middle of a source bitmap byte.
+            (let [last-byte (dec (:size bitmap))
+                  keep (inc (bit-and (dec span) 7))]
+              (io/write-byte! bits last-byte
+                              (bit-and (io/u8 bits last-byte) (dec (bit-shift-left 1 keep)))))
+            (let [n (long (cpp/javelin_overlay.population (cpp/unbox (:* char) bits)
+                                                          (cpp/size_t (:size bitmap))))]
+              {:attr attr :type type :width width :count n :lo (if (pos? n) lo 0)
+               :hi (if (pos? n) hi 0) :patched? true :pool {:size 0}
+               :copied-value-bytes (:size cells) :copied-bitmap-bytes (:size bitmap)
+               :values (if (pos? n) cells {:size 0})
+               :bitmap (if (pos? n) bitmap {:size 0})})))))))
 
 (defn- build-page! [allocations physical attr type many? at size changes]
   (if many?

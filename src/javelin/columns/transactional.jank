@@ -56,7 +56,8 @@
 (defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi many? owner-count] :as page}]
   (io/check (and (string? prefix) (re-matches #"column-page/[0-9]+/[0-9]+" prefix)
                  (= type (:type page))
-                 (= width (get {"l" 8 "r" 8 "s" 4 "t" 4 "d" 8} type))
+                 (if (= "r" type) (contains? #{4 8} width)
+                   (= width (get {"l" 8 "s" 4 "t" 4 "d" 8} type)))
                  (integer? count) (integer? lo) (integer? hi)
                  (or (not many?) (and (integer? owner-count) (<= 0 owner-count count)))
                  (if (zero? count)
@@ -106,24 +107,60 @@
                     :attribute-order (vec (sort (keys cols)))
                     :count (reduce + 0 (map :count (vals cols))))))))))
 
+(defn- replacement [key raw high-id]
+  (let [eid (parse-long (subs key 2))
+        attrs (edn/read-string raw)]
+    (io/check (and (integer? eid) (<= 0 eid high-id)
+                   (= key (str "e/" eid))
+                   (map? attrs) (every? keyword? (keys attrs)) (every? set? (vals attrs)))
+              "Malformed transactional column replacement" {:key key})
+    attrs))
+
 (defn- read-replacements [txn high-id]
   (lmdb/reduce-prefix txn "e/" :entries
     (fn [out key value]
-      (let [eid (parse-long (subs key 2))
-            attrs (edn/read-string value)]
-        (io/check (and (integer? eid) (<= 0 eid high-id)
-                       (= key (str "e/" eid))
-                       (map? attrs)
-                       (every? keyword? (keys attrs))
-                       (every? set? (vals attrs)))
-                  "Malformed transactional column replacement" {:key key})
-        (assoc out eid attrs)))
+      (assoc out (parse-long (subs key 2)) (replacement key value high-id)))
     {}))
 
+(def ^:dynamic *coverage-trace*
+  "Optional query-local observer of overlay preparation and touched rows."
+  nil)
+
+(defn- row-patches [txn db header entities attr entry]
+  (let [ids (delta/row-ids txn entry)
+        base (assoc db :columns (select-keys (:columns db) [attr]) :attribute-order [attr])
+        rows (into {}
+               (map (fn [eid]
+                      (io/check (<= 0 eid (:high-id header)) "Invalid changed column entity" {:entity eid})
+                      (let [entity (if entities (get entities eid {})
+                                     (let [key (str "e/" eid) raw (lmdb/lookup txn key)]
+                                       (io/check raw "Missing changed column replacement" {:entity eid})
+                                       (replacement key raw (:high-id header))))]
+                        [eid (select-keys entity [attr])]))) ids)]
+    (overlay/attribute-patches base rows)))
+
+(defn- covered-patches [txn db header entities attrs]
+  (when-let [manifest (delta/scoped header attrs)]
+    (let [rows (filter (fn [[_ entry]] (= :rows (:kind entry))) (:attributes manifest))
+          fixed (delta/patches txn manifest (:columns db) (overlay/block-size))
+          patches (reduce (fn [patches [attr entry]]
+                           (into patches (row-patches txn db header entities attr entry)))
+                         fixed rows)]
+      (when *coverage-trace*
+        (*coverage-trace* {:method :attribute-coverage :attributes attrs
+                          :row-ids (reduce + 0 (map (comp :records second) rows))
+                          :fixed-records (reduce + 0 (map :records (filter #(not= :rows (:kind %))
+                                                               (vals (:attributes manifest)))))
+                          :patched-attributes (set (keys patches))}))
+      patches)))
+
 (defn- current-patches [txn db header]
-  (if-let [manifest (delta/current header)]
-    (delta/patches txn manifest (:columns db) (overlay/block-size))
-    (overlay/attribute-patches db (read-replacements txn (:high-id header)))))
+  (or (covered-patches txn db header nil
+                       (into (into (set (:attribute-order db)) (keys (:schema header)))
+                             (keys (get-in header [:column-delta :attributes]))))
+      (let [rows (read-replacements txn (:high-id header))]
+        (when *coverage-trace* (*coverage-trace* {:method :replacement-scan :row-ids (count rows)}))
+        (overlay/attribute-patches db rows))))
 
 (defn- detach-physical [col]
   (when col (dissoc col :values :bitmap :owners :offsets :pool :piece-cache)))
@@ -193,7 +230,8 @@
     (fn [{:keys [pool columns] :as db} clean?]
       (columns/with-read db
         (fn []
-          (let [changed (volatile! {})
+          (let [manifest (delta/coverage header)
+                changed (volatile! {})
                 replaced? (fn [eid]
                             (if (contains? @changed eid)
                               (get @changed eid)
@@ -201,7 +239,7 @@
                                 (vswap! changed assoc eid present?)
                                 present?)))]
             (f db (fn [eid attr]
-                 (if (and (not clean?) (replaced? eid))
+                 (if (and (not clean?) (not (delta/clean-attribute? manifest attr)) (replaced? eid))
                    (first (get (get entities eid) attr))
                    (when-let [col (get columns attr)]
                      (columns/cell-at pool col eid)))))))))))
@@ -221,18 +259,18 @@
                            :count (reduce +' 0 (map :count (vals cols))))
             patches
             (cond
-              clean? {}
-              (delta/current header)
-              (delta/patches txn (update (delta/current header) :attributes select-keys attrs)
-                             cols (overlay/block-size))
+              clean? (do (when *coverage-trace* (*coverage-trace* {:method :clean-base :attributes attrs
+                                                                    :row-ids 0 :fixed-records 0 :patched-attributes #{}})) {})
               :else
               ;; The store verified the identity of this revision's rows.
               ;; A missing row still has an e/ key marking a tombstone.
-              (overlay/attribute-patches view
-                (lmdb/reduce-prefix txn "e/" :keys
+              (or (covered-patches txn view header entities attrs)
+                  (let [rows (lmdb/reduce-prefix txn "e/" :keys
                   (fn [out key _]
                     (let [eid (parse-long (subs key 2))]
-                      (assoc out eid (select-keys (get entities eid) attrs)))) {})))]
+                      (assoc out eid (select-keys (get entities eid) attrs)))) {})]
+                    (when *coverage-trace* (*coverage-trace* {:method :replacement-scan :row-ids (count rows)}))
+                    (overlay/attribute-patches view rows))))]
         (when (overlay/page-eligible? view header patches)
           (overlay/with-patches view header patches f))))))
 

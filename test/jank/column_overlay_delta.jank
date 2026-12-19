@@ -2,6 +2,7 @@
   "Verify persisted fixed-width deltas and the existing fallback reader."
   (:include "filesystem")
   (:require [javelin.columns.io :as io]
+            [javelin.columns.delta :as delta]
             [javelin.core :as d]))
 
 (def schema
@@ -79,7 +80,8 @@
       (d/transact! writer [[:db/add 10 :item/label "changed"]])
       (view! path
         (fn [view]
-          (assert (nil? (:column-delta view)))
+          (assert (delta/scoped view #{:item/rank :item/label}))
+          (assert (= 1 (get-in view [:column-delta :attributes :item/label :records])))
           (assert (= "changed" (:item/label (d/entity view 10))))
           (assert (some #(get-in % [:pool :patched?])
                         (vals (get-in view [:columns :item/label :pages]))))))

@@ -1,0 +1,99 @@
+(ns reference-patch-checks
+  (:include "filesystem")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.columns.overlay :as overlay]
+            [javelin.core :as d]))
+
+(def schema {:item/ref {:db/valueType :db.type/ref}
+             :item/rank {:db/valueType :db.type/long}
+             :item/name {:db/valueType :db.type/string}})
+(def narrow-max 4294967295)
+(def wide (inc narrow-max))
+(defn view! [path f] (d/with-transactional-columns path f))
+(defn check-query [view expected]
+  (assert (= (set expected)
+             (d/q '[:find ?e ?v :where [?e :item/ref ?v]] view))))
+
+(defn check-pages [physical]
+  (assert (= 4 (:width physical)) physical)
+  ;; A non-byte-aligned end must clear copied bits outside the page.
+  (overlay/with-page physical :item/ref "r" false 10 13
+    {10 {:values #{narrow-max}} 11 {:values #{}} 12 {:values #{77}} 22 {:values #{88}}}
+    (fn [page]
+      (assert (= 4 (:width page)))
+      (assert (= 52 (:copied-value-bytes page)))
+      (assert (= 2 (:copied-bitmap-bytes page)))
+      (assert (= narrow-max (columns/cell-at nil page 10)))
+      (assert (nil? (columns/cell-at nil page 11)))
+      (assert (= 77 (columns/cell-at nil page 12)))
+      (assert (= 88 (columns/cell-at nil page 22)))
+      (assert (= 0 (bit-and 224 (io/u8 (get-in page [:bitmap :ptr]) 1))))))
+  ;; The first value beyond the unsigned range takes the wide encoder.
+  (overlay/with-page physical :item/ref "r" false 10 13
+    {10 {:values #{wide}}}
+    (fn [page]
+      (assert (= 8 (:width page)))
+      (assert (= wide (columns/cell-at nil page 10)))))
+  ;; Clearing every value produces an empty page without exposed buffers.
+  (overlay/with-page physical :item/ref "r" false 10 13
+    (into {} (map (fn [e] [e {:values #{}}]) (range 10 23)))
+    (fn [page]
+      (assert (zero? (:count page)))
+      (assert (nil? (columns/cell-at nil page 10))))))
+
+(let [dir (io/create-staging!
+            (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-ref-patches"))
+      path (str dir "/store")
+      base (str dir "/base")
+      initial (mapv (fn [e] (cond-> {:db/id e :item/rank e :item/name (str "n" e)}
+                             (not= e 22) (assoc :item/ref (+ e 100))))
+                    (range 10 31))
+      refs (mapv (fn [e] [e (+ e 100)]) (remove #{22} (range 10 31)))
+      changed (->> refs (remove #(contains? #{10 11} (first %)))
+                   (concat [[10 narrow-max]]) set)]
+  (try
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source initial)
+      (d/with-conn [conn (d/create-conn path schema {:wal? true})]
+        (d/fill-transactional-columns! conn base (d/export-columns! @source base))
+        (view! path
+          (fn [old]
+            (check-pages (get-in old [:columns :item/ref]))
+            (check-query old refs)
+            (d/transact! conn [[:db/add 10 :item/ref narrow-max]
+                               [:db/retract 11 :item/ref 111]
+                               [:db/add 12 :item/rank -1]
+                               [:db/add 12 :item/name "edited"]])
+            ;; Borrowed pages continue to describe their original revision.
+            (check-query old refs)))
+        (view! path
+          (fn [view]
+            (check-query view changed)
+            (assert (= -1 (:item/rank (d/entity view 12))))
+            (assert (= "edited" (:item/name (d/entity view 12))))
+            (let [page (first (vals (get-in view [:columns :item/ref :pages])))]
+              (assert (= 4 (:width page)) page))))
+        (d/compact-transactional-columns! conn)
+        (view! path
+          (fn [view]
+            (check-query view changed)
+            (assert (= 4 (:width (first (vals (get-in view [:columns :item/ref :pages]))))))))
+        (d/transact! conn [[:db/add 10 :item/ref wide]])
+        (view! path
+          (fn [view]
+            (assert (= wide (:item/ref (d/entity view 10))))
+            (assert (= 8 (:width (first (vals (get-in view [:columns :item/ref :pages]))))))))
+        (d/compact-transactional-columns! conn)))
+    (d/with-conn [conn (d/create-conn path)]
+      (view! path
+        (fn [view]
+          (assert (= wide (:item/ref (d/entity view 10))))
+          (assert (nil? (:item/ref (d/entity view 11))))
+          (assert (= (set (conj (vec (remove #(= 10 (first %)) changed)) [10 wide]))
+                     (set (d/q '[:find ?e ?v :where [?e :item/ref ?v]] view))))))
+      (d/transact! conn [[:db/add 10 :item/ref 110] [:db/add 11 :item/ref 111]])
+      (view! path (fn [view] (check-query view refs))))
+    (finally (cpp/std.filesystem.remove_all
+               (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
+(println :reference-patches-passed)

@@ -430,7 +430,7 @@
     (when (and (set? row-ids) (= (:position prior) change-base)
                (map? (:entities before)) (map? (:ave before)) (index/vae-current? before)
                (not (or (:sparse-base h) (:remote-history h)))
-               (or (nil? (:column-delta h)) (and (:transactional-base h) (delta/current h)))
+               (or (nil? (:column-delta h)) (and (:transactional-base h) (delta/coverage h)))
                (replica-compatible? before h first-compaction last-compaction))
       (when-let [[entities updates changed]
                  (replica-row-changes txn h (:entities before) row-ids (some? last-compaction))]

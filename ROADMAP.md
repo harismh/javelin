@@ -851,6 +851,23 @@ alone was slightly slower at 18.286 ms versus 17.419 ms on M33.
 See [ADR-0046](doc/adr/0046-dense-search-selections.md) and the
 [M34 study](benchmarks/analytics/M34.md).
 
+## M35 Attribute-level column changes
+
+Track the fields touched by a transaction. A search-only update can
+leave every field of a typed join unchanged. For the fields that do
+change, apply fixed-width edits or compare just the affected entities.
+Keep compact references at four bytes when their new values fit and
+widen them when necessary. Full snapshots retain the replacement scan
+whenever a field lacks coverage.
+
+At 5,000 films, the matched M34 and M35 runs put the broad forward
+join at 56.276 and 25.232 ms, and grouped counts at 36.611 and
+14.748 ms. Loading rose from 15.24 to 16.61 seconds. Returning the
+broad document IDs alone still took 19.289 ms.
+
+See [ADR-0047](doc/adr/0047-attribute-coverage.md) and the
+[M35 study](benchmarks/analytics/M35.md).
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on

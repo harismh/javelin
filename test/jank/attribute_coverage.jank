@@ -1,0 +1,161 @@
+(ns attribute-coverage-checks
+  (:require [clojure.set :as set]
+            [javelin.columns.delta :as delta]
+            [javelin.columns.transactional :as transactional]
+            [javelin.core :as d]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]))
+
+(def root (first *command-line-args*))
+(def typed {:item/rank {:db/valueType :db.type/long}
+            :item/link {:db/valueType :db.type/ref}
+            :item/label {:db/valueType :db.type/string}
+            :item/tags {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})
+(def schema (assoc typed :item/doc {:db/valueType :db.type/idoc :db/domain "item"}
+                         :item/vector {:db/valueType :db.type/vec}))
+(def options {:wal? true :vector-opts {:dimensions 2}})
+(def rows (mapv (fn [i] {:db/id i :item/rank i :item/link (inc (mod i 64))
+                        :item/label (str "Label " i) :item/tags #{"old" "keep"}})
+                (range 1 65)))
+
+(defn- admit! [conn path]
+  (d/with-conn [seed (d/create-conn nil typed)]
+    (d/transact! seed rows)
+    (d/fill-transactional-columns! conn path (d/export-columns! @seed path))))
+
+(defn- fields [db attrs expected-method]
+  (let [trace (volatile! [])
+        prefix lmdb/reduce-prefix
+        expected (into #{} (filter #(contains? attrs (:a %))) (d/datoms db :eav))
+        run #(store/with-query-fields db attrs (fn [reason] (throw (ex-info "Unexpected field fallback" {:reason reason})))
+               (fn [view]
+                 (let [actual (set (d/datoms view :eav))]
+                   (assert (= expected actual) {:attrs attrs :missing (take 4 (set/difference expected actual))
+                                                :extra (take 4 (set/difference actual expected))}))
+                 (select-keys view [:copy-stats :count])))]
+    (let [result (binding [transactional/*coverage-trace* #(vswap! trace conj %)]
+                   (if (= :replacement-scan expected-method)
+                     (run)
+                     (with-redefs [lmdb/reduce-prefix
+                                   (fn [& args]
+                                     (when (= "e/" (second args))
+                                       (throw (ex-info "Unexpected replacement prefix walk" {})))
+                                     (apply prefix args))]
+                       (run))))]
+      (assert (= [expected-method] (mapv :method @trace)) @trace)
+      (assoc (first @trace) :view result))))
+
+(defn- check-wide [db]
+  (let [report (fields db #{:item/rank :item/link} :attribute-coverage)]
+    (assert (= 2 (:fixed-records report)))
+    (assert (= 0 (:row-ids report)))
+    (assert (= #{:item/rank :item/link} (:patched-attributes report)))))
+
+(def path (str root "/mixed"))
+(d/with-conn [conn (d/create-conn path schema options)]
+  (admit! conn (str root "/mixed-columns"))
+  (let [clean @conn]
+    (assert (= :clean-base (:method (fields clean #{:item/rank} :clean-base))))
+    ;; Search-only changes need a single marker per untyped attribute, not
+    ;; a row key for each of the 64 document and vector replacements.
+    (d/transact! conn (mapv (fn [i] {:db/id i :item/doc {:state "open"}
+                                   :item/vector [(double i) 0.0]}) (range 1 65)))
+    (let [sealed @conn manifest (delta/coverage sealed)]
+      (assert (= #{:item/doc :item/vector} (set (keys (:attributes manifest)))))
+      (assert (every? #(= :unknown (:kind %)) (vals (:attributes manifest))))
+      (assert (zero? (:next-id manifest)))
+      (assert (nil? (delta/current sealed)))
+      (let [report (fields sealed #{:item/rank :item/label :item/link} :attribute-coverage)]
+        (assert (= 0 (:row-ids report) (:fixed-records report)))
+        (assert (empty? (:patched-attributes report)))
+        (assert (nil? (get-in report [:view :copy-stats]))))
+      (d/transact! conn [[:db/add 1 :item/rank 99]
+                         [:db/add 2 :item/link 4294967311]
+                         [:db/add 3 :item/label "東京"]
+                         [:db/retract 4 :item/tags "old"]
+                         [:db/add 4 :item/tags "new"]
+                         [:db/add 5 :item/doc {:state "closed"}]
+                         [:db/add 6 :item/vector [0.0 2.0]]])
+      (let [manifest (delta/coverage @conn)]
+        (assert (= :rows (get-in manifest [:attributes :item/label :kind])))
+        (assert (= :rows (get-in manifest [:attributes :item/tags :kind])))
+        (assert (delta/scoped @conn #{:item/label :item/tags})))
+      (check-wide @conn)
+      (let [report (fields @conn #{:item/label :item/tags} :attribute-coverage)]
+        (assert (= 2 (:row-ids report)))
+        (assert (= #{:item/label :item/tags} (:patched-attributes report))))
+      (assert (empty? (:patched-attributes (fields @conn #{} :attribute-coverage))))
+      (d/transact! conn [[:db/add 1 :item/rank 1]
+                         [:db/add 3 :item/label "Label 3"]
+                         [:db/retractEntity 7]
+                         [:db/add 8 :new/edn {:value 8}]])
+      (let [db @conn report (fields db #{:item/rank :item/label} :attribute-coverage)]
+        (assert (= 2 (:row-ids report)))
+        (assert (= 1 (:fixed-records report)))
+        (assert (= #{:item/rank :item/label} (:patched-attributes report)))
+        (assert (= :unknown (get-in db [:column-delta :attributes :new/edn :kind])))
+        (assert (nil? (delta/coverage (update db :revision inc))))
+        (assert (nil? (delta/coverage (assoc-in db [:schema :item/rank :db/valueType] :db.type/string))))
+        (assert (nil? (delta/coverage (assoc-in db [:transactional-base :groups] []))))
+        (assert (= :snapshot-not-current (store/with-query-fields sealed #{:item/rank} identity (constantly :unexpected))))
+        (assert (= 7 (:item/rank (d/entity sealed 7))))
+        (assert (nil? (d/entity db 7)))))))
+
+(d/with-conn [conn (d/get-conn path)]
+  (let [db @conn]
+    (assert (delta/coverage db))
+    (fields db (set (keys typed)) :attribute-coverage)
+    ;; Full snapshots still represent unsupported changed values exactly.
+    (d/with-transactional-columns path
+      (fn [view]
+        (assert (= (set (d/datoms db :eav)) (set (d/datoms view :eav))))))))
+
+(def compaction-path (str root "/legacy"))
+(d/with-conn [conn (d/create-conn compaction-path typed {:wal? true})]
+  (admit! conn (str root "/legacy-columns"))
+  ;; A previous dirty base without complete coverage remains readable.
+  ;; New writes must not claim that its pre-existing changes have vanished.
+  (with-redefs [delta/record! (fn [_ _ after _] (dissoc after :column-delta))]
+    (d/transact! conn [[:db/add 1 :item/rank 11]]))
+  (d/transact! conn [[:db/add 2 :item/label "two"]])
+  (assert (nil? (delta/coverage @conn)))
+  (fields @conn #{:item/rank :item/label} :replacement-scan)
+  (d/compact-transactional-columns! conn)
+  (let [before @conn]
+    (fields before (set (keys typed)) :clean-base)
+    (d/transact! conn [[:db/add 1 :item/rank 12] [:db/add 2 :item/label "new two"]
+                       [:db/retract 3 :item/tags "keep"]])
+    (let [trace (volatile! []) current @conn]
+      (binding [transactional/*coverage-trace* #(vswap! trace conj %)]
+        (d/compact-transactional-columns! conn))
+      (assert (= [:attribute-coverage] (mapv :method @trace)))
+      (assert (= 2 (:row-ids (first @trace))))
+      (assert (= 1 (:fixed-records (first @trace))))
+      (assert (= (set (d/datoms current :eav)) (set (d/datoms @conn :eav))))
+      (assert (= "two" (:item/label (d/entity before 2))))
+      (assert (nil? (:column-delta @conn))))))
+(d/with-conn [conn (d/get-conn compaction-path)]
+  (fields @conn (set (keys typed)) :clean-base)
+  (assert (= "new two" (:item/label (d/entity @conn 2))))
+  ;; The original v1 layout has binary cell records with no kind, schema
+  ;; stamp or reference-width proof. Preserve those records on upgrade.
+  (let [record! delta/record!]
+    (with-redefs [delta/record!
+                  (fn [txn before after updates]
+                    (let [out (record! txn before after updates)]
+                      (update out :column-delta
+                        (fn [m]
+                          (-> m (assoc :version 1) (dissoc :schema :base-groups)
+                              (update :attributes
+                                #(into {} (map (fn [[attr entry]] [attr (dissoc entry :kind :wide?)])) %)))))))]
+      (d/transact! conn [[:db/add 1 :item/rank 15] [:db/add 2 :item/link 1]])))
+  (assert (= 1 (:version (delta/current @conn))))
+  (assert (= 2 (:fixed-records (fields @conn #{:item/rank :item/link} :attribute-coverage))))
+  (d/transact! conn [[:db/add 2 :item/label "v2"]])
+  (assert (= 2 (:version (delta/coverage @conn))))
+  (let [report (fields @conn #{:item/rank :item/link :item/label} :attribute-coverage)]
+    (assert (= 2 (:fixed-records report)))
+    (assert (= 1 (:row-ids report)))
+    (assert (= #{:item/rank :item/link :item/label} (:patched-attributes report)))))
+
+(println "JANK-ATTRIBUTE-COVERAGE-PASSED")

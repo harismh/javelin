@@ -65,7 +65,9 @@ def main():
         for name in ("vector_publication", "vector_rebuild", "vector_bounded", "vector_patches"):
             (tmp / name).mkdir()
             jank(f"test/jank/{name}.jank", tmp / name)
+        (tmp / "search-hybrid").mkdir()
         jank("test/jank/search_hybrid.jank", tmp / "search-hybrid")
+        (tmp / "unified-search").mkdir()
         jank("test/jank/unified_search.jank", tmp / "unified-search")
         jank("test/jank/group_count.jank", tmp / "group-count")
         jank("test/jank/dense_group.jank", tmp / "dense-group")
@@ -83,6 +85,8 @@ def main():
         jank("test/jank/snapshot_concurrency.jank", tmp / "snapshots")
         jank("test/jank/column_overlay.jank", tmp / "overlay")
         jank("test/jank/column_overlay_delta.jank")
+        jank("test/jank/reference_patches.jank")
+        jank("test/jank/attribute_coverage.jank", tmp / "attribute-coverage")
         (tmp / "writer").mkdir()
         jank("test/jank/column_writer.jank", tmp / "writer")
         jank("test/jank/column_compact.jank", tmp / "compact")

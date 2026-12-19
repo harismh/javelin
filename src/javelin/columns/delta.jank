@@ -1,13 +1,15 @@
 (ns javelin.columns.delta
-  "Persist and read incremental fixed-width column differences within DLMDB."
+  "Persist attribute-scoped column changes within the native write transaction."
   (:include "cstdint" "cstring" "dlmdb.h" "jtl/immutable_string.hpp" "string" "string_view")
-  (:require [javelin.columns.io :as io]
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]))
 
 (def key-prefix "column-delta-v1/")
-(def ^:private version 1)
+(def ^:private version 2)
 (def ^:private record-bytes 18)
+(def ^:private u32-max 4294967295)
 
 ;; The catalog requires little-endian hosts. Keys use big-endian EIDs for
 ;; cursor ordering, while values use native-sized little-endian fields.
@@ -46,13 +48,7 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
       (cpp/memcpy (cpp/& raw) (cpp/+ p 2) 8)
       raw)))
 
-(defn current
-  "Return a complete fixed-width delta manifest for this transactional revision."
-  [{:keys [revision transactional-base column-delta]}]
-  (when (and (= version (:version column-delta))
-             (= revision (:through column-delta))
-             (= (:revision transactional-base) (:base column-delta)))
-    column-delta))
+(defn- entry-kind [entry] (get entry :kind :fixed))
 
 (defn- fixed-type [spec]
   (when-not (= :db.cardinality/many (:db/cardinality spec))
@@ -61,24 +57,56 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
       :db.type/ref "r"
       nil)))
 
+(defn- known-entry? [schema next-id [attr entry]]
+  (case (entry-kind entry)
+    :unknown true
+    :rows (and (nat-int? (:id entry)) (< (:id entry) next-id) (nat-int? (:records entry))
+               (integer? (:net entry)) (nil? (fixed-type (get schema attr)))
+               (some? (columns/type-codes (get-in schema [attr :db/valueType]))))
+    :fixed (and (nat-int? (:id entry)) (< (:id entry) next-id) (nat-int? (:records entry))
+                (integer? (:net entry)) (= (:type entry) (fixed-type (get schema attr)))
+                (contains? #{"l" "r"} (:type entry)))
+    false))
+
+(defn coverage
+  "Return immutable attribute coverage for this exact base, schema and revision.
+   Version 1 described only complete fixed-width change histories."
+  [{:keys [revision transactional-base schema column-delta]}]
+  (when (and transactional-base (= revision (:through column-delta))
+             (= (:revision transactional-base) (:base column-delta))
+             (nat-int? (:next-id column-delta)) (map? (:attributes column-delta))
+             (every? (partial known-entry? schema (:next-id column-delta)) (:attributes column-delta))
+             (or (and (= 1 (:version column-delta))
+                      (every? #(= :fixed (entry-kind %)) (vals (:attributes column-delta))))
+                 (and (= version (:version column-delta))
+                      (= (:groups transactional-base) (:base-groups column-delta))
+                      (= schema (:schema column-delta)))))
+    column-delta))
+
+(defn current
+  "Return complete fixed-width deltas for callers requiring only binary cells."
+  [db]
+  (when-let [manifest (coverage db)]
+    (when (every? #(= :fixed (entry-kind %)) (vals (:attributes manifest)))
+      manifest)))
+
+(defn scoped
+  "Return the recorded changes to attrs, or nil when their coverage is unknown.
+   A missing entry in a complete manifest is proof of an unchanged attribute."
+  [db attrs]
+  (when-let [manifest (coverage db)]
+    (let [entries (select-keys (:attributes manifest) attrs)]
+      (when (every? #(#{:fixed :rows} (entry-kind %)) (vals entries))
+        (assoc manifest :attributes entries)))))
+
+(defn clean-attribute? [manifest attr]
+  (when manifest
+    (let [entry (get-in manifest [:attributes attr])]
+      (and (not= :unknown (entry-kind entry)) (zero? (get entry :records 0))))))
+
 (defn- supported-values? [type values]
   (and (<= (count values) 1)
        (every? #(and (int64/fits? %) (or (= type "l") (pos? %))) values)))
-
-(defn- changes [before after updates]
-  (reduce
-    (fn [changes [eid attr]]
-      (let [old (get-in before [:entities eid attr])
-            new (get-in after [:entities eid attr])
-            type (fixed-type (get-in after [:schema attr]))
-            prior (get-in before [:schema attr])]
-        (cond
-          (= (or old #{}) (or new #{})) changes
-          (and (pos-int? eid) type (or (nil? prior) (= type (fixed-type prior)))
-               (supported-values? type old) (supported-values? type new))
-          (conj changes [eid attr type (first old) (first new)])
-          :else (reduced nil))))
-    [] (into #{} (map (juxt :e :a)) updates)))
 
 (defn- change-cell! [txn manifest [eid attr type before after]]
   (let [entry (get-in manifest [:attributes attr])
@@ -92,20 +120,64 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
     (if changed?
       (lmdb/store! txn key (record-text original after))
       (when prior (lmdb/store! txn key nil)))
-    (cond-> (assoc-in manifest [:attributes attr] {:id id :type type :records record-count :net net})
+    (cond-> (assoc-in manifest [:attributes attr]
+              {:kind :fixed :id id :type type :records record-count :net net
+               ;; A missing width flag in a legacy reference manifest only
+               ;; permits direct 8-byte patches until all records are gone.
+               :wide? (boolean (and (= "r" type) (pos? record-count)
+                           (or (and (pos? (:records entry 0)) (not= false (:wide? entry)))
+                               (and after (> after u32-max)))))})
       (nil? entry) (update :next-id inc))))
 
+(defn- mark-row! [txn manifest eid attr before after]
+  (let [entry (get-in manifest [:attributes attr])
+        id (or (:id entry) (:next-id manifest))
+        key (cell-key id eid)
+        marked? (some? (lmdb/borrowed txn key))
+        records (+ (:records entry 0) (if marked? 0 1))
+        net (+ (:net entry 0) (- (count after) (count before)))]
+    ;; A marker may outlive a reverted value. The reader compares the
+    ;; current value to the base for this attribute only.
+    (when-not marked? (lmdb/store! txn key "1"))
+    (cond-> (assoc-in manifest [:attributes attr] {:kind :rows :id id :records records :net net})
+      (nil? entry) (update :next-id inc))))
+
+(defn- record-attribute! [txn before after manifest [eid attr]]
+  (let [spec (get-in after [:schema attr])
+        type (fixed-type spec)
+        entry (get-in manifest [:attributes attr])]
+    (cond
+      (= :unknown (entry-kind entry)) manifest
+      ;; Unsupported columns need the ordinary row overlay when requested.
+      ;; Record a single conservative marker rather than one key per search
+      ;; value. Other attributes keep their complete change histories.
+      (or (not (pos-int? eid)) (not (columns/type-codes (:db/valueType spec))))
+      (assoc-in manifest [:attributes attr] {:kind :unknown})
+      :else
+      (let [old (get-in before [:entities eid attr] #{})
+            new (get-in after [:entities eid attr] #{})]
+        (cond
+          (= old new) manifest
+          (nil? type) (mark-row! txn manifest eid attr old new)
+          (and (supported-values? type old) (supported-values? type new))
+          (change-cell! txn manifest [eid attr type (first old) (first new)])
+          :else (assoc-in manifest [:attributes attr] {:kind :unknown}))))))
+
 (defn record!
-  "Maintain complete fixed-width deltas in the same transaction as entity updates.
-   A legacy or ineligible history keeps its ordinary entity-replacement path."
+  "Advance immutable coverage in the transaction publishing the entity rows.
+   A dirty legacy or incompatible history keeps the ordinary overlay path."
   [txn before after updates]
   (if-let [base-revision (get-in before [:transactional-base :revision])]
-    (let [base (or (current before)
+    (let [base (or (coverage before)
                    (when (= base-revision (:revision before))
-                     {:version version :base base-revision :next-id 0 :attributes {}}))]
-      (if-some [edits (when base (changes before after updates))]
+                     {:next-id 0 :attributes {}}))
+          compatible? (every? (fn [[attr spec]] (= spec (get-in after [:schema attr]))) (:schema before))]
+      (if (and base compatible?)
         (assoc after :column-delta
-               (assoc (reduce (partial change-cell! txn) base edits) :through (:revision after)))
+               (assoc (reduce (partial record-attribute! txn before after) base
+                              (into #{} (map (juxt :e :a)) updates))
+                      :version version :base base-revision :base-groups (get-in before [:transactional-base :groups])
+                      :schema (:schema after) :through (:revision after)))
         (dissoc after :column-delta)))
     after))
 
@@ -123,9 +195,9 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
       eid)))
 
 (defn- apply-range!
-  "Apply ordered cell edits directly to a private 8-byte page while its
+  "Apply ordered cell edits directly to a private fixed-width page while its
    transaction is pinned. The cursor never survives a compaction write."
-  [[box dbi] id lo hi values bitmap]
+  [[box dbi] id lo hi values bitmap width]
   (let [txn (cpp/unbox (:* MDB_txn) box)
         cursor (#cpp (:* MDB_cursor))
         start (cpp/cast cpp/jtl.immutable_string (cell-key id lo))
@@ -136,6 +208,7 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
         bits (cpp/unbox (:* char) (:ptr bitmap))
         begin (cpp/uint64_t lo)
         end (cpp/uint64_t hi)
+        width (cpp/long width)
         visited (cpp/int64_t 0)
         code (cpp/int 0)]
     (lmdb/check :delta-cursor (cpp/mdb_cursor_open txn dbi (cpp/& cursor)))
@@ -163,7 +236,14 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
                       (when (cpp/> (cpp/uint8_t (cpp/| (cpp/aget cell 0) present)) 1)
                         (throw (ex-info "Invalid column delta flags" {:attribute-id id})))
                       (if (cpp/== present 1)
-                        (do (cpp/memcpy (cpp/+ dst (cpp/* i 8)) (cpp/+ cell 10) 8)
+                        (do (if (cpp/== width 4)
+                              (let [value (cpp/int64_t 0)]
+                                (cpp/memcpy (cpp/& value) (cpp/+ cell 10) 8)
+                                (when-not (and (cpp/> value 0) (cpp/<= value 4294967295))
+                                  (throw (ex-info "Wide reference in narrow column delta" {:attribute-id id})))
+                                (let [narrow (cpp/uint32_t value)]
+                                  (cpp/memcpy (cpp/+ dst (cpp/* i 4)) (cpp/& narrow) 4)))
+                              (cpp/memcpy (cpp/+ dst (cpp/* i 8)) (cpp/+ cell 10) 8))
                             (cpp/= (cpp/aget bits byte) (cpp/| prior bit)))
                         (cpp/= (cpp/aget bits byte) (cpp/& prior (cpp/- 255 bit)))))
                     (cpp/= visited (cpp/+ visited 1))
@@ -174,10 +254,12 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
       (long visited)
       (finally (cpp/mdb_cursor_close cursor)))))
 
-(defn- direct-pages [txn {:keys [id records net type]} prior size]
+(defn- direct-pages [txn {:keys [id records net type wide?]} prior size]
   ;; Seek once per affected page. Extending a domain, widening a field
   ;; or replacing an already paged source still uses the general patcher.
-  (when (and (= 8 (:width prior)) (= type (:type prior))
+  (when (and (or (= 8 (:width prior))
+                 (and (= 4 (:width prior)) (= "r" type) (= false wide?)))
+             (= type (:type prior))
              (pos? (:count prior 0)) (not (:pages prior)))
     (let [prefix (attr-prefix id)
           upper (str key-prefix id "0")
@@ -194,9 +276,9 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
                     end (+' at size)]
                 (if (<= end last-id)
                   (recur (cell-key id end) pages)
-                  {:page-starts pages :net net
-                   :apply! (fn [start through cells bits]
-                             (vswap! seen + (apply-range! txn id start through cells bits))
+                  {:page-starts pages :net net :fits-u32? (= false wide?)
+                   :apply! (fn [start through cells bits width]
+                             (vswap! seen + (apply-range! txn id start through cells bits width))
                              (when (= start at)
                                (io/check (= records @seen) "Unexpected column delta count"
                                          {:attribute-id id})))})))))))))
@@ -220,7 +302,18 @@ inline uint64_t swap(uint64_t x) { return __builtin_bswap64(x); }
 (defn patches [txn manifest columns size]
   (reduce-kv
     (fn [out attr {:keys [records] :as entry}]
-      (if (zero? records) out
+      (if (or (not= :fixed (entry-kind entry)) (zero? records)) out
         (assoc out attr (or (direct-pages txn entry (get columns attr) size)
                             (decoded-patches txn attr entry)))))
     {} (:attributes manifest)))
+
+(defn row-ids
+  "Read touched IDs for one non-fixed attribute within the current lease."
+  [txn {:keys [id records] :as entry}]
+  (when (= :rows (entry-kind entry))
+    (let [ids (lmdb/reduce-prefix txn (attr-prefix id) :entries
+               (fn [out key raw]
+                 (io/check (= "1" raw) "Invalid column change marker" {:attribute-id id})
+                 (conj out (key-entity id key))) [])]
+      (io/check (= records (count ids)) "Unexpected column change marker count" {:attribute-id id})
+      ids)))

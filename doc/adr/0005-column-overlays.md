@@ -9,15 +9,14 @@ every column. A reader holding the previous revision must keep its data.
 
 ## Current decision
 
-Keep current entity replacements and, when eligible, an
-[18-byte value per changed cell](../../src/javelin/columns/delta.jank)
-for cardinality-one integers and references. Restoring the base value
-removes its delta. If an edit such as a string change invalidates the
-delta manifest, the reader can reconstruct patches from entity records.
-For in-range edits on contiguous eight-byte integer and reference
-columns, the reader seeks to each affected page in the ordered delta
-keys and applies its changes directly to private buffers. Other layouts
-use decoded patches.
+Keep current entity replacements and publish
+[attribute-level coverage](0047-attribute-coverage.md) in the same
+transaction. For single-valued integer and reference columns, an
+[18-byte record](../../src/javelin/columns/delta.jank) stores the original
+and current cell. Restoring the base value removes its delta. Other
+supported columns record changed entity IDs. Unknown coverage requires
+a comparison against the replacement rows. An unrelated edit can leave
+all the fields requested by a query clean.
 
 The [overlay](../../src/javelin/columns/overlay.jank) partitions each
 edited attribute by entity ID. The first page layout fixes the block

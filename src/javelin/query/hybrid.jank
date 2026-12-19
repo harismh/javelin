@@ -279,7 +279,7 @@
   [db attrs n]
   (or (and (some? (:transactional-base db))
            (= (:revision db) (get-in db [:transactional-base :revision])))
-      (some? (delta/current db))
+      (some? (delta/scoped db attrs))
       (let [sizes (mapv #(get-in db [:transactional-base :attributes %]) attrs)]
         (and (seq sizes) (every? #(and (integer? %) (pos? %)) sizes)
              (>= (*' 4 n) (apply min sizes))))))

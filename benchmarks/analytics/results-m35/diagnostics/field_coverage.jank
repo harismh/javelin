@@ -1,0 +1,72 @@
+(ns field-coverage
+  "Compare scoped and forced legacy field preparation on identical snapshots."
+  (:require [unified-search :as w]
+            [javelin.columns :as columns]
+            [javelin.columns.delta :as delta]
+            [javelin.columns.transactional :as transactional]
+            [javelin.core :as d]
+            [javelin.store :as store]))
+
+(def cases [{:shape :forward :attrs #{:movie/rating :movie/studio :studio/name}
+             :item (w/scenario :doc-broad-forward :broad false false :forward)}
+            {:shape :group :attrs #{:movie/genre :credit/movie}
+             :item (w/scenario :doc-broad-group :broad false false :group)}])
+
+(defn with-route [route f]
+  (if (= route :legacy)
+    (with-redefs [delta/scoped (constantly nil)] (f))
+    (f)))
+
+(defn field-oracle [data attrs]
+  (into #{}
+        (for [rows [(:movies data) (:credits data) (:studios data)]
+              [eid row] rows
+              attr attrs :when (contains? row attr)]
+          [eid attr (get row attr)])))
+
+(defn borrow [db attrs f]
+  (store/with-query-fields db attrs (fn [reason] (throw (ex-info "Unexpected typed field fallback" {:reason reason}))) f))
+
+(defn field-check! [db data attrs]
+  (let [expected (field-oracle data attrs)]
+    (borrow db attrs
+      (fn [view]
+        (w/check expected (into #{} (map (juxt :e :a :v)) (d/datoms view :eav)) [:fields attrs])))))
+
+(defn view-stats [view]
+  {:facts (:count view) :copy-stats (:copy-stats view)
+   :physical-widths (into {} (map (fn [[attr col]]
+                                    [attr (set (map #(get-in % [2 :width]) (columns/pieces col)))])) (:columns view))})
+
+(defn observe! [db data phase {:keys [shape attrs item]} route iteration]
+  (with-route route
+    (fn []
+      (let [events (volatile! [])
+            [view ns] (w/measure #(binding [transactional/*coverage-trace* (fn [event] (vswap! events conj event))]
+                                   (borrow db attrs view-stats)))
+            [got query-ns] (w/measure #(w/actual db (:query item)))]
+        (w/check (w/expected data item) got [:query phase shape route iteration])
+        (assert (= 1 (count @events)))
+        (assert (= (if (= route :legacy) :replacement-scan :attribute-coverage) (:method (first @events))))
+        (w/emit {:phase phase :shape shape :route route :iteration iteration :lease-ns ns :query-ns query-ns
+                 :matches (count got) :trace (first @events) :view view})))))
+
+(defn sample! [db data phase item]
+  (doseq [route [:scoped :legacy]]
+    (with-route route #(field-check! db data (:attrs item)))
+    (with-route route #(w/check (w/expected data (:item item)) (w/actual db (:query (:item item))) [:warm phase route])))
+  (dotimes [i 12]
+    (doseq [route (if (even? i) [:scoped :legacy] [:legacy :scoped])]
+      (observe! db data phase item route i))))
+
+(defn -main [path size]
+  (let [n (parse-long size) data (w/fixture n)]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path n data)
+      (let [sealed @conn [edits updated] (w/updates n data)]
+        (doseq [item cases] (sample! sealed data :sealed item))
+        (d/transact! conn edits)
+        (doseq [item cases]
+          (sample! @conn updated :updated item)
+          (w/check (w/expected data (:item item)) (w/actual sealed (:query (:item item))) [:retained (:shape item)]))))
+    (w/emit {:phase :passed :rows n})))

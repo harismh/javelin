@@ -140,11 +140,12 @@
                   (d/transact! primary [[:db/add 1 :score 15]])
                   (incremental! r primary 1)
                   (let [old @r]
-                    ;; A pooled edit invalidates fixed-width patches. Complete
-                    ;; replacement rows still suffice for search and analytics.
                     (d/transact! primary [[:db/add 1 :note "violet"] [:db/retractEntity 3]])
                     (incremental! r primary 2)
-                    (assert (nil? (:column-delta @r)))
+                    ;; Search-only edits retain coverage, and the retraction
+                    ;; records the affected typed attributes independently.
+                    (assert (delta/coverage @r))
+                    (assert (delta/scoped @r #{:score :unit}))
                     (assert (= #{[1]} (d/q find-note old "amber")))
                     (assert (= #{} (d/q find-note @r "amber")))
                     (assert (= [[37]] (d/q total @r)))
