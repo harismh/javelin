@@ -1,0 +1,33 @@
+m32 5000 trial 1: 38 verified samples, incompatible=[], 20.5s
+m31 5000 trial 1: 38 verified samples, incompatible=[], 23.8s
+datalevin 5000 trial 1: 38 verified samples, incompatible=[('vector-edit', 'vector-control'), ('vector-edit', 'vector-doc-group'), ('vector-edit', 'vector-doc-small'), ('vector-edit', 'vector-doc-verify')], 8.4s
+
+### 5,000 movies
+
+| Sealed query | M31 ms | M32 ms | Datalevin ms | M31/M32 |
+|---|---:|---:|---:|---:|
+| doc-broad | 18.843 | 17.219 | 6.054 | 1.09× |
+| doc-broad-forward | 178.314 | 134.966 | 20.421 | 1.32× |
+| doc-broad-group | 205.873 | 81.220 | 15.058 | 2.53× |
+| doc-small | 0.982 | 0.954 | 1.701 | 1.03× |
+| doc-small-forward | 9.425 | 9.078 | 4.321 | 1.04× |
+| doc-small-group | 48.576 | 24.211 | 4.153 | 2.01× |
+| rank-incoming | 2.306 | 1.610 | 1.827 | 1.43× |
+| ranked-group | 26.297 | 17.067 | 1.736 | 1.54× |
+| text-control | 0.401 | 0.415 | 1.024 | 0.97× |
+| text-doc-broad | 7.995 | 0.342 | 4.713 | 23.38× |
+| text-doc-forward | 2.198 | 1.772 | 4.953 | 1.24× |
+| text-doc-group | 2.129 | 16.376 | 3.951 | 0.13× |
+| text-doc-incoming | 2.944 | 1.632 | 4.675 | 1.80× |
+| text-forward | 2.230 | 2.011 | 1.828 | 1.11× |
+| three-search-group | 284.100 | 27.419 | 4.212 | 10.36× |
+| vector-control | 11.231 | 10.341 | 0.838 | 1.09× |
+| vector-doc-group | 12.951 | 30.004 | 4.346 | 0.43× |
+| vector-doc-small | 4.583 | 10.397 | 1.001 | 0.44× |
+| vector-doc-verify | 4.435 | 4.389 | 7.520 | 1.01× |
+
+| Process peak and physical disk (MiB) | M31 | M32 | Datalevin |
+|---|---:|---:|---:|
+| load | 232.8 | 233.3 | 835.6 |
+| sealed | 211.4 | 256.9 | 821.9 |
+| disk | 5.2 | 5.2 | 16.7 |

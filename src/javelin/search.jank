@@ -33,27 +33,32 @@
 (defn- doc-matches [database attr form options projection entity]
   (let [{:keys [matches?] :as compiled} (compile-doc-match database attr form options)
         index (snapshot/current database 'idoc-match attr)
-        candidate-plan (when index (docs/candidates index compiled entity))
+        restricted? (#{:restricted-ids :restricted-rows :restricted-documents} projection)
+        candidate-plan (when index
+                         (if restricted? (docs/restrict-candidates index compiled entity)
+                           (docs/candidates index compiled entity)))
         exact? (boolean (:exact? candidate-plan))
         ids (:ids candidate-plan)
-        ids-only? (= :ids projection)
-        fetch? (and candidate-plan (or (= true projection) (not exact?)))
+        ids-only? (#{:ids :restricted-ids} projection)
+        fetch? (and candidate-plan (or (= true projection) (= :restricted-documents projection) (not exact?)))
         candidates (cond
                      fetch? (vec (mapcat #(query/facts database % attr nil) ids))
                      (and candidate-plan ids-only?) ids
                      candidate-plan (mapv #(vector % attr nil) ids)
+                     restricted? (vec (mapcat #(query/facts database % attr nil) entity))
                      :else (vec (facts database attr)))
         results (if exact? candidates
                     (into [] (filter (fn [[_ _ document]] (matches? document))) candidates))
         results (if (and ids-only? (or fetch? (nil? candidate-plan)))
-                  (map first results) results)
+                  (mapv first results) results)
         n (count candidates)]
     (when-let [trace idoc/*trace*]
-      (trace {:event :idoc-match-domain :domain (get-in database [:schema attr :db/domain])
-              :candidate-count (if candidate-plan (count ids) n)
-              :verify-count (if exact? 0 n) :match-count (count results)
-              :exact? exact? :indexed? (some? candidate-plan)
-              :doc-fetch-count (if (and candidate-plan (not fetch?)) 0 n)}))
+      (trace (cond-> {:event :idoc-match-domain :domain (get-in database [:schema attr :db/domain])
+                      :candidate-count (if candidate-plan (count ids) n)
+                      :verify-count (if exact? 0 n) :match-count (count results)
+                      :exact? exact? :indexed? (some? candidate-plan)
+                      :doc-fetch-count (if (and candidate-plan (not fetch?)) 0 n)}
+               restricted? (assoc :input-candidate-count (count entity)))))
     results))
 
 (defn- ranked-options [op opts]

@@ -1,0 +1,19 @@
+{:stage :load}
+{:phase :load, :rows 5000, :ns 13268641000}
+#error {
+ :cause "Fixture fact count mismatch"
+ :data {:expected 55016, :actual 54986}
+ :via
+ [{:at ["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "unified-search-bench" 1], :message "Fixture fact count mismatch", :data {:expected 55016, :actual 54986}}]
+ :trace
+ [["jank::runtime::ex_info(jtl::immutable_string const&, object_ref, object_ref) + 71" "unified-search-bench" 1]
+  ["_clojure_core$ex_info_32867_2 + 43" "unified-search-bench" 1]
+  ["unified.search/-main (arity 3)" "unified_search.cljc" 225]
+  ["jank::runtime::apply_to(object_ref, object_ref, bool) + 3923" "unified-search-bench" 1]
+  ["jit_variadic_function::call(object_ref, object_ref, object_ref) const + 259" "unified-search-bench" 1]
+  ["jank::runtime::apply_to(object_ref, object_ref, bool) + 3923" "unified-search-bench" 1]
+  ["_jank_call2 + 155" "unified-search-bench" 1]
+  ["main::$_0::operator()" "jank-main-KERzz0" 219]
+  ["main::$_0::__invoke" "jank-main-KERzz0" 120]
+  ["_jank_init_static + 87" "unified-search-bench" 1]
+  ["dyld4::prepare(dyld4::APIs&, mach_o::UnsafeHeader const*) + 4391" "dyld" 1]]}

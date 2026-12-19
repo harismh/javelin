@@ -582,6 +582,30 @@ text but falls outside the two nearest vectors. Only *Night Train* survives.
 
 On a transactional column store, Javelin can use the surviving IDs to
 read individual cells and follow references at the same revision.
+Document matches can also supply candidates for joins and grouped counts.
+For example, count credits by genre for films with Japanese metadata.
+
+```clojure
+(require '[javelin.core :as d])
+
+(d/with-conn [c (d/create-conn nil
+                 {:film/doc   {:db/valueType :db.type/idoc}
+                  :film/genre {:db/valueType :db.type/string}
+                  :credit/film {:db/valueType :db.type/ref}})]
+  (d/transact! c [{:db/id 1 :film/doc {:meta {:lang "ja"}} :film/genre "Drama"}
+                  {:db/id 2 :credit/film 1}
+                  {:db/id 3 :credit/film 1}])
+  (d/q '[:find ?genre (count ?credit)
+         :where [(idoc-match $ :film/doc {:meta {:lang "ja"}} nil) [[?film _ _]]]
+                [?film :film/genre ?genre]
+                [?credit :credit/film ?film]]
+       @c)) ;; [["Drama" 2]]
+```
+
+The same query can run against imported transactional columns, where
+eligible counts use incoming reference postings. See
+[ADR-0044](doc/adr/0044-unified-search-and-analytics.md) for access paths
+and fallback behavior.
 
 ## From a write to a replica
 

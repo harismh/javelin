@@ -60,6 +60,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M29 | [0041 · Transactional document indexes](0041-transactional-documents.md) | 0016, 0022 |
 | M30 | [0042 · Durable document postings](0042-durable-document-postings.md) | 0041 |
 | M31 | [0043 · Document index allocation](0043-document-index-allocation.md) | 0041, 0042 |
+| M32 | [0044 · Unified search and analytical execution](0044-unified-search-and-analytics.md) | 0041–0043 |
 
 ## Reviewing a proposal
 

@@ -202,26 +202,50 @@
 (defn- term-matches? [pattern path]
   (path-matches? pattern path))
 
-(defn- entity-candidate [index compiled eid]
+(defn- entity-match? [index compiled eid]
   (let [terms (get-in index [:docs eid] [])
-        {:keys [index-terms index-range-path index-exact? matches-number?]} compiled
-        matched? (if index-range-path
-                   (some (fn [[path _ value]]
-                           (and (term-matches? index-range-path path)
-                                (matches-number? value))) terms)
-                   (every? (fn [[pattern value]]
-                             (let [type (idoc/scalar-type value)]
-                               (some (fn [[path t v]]
-                                       (and (term-matches? pattern path) (= t type) (= v value))) terms)))
-                           index-terms))]
-    {:ids (if matched? #{eid} #{}) :exact? (boolean index-exact?)}))
+        {:keys [index-terms index-range-path matches-number?]} compiled]
+    (if index-range-path
+      (some (fn [[path _ value]]
+              (and (term-matches? index-range-path path)
+                   (matches-number? value))) terms)
+      (every? (fn [[pattern value]]
+                (let [type (idoc/scalar-type value)]
+                  (some (fn [[path t v]]
+                          (and (term-matches? pattern path) (= t type) (= v value))) terms)))
+              index-terms))))
+
+(defn- entity-candidate [index compiled eid]
+  {:ids (if (entity-match? index compiled eid) #{eid} #{})
+   :exact? (boolean (:index-exact? compiled))})
+
+(defn- lookup-posting [index path type value]
+  (let [values (get-in index [:terms path type])]
+    (if (#{:long :double} type) (tree-get values value) (get values value))))
+
+(defn- literal-membership [index [path value]]
+  (let [type (idoc/scalar-type value)
+        postings (into [] (keep #(lookup-posting index % type value))
+                       (matching-paths index path))]
+    (fn [eid] (some #(if (integer? %) (= eid %) (contains? % eid)) postings))))
+
+(defn restrict-candidates
+  "Test an existing entity domain without expanding the global postings."
+  [index compiled ids]
+  (when (and index (eligible? compiled))
+    (let [terms (:index-terms compiled)
+          ordinary? (and (nil? (:index-range-path compiled))
+                         (every? (fn [[path _]] (not (or (wildcard? path) (some integer? path)))) terms))
+          matches? (if ordinary?
+                     (let [tests (mapv #(literal-membership index %) terms)]
+                       (fn [eid] (every? #(% eid) tests)))
+                     #(entity-match? index compiled %))]
+      {:ids (into #{} (filter matches?) ids)
+       :exact? (boolean (:index-exact? compiled))})))
 
 (defn- posting [index [path value]]
   (let [type (idoc/scalar-type value)
-        lookup (fn [path]
-                 (let [values (get-in index [:terms path type])]
-                   (posting-set (if (#{:long :double} type) (tree-get values value)
-                                  (get values value)))))
+        lookup #(posting-set (lookup-posting index % type value))
         paths (seq (matching-paths index path))]
     (if (and paths (nil? (next paths)))
       (lookup (first paths))

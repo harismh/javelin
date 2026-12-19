@@ -92,6 +92,8 @@ M27 [fuses exact distinct aggregation](#m27-fuse-exact-distinct-aggregation).
 M28 [spills distinct bases as typed runs](#m28-spill-distinct-bases-as-typed-runs).
 M29 [indexes transactional documents](#m29-index-transactional-documents).
 M30 [saves document postings](#m30-save-document-postings).
+M31 [reduces document index allocation](#m31-reduce-document-index-allocation).
+M32 [unifies search and analytical execution](#m32-unified-search-and-analytical-execution).
 
 ## M0 Measure contention
 
@@ -789,6 +791,24 @@ reopen. Correlated conjunction timings changed little.
 
 See [ADR-0043](doc/adr/0043-document-index-allocation.md) and the
 [M31 document study](benchmarks/idoc/M31.md).
+
+## M32 Unified search and analytical execution
+
+Use document, text and vector search results to qualify typed joins and
+grouped counts. Follow incoming scalar references through current postings
+and preserve the count basis for each group. Rank each search independently
+before applying document membership and column predicates. Keep general
+evaluation available for unsupported shapes and stale indexes.
+
+At 5,000 films, broad document grouping fell from 196.835 to 87.918 ms.
+Three-search grouping fell from 275.667 to 27.386 ms for one film and two
+credits. Text/document and vector/document grouping regressed from 2.080 to
+22.992 ms and 5.972 to 31.388 ms respectively. Sampled sealed process
+footprint rose from 208.1 to 256.9 MiB. Column preparation before sparse
+probes is a possible contributor. The study did not time individual stages.
+
+See [ADR-0044](doc/adr/0044-unified-search-and-analytics.md) and the
+[M32 study](benchmarks/analytics/M32.md).
 
 ## How to evaluate a change
 

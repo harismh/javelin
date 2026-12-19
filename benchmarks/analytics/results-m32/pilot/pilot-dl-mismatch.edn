@@ -1,0 +1,63 @@
+{:clojure.main/message
+ "Execution error (ExceptionInfo) at unified-search/check (unified_search.cljc:30).\nFull result mismatch\n",
+ :clojure.main/triage
+ {:clojure.error/class clojure.lang.ExceptionInfo,
+  :clojure.error/line 30,
+  :clojure.error/cause "Full result mismatch",
+  :clojure.error/symbol unified-search/check,
+  :clojure.error/source "unified_search.cljc",
+  :clojure.error/phase :execution},
+ :clojure.main/trace
+ {:via
+  [{:type clojure.lang.Compiler$CompilerException,
+    :message
+    "Syntax error macroexpanding at ($REPO/benchmarks/analytics/unified_search_datalevin.clj:3:1).",
+    :data
+    {:clojure.error/phase :execution,
+     :clojure.error/line 3,
+     :clojure.error/column 1,
+     :clojure.error/source
+     "$REPO/benchmarks/analytics/unified_search_datalevin.clj"},
+    :at [clojure.lang.Compiler load "Compiler.java" 8235]}
+   {:type clojure.lang.ExceptionInfo,
+    :message "Full result mismatch",
+    :data
+    {:context [:updated :vector-control :warm],
+     :expected-count 24,
+     :actual-count 24,
+     :expected-sample
+     ([100] [106] [89] [90] [105] [99] [95] [96] [85] [87]),
+     :actual-sample
+     ([106] [105] [108] [107] [110] [109] [112] [111] [98] [100])},
+    :at [unified_search$check invokeStatic "unified_search.cljc" 30]}],
+  :trace
+  [[unified_search$check invokeStatic "unified_search.cljc" 30]
+   [unified_search$run_queries invokeStatic "unified_search.cljc" 156]
+   [unified_search$_main invokeStatic "unified_search.cljc" 201]
+   [unified_search$_main invoke "unified_search.cljc" 185]
+   [clojure.lang.AFn applyToHelper "AFn.java" 160]
+   [clojure.lang.AFn applyTo "AFn.java" 144]
+   [clojure.core$apply invokeStatic "core.clj" 667]
+   [user$eval64195 invokeStatic "unified_search_datalevin.clj" 3]
+   [user$eval64195 invoke "unified_search_datalevin.clj" 3]
+   [clojure.lang.Compiler eval "Compiler.java" 7757]
+   [clojure.lang.Compiler load "Compiler.java" 8223]
+   [clojure.lang.Compiler loadFile "Compiler.java" 8161]
+   [clojure.main$load_script invokeStatic "main.clj" 476]
+   [clojure.main$script_opt invokeStatic "main.clj" 536]
+   [clojure.main$script_opt invoke "main.clj" 531]
+   [clojure.main$main invokeStatic "main.clj" 665]
+   [clojure.main$main doInvoke "main.clj" 617]
+   [clojure.lang.RestFn applyTo "RestFn.java" 140]
+   [clojure.lang.Var applyTo "Var.java" 707]
+   [clojure.main main "main.java" 40]],
+  :cause "Full result mismatch",
+  :data
+  {:context [:updated :vector-control :warm],
+   :expected-count 24,
+   :actual-count 24,
+   :expected-sample
+   ([100] [106] [89] [90] [105] [99] [95] [96] [85] [87]),
+   :actual-sample
+   ([106] [105] [108] [107] [110] [109] [112] [111] [98] [100])},
+  :phase :execution}}

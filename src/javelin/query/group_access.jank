@@ -79,9 +79,12 @@
     (cond
       ranked
       (if explain?
-        {:source :ranked :deferred? true :upper-bound (reduce min (map :top (:reports ranked)))}
+        (let [bounds (keep :top (:reports ranked))]
+          (cond-> {:source (if (seq bounds) :ranked :document) :deferred? true}
+            (seq bounds) (assoc :upper-bound (reduce min bounds))))
         (let [ids (if eq (set/intersection hits (:ids eq)) hits)]
-          {:source :ranked :size (count ids) :ids ids}))
+          {:source (if (some :top (:reports ranked)) :ranked :document)
+           :size (count ids) :ids ids}))
 
       eq (if (<= (:size eq) limit) eq (dissoc eq :ids))
 

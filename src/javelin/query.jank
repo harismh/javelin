@@ -407,6 +407,31 @@
        (map #(merge row (select-keys % exposed))
             (expand-rows #(solve ctx shared %) branches))))))
 
+(defn search-ids
+  "Return IDs for a search whose non-entity bindings are all ignored.
+   A supplied domain restricts document membership, never ranked top-k."
+  [ctx row {:keys [source terms operator arguments]} domain]
+  (let [{:keys [relation relation-projection]} (get-in ctx [:sources source])
+        [attr spec options] (probe-terms row arguments)]
+    (if (and (= operator 'idoc-match) relation-projection)
+      (if (some? domain)
+        (relation-projection operator attr spec options :restricted-ids domain)
+        (relation-projection operator attr spec options :ids (term-value row (first terms))))
+      (mapv (fn [tuple]
+              (when (< (count tuple) (count terms))
+                (throw (ex-info "Search result tuple has too few columns"
+                                {:operator operator :expected (count terms) :actual (count tuple)})))
+              (first tuple))
+            (relation operator attr spec options)))))
+
+(defn restricted-document-rows
+  "Unify document tuples for a previously selected entity domain."
+  [ctx row {:keys [source terms operator arguments]} domain]
+  (let [relation (get-in ctx [:sources source :relation-projection])
+        [attr spec options] (probe-terms row arguments)
+        projection (if (= '_ (nth terms 2)) :restricted-rows :restricted-documents)]
+    (keep #(unify row terms %) (relation operator attr spec options projection domain))))
+
 (defn clause-rows [ctx row {:keys [kind source terms invoke binding] :as clause}]
   (case kind
     :pattern (let [[e a v] (probe-terms row terms)

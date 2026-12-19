@@ -26,7 +26,7 @@
 
 (defn- search? [clause]
   (and (vector? clause) (seq? (first clause))
-       (contains? '#{fulltext vec-neighbors} (ffirst clause))))
+       (contains? '#{idoc-match fulltext vec-neighbors} (ffirst clause))))
 
 (defn- prepare-bind [body params]
   ;; A scalar bound in a pattern's value position is an equality. Keep it

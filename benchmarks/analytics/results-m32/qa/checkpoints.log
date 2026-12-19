@@ -1,0 +1,36 @@
++ script/jank run test/jank/checkpoint.jank -- $TMP/javelin-jank-8i8bkkr1/checkpoint
+:jank-checkpoint-passed
++ script/jank run test/jank/journal_columns.jank -- $TMP/javelin-jank-8i8bkkr1/journal_columns
+:jank-journal-columns-passed
++ script/jank run test/jank/journal_writer.jank -- $TMP/javelin-jank-8i8bkkr1/journal_writer
+:jank-journal-writer-passed
++ script/jank run test/jank/recovery_workloads.jank -- $TMP/javelin-jank-8i8bkkr1/recovery_workloads
+:jank-recovery-workloads-passed
++ script/jank run test/jank/journal_segments.jank -- $TMP/javelin-jank-8i8bkkr1/journal_segments
+:journal-segments-passed
++ script/jank run test/jank/journal_archives.jank -- $TMP/javelin-jank-8i8bkkr1/journal_archives
+:jank-journal-archives-passed
++ script/jank run test/jank/replica_bootstrap.jank -- $TMP/javelin-jank-8i8bkkr1/replica_bootstrap
+:jank-replica-bootstrap-passed
++ script/jank run test/jank/replica_replay.jank -- $TMP/javelin-jank-8i8bkkr1/replica_replay
+:jank-replica-replay-passed
++ script/jank run test/jank/replica.jank -- $TMP/javelin-jank-8i8bkkr1/replica
+:replica-passed
++ script/jank run test/jank/replica_incremental.jank -- $TMP/javelin-jank-8i8bkkr1/replica_incremental
+:replica-incremental-passed
++ script/jank run test/jank/replica_retention.jank -- $TMP/javelin-jank-8i8bkkr1/replica_retention
+:replica-retention-passed
++ script/jank run test/jank/replica_cursor.jank -- $TMP/javelin-jank-8i8bkkr1/replica_cursor
+:replica-cursor-passed
++ script/jank run test/jank/store_isolation.jank -- $TMP/javelin-jank-8i8bkkr1/store_isolation
+:store-isolation-passed
++ script/jank run test/jank/replica_batch.jank -- $TMP/javelin-jank-8i8bkkr1/replica_batch
+:replica-batch-passed
++ script/jank run test/jank/replica_columns.jank -- $TMP/javelin-jank-8i8bkkr1/replica_columns
+:replica-columns-passed
++ script/jank run test/jank/replica_pressure.jank -- $TMP/javelin-jank-8i8bkkr1/replica_pressure
+:replica-pressure-passed
++ script/jank run test/jank/replica_pressure_limits.jank -- $TMP/javelin-jank-8i8bkkr1/replica_pressure_limits
+{:checkpoint-lsn 2, :recovered-lsn 3, :minimum-bytes 16384, :local-map-bytes 1228800, :wal-body-bytes 1049600, :pool-bytes 1048580, :scenario :existing, :page-bytes 16384, :tail-bytes 65536}
+{:checkpoint-lsn 2, :recovered-lsn 4, :minimum-bytes 65537, :local-map-bytes 1228800, :wal-body-bytes 1050689, :pool-bytes 1048580, :scenario :late, :page-bytes 16384, :tail-bytes 65536}
+:replica-pressure-limits-passed

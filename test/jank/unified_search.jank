@@ -1,0 +1,161 @@
+(ns unified-search-checks
+  (:require [javelin.core :as d]
+            [javelin.idoc :as idoc]
+            [javelin.query :as query]
+            [javelin.query.postings :as postings]
+            [javelin.search :as search]
+            [javelin.query.hybrid :as hybrid]))
+
+(def root (first *command-line-args*))
+(def typed {:film/genre {:db/valueType :db.type/string}
+            :credit/film {:db/valueType :db.type/ref}
+            :vote/film {:db/valueType :db.type/ref}
+            :credit/role {:db/valueType :db.type/string}})
+(def schema (assoc typed
+              :film/doc {:db/valueType :db.type/idoc :db/domain "film"}
+              :film/title {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}
+              :film/vector {:db/valueType :db.type/vec}))
+(def rows [{:db/id 1 :film/genre "Drama"}
+           {:db/id 2 :film/genre "Comedy"}
+           {:db/id 3 :film/genre "Drama"}
+           {:db/id 4 :film/genre "Drama"}
+           {:db/id 10 :credit/film 1 :credit/role "actor"}
+           {:db/id 11 :credit/film 1 :credit/role "actor"}
+           {:db/id 12 :credit/film 2 :credit/role "actor"}
+           {:db/id 13 :credit/film 3 :credit/role "writer"}
+           {:db/id 14 :credit/film 4 :credit/role "actor"}
+           {:db/id 20 :vote/film 1}
+           {:db/id 21 :vote/film 1}
+           {:db/id 22 :vote/film 2}])
+(def docs [{:db/id 1 :film/doc {:meta {:lang "ja"} :events [{:kind "call" :tag "a"}]}
+            :film/title "Night Train" :film/vector [0 1]}
+           {:db/id 2 :film/doc {:meta {:lang "ja"} :events [{:kind "call" :tag "b"} {:kind "note" :tag "a"}]}
+            :film/title "Night Sky" :film/vector [1 1]}
+           {:db/id 3 :film/doc {:meta {:lang "en"}} :film/title "Night Sea" :film/vector [0 0]}
+           {:db/id 4 :film/doc {:meta {:lang "ja"}} :film/title "Daylight" :film/vector [2 1]}])
+(def joined
+  '[:find ?film ?genre ?role :in $ ?doc
+    :where [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
+           [?film :film/genre ?genre] [?credit :credit/film ?film]
+           [?credit :credit/role ?role]])
+(def grouped
+  '[:find ?genre (count ?credit) :in $ ?doc
+    :where [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
+           [?film :film/genre ?genre] [?credit :credit/film ?film]
+           [?credit :credit/role ?role] [(= ?role "actor")]])
+(def mixed
+  '[:find ?genre (count ?credit) :with ?film :in $ ?doc ?word ?vec
+    :where [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
+           [(fulltext $ :film/title ?word {:top 3}) [[?film _ _]]]
+           [(vec-neighbors $ :film/vector ?vec {:top 2}) [[?film _ _]]]
+           [?film :film/genre ?genre] [?credit :credit/film ?film]])
+(def doc-only
+  '[:find ?genre (count ?credit) :in $ ?doc
+    :where [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
+           [?film :film/genre ?genre] [?credit :credit/film ?film]])
+(def weighted
+  '[:find ?genre (count ?credit) :with ?vote :in $ ?doc
+    :where [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
+           [?film :film/genre ?genre] [?credit :credit/film ?film] [?vote :vote/film ?film]])
+(defn verify [db form args method]
+  (let [ref (dissoc db :search-indexes :transactional-base :columns :vae :vae-revision)
+        expected (apply d/q form ref args)
+        report (:selected-plan-alternative (apply d/explain {} form db args))
+        run (d/prepare-q db form)]
+    (assert (= method (:method report)) report)
+    (assert (= expected (apply d/q form db args)) [form expected (apply d/q form db args)])
+    (assert (= expected (run db args)))
+    (assert (= (count expected) ((d/prepare-q db form {:result :count}) db args)))
+    report))
+(d/with-conn [source (d/create-conn nil typed)]
+  (d/transact! source rows)
+  (let [dir (str root "/columns")]
+    (d/with-conn [c (d/create-conn (str root "/db") schema
+                                  {:wal? true :vector-opts {:dimensions 2}})]
+      (d/fill-transactional-columns! c dir (d/export-columns! @source dir))
+      (d/transact! c docs)
+      (let [db @c ref (dissoc @c :search-indexes :transactional-base :columns :vae :vae-revision)
+            doc {:meta {:lang "ja"}}
+            correlated {:events {:? {:kind "call" :tag "a"}}}
+            run (d/prepare-q db joined)
+            before (run db [doc])
+            old-mixed (d/q mixed db doc "night" [0 0])]
+        (let [report (verify db joined [doc] :hybrid)]
+          (assert (= {:method :hybrid :strategy :candidate-probes}
+                     (select-keys report [:method :strategy])))
+          (assert (some #(and (map? %) (= :incoming (:direction %))) (:column-probes report))))
+        (verify db joined [correlated] :hybrid)
+        (let [form '[:find ?film :in $ ?doc
+                     :where [(idoc-match $ :film/doc ?doc nil) [[?film _ _]]]
+                            [(fulltext $ :film/title "night" {:top 3}) [[?film _ _]]]
+                            [?film :film/genre ?genre]]
+              q (query/sections form)
+              reversed (update q :where #(vec (cons (second %) (cons (first %) (drop 2 %)))))
+              ranked-clause (second (:where q))]
+          (doseq [f [form reversed]]
+            (let [report (verify db f [correlated] :hybrid)]
+              (assert (= #{[1]} (set (d/q f db correlated))))
+              (assert (= ranked-clause (:first-clause report)))))
+        (with-redefs [postings/available? (fn [& _] false)]
+          (assert (= (d/q joined db doc) (d/q joined ref doc)))
+          (assert (not= :hybrid (get-in (d/explain {} joined db doc) [:selected-plan-alternative :method]))))
+        (let [projected '[:find ?film ?doc ?attr ?score :in $ ?doc-query
+                          :where [(idoc-match $ :film/doc ?doc-query nil) [[?film ?attr ?doc]]]
+                                 [(fulltext $ :film/title "night" {:top 3 :display :refs+scores})
+                                  [[?film _ _ ?score]]]]
+              conflict '[:find ?film :in $ ?doc-query
+                         :where [(idoc-match $ :film/doc ?doc-query nil) [[?film ?attr ?doc]]]
+                                [(idoc-match $ :film/doc {:meta {:lang "en"}} nil) [[?film ?attr ?doc]]]
+                                  [(fulltext $ :film/title "night" {:top 3}) [[?film _ _]]]]
+              incompatible '[:find ?film :in $ ?doc-query
+                             :where [(idoc-match $ :film/doc ?doc-query nil) [[?film ?same _]]]
+                                    [(fulltext $ :film/title "night" {:top 3 :display :refs+scores})
+                                     [[?film _ _ ?same]]]]]
+          (verify db projected [doc] :hybrid)
+          (verify db conflict [doc] :hybrid)
+          (verify db incompatible [doc] :hybrid)
+          (assert (empty? (d/q incompatible db doc))))
+        (binding [hybrid/*max-fanout-rows* 1]
+          (assert (= (d/q joined ref doc) (d/q joined db doc)))
+          (let [source (fn [database]
+                         (assoc database
+                           :relation (partial search/relation database)
+                           :relation-projection (partial search/relation database)
+                           :relation-plan (partial search/describe database)))
+                plan (hybrid/plan db joined [db doc] source)]
+            (assert (= :hybrid-fanout-limit
+                       (hybrid/run :execute false db plan identity)))))
+        (verify db grouped [doc] :grouped-count)
+        (verify db weighted [doc] :grouped-count)
+        (verify db mixed [doc "night" [0 0]] :grouped-count)
+        (let [report (verify db doc-only [doc] :grouped-count)]
+          (assert (= {:method :grouped-count :weight-mode :multiplicity}
+                     (select-keys report [:method :weight-mode])))
+          (assert (= :document (get-in report [:root-access :source])))
+          (assert (not (contains? (:root-access report) :upper-bound))))
+        (let [report (:selected-plan-alternative (d/explain {} mixed db doc "night" [0 0]))]
+          (assert (= 2 (get-in report [:root-access :upper-bound]))))
+        (with-redefs [hybrid/candidate-ids (fn [_] (throw (ex-info "Explain executed search" {})))]
+          (d/explain {} doc-only db doc)
+          (d/explain {} mixed db doc "night" [0 0]))
+        (let [events (atom [])]
+          (binding [idoc/*trace* #(swap! events conj %)]
+            (d/q joined db doc))
+          (assert (seq @events))
+          (assert (every? #(zero? (:doc-fetch-count %)) @events)))
+        (d/transact! c [[:db/add 10 :credit/film 2]
+                        [:db/add 4 :film/vector [0 0]]
+                        [:db/add 1 :film/doc {:meta {:lang "en"}}]])
+        (verify @c joined [doc] :hybrid)
+        (verify @c grouped [doc] :grouped-count)
+        (verify @c weighted [doc] :grouped-count)
+        (verify @c mixed [doc "night" [0 0]] :grouped-count)
+        (assert (= old-mixed (d/q mixed db doc "night" [0 0])))
+        (assert (not= old-mixed (d/q mixed @c doc "night" [0 0])))
+        (assert (= before (run db [doc]) (d/q joined db doc)))
+        (let [stale (assoc-in db [:search-indexes :film/doc :revision] -1)]
+          (assert (= (d/q joined db doc) (d/q joined stale doc)))
+          (assert (not= :hybrid (get-in (d/explain {} joined stale doc) [:selected-plan-alternative :method]))))
+        (let [missing (dissoc db :search-indexes)]
+          (assert (= (d/q joined db doc) (d/q joined missing doc)))))))))
+(println "JANK-UNIFIED-SEARCH-PASSED")

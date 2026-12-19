@@ -1,0 +1,14 @@
++ script/jank run test/jank/kv_batch.jank -- $TMP/javelin-jank-5tzbxg1_/kv-batch
+:jank-kv-batch-passed
++ script/jank run test/jank/snapshot_concurrency.jank -- $TMP/javelin-jank-5tzbxg1_/snapshots
+JANK-SNAPSHOT-CONCURRENCY-PASSED
++ script/jank run test/jank/column_overlay.jank -- $TMP/javelin-jank-5tzbxg1_/overlay
+JANK-COLUMN-OVERLAY-PASSED
++ script/jank run test/jank/column_overlay_delta.jank
+:jank-column-overlay-delta-passed
++ script/jank run test/jank/column_writer.jank -- $TMP/javelin-jank-5tzbxg1_/writer
+JANK-COLUMN-WRITER-PASSED
++ script/jank run test/jank/column_compact.jank -- $TMP/javelin-jank-5tzbxg1_/compact
+JANK-COLUMN-COMPACT-PASSED
++ script/jank run test/jank/column_pages.jank -- $TMP/javelin-jank-5tzbxg1_/pages
+:jank-column-pages-passed
