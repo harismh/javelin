@@ -1,0 +1,22 @@
+(ns access-trace42
+  "Opt-in bounded scan range counters, separate from plain query clocks."
+  (:require [javelin.columns.stats :as stats]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.scan-access :as access]
+            [scale41 :as s]
+            [wide42 :as wide]))
+
+(defn -main [database n-text shape expected-text]
+  (let [n (parse-long n-text)
+        expected (edn/read-string expected-text)
+        io-counts (volatile! {})
+        pruning (volatile! {})]
+    (binding [access/*io-counts* io-counts stats/*pruning-counts* pruning]
+      (d/with-transactional-columns database
+        #(if (= shape "wide-prefix-join")
+            (wide/query! % n expected true)
+            (s/query! % shape n expected true))))
+    (s/emit {:stage :pruning :counts @pruning})
+    (s/emit {:stage :scan-access :counts @io-counts})
+    (s/emit {:stage :done :mode "access-trace42" :owners n})))

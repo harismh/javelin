@@ -1,0 +1,85 @@
+(ns scan-access-test
+  (:require [javelin.columns.io :as io]
+            [javelin.query.masks :as masks]
+            [javelin.query.scan-access :as access]))
+
+(defn check [expected actual]
+  (assert (= expected actual) {:expected expected :actual actual}))
+
+;; Logical input bytes and live scratch are separate budgets. Wide dense
+;; scans get larger windows, while selective and sparse scans retain the
+;; conservative size.
+(let [attrs (mapv #(keyword (str "a" %)) (range 32))
+      cols (into {} (map (fn [a] [a {:lo 1 :hi 100000000 :count 100000000 :width 8}])) attrs)
+      node {:attrs (set attrs) :filters (mapv #(list 'not= % 0) attrs)}]
+  (check 4194304 (access/preferred-rows [node] cols))
+  (check access/base-rows (access/preferred-rows [(update node :filters conj '(= :a0 7))] cols))
+  (check access/base-rows (access/preferred-rows [node] (assoc-in cols [(first attrs) :count] 1)))
+  (check access/base-rows (access/preferred-rows [{:attrs #{(first attrs)}}] cols)))
+
+;; Range scans on mixed-width numeric columns are eligible independently of
+;; the inequality direction. Exact and membership access remain conservative.
+(let [attrs (mapv #(keyword (str "n" %)) (range 16))
+      cols (into {} (map-indexed (fn [i a] [a {:lo 1 :hi 20000000 :count 20000000
+                                               :type (if (even? i) "r" "l")
+                                               :width (if (even? i) 4 8)}]) attrs))
+      node {:attrs (set attrs) :filters [(list '>= (first attrs) 50)
+                                       (list '< 100 (second attrs))]}]
+  (check 4194304 (access/preferred-rows [node] cols))
+  (check access/base-rows (access/preferred-rows [(update node :filters conj (list '= (first attrs) 3))] cols))
+  (check true (access/numeric-hint? {:stats {:kind :integer :min -100 :max 100}} -50 100 false))
+  (check false (access/numeric-hint? {:stats {:kind :integer :min -100 :max 100}} 0 0 false))
+  (check true (access/numeric-hint? {:stats {:kind :integer :min -9223372036854775807
+                                           :max 9223372036854775807}}
+                                   0 9223372036854775807 false))
+  (check false (access/numeric-hint? {} -100 100 false))
+  (check true (access/numeric-hint? {} 1 1 true)))
+
+(check 1048576 (access/fit-rows 1048576 0 2 268435456))
+(check 8192 (access/fit-rows 1048576 268411000 2 268435456))
+(check 0 (access/fit-rows 1048576 268435455 2 268435456))
+(check 0 (access/fit-rows 1048576 268435457 2 268435456))
+(check 0 (access/fit-rows 1048576 268435450 2 268435456))
+(check 0 (access/fit-rows 1048576 268427266 2 268435456))
+(check 4096 (access/fit-rows 1048576 268427264 2 268435456))
+
+(let [root (first *command-line-args*)
+      n 131072
+      mapping (io/write-map (str root "/values.bin") (* n 8))
+      col {:group 1 :lo 1000 :hi (+ 999 n) :count n :width 8 :values mapping
+           :stats {:kind :integer :min 0 :max 1}}
+      domain {:lo 1000 :hi (+ 999 n)}]
+  (try
+    (io/write-value! (:ptr mapping) 0 8 1)
+    (check [0 (* n 8)] (access/value-range col 1000 (+ 999 n)))
+    (check nil (access/value-range (dissoc col :group) 1000 (+ 999 n)))
+    (check nil (access/value-range col 999 (+ 999 n)))
+    (check nil (access/value-range col 1000 (+ 1000 n)))
+    (check nil (access/value-range col 1000 1007))
+    (check [16 1048560] (access/value-range col 1002 (+ 999 n)))
+    (let [counts (volatile! {})
+          dense (masks/allocate domain 1)]
+      (try
+        (binding [access/*io-counts* counts]
+          (assert (access/dense-mask? dense 1000 (+ 999 n)))
+          (masks/numeric! dense col 0 0 false))
+        (let [p (cpp/unbox (:* char) (:ptr dense))]
+          (check 0 (cpp/cast cpp/uint8_t (cpp/aget p 0)))
+          (check 1 (cpp/cast cpp/uint8_t (cpp/aget p 1))))
+        ;; A supported OS may decline a best-effort hint.
+        (when (pos? (get @counts :hints 0))
+          (check 1 (:hints @counts))
+          (check (* n 8) (:hint-bytes @counts)))
+        (finally (masks/release! dense))))
+    (let [counts (volatile! {})
+          sparse (masks/allocate domain 0)
+          p (cpp/unbox (:* char) (:ptr sparse))]
+      (try
+        (doseq [i (range 0 n 1024)] (cpp/= (cpp/aget p (cpp/long i)) (cpp/char 1)))
+        (binding [access/*io-counts* counts]
+          (assert (not (access/dense-mask? sparse 1000 (+ 999 n))))
+          (masks/numeric! sparse col 0 0 false))
+        (check {} @counts)
+        (finally (masks/release! sparse))))
+    (finally (io/unmap! mapping))))
+(prn :scan-access-passed)

@@ -105,9 +105,22 @@ The [M41 study](benchmarks/JOB-bench/results/M41/README.md) loaded
 85.10 GiB store. With 152 million entities on each side of a join and
 shuffled references, a broad count fell from **7.94 s on M40** to
 **546 ms on M41** (median of two runs per build). Two full scans took
-1–3% longer in single runs. A separate 64-column join on M41 read **73.08 GiB**
-from disk on the 24 GiB machine and counted 144,875,020 matches
-in **418 s**.
+1–3% longer in single runs.
+
+In the [M42 study](benchmarks/JOB-bench/results/M42/README.md), a
+64-column join on the same data counted **144,875,020 matches**.
+With larger blocks and read-ahead for dense scans, single-threaded
+execution fell from **281.0 s to 62.1 s** in one run per build.
+Each build read about 73.1 GiB from disk on a machine with 24 GiB
+of RAM. Timing varied across runs. The same query had taken 418 s
+in the original M41 study.
+
+DuckDB counted the same matches in **51.9 s** on one thread with its
+default compression and **193.2 s** with compression disabled. With
+14 threads those times fell to **23.0 s** and **44.8 s**. The values
+in each payload column repeat every 1,024 rows. Bit packing helped
+DuckDB store the two tables in 21.67 GiB, compared with 89.12 GiB
+uncompressed.
 
 ## Run locally
 
@@ -426,8 +439,15 @@ When both the film and credit tables span many windows, an eligible
 count or minimum can use a [packed reference join](doc/adr/0053-query-locality.md#when-to-use-the-packed-join).
 It filters films once, keeps one bit per film ID in the covered ranges,
 then scans credits in blocks. Each credit checks the bit for its film.
-`d/explain` reports `:packed-reference-join` and the estimated memory
-for that plan.
+For a wide scan the planner can [enlarge the block](doc/adr/0054-scan-io.md#size-the-join-block-separately)
+to read more of each column in sequence. It first reserves space for
+the selected films. The remaining budget limits how many credits it
+can process at once. `d/explain` reports `:packed-reference-join`, the
+block size and the estimated memory for each part of the plan.
+
+If many credits in a block still qualify, the scan can ask the operating
+system to read those pages ahead of time. This choice is local to the
+scan. Point lookups on the same snapshot keep their usual access path.
 
 For an ordinary snapshot of an imported store, a typed plan must first
 verify that the stored columns match the snapshot. If the writer has moved

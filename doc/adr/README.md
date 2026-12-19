@@ -70,6 +70,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M39 | [0051 · Store typed columns in immutable segments](0051-segmented-columns.md) | 0002, 0004, 0005, 0008, 0014, 0050 |
 | M40 | [0052 · Traverse segmented columns during query execution](0052-segment-traversal.md) | 0005, 0008, 0051 |
 | M41 | [0053 · Skip irrelevant segments and reuse join selections](0053-query-locality.md) | 0005, 0008, 0051, 0052 |
+| M42 | [0054 · Read large columns efficiently](0054-scan-io.md) | 0005, 0051, 0052, 0053 |
 
 ## Reviewing a proposal
 

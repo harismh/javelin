@@ -1,0 +1,433 @@
+numeric-selective-m41-query-one
+{:query "numeric-selective", :elapsed-ns 548200000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+71098368 disk-read bytes and 136.7 MiB physical footprint
+numeric-selective-m42-query-one
+{:query "numeric-selective", :elapsed-ns 43969000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+11223040 disk-read bytes and 67.9 MiB physical footprint
+numeric-selective-m41-0
+{:query "numeric-selective", :elapsed-ns 28439000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+0 disk-read bytes and 67.8 MiB physical footprint
+numeric-selective-m42-0
+{:query "numeric-selective", :elapsed-ns 24556000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+65536 disk-read bytes and 120.0 MiB physical footprint
+numeric-selective-m42-1
+{:query "numeric-selective", :elapsed-ns 24378000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+0 disk-read bytes and 136.7 MiB physical footprint
+numeric-selective-m41-1
+{:query "numeric-selective", :elapsed-ns 27460000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 1001}
+212992 disk-read bytes and 67.8 MiB physical footprint
+numeric-broad-m42-query-one
+{:query "numeric-broad", :elapsed-ns 105709000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+0 disk-read bytes and 136.6 MiB physical footprint
+numeric-broad-m41-query-one
+{:query "numeric-broad", :elapsed-ns 103793000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+0 disk-read bytes and 136.7 MiB physical footprint
+numeric-broad-m42-0
+{:query "numeric-broad", :elapsed-ns 101391000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+0 disk-read bytes and 136.7 MiB physical footprint
+numeric-broad-m41-0
+{:query "numeric-broad", :elapsed-ns 103086000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+0 disk-read bytes and 136.7 MiB physical footprint
+numeric-broad-m41-1
+{:query "numeric-broad", :elapsed-ns 104524000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+0 disk-read bytes and 136.7 MiB physical footprint
+numeric-broad-m42-1
+{:query "numeric-broad", :elapsed-ns 102059000, :method :windowed-weighted-tree, :plan {:window-rows 16777216}, :result 76000000}
+0 disk-read bytes and 136.6 MiB physical footprint
+string-selective-m41-query-one
+{:query "string-selective", :elapsed-ns 814198000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+170098688 disk-read bytes and 75.7 MiB physical footprint
+string-selective-m42-query-one
+{:query "string-selective", :elapsed-ns 48054000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+65536 disk-read bytes and 75.6 MiB physical footprint
+string-selective-m41-0
+{:query "string-selective", :elapsed-ns 41275000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+0 disk-read bytes and 75.6 MiB physical footprint
+string-selective-m42-0
+{:query "string-selective", :elapsed-ns 40724000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+0 disk-read bytes and 75.6 MiB physical footprint
+string-selective-m42-1
+{:query "string-selective", :elapsed-ns 42514000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+0 disk-read bytes and 75.7 MiB physical footprint
+string-selective-m41-1
+{:query "string-selective", :elapsed-ns 43868000, :method :windowed-semijoin-minima, :plan {:window-rows 134217728}, :result [[76000123]]}
+0 disk-read bytes and 75.6 MiB physical footprint
+cluster-selective-count-m41-query-one
+{:query "cluster-selective-count", :elapsed-ns 629165000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+94175232 disk-read bytes and 69.8 MiB physical footprint
+cluster-selective-count-m42-query-one
+{:query "cluster-selective-count", :elapsed-ns 29012000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+98304 disk-read bytes and 69.2 MiB physical footprint
+cluster-selective-count-m41-0
+{:query "cluster-selective-count", :elapsed-ns 27131000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+0 disk-read bytes and 70.1 MiB physical footprint
+cluster-selective-count-m42-0
+{:query "cluster-selective-count", :elapsed-ns 28193000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+0 disk-read bytes and 70.2 MiB physical footprint
+cluster-selective-count-m42-1
+{:query "cluster-selective-count", :elapsed-ns 28316000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+0 disk-read bytes and 69.2 MiB physical footprint
+cluster-selective-count-m41-1
+{:query "cluster-selective-count", :elapsed-ns 28326000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941178}
+0 disk-read bytes and 70.2 MiB physical footprint
+shuffle-selective-count-m42-query-one
+{:query "shuffle-selective-count", :elapsed-ns 1945060000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+611434496 disk-read bytes and 88.4 MiB physical footprint
+shuffle-selective-count-m41-query-one
+{:query "shuffle-selective-count", :elapsed-ns 400356000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+278528 disk-read bytes and 88.4 MiB physical footprint
+shuffle-selective-count-m42-0
+{:query "shuffle-selective-count", :elapsed-ns 371532000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+212992 disk-read bytes and 87.4 MiB physical footprint
+shuffle-selective-count-m41-0
+{:query "shuffle-selective-count", :elapsed-ns 427177000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+16384 disk-read bytes and 88.4 MiB physical footprint
+shuffle-selective-count-m41-1
+{:query "shuffle-selective-count", :elapsed-ns 439903000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+0 disk-read bytes and 88.4 MiB physical footprint
+shuffle-selective-count-m42-1
+{:query "shuffle-selective-count", :elapsed-ns 503250000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 941180}
+0 disk-read bytes and 88.4 MiB physical footprint
+cluster-broad-count-m41-query-one
+{:query "cluster-broad-count", :elapsed-ns 1118654000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+265027584 disk-read bytes and 79.2 MiB physical footprint
+cluster-broad-count-m42-query-one
+{:query "cluster-broad-count", :elapsed-ns 237978000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+278528 disk-read bytes and 79.3 MiB physical footprint
+cluster-broad-count-m41-0
+{:query "cluster-broad-count", :elapsed-ns 234154000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+212992 disk-read bytes and 79.2 MiB physical footprint
+cluster-broad-count-m42-0
+{:query "cluster-broad-count", :elapsed-ns 240800000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+0 disk-read bytes and 78.2 MiB physical footprint
+cluster-broad-count-m42-1
+{:query "cluster-broad-count", :elapsed-ns 240620000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+0 disk-read bytes and 79.3 MiB physical footprint
+cluster-broad-count-m41-1
+{:query "cluster-broad-count", :elapsed-ns 235301000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529412}
+0 disk-read bytes and 79.3 MiB physical footprint
+shuffle-broad-count-m42-query-one
+{:query "shuffle-broad-count", :elapsed-ns 482015000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+278528 disk-read bytes and 88.4 MiB physical footprint
+shuffle-broad-count-m41-query-one
+{:query "shuffle-broad-count", :elapsed-ns 574560000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+212992 disk-read bytes and 88.4 MiB physical footprint
+shuffle-broad-count-m42-0
+{:query "shuffle-broad-count", :elapsed-ns 501797000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+16384 disk-read bytes and 88.4 MiB physical footprint
+shuffle-broad-count-m41-0
+{:query "shuffle-broad-count", :elapsed-ns 562519000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+81920 disk-read bytes and 88.4 MiB physical footprint
+shuffle-broad-count-m41-1
+{:query "shuffle-broad-count", :elapsed-ns 704189000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+0 disk-read bytes and 88.3 MiB physical footprint
+shuffle-broad-count-m42-1
+{:query "shuffle-broad-count", :elapsed-ns 767580000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 71529413}
+212992 disk-read bytes and 89.5 MiB physical footprint
+shuffle-broad-min-m41-query-one
+{:query "shuffle-broad-min", :elapsed-ns 8728692000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+1833877504 disk-read bytes and 98.4 MiB physical footprint
+shuffle-broad-min-m42-query-one
+{:query "shuffle-broad-min", :elapsed-ns 8640587000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+1485144064 disk-read bytes and 102.7 MiB physical footprint
+shuffle-broad-min-m41-0
+{:query "shuffle-broad-min", :elapsed-ns 3610267000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+238911488 disk-read bytes and 98.3 MiB physical footprint
+shuffle-broad-min-m42-0
+{:query "shuffle-broad-min", :elapsed-ns 1296101000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+212992 disk-read bytes and 98.3 MiB physical footprint
+shuffle-broad-min-m42-1
+{:query "shuffle-broad-min", :elapsed-ns 1413332000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+1458176 disk-read bytes and 98.3 MiB physical footprint
+shuffle-broad-min-m41-1
+{:query "shuffle-broad-min", :elapsed-ns 1442020000, :method :packed-reference-join, :plan {:matched-targets? true, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 40097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result [[-151999275 0]]}
+19726336 disk-read bytes and 98.1 MiB physical footprint
+m41-ordinary
+{:query "wide-prefix-join", :elapsed-ns 57846085000, :method :packed-reference-join, :plan {:matched-targets? false, :block-rows 1048576, :source-rows 152000000, :target-partitions 1, :intermediate-bytes 21097408, :target-selection-bytes 19000000, :target-rows 152000000, :source-partitions 1, :intermediate-limit 268435456}, :result 18109386}
+11213987840 disk-read bytes and 77.5 MiB physical footprint
+m42-ordinary
+m42-small-hints
+m42-wide-no-hints
+[
+  {
+    "variant": "m41-ordinary",
+    "seconds": 57.846085,
+    "block_rows": 1048576,
+    "hints": 0,
+    "hint_bytes": 0,
+    "last_disk_read_bytes": 11213987840,
+    "peak_physical_footprint_bytes": 81307632
+  },
+  {
+    "variant": "ordinary",
+    "seconds": 11.187988,
+    "block_rows": 4063232,
+    "hints": 491,
+    "hint_bytes": 10561873892,
+    "last_disk_read_bytes": 11283030016,
+    "peak_physical_footprint_bytes": 84076648
+  },
+  {
+    "variant": "small-hints",
+    "seconds": 9.149866,
+    "block_rows": 1048576,
+    "hints": 1505,
+    "hint_bytes": 11165853668,
+    "last_disk_read_bytes": 11209953280,
+    "peak_physical_footprint_bytes": 82225064
+  },
+  {
+    "variant": "wide-no-hints",
+    "seconds": 51.351737,
+    "block_rows": 4063232,
+    "hints": 0,
+    "hint_bytes": 0,
+    "last_disk_read_bytes": 11290714112,
+    "peak_physical_footprint_bytes": 85715024
+  }
+]
+{
+  "seconds": 34.917019,
+  "limit": 4194304,
+  "windows": 39,
+  "domain-rows": 152000000,
+  "max-window-rows": 4194304,
+  "hints": 1215,
+  "hint-bytes": 38881398200,
+  "last_disk_read_bytes": 37375512576,
+  "peak_physical_footprint_bytes": 144728632
+}
+{"elapsed_seconds": 14.094195041805506, "sample_interval_seconds": 0.1, "samples": 136, "peak_resident_bytes": 2738487296, "peak_physical_footprint_bytes": 1571637480, "last_sample_pageins": 215582, "last_sample_disk_read_bytes": 3525820416, "exit_code": 0}
+m41-prime
+113 checked answers, 7.630017s
+m42-prime
+113 checked answers, 4.114888s
+m41-0
+113 checked answers, 4.090284s
+m42-0
+113 checked answers, 4.105288s
+m42-1
+113 checked answers, 4.118856s
+m41-1
+113 checked answers, 4.122827s
+m41-prime
+113 checked answers, 9.448719s
+m42-prime
+113 checked answers, 4.154629s
+m41-0
+113 checked answers, 4.057289s
+m42-0
+113 checked answers, 3.939450s
+m42-1
+113 checked answers, 4.027417s
+m41-1
+113 checked answers, 4.033886s
+load-source
+Run Time (s): real 100.487 user 93.976686 sys 4.781726
+Run Time (s): real 0.060 user 0.186329 sys 0.062104
+complete
+disk reads 24412160 B, spill peak 0 B
+load-target
+Run Time (s): real 93.370 user 87.566271 sys 4.236248
+Run Time (s): real 0.061 user 0.211148 sys 0.033807
+complete
+disk reads 4767744 B, spill peak 0 B
+layout-source
+152000000,143058824,1,152000000,0,151999999
+4,0
+clustered,UINTEGER,BitPacking,152000000,1237
+clustered,VALIDITY,Constant,152000000,1237
+id,UINTEGER,BitPacking,152000000,1237
+id,VALIDITY,Constant,152000000,1237
+label,VALIDITY,Constant,152000000,1237
+label,VARCHAR,DICT_FSST,152000000,3711
+p0,BIGINT,BitPacking,152000000,1237
+p0,VALIDITY,Constant,152000000,1237
+p1,BIGINT,BitPacking,152000000,1237
+p1,VALIDITY,Constant,152000000,1237
+p10,BIGINT,BitPacking,152000000,1237
+p10,VALIDITY,Constant,152000000
+disk reads 510246912 B, spill peak 0 B
+layout-target
+152000000,152000001,304000000,0,151999999
+4,0
+id,UINTEGER,BitPacking,152000000,1237
+id,VALIDITY,Constant,152000000,1237
+label,VALIDITY,Constant,152000000,1237
+label,VARCHAR,DICT_FSST,152000000,3711
+p0,BIGINT,BitPacking,152000000,1237
+p0,VALIDITY,Constant,152000000,1237
+p1,BIGINT,BitPacking,152000000,1237
+p1,VALIDITY,Constant,152000000,1237
+p10,BIGINT,BitPacking,152000000,1237
+p10,VALIDITY,Constant,152000000,1237
+p11,BIGINT,BitPacking,152000000,1237
+p11,VALIDITY,Constant,152000000,1237
+p12,BIGINT
+disk reads 21217280 B, spill peak 0 B
+out-of-core-join-0
+144875020
+Run Time (s): real 51.871 user 12.920378 sys 14.906440
+disk reads 21115371520 B, spill peak 0 B
+payload-source-broad-0
+147250014
+Run Time (s): real 15.257 user 3.386685 sys 1.642977
+disk reads 10399580160 B, spill peak 0 B
+payload-target-broad-0
+147250014
+Run Time (s): real 17.088 user 3.426568 sys 1.787304
+disk reads 10394337280 B, spill peak 0 B
+wide-prefix-join-0
+18109386
+Run Time (s): real 4.193 user 1.433713 sys 0.431261
+disk reads 2638364672 B, spill peak 0 B
+numeric-selective-0
+1001
+Run Time (s): real 0.008 user 0.006855 sys 0.001006
+disk reads 0 B, spill peak 0 B
+numeric-broad-0
+76000000
+Run Time (s): real 0.040 user 0.034521 sys 0.005152
+disk reads 0 B, spill peak 0 B
+string-selective-0
+76000123
+Run Time (s): real 0.011 user 0.008174 sys 0.001474
+disk reads 0 B, spill peak 0 B
+string-broad-0
+0
+Run Time (s): real 2.365 user 1.894016 sys 0.143186
+disk reads 721584128 B, spill peak 0 B
+cluster-selective-count-0
+941178
+Run Time (s): real 0.050 user 0.039287 sys 0.005977
+disk reads 0 B, spill peak 0 B
+shuffle-selective-count-0
+941180
+Run Time (s): real 1.392 user 0.345347 sys 0.165076
+disk reads 903626752 B, spill peak 0 B
+cluster-broad-count-0
+71529412
+Run Time (s): real 2.694 user 2.275524 sys 0.384119
+disk reads 16384 B, spill peak 0 B
+shuffle-broad-count-0
+71529413
+Run Time (s): real 4.049 user 3.583684 sys 0.455064
+disk reads 0 B, spill peak 0 B
+shuffle-broad-min-0
+-151999275,0
+Run Time (s): real 4.371 user 3.850703 sys 0.502616
+disk reads 81920 B, spill peak 0 B
+out-of-core-join-0
+144875020
+Run Time (s): real 22.995 user 17.468293 sys 56.594422
+disk reads 21176958976 B, spill peak 0 B
+payload-source-broad-0
+147250014
+Run Time (s): real 2.195 user 3.735439 sys 2.463399
+disk reads 10414034944 B, spill peak 0 B
+payload-target-broad-0
+147250014
+Run Time (s): real 2.308 user 3.736455 sys 2.691131
+disk reads 10394337280 B, spill peak 0 B
+wide-prefix-join-0
+18109386
+Run Time (s): real 0.616 user 1.888351 sys 0.867216
+disk reads 2678833152 B, spill peak 0 B
+numeric-selective-0
+1001
+Run Time (s): real 0.008 user 0.006994 sys 0.004254
+disk reads 0 B, spill peak 0 B
+cluster-selective-count-0
+941178
+Run Time (s): real 0.035 user 0.061797 sys 0.032298
+disk reads 0 B, spill peak 0 B
+load-source
+Run Time (s): real 81.108 user 44.072999 sys 12.375488
+Run Time (s): real 0.096 user 0.260142 sys 0.119767
+complete
+disk reads 69099520 B, spill peak 0 B
+load-target
+Run Time (s): real 82.912 user 40.837749 sys 12.145194
+Run Time (s): real 0.100 user 0.247871 sys 0.101437
+complete
+disk reads 62332928 B, spill peak 0 B
+layout-source
+152000000,143058824,1,152000000,0,151999999
+4,0
+clustered,UINTEGER,Uncompressed,152000000,2474
+clustered,VALIDITY,Constant,152000000,1237
+id,UINTEGER,Uncompressed,152000000,2474
+id,VALIDITY,Constant,152000000,1237
+label,VALIDITY,Constant,152000000,1237
+label,VARCHAR,Uncompressed,152000000,12370
+p0,BIGINT,Uncompressed,152000000,4948
+p0,VALIDITY,Constant,152000000,1237
+p1,BIGINT,Uncompressed,152000000,4948
+p1,VALIDITY,Constant,152000000,1237
+p10,BIGINT,Uncompressed,152000000,4948
+p10,VALIDITY,Cons
+disk reads 3688464384 B, spill peak 0 B
+layout-target
+152000000,152000001,304000000,0,151999999
+4,0
+id,UINTEGER,Uncompressed,152000000,2474
+id,VALIDITY,Constant,152000000,1237
+label,VALIDITY,Constant,152000000,1237
+label,VARCHAR,Uncompressed,152000000,12370
+p0,BIGINT,Uncompressed,152000000,4948
+p0,VALIDITY,Constant,152000000,1237
+p1,BIGINT,Uncompressed,152000000,4948
+p1,VALIDITY,Constant,152000000,1237
+p10,BIGINT,Uncompressed,152000000,4948
+p10,VALIDITY,Constant,152000000,1237
+p11,BIGINT,Uncompressed,152000000,4948
+p11,VALIDITY,Constant,152000000,1
+disk reads 107233280 B, spill peak 0 B
+out-of-core-join-0
+144875020
+Run Time (s): real 193.191 user 16.044211 sys 54.116635
+disk reads 85120065536 B, spill peak 0 B
+payload-source-broad-0
+147250014
+Run Time (s): real 72.799 user 3.925114 sys 9.532837
+disk reads 41545338880 B, spill peak 0 B
+payload-target-broad-0
+147250014
+Run Time (s): real 83.504 user 3.976537 sys 9.739021
+disk reads 41533566976 B, spill peak 0 B
+wide-prefix-join-0
+18109386
+Run Time (s): real 35.385 user 1.625568 sys 2.199666
+disk reads 10771197952 B, spill peak 0 B
+numeric-selective-0
+1001
+Run Time (s): real 0.017 user 0.008720 sys 0.002850
+disk reads 69632 B, spill peak 0 B
+cluster-selective-count-0
+941178
+Run Time (s): real 0.079 user 0.041079 sys 0.010119
+disk reads 0 B, spill peak 0 B
+out-of-core-join-0
+144875020
+Run Time (s): real 44.830 user 21.603209 sys 97.972379
+disk reads 84491276288 B, spill peak 0 B
+payload-source-broad-0
+147250014
+Run Time (s): real 10.367 user 4.536126 sys 12.608458
+disk reads 41558327296 B, spill peak 0 B
+payload-target-broad-0
+147250014
+Run Time (s): real 10.334 user 4.506520 sys 12.796410
+disk reads 41533702144 B, spill peak 0 B
+wide-prefix-join-0
+18109386
+Run Time (s): real 2.870 user 2.290170 sys 4.491141
+disk reads 10766434304 B, spill peak 0 B
+numeric-selective-0
+1001
+Run Time (s): real 0.014 user 0.010633 sys 0.007136
+disk reads 65536 B, spill peak 0 B
+cluster-selective-count-0
+941178
+Run Time (s): real 0.039 user 0.069172 sys 0.055481
+disk reads 0 B, spill peak 0 B

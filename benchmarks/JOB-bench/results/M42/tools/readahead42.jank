@@ -1,0 +1,33 @@
+(ns readahead42
+  "Isolated M41 diagnostic varying only the native read-open flags."
+  (:include "dlmdb.h")
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]
+            [scale41 :as s]))
+
+(defn -main [mode db n-text shape expected-text]
+  (s/check true (contains? #{"nordahead" "default"} mode))
+  (let [n (parse-long n-text)
+        expected (edn/read-string expected-text)
+        original lmdb/open
+        opens (volatile! [])]
+    (with-redefs [lmdb/open
+                  (fn [dir bytes flags max-dbs]
+                    (let [read-only? (pos? (bit-and flags cpp/MDB_RDONLY))
+                          chosen (if (and read-only? (= mode "default"))
+                                   (bit-and flags (bit-not cpp/MDB_NORDAHEAD))
+                                   flags)
+                          handle (original dir bytes chosen max-dbs)]
+                      (when read-only?
+                        (let [actual (lmdb/env-flags handle)]
+                          (vswap! opens conj {:requested flags :passed chosen :native actual
+                                              :requested-nordahead? (pos? (bit-and flags cpp/MDB_NORDAHEAD))
+                                              :effective-nordahead? (pos? (bit-and actual cpp/MDB_NORDAHEAD))})))
+                      handle))]
+      (d/with-transactional-columns db #(s/query! % shape n expected false)))
+    (s/check 1 (count @opens))
+    (s/check true (:requested-nordahead? (first @opens)))
+    (s/check (= mode "nordahead") (:effective-nordahead? (first @opens)))
+    (s/emit {:stage :flags :mode mode :opens @opens})
+    (s/emit {:stage :done :mode mode :owners n})))

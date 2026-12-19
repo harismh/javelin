@@ -5,6 +5,10 @@ on a read-only IMDb snapshot. The [original SQL queries](https://github.com/hari
 come from the workload described by Viktor Leis et al. in
 [How Good Are Query Optimizers, Really?](https://www.vldb.org/pvldb/vol9/p204-leis.pdf).
 
+- [Scans of data larger than RAM](results/M42/README.md) compares M41
+  and M42 on the same 85.10 GiB synthetic database. It measures
+  read-ahead and join block size, checks both IMDb layouts and runs
+  the synthetic joins in DuckDB with and without compression.
 - [Query locality](results/M41/README.md) compares M40 and M41 on all
   113 IMDb queries with both storage layouts. A separate 85.10 GiB
   synthetic store tests segment pruning and joins with 152 million

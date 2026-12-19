@@ -1,0 +1,36 @@
+(ns slice42
+  "Diagnostic single-table scan with a narrower existing window iterator."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.scan-access :as access]
+            [scale41 :as s]))
+
+(def limit 4194304)
+
+(defn -main [database n-text expected-text]
+  (let [n (parse-long n-text)
+        expected (edn/read-string expected-text)
+        visit tree/visit-windows!
+        windows (volatile! 0)
+        domain (volatile! 0)
+        largest (volatile! 0)
+        counts (volatile! {})]
+    (with-redefs [tree/visit-windows!
+                  (fn [ctx budget consumer]
+                    (visit ctx (min budget limit)
+                      (fn [selected]
+                        (let [rows (tree/domain-rows (:nodes selected))]
+                          (vswap! windows inc)
+                          (vswap! domain +' rows)
+                          (vswap! largest max rows))
+                        (consumer selected))))]
+      (binding [access/*io-counts* counts]
+        (d/with-transactional-columns database
+          #(s/query! % "payload-source-broad" n expected false))))
+    (s/check true (pos? @windows))
+    (s/check n @domain)
+    (s/check true (<= @largest limit))
+    (s/emit {:stage :slice-diagnostic :limit limit :windows @windows :domain-rows @domain
+             :max-window-rows @largest :counts @counts})
+    (s/emit {:stage :done :mode "slice42" :owners n})))

@@ -1,0 +1,292 @@
+--- a/src/javelin/query/local_join.jank
++++ b/src/javelin/query/local_join.jank
+@@ -3,6 +3,7 @@
+   (:include "cstdint" "cstdlib" "cstring" "vector")
+   (:require [javelin.columns :as columns]
+             [javelin.query.masks :as masks]
++            [javelin.query.scan-access :as access]
+             [javelin.query.measurement :as measurement]))
+
+ (cpp/raw "
+@@ -36,7 +37,7 @@
+ }
+ }")
+
+-(def block-rows 1048576)
++(def block-rows access/base-rows)
+ (def ^:private intermediate-budget 268435456)
+ (def ^:private max-partitions 65536)
+
+@@ -76,10 +77,10 @@
+     in 2
+     0))
+
+-(defn- scratch-bytes [nodes]
++(defn- scratch-slots [nodes]
+   (let [additional (reduce max 0 (mapcat #(map predicate-scratch (:filters %)) nodes))]
+     ;; At most one current block plus predicate/optional-projection copies.
+-    (*' block-rows (max 2 (inc' additional)))))
++    (max 2 (inc' additional))))
+
+ (defn plan
+   "Select the one-edge locality reduction when both real alias domains would
+@@ -111,14 +112,20 @@
+                   ;; Native interval entries plus a conservative allowance
+                   ;; for the two managed vectors and their range descriptors.
+                   metadata (*' 128 (+' (count source-ranges) (count target-ranges)))
+-                  scratch (scratch-bytes [source-node target-node])
+-                  total (+' metadata scratch (*' bytes (if project-target? 2 1)))]
++                  fixed (+' metadata (*' bytes (if project-target? 2 1)))
++                  slots (scratch-slots [source-node target-node])
++                  rows (access/fit-rows (access/preferred-rows [source-node target-node] columns)
++                                        fixed slots intermediate-budget)
++                  scratch (*' rows slots)
++                  total (+' fixed scratch)]
+               (when (and (> source-rows threshold) (> target-rows threshold)
++                         (pos? rows)
+                          (<= total intermediate-budget))
+                 {:source source :target target :reference reference
+                  :source-ranges source-ranges :target-ranges target-ranges
+                  :source-rows source-rows :target-rows target-rows
+                  :target-selection-bytes bytes :matched-targets? project-target?
++                 :block-rows rows :scratch-bytes scratch :fixed-bytes fixed
+                  :intermediate-bytes total :intermediate-limit intermediate-budget}))))))))
+
+ (defn describe [plan]
+@@ -129,12 +136,13 @@
+    :target-partitions (count (:target-ranges plan))
+    :target-selection-bytes (:target-selection-bytes plan)
+    :matched-targets? (:matched-targets? plan)
+-   :block-rows block-rows :intermediate-bytes (:intermediate-bytes plan)
++   :block-rows (:block-rows plan) :scratch-bytes (:scratch-bytes plan)
++   :fixed-bytes (:fixed-bytes plan) :intermediate-bytes (:intermediate-bytes plan)
+    :intermediate-limit (:intermediate-limit plan)})
+
+-(defn- visit-blocks! [[lo hi] visit]
++(defn- visit-blocks! [[lo hi] rows visit]
+   (loop [start lo]
+-    (let [end (min hi (+' start (dec block-rows)))]
++    (let [end (min hi (+' start (dec rows)))]
+       (visit start end)
+       (when (< end hi) (recur (inc' end))))))
+
+@@ -167,11 +175,11 @@
+       part)
+     prior))
+
+-(defn- select-target! [{:keys [target-ranges target] :as plan} nodes select! bits]
++(defn- select-target! [{:keys [target-ranges target block-rows]} nodes select! bits]
+   (loop [offset 0 ranges (seq target-ranges) selected nil]
+     (if-let [[lo hi :as range] (first ranges)]
+       (let [summary (volatile! selected)]
+-        (visit-blocks! range
++        (visit-blocks! range block-rows
+           (fn [from through]
+             (select! (get nodes target) from through
+               (fn [mask]
+@@ -206,11 +214,13 @@
+       (let [active (cpp/+ data (cpp/long offset))
+             length (inc' (-' end start))]
+         (if (reference-may-match? physical selected)
+-          (masks/interval-values [i v] physical active start length
+-            (let [keep? (cpp/javelin_local_join.select parts n (cpp/uint64_t v)
+-                                                      (cpp/& last) bits reached)]
+-              (cpp/= (cpp/aget active i) (cpp/char keep?))
+-              (when keep? (cpp/= hits (cpp/+ hits 1)) nil)))
++          (do
++            (when (access/dense-mask? mask start end) (access/hint! physical start end))
++            (masks/interval-values [i v] physical active start length
++              (let [keep? (cpp/javelin_local_join.select parts n (cpp/uint64_t v)
++                                                        (cpp/& last) bits reached)]
++                (cpp/= (cpp/aget active i) (cpp/char keep?))
++                (when keep? (cpp/= hits (cpp/+ hits 1)) nil))))
+           (do (cpp/memset active 0 (cpp/size_t length)) nil))))
+     (long hits)))
+
+@@ -224,10 +234,10 @@
+                (cpp/cast cpp/char
+                  (cpp/& 1 (cpp/>> (cpp/aget input (cpp/>> bit 3)) (cpp/& bit 7)))))))))
+
+-(defn- project-target! [ranges bits target project!]
++(defn- project-target! [ranges rows bits target project!]
+   (loop [offset 0 ranges (seq ranges)]
+     (when-let [[lo _ :as range] (first ranges)]
+-      (visit-blocks! range
++      (visit-blocks! range rows
+         (fn [from through]
+           (let [mask (masks/allocate {:lo from :hi through} 0)]
+             (try
+@@ -251,7 +261,7 @@
+    The caller holds the read lease; select! owns each temporary byte mask
+    and project! consumes it synchronously. Return the exact match count."
+   [{:keys [nodes columns]} {:keys [source target reference source-ranges target-ranges
+-                                   target-selection-bytes matched-targets?] :as plan}
++                                   target-selection-bytes matched-targets? block-rows] :as plan}
+    select! project!]
+   (let [observed? (measurement/active?)
+         start (when observed? (measurement/nanos))
+@@ -276,7 +286,7 @@
+                   packed (cpp/box (.data parts))]
+               (when selected
+                 (doseq [range source-ranges]
+-                  (visit-blocks! range
++                  (visit-blocks! range block-rows
+                     (fn [lo hi]
+                       (if (source-block-may-match? reference lo hi selected)
+                         (do
+@@ -289,7 +299,7 @@
+                                   (when project! (project! source mask)))))))
+                         (when observed? (vswap! skipped +' (range-rows [lo hi])))))))
+                 (when (and matched (pos? @total))
+-                  (project-target! target-ranges matched target project!)))
++                  (project-target! target-ranges block-rows matched target project!)))
+               (when observed?
+                 (measurement/route! :packed-reference-join)
+                 (measurement/record! (assoc (describe plan) :operation :columns-join
+--- a/src/javelin/query/masks.jank
++++ b/src/javelin/query/masks.jank
+@@ -3,7 +3,8 @@
+   (:include "array" "bit" "cstdint" "cstdlib" "cstring")
+   (:require [javelin.columns :as columns]
+             [javelin.columns.io :as io]
+-            [javelin.columns.stats :as stats]))
++            [javelin.columns.stats :as stats]
++            [javelin.query.scan-access :as access]))
+
+ ;; Bridge Clang vector operators which the jank analyzer cannot express.
+ ;; The row iteration, packed bitmap reads, and edge handling are in jank.
+@@ -545,6 +546,7 @@
+               (zero-interval! (:ptr mask) (:lo mask) start end))
+     :all (stats/note! :numeric-all)
+     (do (stats/note! :numeric-read)
++        (when (access/dense-mask? mask start end) (access/hint! col start end))
+         (numeric-interval! mask col start end low high invert?))))
+
+ (defn numeric!
+--- /dev/null
++++ b/src/javelin/query/scan_access.jank
+@@ -0,0 +1,106 @@
++(ns javelin.query.scan-access
++  "Bounded, best-effort access policy for dense borrowed column scans."
++  (:include "algorithm" "cstdint" "cstddef" "sys/mman.h" "unistd.h"))
++
++(cpp/raw "
++namespace javelin_scan_access {
++inline bool dense(const char *p, size_t n) {
++  if (n < 65536) return false;
++  size_t hits = 0;
++  for (size_t i = 0; i < 64; ++i) hits += p[(n - 1) * i / 63] != 0;
++  return hits >= 48;
++}
++// WILLNEED is a range hint. Never change the access policy of the shared map.
++inline bool advise(const char *base, size_t size, size_t offset, size_t length) {
++#if defined(MADV_WILLNEED)
++  if (!base || !length || offset > size || length > size - offset) return false;
++  static const long page = sysconf(_SC_PAGESIZE);
++  if (page <= 0) return false;
++  auto start = reinterpret_cast<uintptr_t>(base + offset);
++  auto aligned = start - start % size_t(page);
++  auto prefix = start - aligned;
++  if (length > SIZE_MAX - prefix) return false;
++  return madvise(reinterpret_cast<void *>(aligned), length + prefix, MADV_WILLNEED) == 0;
++#else
++  return false;
++#endif
++}
++}
++")
++
++(def base-rows 1048576)
++(def ^:private max-rows 8388608)
++(def ^:private column-read-bytes 33554432)
++(def ^:private window-read-bytes 1073741824)
++(def ^:private min-hint-bytes 262144)
++(def ^:dynamic *io-counts* nil)
++
++(defn- width [col]
++  (if (or (:segments col) (:pages col))
++    ;; A compact reference can widen on any page. Use the maximum supported
++    ;; width without walking every physical descriptor during planning.
++    8
++    (or (:width col) 8)))
++
++(defn preferred-rows
++  "Choose a larger window only for wide, predominantly dense scan nodes.
++   The byte limits describe logical input touched, not allocated memory."
++  [nodes cols]
++  (let [attrs (mapcat :attrs nodes)]
++    (if (and (>= (count attrs) 8)
++             ;; Exact, membership, and composite predicates can be highly
++             ;; selective even when the underlying columns are dense.
++             (every? (fn [node] (every? #(and (= 3 (count %)) (= 'not= (first %)))
++                                        (:filters node))) nodes)
++             (every? (fn [attr]
++                       (let [{:keys [lo hi count]} (get cols attr)]
++                         (and (some? count) (pos? count)
++                              (>= (*' count 4) (*' (inc' (-' hi lo)) 3)))))
++                     attrs))
++      (let [widths (into {} (map (fn [attr] [attr (width (get cols attr))])) attrs)
++            per-node (reduce max 1 (map #(reduce +' 0 (map widths (:attrs %))) nodes))
++            rows (min max-rows (quot column-read-bytes (reduce max 1 (vals widths)))
++                      (quot window-read-bytes per-node))]
++        (max 4096 (* (quot rows 4096) 4096)))
++      base-rows)))
++
++(defn fit-rows
++  "Fit native mask scratch after packed selections and descriptors. Zero declines."
++  [preferred fixed-bytes slots budget]
++  (let [available (-' budget fixed-bytes)
++        rows (if (and (pos? available) (pos? slots))
++               (min preferred (quot available slots)) 0)]
++    (* (quot rows 4096) 4096)))
++
++(defn dense-mask? [mask start end]
++  (let [n (inc' (-' end start))]
++    (and (>= n 65536) (<= (:lo mask) start end (:hi mask))
++         (cpp/javelin_scan_access.dense
++           (cpp/+ (cpp/unbox (:* char) (:ptr mask)) (cpp/size_t (-' start (:lo mask))))
++           (cpp/size_t n)))))
++
++(defn value-range
++  "Return a bounded byte range within an immutable physical value mapping."
++  [col start end]
++  (when (and (:group col) (<= (:lo col) start end (:hi col))
++             (contains? #{4 8} (:width col)) (get-in col [:values :ptr]))
++    (let [width (:width col)
++          offset (*' width (-' start (:lo col)))
++          bytes (*' width (inc' (-' end start)))
++          length (min bytes column-read-bytes)
++          size (get-in col [:values :size])]
++      (when (and (>= length min-hint-bytes) (<= 0 offset size) (<= length (-' size offset)))
++        [offset length]))))
++
++(defn hint!
++  "Advise only the clipped, immutable mapped value range. Call after pruning
++   and only when the active mask is dense. Failures leave scan behavior intact."
++  [col start end]
++  (when-let [[offset length] (value-range col start end)]
++    (let [{:keys [ptr size]} (:values col)
++          ok (cpp/javelin_scan_access.advise (cpp/unbox (:* char) ptr)
++               (cpp/size_t size) (cpp/size_t offset) (cpp/size_t length))]
++      (when (and ok *io-counts*)
++        (vswap! *io-counts* (fn [m] (-> m (update :hints (fnil inc 0))
++                                         (update :hint-bytes (fnil +' 0) length)))))
++      nil)))
+--- a/src/javelin/query/text_scan.jank
++++ b/src/javelin/query/text_scan.jank
+@@ -6,7 +6,8 @@
+             [javelin.columns.stats :as stats]
+             [javelin.native-string :as native-string]
+             [javelin.query.expression :as expr]
+-            [javelin.query.masks :as masks]))
++            [javelin.query.masks :as masks]
++            [javelin.query.scan-access :as access]))
+
+ (defmacro ^:private unsigned-byte [ptr offset]
+   `(cpp/cast cpp/uint32_t (cpp/cast cpp/uint8_t (cpp/aget ~ptr ~offset))))
+@@ -243,4 +244,5 @@
+                   (cpp/memset (cpp/unbox (:* char) (:ptr part)) 0 (cpp/size_t (masks/size part))) nil)
+               (stats/note! :string-all))
+             (do (stats/note! :string-read)
++                (when (access/dense-mask? part lo hi) (access/hint! col lo hi))
+                 (restrict-interval! part col form))))))))

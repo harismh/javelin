@@ -3,7 +3,8 @@
   (:include "array" "bit" "cstdint" "cstdlib" "cstring")
   (:require [javelin.columns :as columns]
             [javelin.columns.io :as io]
-            [javelin.columns.stats :as stats]))
+            [javelin.columns.stats :as stats]
+            [javelin.query.scan-access :as access]))
 
 ;; Bridge Clang vector operators which the jank analyzer cannot express.
 ;; The row iteration, packed bitmap reads, and edge handling are in jank.
@@ -545,6 +546,8 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
               (zero-interval! (:ptr mask) (:lo mask) start end))
     :all (stats/note! :numeric-all)
     (do (stats/note! :numeric-read)
+        (when (and (access/dense-mask? mask start end) (access/numeric-hint? col low high invert?))
+          (access/hint! col start end))
         (numeric-interval! mask col start end low high invert?))))
 
 (defn numeric!

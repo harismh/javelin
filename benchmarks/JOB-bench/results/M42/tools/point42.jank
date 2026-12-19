@@ -1,0 +1,53 @@
+(ns point42
+  "Ordinary public point reads on pinned transactional column revisions."
+  (:require [javelin.core :as d]
+            [scale41 :as s]))
+
+(defn ids [n count]
+  (mapv #(inc' (mod (+' 1234567 (*' % 104729 7919)) n)) (range count)))
+
+(defn fanout [index]
+  (+' (*' 4 (quot index 4)) (mod index 2)))
+
+(defn expected-row [n eid]
+  (let [i (dec' eid)
+        base {:db/id eid :source/rank i
+              :source/clustered (+' n 1 (fanout i))
+              :source/shuffled (+' n 1 (fanout (mod (*' i 104729) n)))
+              :source/label (s/label "s" i)}
+        base (if (zero? (mod eid 17)) base (assoc base :source/value (-' eid)))]
+    (into base (for [j (range 32)] [(keyword "source" (str "p" j)) (mod (+' i (*' 17 j)) 1024)]))))
+
+(def form '[:find ?v . :in $ ?e :where [?e :source/p0 ?v]])
+
+(defn -main [database n-text count-text]
+  (let [n (parse-long n-text)
+        count (parse-long count-text)
+        sample-ids (ids n count)]
+    (d/with-transactional-columns database
+      (fn [db]
+        (s/check 15 (:revision db))
+        ;; The scalar public d/q and entity point fetch exercise the same
+        ;; immutable column view with no write or user callback inside a scan.
+        (let [scalar (mapv
+                       (fn [eid]
+                         (let [start (s/nanos)
+                               value (d/q form db eid)
+                               elapsed (-' (s/nanos) start)]
+                           (s/check (mod (dec' eid) 1024) value)
+                           [eid elapsed value]))
+                       sample-ids)
+              entities (mapv
+                         (fn [eid]
+                           (let [start (s/nanos)
+                                 row (d/entity db eid)
+                                 elapsed (-' (s/nanos) start)]
+                             (s/check (expected-row n eid) row)
+                             [eid elapsed (:source/p0 row) (:source/p31 row)
+                              (:source/rank row) (:source/label row)
+                              (:source/value row) (:source/clustered row)
+                              (:source/shuffled row)]))
+                         sample-ids)]
+          (s/emit {:stage :point :shape :scalar :samples scalar})
+          (s/emit {:stage :point :shape :entity :samples entities}))))
+    (s/emit {:stage :done :mode "point42" :owners n :points count})))

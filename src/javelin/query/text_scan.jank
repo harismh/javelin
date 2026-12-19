@@ -6,7 +6,8 @@
             [javelin.columns.stats :as stats]
             [javelin.native-string :as native-string]
             [javelin.query.expression :as expr]
-            [javelin.query.masks :as masks]))
+            [javelin.query.masks :as masks]
+            [javelin.query.scan-access :as access]))
 
 (defmacro ^:private unsigned-byte [ptr offset]
   `(cpp/cast cpp/uint32_t (cpp/cast cpp/uint8_t (cpp/aget ~ptr ~offset))))
@@ -243,4 +244,6 @@
                   (cpp/memset (cpp/unbox (:* char) (:ptr part)) 0 (cpp/size_t (masks/size part))) nil)
               (stats/note! :string-all))
             (do (stats/note! :string-read)
+                (when (and (= 'not= op) (access/dense-mask? part lo hi))
+                  (access/hint! col lo hi))
                 (restrict-interval! part col form))))))))

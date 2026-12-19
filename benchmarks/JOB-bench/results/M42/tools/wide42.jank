@@ -1,0 +1,19 @@
+(ns wide42
+  "Held-out wide join with an additional numeric target range."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [scale41 :as s]))
+
+(defn form [n]
+  (s/joined-count-form :source/clustered
+    (into [['?t :target/rank '?rank] [(list '< '?rank (quot n 8))]]
+      (into (s/payload-where "source" '?s) (s/payload-where "target" '?t)))))
+
+(defn query! [db n expected trace?]
+  (with-redefs [s/query (fn [_ n] (form n))]
+    (s/query! db "wide-prefix-join" n expected trace?)))
+
+(defn -main [database n-text expected-text]
+  (let [n (parse-long n-text)]
+    (d/with-transactional-columns database #(query! % n (edn/read-string expected-text) false))
+    (s/emit {:stage :done :mode "wide42" :owners n})))

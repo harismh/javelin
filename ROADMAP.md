@@ -103,6 +103,7 @@ M38 [reuses ordering during bulk ingestion](#m38-bulk-ingestion).
 M39 [splits large attributes into immutable segments](#m39-segmented-column-storage).
 M40 [reduces the cost of crossing segment boundaries](#m40-segment-traversal).
 M41 [prunes scans and limits repeated reads in large joins](#m41-scale-aware-query-planning-and-data-locality).
+M42 [improves scans of data larger than RAM](#m42-scans-of-data-larger-than-ram).
 
 ## M0 Measure contention
 
@@ -1003,6 +1004,34 @@ segmented columns across two measured passes per build.
 
 See [ADR-0053](doc/adr/0053-query-locality.md) and the
 [M41 study](benchmarks/JOB-bench/results/M41/README.md).
+
+## M42 Scans of data larger than RAM
+
+When a dense scan needs almost every page, ask the operating system
+to read the next range of values. Make that decision after pruning
+each interval. For a wide reference join, choose a larger block when
+the packed selection and working masks still fit within 256 MiB.
+Readers share the same immutable columns and keep their own masks.
+
+On a 24 GiB machine, a 64-column join over 152 million entities per
+side took **281.0 s on M41 and 62.1 s on M42**. Both runs read about
+73.1 GiB from disk and counted 144,875,020 matches. Each build ran
+once on the same file. The original M41 run had taken 418 s.
+
+With a range filter on the target, the same join took 58.2 s on M41
+and 12.7 s on M42. Scanning the two sides separately saved 39–40%
+per scan. These counts use the existing single-table plan with
+read-ahead.
+
+All 113 IMDb queries returned the expected answers. Median suite
+time changed by +0.13% on the original layout and −1.54% on the
+segmented layout, with two measured passes per build. The broad
+wildcard query on the synthetic store still had to read the string
+pool. Its median rose from 53.1 s to 56.7 s with substantial variation
+between the two passes.
+
+See [ADR-0054](doc/adr/0054-scan-io.md) and the
+[M42 study](benchmarks/JOB-bench/results/M42/README.md).
 
 ## How to evaluate a change
 

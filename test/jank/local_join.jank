@@ -82,7 +82,24 @@
                          (assoc-in [:nodes '?t :hi] 3000000000)
                          (assoc-in [:columns :t/rank]
                                    {:lo 1 :hi 3000000000 :count 3000000000 :type "l" :width 8}))]
-            (check nil (local/plan huge 8 nil))))))
+            (check nil (local/plan huge 8 nil)))
+          ;; A large projected target leaves room for a smaller mask window.
+          (let [near (-> context
+                         (assoc-in [:nodes '?t :lo] 1)
+                         (assoc-in [:nodes '?t :hi] 1073000000)
+                         (assoc-in [:columns :t/rank]
+                                   {:lo 1 :hi 1073000000 :count 1073000000 :type "l" :width 8}))
+                plan (local/plan near 8 [['?t :t/rank nil]])]
+            (assert (and plan (pos? (:block-rows plan)) (< (:block-rows plan) 1048576)))
+            (check (:intermediate-bytes plan) (+ (:fixed-bytes plan) (:scratch-bytes plan)))
+            (assert (<= (:intermediate-bytes plan) (:intermediate-limit plan)))
+            ;; A nearly exhausted budget must decline instead of repeatedly
+            ;; allocating tiny masks for a billion-row target.
+            (let [too-tight (-> near
+                                (assoc-in [:nodes '?t :hi] 1073740000)
+                                (assoc-in [:columns :t/rank :hi] 1073740000)
+                                (assoc-in [:columns :t/rank :count] 1073740000))]
+              (check nil (local/plan too-tight 8 [['?t :t/rank nil]])))))))
     ;; Lower the internal window limit for this small differential fixture.
     ;; The public query form and planner entry points are exactly ordinary d/q.
     (with-redefs [tree/window-rows 8]

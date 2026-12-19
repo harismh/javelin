@@ -1,0 +1,33 @@
+SELECT COUNT(*) FROM target_data t WHERE
+    t.p0 <> 0 AND
+    t.p1 <> 0 AND
+    t.p2 <> 0 AND
+    t.p3 <> 0 AND
+    t.p4 <> 0 AND
+    t.p5 <> 0 AND
+    t.p6 <> 0 AND
+    t.p7 <> 0 AND
+    t.p8 <> 0 AND
+    t.p9 <> 0 AND
+    t.p10 <> 0 AND
+    t.p11 <> 0 AND
+    t.p12 <> 0 AND
+    t.p13 <> 0 AND
+    t.p14 <> 0 AND
+    t.p15 <> 0 AND
+    t.p16 <> 0 AND
+    t.p17 <> 0 AND
+    t.p18 <> 0 AND
+    t.p19 <> 0 AND
+    t.p20 <> 0 AND
+    t.p21 <> 0 AND
+    t.p22 <> 0 AND
+    t.p23 <> 0 AND
+    t.p24 <> 0 AND
+    t.p25 <> 0 AND
+    t.p26 <> 0 AND
+    t.p27 <> 0 AND
+    t.p28 <> 0 AND
+    t.p29 <> 0 AND
+    t.p30 <> 0 AND
+    t.p31 <> 0;

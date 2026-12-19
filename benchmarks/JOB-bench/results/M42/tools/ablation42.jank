@@ -1,0 +1,25 @@
+(ns ablation42
+  "Exploratory same-binary wide-range window/hint ablation."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.scan-access :as access]
+            [scale41 :as s]
+            [wide42 :as wide]))
+
+(defn -main [mode database n-text expected-text]
+  (s/check true (contains? #{"ordinary" "small-hints" "wide-no-hints"} mode))
+  (let [n (parse-long n-text)
+        expected (edn/read-string expected-text)
+        choose access/preferred-rows
+        hint access/hint!
+        counts (volatile! {})]
+    (with-redefs [access/preferred-rows (if (= mode "small-hints")
+                                         (fn [_ _] access/base-rows)
+                                         choose)
+                  access/hint! (if (= mode "wide-no-hints")
+                                 (fn [_ _ _] nil)
+                                 hint)]
+      (binding [access/*io-counts* counts]
+        (d/with-transactional-columns database #(wide/query! % n expected false))))
+    (s/emit {:stage :ablation :variant mode :counts @counts})
+    (s/emit {:stage :done :mode "ablation42" :owners n})))

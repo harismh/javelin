@@ -105,7 +105,9 @@ so the threshold per side is 8,388,608 rows for a count and 67,108,864
 for minima. Each side can have up to 65,536 disjoint intervals.
 The planner estimates memory for the target bits, a second set of
 bits when projecting from the target, interval descriptors and one
-block of masks for up to 1,048,576 rows. It keeps the existing
+block of masks. M41 used 1,048,576 rows per block.
+[M42](0054-scan-io.md#size-the-join-block-separately) adjusts that
+count to the inputs and available memory. The planner keeps the existing
 windowed execution if that estimate exceeds 256 MiB. This budget
 covers the join's working data. Runtime allocations and mapped
 database pages also contribute to process memory.

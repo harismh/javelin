@@ -1,0 +1,33 @@
+SELECT COUNT(*) FROM source_data s WHERE
+    s.p0 <> 0 AND
+    s.p1 <> 0 AND
+    s.p2 <> 0 AND
+    s.p3 <> 0 AND
+    s.p4 <> 0 AND
+    s.p5 <> 0 AND
+    s.p6 <> 0 AND
+    s.p7 <> 0 AND
+    s.p8 <> 0 AND
+    s.p9 <> 0 AND
+    s.p10 <> 0 AND
+    s.p11 <> 0 AND
+    s.p12 <> 0 AND
+    s.p13 <> 0 AND
+    s.p14 <> 0 AND
+    s.p15 <> 0 AND
+    s.p16 <> 0 AND
+    s.p17 <> 0 AND
+    s.p18 <> 0 AND
+    s.p19 <> 0 AND
+    s.p20 <> 0 AND
+    s.p21 <> 0 AND
+    s.p22 <> 0 AND
+    s.p23 <> 0 AND
+    s.p24 <> 0 AND
+    s.p25 <> 0 AND
+    s.p26 <> 0 AND
+    s.p27 <> 0 AND
+    s.p28 <> 0 AND
+    s.p29 <> 0 AND
+    s.p30 <> 0 AND
+    s.p31 <> 0;

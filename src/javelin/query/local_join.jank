@@ -3,6 +3,7 @@
   (:include "cstdint" "cstdlib" "cstring" "vector")
   (:require [javelin.columns :as columns]
             [javelin.query.masks :as masks]
+            [javelin.query.scan-access :as access]
             [javelin.query.measurement :as measurement]))
 
 (cpp/raw "
@@ -36,7 +37,7 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
 }
 }")
 
-(def block-rows 1048576)
+(def block-rows access/base-rows)
 (def ^:private intermediate-budget 268435456)
 (def ^:private max-partitions 65536)
 
@@ -76,10 +77,10 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
     in 2
     0))
 
-(defn- scratch-bytes [nodes]
+(defn- scratch-slots [nodes]
   (let [additional (reduce max 0 (mapcat #(map predicate-scratch (:filters %)) nodes))]
     ;; At most one current block plus predicate/optional-projection copies.
-    (*' block-rows (max 2 (inc' additional)))))
+    (max 2 (inc' additional))))
 
 (defn plan
   "Select the one-edge locality reduction when both real alias domains would
@@ -111,14 +112,20 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
                   ;; Native interval entries plus a conservative allowance
                   ;; for the two managed vectors and their range descriptors.
                   metadata (*' 128 (+' (count source-ranges) (count target-ranges)))
-                  scratch (scratch-bytes [source-node target-node])
-                  total (+' metadata scratch (*' bytes (if project-target? 2 1)))]
+                  fixed (+' metadata (*' bytes (if project-target? 2 1)))
+                  slots (scratch-slots [source-node target-node])
+                  rows (access/fit-rows (access/preferred-rows [source-node target-node] columns)
+                                        fixed slots intermediate-budget)
+                  scratch (*' rows slots)
+                  total (+' fixed scratch)]
               (when (and (> source-rows threshold) (> target-rows threshold)
+                         (pos? rows)
                          (<= total intermediate-budget))
                 {:source source :target target :reference reference
                  :source-ranges source-ranges :target-ranges target-ranges
                  :source-rows source-rows :target-rows target-rows
                  :target-selection-bytes bytes :matched-targets? project-target?
+                 :block-rows rows :scratch-bytes scratch :fixed-bytes fixed
                  :intermediate-bytes total :intermediate-limit intermediate-budget}))))))))
 
 (defn describe [plan]
@@ -129,12 +136,13 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
    :target-partitions (count (:target-ranges plan))
    :target-selection-bytes (:target-selection-bytes plan)
    :matched-targets? (:matched-targets? plan)
-   :block-rows block-rows :intermediate-bytes (:intermediate-bytes plan)
+   :block-rows (:block-rows plan) :scratch-bytes (:scratch-bytes plan)
+   :fixed-bytes (:fixed-bytes plan) :intermediate-bytes (:intermediate-bytes plan)
    :intermediate-limit (:intermediate-limit plan)})
 
-(defn- visit-blocks! [[lo hi] visit]
+(defn- visit-blocks! [[lo hi] rows visit]
   (loop [start lo]
-    (let [end (min hi (+' start (dec block-rows)))]
+    (let [end (min hi (+' start (dec rows)))]
       (visit start end)
       (when (< end hi) (recur (inc' end))))))
 
@@ -167,11 +175,11 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
       part)
     prior))
 
-(defn- select-target! [{:keys [target-ranges target] :as plan} nodes select! bits]
+(defn- select-target! [{:keys [target-ranges target block-rows]} nodes select! bits]
   (loop [offset 0 ranges (seq target-ranges) selected nil]
     (if-let [[lo hi :as range] (first ranges)]
       (let [summary (volatile! selected)]
-        (visit-blocks! range
+        (visit-blocks! range block-rows
           (fn [from through]
             (select! (get nodes target) from through
               (fn [mask]
@@ -206,11 +214,13 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
       (let [active (cpp/+ data (cpp/long offset))
             length (inc' (-' end start))]
         (if (reference-may-match? physical selected)
-          (masks/interval-values [i v] physical active start length
-            (let [keep? (cpp/javelin_local_join.select parts n (cpp/uint64_t v)
-                                                      (cpp/& last) bits reached)]
-              (cpp/= (cpp/aget active i) (cpp/char keep?))
-              (when keep? (cpp/= hits (cpp/+ hits 1)) nil)))
+          (do
+            (when (access/dense-mask? mask start end) (access/hint! physical start end))
+            (masks/interval-values [i v] physical active start length
+              (let [keep? (cpp/javelin_local_join.select parts n (cpp/uint64_t v)
+                                                        (cpp/& last) bits reached)]
+                (cpp/= (cpp/aget active i) (cpp/char keep?))
+                (when keep? (cpp/= hits (cpp/+ hits 1)) nil))))
           (do (cpp/memset active 0 (cpp/size_t length)) nil))))
     (long hits)))
 
@@ -224,10 +234,10 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
                (cpp/cast cpp/char
                  (cpp/& 1 (cpp/>> (cpp/aget input (cpp/>> bit 3)) (cpp/& bit 7)))))))))
 
-(defn- project-target! [ranges bits target project!]
+(defn- project-target! [ranges rows bits target project!]
   (loop [offset 0 ranges (seq ranges)]
     (when-let [[lo _ :as range] (first ranges)]
-      (visit-blocks! range
+      (visit-blocks! range rows
         (fn [from through]
           (let [mask (masks/allocate {:lo from :hi through} 0)]
             (try
@@ -251,7 +261,7 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
    The caller holds the read lease; select! owns each temporary byte mask
    and project! consumes it synchronously. Return the exact match count."
   [{:keys [nodes columns]} {:keys [source target reference source-ranges target-ranges
-                                   target-selection-bytes matched-targets?] :as plan}
+                                   target-selection-bytes matched-targets? block-rows] :as plan}
    select! project!]
   (let [observed? (measurement/active?)
         start (when observed? (measurement/nanos))
@@ -276,7 +286,7 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
                   packed (cpp/box (.data parts))]
               (when selected
                 (doseq [range source-ranges]
-                  (visit-blocks! range
+                  (visit-blocks! range block-rows
                     (fn [lo hi]
                       (if (source-block-may-match? reference lo hi selected)
                         (do
@@ -289,7 +299,7 @@ inline bool select(const interval *parts, size_t n, uint64_t key,
                                   (when project! (project! source mask)))))))
                         (when observed? (vswap! skipped +' (range-rows [lo hi])))))))
                 (when (and matched (pos? @total))
-                  (project-target! target-ranges matched target project!)))
+                  (project-target! target-ranges block-rows matched target project!)))
               (when observed?
                 (measurement/route! :packed-reference-join)
                 (measurement/record! (assoc (describe plan) :operation :columns-join
