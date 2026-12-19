@@ -926,6 +926,29 @@ fell from 28.76 ms to 27.56 ms.
 See [ADR-0050](doc/adr/0050-bulk-ingestion.md) and the
 [M38 study](benchmarks/analytics/M38.md).
 
+## M39 Segmented column storage
+
+Split large typed columns into immutable ranges with local value
+pools. Keep each physical file within DLMDB's single-value limit.
+Publish the ranges together and let compiled queries visit them
+through the same snapshot and Datalog API.
+
+The synthetic store grew from 1.1 billion to 2,167,649,107 facts in
+five group imports. The final file occupied 20.75 GiB. Both revisions
+reopened with exact counts. The benchmark used prebuilt columns and
+checked the stored bytes separately from query timing.
+
+On JOB, all 113 answers matched the archive. The first four passes
+included several long pauses. Across those passes and two confirmation
+passes, the median suite took 4.01 s on M38, 3.98 s on M39 with the
+original layout and 4.26 s on M39 with segmented columns. The six
+queries traced separately kept the same plans and candidate counts.
+Query 31c made 29 requests for column ranges that returned 410
+physical slices. The original layout allowed direct access.
+
+See [ADR-0051](doc/adr/0051-segmented-columns.md) and the
+[M39 study](benchmarks/JOB-bench/results/M39/README.md).
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on

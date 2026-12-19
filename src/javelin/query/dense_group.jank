@@ -60,7 +60,7 @@
           (let [stop (min end (+' start (dec blocks/block-rows)))]
             (selection/select! db child-node start stop nil
               #(accumulate! % physical root weights))
-            (when (< stop end) (recur (inc stop)))))))))
+            (when (< stop end) (recur (inc' stop)))))))))
 
 (defn- project! [db group-fields mode shape root weights emit!]
   (let [base (cpp/int64_t (:lo root))

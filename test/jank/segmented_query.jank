@@ -1,0 +1,178 @@
+(ns segmented-query-checks
+  (:include "cstring" "sys/mman.h")
+  (:require [javelin.columns :as columns]
+            [javelin.core :as d]
+            [javelin.query.count-tree :as count-tree]
+            [javelin.query.masks :as masks]))
+
+(cpp/raw "
+namespace m39_offsets {
+constexpr int protect = PROT_READ | PROT_WRITE;
+constexpr int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+void *const failed = MAP_FAILED;
+}")
+
+(def base 4294967311)
+(def schema
+  {:root/name {:db/valueType :db.type/string}
+   :root/rank {:db/valueType :db.type/long}
+   :root/favorite {:db/valueType :db.type/ref}
+   :child/root {:db/valueType :db.type/ref}
+   :child/score {:db/valueType :db.type/long}
+   :child/text {:db/valueType :db.type/string}})
+(def rows
+  [{:db/id 1 :root/name "z" :root/rank 4 :root/favorite (+' base 1)}
+   {:db/id 4 :root/name "alpha" :root/rank 8 :root/favorite 6}
+   {:db/id 9 :root/name "same" :root/rank -2 :root/favorite (+' base 6)}
+   {:db/id (+' base 2) :root/name "alpha" :root/rank 6 :root/favorite 2}
+   {:db/id (+' base 7) :root/name "" :root/rank 0 :root/favorite 12}
+   {:db/id 2 :child/root (+' base 2) :child/score 3 :child/text "a"}
+   {:db/id 6 :child/root 1 :child/score 2 :child/text "same"}
+   {:db/id 12 :child/root (+' base 7) :child/text "alpha"}
+   {:db/id (+' base 1) :child/root 4 :child/score 1 :child/text "a"}
+   {:db/id (+' base 6) :child/root 9 :child/score 0 :child/text "青"}
+   {:db/id (+' base 11) :child/root 4 :child/score 7 :child/text "same"}])
+
+(def joined
+  '[:find (count ?c) . :with ?r
+    :where [?c :child/root ?r] [?r :root/name ?name] [?c :child/score ?score]
+           [(= ?name "alpha")]])
+(def minima
+  '[:find (min ?name) (min ?score) (min ?text)
+    :where [?c :child/root ?r] [?r :root/name ?name] [?c :child/score ?score]
+           [?c :child/text ?text]])
+(def favorite-min
+  '[:find (min ?name) (min ?score)
+    :where [?r :root/favorite ?c] [?r :root/name ?name] [?c :child/score ?score]])
+(def optional-min
+  '[:find (min ?name) (datalevin-bench.core/sql-min ?score)
+    :where [?c :child/root ?r] [?r :root/name ?name]
+           [(get-else $ ?c :child/score :datalevin-bench.core/sql-null) ?score]])
+(def missing
+  '[:find (min ?name) :where [?c :child/root ?r] [?r :root/name ?name]
+           [(missing? $ ?c :child/score)]])
+(def impossible
+  '[:find (min ?name) :where [?c :child/root ?r] [?r :root/name ?name]
+           [?c :child/score ?s] [(< ?s 0)]])
+
+(defn method [db form]
+  (get-in (d/explain {} form db) [:preferred-access-plan :method]))
+
+(defn check [expected actual]
+  (assert (= expected actual) {:expected expected :actual actual}))
+
+(defn check-queries [db edited?]
+  (check (if edited? 2 3) (d/q joined db))
+  (check :windowed-weighted-tree (method db joined))
+  (check [["alpha" 0 "a"]] (vec (d/q minima db)))
+  (check :windowed-semijoin-minima (method db minima))
+  (check [["alpha" 0]] (vec (d/q favorite-min db)))
+  (check :windowed-semijoin-minima (method db favorite-min))
+  (check [["" 0]] (vec (d/q optional-min db)))
+  (check [[""]] (vec (d/q missing db)))
+  (check [] (vec (d/q impossible db)))
+  (check :windowed-semijoin-minima (method db impossible)))
+
+(defn check-large-offsets! []
+  ;; A valid external segment may have an individual cell beyond 2^31 bytes.
+  ;; This is an address arithmetic regression only: the anonymous allocation
+  ;; touches a single page, and is unrelated to the physical capacity study.
+  (let [offset 2147483648
+        capacity (+' offset 4096)
+        p (cpp/mmap cpp/nullptr (cpp/size_t capacity)
+                    cpp/m39_offsets.protect cpp/m39_offsets.flags -1 0)]
+    (assert (cpp/!= p cpp/m39_offsets.failed))
+    (try
+      (let [bytes (cpp/cast (:* char) p)
+            mapping {:ptr (cpp/box bytes) :size capacity}
+            at (cpp/+ bytes (cpp/size_t offset))
+            cell (cpp/int64_t -17)
+            eid (inc' (quot offset 8))
+            mask (masks/allocate {:lo eid :hi eid} 1)
+            col {:lo 1 :hi eid :type "l" :width 8 :values mapping}]
+        (try
+          (cpp/memcpy at (cpp/& cell) 8)
+          (check -17 (masks/minimum-number mask col))
+          (masks/numeric! mask col -17 -17 false)
+          (assert (masks/nonempty? mask))
+          (finally (masks/release! mask))))
+      (let [bytes (cpp/cast (:* char) p)
+            at (cpp/+ bytes (cpp/size_t offset))
+            ref (cpp/uint32_t 1)
+            denied (cpp/uint32_t 2)
+            start (inc' (quot offset 4))
+            stop (+' start 511)
+            from (masks/allocate {:lo start :hi stop} 1)
+            to (masks/allocate {:lo 1 :hi 1} 1)
+            col {:lo 1 :hi stop :type "r" :width 4
+                 :values {:ptr (cpp/box bytes) :size capacity}}]
+        (try
+          (masks/rows [i 512]
+            (cpp/memcpy (cpp/+ at (cpp/* i 4)) (cpp/& ref) 4) nil)
+          (cpp/memcpy (cpp/+ at 52) (cpp/& denied) 4)
+          (masks/gather! from col to)
+          (let [active (cpp/unbox (:* char) (:ptr from))]
+            (masks/rows [i 512]
+              (assert (cpp/== (cpp/aget active i) (if (cpp/== i 13) (cpp/char 0) (cpp/char 1))))))
+          ;; A small presence field narrows the actual join to the final
+          ;; 512 rows of the wide reference segment. Test weighted messages
+          ;; without allocating the logical interval's masks.
+          (let [bit-offset (quot (dec start) 8)
+                small-bitmap {:ptr (cpp/box bytes) :size 64}
+                physical (assoc col :count 512
+                                  :bitmap {:ptr (cpp/box bytes) :size (+' bit-offset 64)})
+                view {:state (atom [true 0])
+                      :columns {:child/link (assoc (select-keys physical [:lo :hi :type :count])
+                                                   :segments [[1 stop physical]])
+                                :child/present {:lo start :hi stop :count 512 :type "l" :width 8
+                                                :bitmap small-bitmap}
+                                :root/present {:lo 1 :hi 1 :count 1 :type "l" :width 8
+                                               :bitmap (assoc small-bitmap :size 1)}}}]
+            (cpp/memset bytes 255 64)
+            (cpp/memset (cpp/+ bytes (cpp/size_t bit-offset)) 255 64)
+            (check 511 (count-tree/run
+                         '[:find ?c ?r :where [?c :child/link ?r] [?c :child/present _]
+                                 [?r :root/present _]] view)))
+          (finally (masks/release! to) (masks/release! from))))
+      (finally (cpp/munmap p (cpp/size_t capacity))))))
+
+(check-large-offsets!)
+
+(let [root (first *command-line-args*)
+      path (str root "/db")
+      input (str root "/input")]
+  (d/with-conn [seed (d/create-conn nil schema)]
+    (d/transact! seed rows)
+    (let [facts (binding [columns/*segment-bytes* 128 columns/*segment-domain* 7]
+                  (d/export-columns! @seed input))]
+      (d/fill-columns-lazy! path schema input facts))
+    ;; Independent ordinary relation and aggregate evaluator on in-memory EAV.
+    (check 3 (d/q joined @seed))
+    (check [["alpha" 0 "a"]] (vec (d/q minima @seed)))
+    (check [["alpha" 0]] (vec (d/q favorite-min @seed)))
+    (check [[""]] (vec (d/q missing @seed))))
+  (let [writer (d/open-column-writer path)]
+    (try
+      (d/with-transactional-columns path
+        (fn [before]
+          (let [name (get-in before [:columns :root/name])
+                scores (get-in before [:columns :child/score])
+                bounds (fn [col] (mapv #(subvec % 0 2) (columns/pieces col)))
+                offsets (mapv #(get-in % [2 :pool :size]) (columns/pieces name))
+                reference-widths (set (map #(get-in % [2 :width])
+                                           (columns/pieces (get-in before [:columns :child/root]))))]
+            (assert (and (> (count (bounds name)) 1)
+                         (> (count (bounds scores)) 1)
+                         (not= (bounds name) (bounds scores))
+                         (every? pos? offsets)
+                         (= #{4 8} reference-widths))))
+          (check-queries before false)
+          ;; Change a pooled cell and move a reference across segment boundaries.
+          (d/transact-columns! writer [[:db/add (+' base 2) :root/name "omega"]
+                                       [:db/add 6 :child/root (+' base 2)]])
+          (check-queries before false)
+          (d/with-transactional-columns path #(check-queries % true))))
+      (finally (d/close-column-writer! writer))))
+  (d/with-transactional-columns path #(check-queries % true)))
+
+(println "segmented query checks passed")

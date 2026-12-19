@@ -297,7 +297,7 @@
     (when (< at end)
       (let [n (min frame/chunk-size (- end at))]
         (file/append-bytes! fd (frame/slice (:ptr mapping) at) n)
-        (recur (+ at n))))))
+        (recur (+' at n))))))
 
 (defn- replica-receipt [position status]
   (assoc position :status status
@@ -513,10 +513,10 @@
               (fn [{:keys [mutations lsn chain end]}]
                 (let [size (- end @prior-end)]
                   (when (and (seq @batch)
-                             (> (+ @batch-bytes size) replay-batch-max-bytes))
+                             (> (+' @batch-bytes size) replay-batch-max-bytes))
                     (flush!))
                   (vswap! batch conj {:mutations mutations :lsn lsn :chain chain})
-                  (vswap! batch-bytes + size)
+                  (vswap! batch-bytes +' size)
                   (vreset! prior-end end)
                   ;; One oversized journal commit remains indivisible.
                   (when (or (>= (count @batch) replay-batch-max-commits)

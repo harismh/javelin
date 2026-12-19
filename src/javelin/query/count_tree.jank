@@ -69,7 +69,7 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
 (defmacro ^:private ref-rows [[i ref] from col & body]
   (let [emit (fn [width type]
                `(let [raw# (cpp/unbox (:* char) (get-in ~col [:values :ptr]))
-                      values# (cpp/+ raw# (cpp/long (* ~width (- (:lo ~from) (:lo ~col)))))
+                      values# (cpp/+ raw# (cpp/long (*' ~width (-' (:lo ~from) (:lo ~col)))))
                       mask# (cpp/unbox (:* char) (:ptr ~from))]
                   (masks/active-rows [~i (masks/size ~from)] mask#
                     (let [slot# (~type)]
@@ -123,7 +123,7 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
 
 (defn- absorb! [parent weights child child-weights col out?]
   (cond
-    (not (:pages col))
+    (not (masks/sectioned? col))
     (if out?
       (gather-weights! parent weights col child child-weights)
       (with-sums! parent weights #(scatter-sums! child child-weights col parent %)))
@@ -148,7 +148,7 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
               ;; A paged reference may change width between physical pieces.
               ;; Paged presence and filter columns can share the same kernel
               ;; by intersecting their physical intervals at execution time.
-              (if (and leaf (not (:pages (get columns attr))))
+              (if (and leaf (not (masks/sectioned? (get columns attr))))
                 (assoc out alias (assoc leaf :parent other))
                 out))
             out)))
@@ -160,7 +160,7 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
         [presence reference filter :as inputs] (mapv cols columns)]
     (with-sums! mask weights
       (fn [sums]
-        (if (or (:pages presence) (:pages filter))
+        (if (or (masks/sectioned? presence) (masks/sectioned? filter))
           ;; Every intersection is disjoint, and each kernel adds to the same
           ;; parent sums. The kernel checks all three presence bitmaps.
           (doseq [[lo hi filter] (columns/pieces-between filter (:lo node) (:hi node))
@@ -209,7 +209,7 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
       (let [active (cpp/unbox (:* char) (:ptr mask))
             result (volatile! (transient {}))]
         (masks/active-rows [i (masks/size mask)] active
-          (vswap! result assoc! (+ (:lo mask) i) 1))
+          (vswap! result assoc! (+' (:lo mask) i) 1))
         (persistent! @result))
       (finally (masks/release! mask)))))
 
@@ -237,49 +237,64 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
   (when-let [shape (plan/count-plan form db)]
     (columns/with-read db
       (fn []
-        (let [real (remove :synthetic? (vals (:nodes shape)))]
+        (let [real (remove :synthetic? (vals (:nodes shape)))
+              segmented? (tree/segmented-tree? (assoc shape :columns (:columns db)))]
           (cond
             (some empty-node? real) (f {:empty? true})
-            ;; ref-bounds scans a full reference column. Check source spans
-            ;; before resolving shared key domains, then cap the total.
-            (and (<= (reduce +' 0 (map masks/size real)) max-domain-rows)
-                 (every? #(<= (masks/size (get-in db [:columns (second %)])) max-domain-rows)
-                         (:edges shape)))
-            (let [{:keys [nodes graph] :as context} (tree/bounded-tree db shape)]
+            ;; Legacy trees retain their original guard. Segmented reference
+            ;; bounds are themselves reduced in bounded physical intervals.
+            (or segmented?
+                (and (<= (reduce +' 0 (map masks/size real)) max-domain-rows)
+                     (every? #(<= (masks/size (get-in db [:columns (second %)])) max-domain-rows)
+                             (:edges shape))))
+            (let [{:keys [nodes graph] :as context} (tree/bounded-tree db shape)
+                  rows (tree/domain-rows nodes)
+                  windowed? (and (> rows max-domain-rows)
+                                 (tree/windowable? context max-domain-rows))]
               (cond
                 (some empty-node? (vals nodes)) (f {:empty? true})
-                (and (every? #(pos? (:lo %)) (vals nodes))
-                     (<= (reduce +' 0 (map masks/size (vals nodes))) max-domain-rows))
+                (or windowed?
+                    (and (every? #(pos? (:lo %)) (vals nodes))
+                         (<= rows max-domain-rows)))
                 (let [root (first (sort-by (fn [node] [(- (count (get graph node)))
                                                        (masks/size (get nodes node)) (str node)])
                                            (keys nodes)))
-                      rooted (assoc context :root root)]
+                      rooted (assoc context :root root :windowed? windowed?)]
                   (f (assoc rooted :leaves (leaf-branches rooted))))))))))))
+
+(defn- count-context [db {:keys [root] :as context}]
+  (try
+    (with-weights context root nil weights-total)
+    (catch cpp/jank.runtime.object_ref e
+      (if (::overflow (ex-data e))
+        (reduce +' 0 (vals (big-weights db context root nil)))
+        (throw e)))))
 
 (defn run
   "Count a supported typed-column tree, or return nil for general execution."
   [form db]
   (with-plan form db
-    (fn [{:keys [root empty?] :as context}]
-      (if empty? 0
-        (try
-          (with-weights context root nil weights-total)
-          (catch cpp/jank.runtime.object_ref e
-            (if (::overflow (ex-data e))
-              (reduce +' 0 (vals (big-weights db context root nil)))
-              (throw e))))))))
+    (fn [{:keys [empty? windowed?] :as context}]
+      (cond
+        empty? 0
+        windowed? (let [total (volatile! 0)]
+                    (tree/visit-windows! context max-domain-rows
+                      (fn [window] (vswap! total +' (count-context db window))))
+                    @total)
+        :else (count-context db context)))))
 
 (defn explain
   "Inspect the selected count plan without compiling a function or executing the join."
   [form db]
   (with-plan form db
-    (fn [{:keys [root empty? leaves graph]}]
+    (fn [{:keys [root empty? leaves graph windowed?]}]
       (let [describe (fn [[alias {:keys [shape] :as leaf}]]
                        (assoc leaf :leaf alias :implementation (:kind *compiler*)
                               :cached? (boolean (branch/cached? (:cache *compiler*) shape))
                               :jank (kernel/generated-form shape)))
-            report {:method :weighted-tree :root root :empty? (boolean empty?)
-                    :joins graph :branches (mapv describe (sort-by first leaves))}]
+            report (cond-> {:method :weighted-tree :root root :empty? (boolean empty?)
+                             :joins graph :branches (mapv describe (sort-by first leaves))}
+                     windowed? (assoc :method :windowed-weighted-tree :window-rows max-domain-rows))]
         {:access-path-selected? true
          :preferred-access-plan report
          :selected-plan-alternative report}))))

@@ -101,7 +101,7 @@ int publish(const char *staging, const char *target) {
 
 (defn be64 [ptr offset]
   (bit-or (bit-shift-left (be32 ptr offset) 32)
-          (be32 ptr (+ offset 4))))
+          (be32 ptr (+' offset 4))))
 
 (defn little-value [ptr offset width]
   (let [p (cpp/unbox (:* char) ptr)

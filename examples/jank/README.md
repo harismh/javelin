@@ -289,7 +289,13 @@ script/jank-prepare-ref-index ./columns
 ```
 
 Use a new destination directory. Add `--force-wide` to the import command
-for 64-bit values. The optional `jank-ref-index/*.refs` files use jank's own
+for 64-bit values. Large inputs automatically use
+[segmented columns](../../doc/adr/0051-segmented-columns.md). Allow space
+on the destination volume for a temporary partition of the fact stream
+alongside the output. The importer keeps all values for one entity and
+attribute together and fails if they exceed the segment limits.
+
+The optional `jank-ref-index/*.refs` files use jank's own
 sorted posting format. Opening a snapshot without them works. Missing,
 stale or corrupt posting files fall back to rebuilding postings in memory.
 

@@ -18,7 +18,7 @@
 
 (defn- index-size [n]
   (io/check (<= 0 n max-index-count) "Reference index is too large" {:count n})
-  (+ header-bytes (* n pair-bytes)))
+  (+' header-bytes (*' n pair-bytes)))
 
 (defn- add-posting [index value e]
   (assoc! index value (conj (get index value []) e)))
@@ -29,16 +29,16 @@
             (transient {}) (columns/datoms db attr))))
 
 (defn- row-offset [row]
-  (+ header-bytes (* row pair-bytes)))
+  (+' header-bytes (*' row pair-bytes)))
 
 (defn- has-pair? [ptr n target owner]
   (loop [lo (identity 0) hi n]
     (if (= lo hi)
       false
-      (let [mid (+ lo (quot (- hi lo) 2))
+      (let [mid (+' lo (quot (- hi lo) 2))
             at (row-offset mid)
             value (io/little-value ptr at 8)
-            eid (io/little-value ptr (+ at 8) 8)]
+            eid (io/little-value ptr (+' at 8) 8)]
         (cond
           (and (= target value) (= owner eid)) true
           (or (< value target) (and (= target value) (< eid owner))) (recur (inc mid) hi)
@@ -52,24 +52,25 @@
   (loop [at header-bytes last-value 0 last-id 0]
     (when (< at size)
       (let [value (io/little-value ptr at 8)
-            e (io/little-value ptr (+ at 8) 8)]
+            e (io/little-value ptr (+' at 8) 8)]
         (io/check (and (or (< last-value value) (and (= last-value value) (< last-id e)))
                        (pos? value) (pos? e)
                        (or (:many? col) (= value (columns/cell-at (:pool db) col e))))
                   "Stale or invalid reference index row" {:attribute attr :entity e :value value})
-        (recur (+ at pair-bytes) value e))))
+        (recur (+' at pair-bytes) value e))))
   ;; The file is sorted by target. Check each packed fact against the file
   ;; once instead of rebuilding a high-degree owner's set for every target.
   (when (:many? col)
-    (columns/reduce-owner-ranges col (:lo col) (:hi col)
-      (fn [_ eid start end]
-        (loop [at start]
-          (when (< at end)
-            (let [target (columns/read-cell (:pool db) col at)]
-              (io/check (has-pair? ptr count target eid)
-                        "Stale packed reference index" {:attribute attr :entity eid :value target}))
-            (recur (inc at)))))
-      nil)))
+    (doseq [[lo hi physical] (columns/pieces col)]
+      (columns/reduce-owner-ranges physical lo hi
+        (fn [_ eid start end]
+          (loop [at start]
+            (when (< at end)
+              (let [target (columns/read-cell (or (:pool physical) (:pool db)) physical at)]
+                (io/check (has-pair? ptr count target eid)
+                          "Stale packed reference index" {:attribute attr :entity eid :value target}))
+              (recur (inc at)))))
+        nil))))
 
 (defn- load-postings [db col]
   (let [index (index-path db col)]
@@ -95,7 +96,7 @@
   (loop [first first last last]
     (if (= first last)
       first
-      (let [mid (+ first (quot (- last first) 2))
+      (let [mid (+' first (quot (- last first) 2))
             reference (io/little-value ptr (row-offset mid) 8)]
         (if (skip? reference)
           (recur (inc mid) last)
@@ -113,7 +114,7 @@
     (columns/with-read db
       (fn []
         (let [[low high] (matching-range ptr count value)]
-          (mapv #(io/little-value ptr (+ (row-offset %) 8) 8) (range low high)))))
+          (mapv #(io/little-value ptr (+' (row-offset %) 8) 8) (range low high)))))
     (get postings value)))
 
 (defn- estimate-value [db {:keys [mapping postings] n :count} value]
@@ -259,8 +260,8 @@
                                         (io/check (< at size) "Reference column count is too small"
                                                   {:attribute attr :count count})
                                         (io/write-value! ptr at 8 value)
-                                        (io/write-value! ptr (+ at 8) 8 e)
-                                        (+ at pair-bytes))
+                                        (io/write-value! ptr (+' at 8) 8 e)
+                                        (+' at pair-bytes))
                                       at (get index value)))
                             header-bytes (sort (keys index)))]
             (io/check (= end size) "Reference column count is too large"
@@ -282,6 +283,6 @@
     (reduce (fn [report col]
               (-> report
                   (update :indexed inc)
-                  (update :rows + (:count col))
-                  (update :bytes + (persist-column! db col))))
+                  (update :rows +' (:count col))
+                  (update :bytes +' (persist-column! db col))))
             {:indexed 0 :rows 0 :bytes 0} refs)))

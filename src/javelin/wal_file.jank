@@ -60,7 +60,7 @@ bool current_file(int fd, char const *path) {
         (let [written (cpp/write fd (cpp/+ ptr (cpp/cast cpp/size_t at))
                                 (cpp/cast cpp/size_t (- size at)))]
           (cond
-            (pos? written) (recur (+ at written))
+            (pos? written) (recur (+' at written))
             (zero? written) (throw (ex-info "Journal write made no progress" {:offset at}))
             (= cpp/javelin_wal_file.interrupted (cpp/javelin_wal_file.error_number)) (recur at)
             :else (check :write written)))))))

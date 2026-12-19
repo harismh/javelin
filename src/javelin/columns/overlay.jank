@@ -36,8 +36,8 @@ void *const map_failed = MAP_FAILED;
    (fn [result attr rows]
      (let [n (get result attr 0)]
        (assoc result attr
-         (if (:page-starts rows) (+ n (:net rows))
-           (reduce (fn [n {:keys [old-count values]}] (+ n (- (count values) old-count)))
+         (if (:page-starts rows) (+' n (:net rows))
+           (reduce (fn [n {:keys [old-count values]}] (+' n (- (count values) old-count)))
                    n (vals rows))))))
    (into {} (map (fn [[a col]] [a (:count col)])) (:columns base)) patches))
 
@@ -95,7 +95,7 @@ void *const map_failed = MAP_FAILED;
                            attributes))))
         cardinality-one? (every? #(not= :db.cardinality/many (:db/cardinality %))
                                 (vals (:schema header)))
-        facts (reduce + 0 (vals counts))]
+        facts (reduce +' 0 (vals counts))]
     {:count facts :attribute-counts counts :state (:state base)
      :cardinality-one? cardinality-one?
      :scan scan
@@ -106,7 +106,7 @@ void *const map_failed = MAP_FAILED;
                    (some? attr) (let [n (get counts attr 0)
                                       cached (when (some? value) (get @exact-cache [attr value]))]
                                   (cond
-                                    (vector? cached) (+ (count cached)
+                                    (vector? cached) (+' (count cached)
                                                         (count (added-facts (get patches attr) attr value)))
                                     (and (some? value) (pos? n)) (max 1 (quot n 16))
                                     :else n))
@@ -126,7 +126,7 @@ void *const map_failed = MAP_FAILED;
 
 (defn- pooled-size [type value]
   (case type
-    "s" (+ 4 (native-string-size value))
+    "s" (+' 4 (native-string-size value))
     "t" 16
     0))
 
@@ -135,10 +135,10 @@ void *const map_failed = MAP_FAILED;
     {:size 0}
     (let [{:keys [blocks used]} @arena
           block (peek blocks)
-          aligned (bit-and (+ used 7) -8)]
-      (if (and block (<= (+ aligned size) (:size block)))
+          aligned (bit-and (+' used 7) -8)]
+      (if (and block (<= (+' aligned size) (:size block)))
         (let [ptr (cpp/unbox (:* char) (:ptr block))]
-          (vreset! arena {:blocks blocks :used (+ aligned size)})
+          (vreset! arena {:blocks blocks :used (+' aligned size)})
           {:ptr (cpp/box (cpp/+ ptr (cpp/long aligned))) :size size :patched? true})
         ;; Reserve without touching the remaining bytes. Group small bitmaps
         ;; and values so each logical mapping need not occupy a VM page.
@@ -156,7 +156,7 @@ void *const map_failed = MAP_FAILED;
 
 (defn- write-big! [ptr at bytes value]
   (dotimes [i bytes]
-    (io/write-byte! ptr (+ at i) (bit-and 255 (unsigned-bit-shift-right value (* 8 (- bytes 1 i)))))))
+    (io/write-byte! ptr (+' at i) (bit-and 255 (unsigned-bit-shift-right value (*' 8 (- bytes 1 i)))))))
 
 (defn- write-pooled! [pool offset type value]
   (case type
@@ -165,13 +165,13 @@ void *const map_failed = MAP_FAILED;
           size (long (.size text))
           base (cpp/unbox (:* char) (:ptr pool))]
       (write-big! (:ptr pool) offset 4 size)
-      (cpp/memcpy (cpp/+ base (cpp/long (+ offset 4))) (.data text) (cpp/size_t size))
-      (+ offset 4 size))
+      (cpp/memcpy (cpp/+ base (cpp/long (+' offset 4))) (.data text) (cpp/size_t size))
+      (+' offset 4 size))
     "t"
     (do
       (write-big! (:ptr pool) offset 8 (nth value 0))
-      (write-big! (:ptr pool) (+ offset 8) 8 (nth value 1))
-      (+ offset 16))))
+      (write-big! (:ptr pool) (+' offset 8) 8 (nth value 1))
+      (+' offset 16))))
 
 (defn- double-bits [n]
   (let [value (cpp/double n) bits (cpp/int64_t 0)]
@@ -206,7 +206,7 @@ void *const map_failed = MAP_FAILED;
 (defn- write-slot! [cells pool width type slot offset value]
   (let [pooled? (or (= "s" type) (= "t" type))
         raw (cond pooled? offset (= "d" type) (double-bits value) :else value)]
-    (io/write-value! (:ptr cells) (* slot width) width raw)
+    (io/write-value! (:ptr cells) (*' slot width) width raw)
     (if pooled? (write-pooled! pool offset type value) offset)))
 
 (defn- encode-many! [allocations physical attr type at size changes]
@@ -221,12 +221,12 @@ void *const map_failed = MAP_FAILED;
         pool-size (if pooled? (reduce +' 0 (map #(pooled-size type %) (mapcat identity (vals rows)))) 0)]
     (io/check (and (<= pool-size u32-max) (<= facts (quot 9223372036854775807 width)))
               "Packed column page is too large" {:attribute attr :page at})
-    (let [cells (allocate! allocations (* width facts))
-          owners (allocate! allocations (* 8 n))
-          offsets (allocate! allocations (* 8 (inc n)))
+    (let [cells (allocate! allocations (*' width facts))
+          owners (allocate! allocations (*' 8 n))
+          offsets (allocate! allocations (*' 8 (inc n)))
           pool (allocate! allocations (long pool-size))]
       (loop [i 0 slot (identity 0) offset (identity 0)]
-        (io/write-value! (:ptr offsets) (* 8 i) 8 slot)
+        (io/write-value! (:ptr offsets) (*' 8 i) 8 slot)
         (when (< i n)
           (let [eid (nth ids i)
                 values (get rows eid)
@@ -235,8 +235,8 @@ void *const map_failed = MAP_FAILED;
                         (recur (next xs) (inc pos)
                                (write-slot! cells pool width type pos off (first xs)))
                         off))]
-            (io/write-value! (:ptr owners) (* 8 i) 8 eid)
-            (recur (inc i) (+ slot (count values)) end))))
+            (io/write-value! (:ptr owners) (*' 8 i) 8 eid)
+            (recur (inc i) (+' slot (count values)) end))))
       {:attr attr :type type :width width :many? true :count facts :owner-count n
        :lo (or (first ids) 0) :hi (or (peek ids) 0) :patched? true
        :values cells :owners owners :offsets offsets :pool pool})))
@@ -250,8 +250,8 @@ void *const map_failed = MAP_FAILED;
         width (if (contains? #{"s" "t"} type) 4 8)
         pool-size (reduce +' 0 (map #(pooled-size type %) (vals rows)))]
     (io/check (<= pool-size u32-max) "Column page pool is too large" {:attribute attr :page at})
-    (let [cells (allocate! allocations (* width span))
-          bitmap (allocate! allocations (quot (+ span 7) 8))
+    (let [cells (allocate! allocations (*' width span))
+          bitmap (allocate! allocations (quot (+' span 7) 8))
           pool (allocate! allocations (long pool-size))]
       (reduce-kv
         (fn [offset eid value]
@@ -300,10 +300,10 @@ inline int64_t population(char const *bits, size_t n) {
         (when (and (<= lo hi) (zero? (mod offset 8))
                    (or apply! (every? #(<= lo % hi) (keys changes))))
           (let [span (inc (- hi lo))
-                cells (allocate! allocations (* width span))
-                bitmap (allocate! allocations (quot (+ span 7) 8))
+                cells (allocate! allocations (*' width span))
+                bitmap (allocate! allocations (quot (+' span 7) 8))
                 bits (:ptr bitmap)]
-            (copy-slice! cells (:values physical) (* width offset))
+            (copy-slice! cells (:values physical) (*' width offset))
             (copy-slice! bitmap (:bitmap physical) (quot offset 8))
             (if apply!
               (apply! lo hi cells bitmap width)
@@ -312,7 +312,7 @@ inline int64_t population(char const *bits, size_t n) {
                       flag (bit-shift-left 1 (bit-and i 7))
                       old (io/u8 bits byte)]
                   (if-let [v (first values)]
-                    (do (io/write-value! (:ptr cells) (* width i) width
+                    (do (io/write-value! (:ptr cells) (*' width i) width
                                          (if (= type "d") (double-bits v) v))
                         (io/write-byte! bits byte (bit-or old flag)))
                     (io/write-byte! bits byte (bit-and old (bit-not flag)))))))
@@ -378,19 +378,19 @@ inline int64_t population(char const *bits, size_t n) {
 (defn measure-page [stats block-size page reuse?]
   (let [values (or (:copied-value-bytes page) (get-in page [:values :size]))
         bits (or (:copied-bitmap-bytes page) (get-in page [:bitmap :size]) 0)
-        packed (+ (get-in page [:owners :size] 0) (get-in page [:offsets :size] 0))
+        packed (+' (get-in page [:owners :size] 0) (get-in page [:offsets :size] 0))
         pool (get-in page [:pool :size])
         sizes (conj (:block-sizes stats) block-size)
-        bytes (+ values bits pool packed)
-        total (+ (:bytes stats) bytes)]
+        bytes (+' values bits pool packed)
+        total (+' (:bytes stats) bytes)]
     (-> stats
         (update :pages inc)
         (assoc :block-sizes sizes :block-size (when (= 1 (count sizes)) block-size)
                :bytes total :peak-bytes (if reuse? (max (:peak-bytes stats) bytes) total))
-        (update :value-bytes + values)
-        (cond-> (pos? packed) (update :owner-index-bytes (fnil + 0) packed))
-        (update :bitmap-bytes + bits)
-        (update :pool-bytes + pool))))
+        (update :value-bytes +' values)
+        (cond-> (pos? packed) (update :owner-index-bytes (fnil +' 0) packed))
+        (update :bitmap-bytes +' bits)
+        (update :pool-bytes +' pool))))
 
 (defn- patch-pages! [base header patches counts f]
   (let [allocations (volatile! {:blocks [] :used 0})
@@ -406,7 +406,7 @@ inline int64_t population(char const *bits, size_t n) {
                                (keys patches)))]
         (f (assoc (dissoc base :directory) :columns patched
                   :attribute-order (vec (sort (keys patched)))
-                  :attribute-counts counts :count (reduce + 0 (vals counts))
+                  :attribute-counts counts :count (reduce +' 0 (vals counts))
                   :copy-stats @stats)))
       (finally (free-all! allocations)))))
 

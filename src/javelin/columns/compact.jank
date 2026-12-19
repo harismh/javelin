@@ -47,7 +47,7 @@
                   (vswap! stats overlay/measure-page size page true)
                   (persist-page! txn prefix prior page)))))
           patched (overlay/update-columns columns before patches counts patch-page)
-          facts (reduce + 0 (vals counts))
+          facts (reduce +' 0 (vals counts))
           base (assoc transactional-base :facts facts :revision next-revision
                       :attributes (into {} (filter (comp pos? val)) counts)
                       :paged (page-manifest (:paged transactional-base {}) patched (keys patches)))

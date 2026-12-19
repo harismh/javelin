@@ -107,7 +107,7 @@
           (write-be! data 12 4 crc)
           (append! (cpp/box data) header-size)
           (append! (slice ptr at) n)
-          (recur (+ at n) (conj checks crc)))
+          (recur (+' at n) (conj checks crc)))
         checks))))
 
 (defn- need! [position length end]
@@ -117,21 +117,21 @@
 (defn- read-field [ptr position end]
   (need! position 4 end)
   (let [n (io/be32 ptr position)
-        start (+ position 4)]
+        start (+' position 4)]
     (need! start n end)
-    [(io/slice-string ptr start n) (+ start n)]))
+    [(io/slice-string ptr start n) (+' start n)]))
 
 (defn visit! [ptr start end f]
-  (loop [position (+ start 8)]
+  (loop [position (+' start 8)]
     (when (< position end)
       (need! position 3 end)
       (let [op (io/u8 ptr position)
             name-length (bit-or (bit-shift-left (io/u8 ptr (inc position)) 8)
-                                (io/u8 ptr (+ position 2)))
-            name-start (+ position 3)]
+                                (io/u8 ptr (+' position 2)))
+            name-start (+' position 3)]
         (need! name-start name-length end)
         (let [db-name (when (pos? name-length) (io/slice-string ptr name-start name-length))
-              payload (+ name-start name-length)]
+              payload (+' name-start name-length)]
           (io/check (or (nil? db-name) (ascii-name? db-name))
                     "Journal requires an ASCII database name" {:offset position})
           (recur
@@ -145,7 +145,7 @@
                       next)
               3 (do (need! payload 4 end)
                     (f :create db-name (io/be32 ptr payload) nil)
-                    (+ payload 4))
+                    (+' payload 4))
               4 (do (f :clear db-name nil nil) payload)
               5 (do (f :drop db-name nil nil) payload)
               (throw (ex-info "Unknown journal operation" {:offset position :op op})))))))))
@@ -157,10 +157,10 @@
       (< remaining header-size) :torn
       :else
       (let [tag (io/be32 ptr at)
-            n (io/be32 ptr (+ at 4))
-            complement (io/be32 ptr (+ at 8))
-            expected (io/be32 ptr (+ at 12))
-            start (+ at header-size)]
+            n (io/be32 ptr (+' at 4))
+            complement (io/be32 ptr (+' at 8))
+            expected (io/be32 ptr (+' at 12))
+            start (+' at header-size)]
         (io/check (and (or (and (= tag magic) (<= 11 n max-body))
                            (and (= tag chunk-magic) (<= 1 n chunk-size)))
                        (= (bit-and u32-mask (bit-not n)) complement))
@@ -171,5 +171,5 @@
             (io/check (= expected (mapping-crc ptr start n))
                       "Journal checksum mismatch" {:offset at})
             (if (= tag chunk-magic)
-              {:chunk? true :ptr (slice ptr start) :size n :crc expected :end (+ start n)}
-              {:lsn (io/be64 ptr start) :crc expected :start start :end (+ start n)})))))))
+              {:chunk? true :ptr (slice ptr start) :size n :crc expected :end (+' start n)}
+              {:lsn (io/be64 ptr start) :crc expected :start start :end (+' start n)})))))))

@@ -1,0 +1,23 @@
+(ns admit-job
+  "Publish repacked JOB groups through the ordinary lazy column writer."
+  (:require [clojure.string :as str]
+            [javelin.columns :as columns]
+            [javelin.core :as d]
+            [javelin.edn :as edn]))
+
+(defn -main [input database]
+  (let [schema (edn/read-string (slurp (str input "/schema.edn")))]
+    (doseq [group (range 1 22)]
+      (let [path (str input "/" group)
+            [magic facts] (str/split (first (str/split-lines (slurp (str path "/catalog.tsv")))) #"\t")
+            n (parse-long facts)
+            receipt (d/fill-columns-lazy! database schema path n)]
+        (assert (= columns/segmented-magic magic))
+        (assert (= [n group] [(:facts receipt) (:revision receipt)]))
+        (println (pr-str {:group group :facts n :revision (:revision receipt)}))))
+    (d/with-transactional-columns database
+      (fn [db]
+        (assert (= [277878454 21] [(:count db) (:revision db)]))
+        (println (pr-str {:facts (:count db) :revision (:revision db)
+                         :columns (count (:columns db))
+                         :nonempty-segments (reduce + (map #(count (columns/pieces %)) (vals (:columns db))))}))))))

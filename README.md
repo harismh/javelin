@@ -29,7 +29,8 @@ compiles supported Datalog operations to native code through jank.
 
 ## Performance
 
-On the [Join Order Benchmark (JOB)](benchmarks/JOB-bench), Javelin ran
+In the [archived comparison](benchmarks/JOB-bench/results/2026-12-12-paired/README.md)
+on the [Join Order Benchmark (JOB)](benchmarks/JOB-bench), Javelin ran
 **113 queries over 277,878,454 IMDb facts in a median of 3.977 seconds**
 across eight consecutive passes after warm-up. The queries read typed
 columns built during import. Timing covered planning through result
@@ -85,6 +86,14 @@ In the [M38 bulk ingestion study](benchmarks/analytics/M38.md), loading
 the same data in **0.84 seconds**. Peak physical footprint during loading
 was 203 MiB for Javelin and 799 MiB for Datalevin. Each figure is the
 median of two fresh runs.
+
+In the [M39 capacity test](benchmarks/JOB-bench/results/M39/README.md),
+Javelin loaded **2,167,649,107 synthetic facts** from prebuilt columns
+in **58.25 seconds** across two stages. After reopening the 20.75 GiB
+store, it joined 550 million records to a table of 1,024 entities and
+counted 129,411,915 matches in **5.65 seconds**. On IMDb, the median
+time for all 113 queries across six passes rose from 3.98 s with the
+original layout to 4.26 s with segmented columns.
 
 ## Run locally
 
@@ -357,6 +366,12 @@ missing value from zero.
 new directory and open it as a read-only database, or
 [install the columns in DLMDB](examples/jank/README.md#column-storage)
 for transactional edits.
+
+For a large attribute, the importer splits the column into
+[immutable segments](doc/adr/0051-segmented-columns.md) by entity ID.
+Each segment has its own value pool. A film's title and studio can
+fall in different segment ranges, so the join follows the film ID
+across both columns.
 
 ### Reading columns after a transaction
 

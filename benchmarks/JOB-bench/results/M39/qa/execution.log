@@ -1,0 +1,5 @@
+Frozen production source verified against m39-source.sha256.
+Explicit O3 compilation of storage, WAL, query and core namespaces completed.
+All regression shards, recovery and all-disk sweep passed.
+The columns-late shard was rerun after a test-only correction to open the
+restored journal writer before borrowing its columns.

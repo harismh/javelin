@@ -22,7 +22,7 @@
 
 (defn- restrict-column! [mask col [op a b c :as form]]
   (if (= "s" (:type col))
-    (if (:pages col)
+    (if (masks/sectioned? col)
       (doseq [[part physical] (masks/column-slices mask col)]
         (text/restrict! part (if (:pool physical) physical (assoc physical :pool (:pool col))) form))
       (text/restrict! mask col form))
@@ -50,7 +50,7 @@
                             (and (= "l" (:type col)) (not (:many? col)))) attrs))
         (let [bounds (if (empty? filters) [[int64/minimum int64/maximum]]
                        (map (fn [[a b]] (comparison-bounds op a b)) (partition 2 1 args)))
-              paged? (some #(:pages (get columns %)) attrs)
+              paged? (some #(masks/sectioned? (get columns %)) attrs)
               dense? (every? (fn [attr] (let [c (get columns attr)]
                                           (= (:count c) (masks/size c)))) attrs)]
           {:shape (if paged? :paged
@@ -193,7 +193,7 @@
     (masks/minimum-number mask col)))
 
 (defn- column-minimum [mask col]
-  (if (:pages col)
+  (if (masks/sectioned? col)
     (reduce (fn [best [slice physical]]
               (if (masks/nonempty? slice)
                 (let [value (minimum slice (if (:pool physical) physical (assoc physical :pool (:pool col))))]
@@ -252,6 +252,77 @@
         bounded (into {} (map (partial bounds graph cols (:ref-bounds-cache db))) nodes)]
     {:graph graph :columns cols :nodes bounded}))
 
+(def window-rows 134217728)
+
+(defn domain-rows [nodes]
+  (reduce +' 0 (map masks/size (vals nodes))))
+
+(defn segmented-tree? [{:keys [nodes columns]}]
+  (some (fn [node]
+          (some (fn [attr]
+                  (let [col (get columns attr)]
+                    (or (:segments col) (get-in col [:base :segments]))))
+                (:attrs node)))
+        (vals nodes)))
+
+(defn windowable?
+  "A large segmented tree can use bounded, disjoint assignments of alias
+   intervals. A synthetic key domain has no presence anchor, so retain a
+   conservative bound on its span."
+  [{:keys [nodes] :as context} budget]
+  (and (segmented-tree? context)
+       (<= (count nodes) budget)
+       (every? (fn [{:keys [lo hi synthetic?] :as node}]
+                 (and (<= 1 lo hi)
+                      (or (not synthetic?) (<= (masks/size node) budget))))
+               (vals nodes))))
+
+(defn- visit-node-windows! [node cols limit visit]
+  (if (<= (masks/size node) limit)
+    (visit node)
+    (let [{:keys [lo hi attrs]} node
+          anchor (first (sort-by :count (map cols attrs)))
+          intervals (if anchor (columns/pieces-between anchor lo hi) [[lo hi]])]
+      (doseq [[from through] intervals]
+        (let [through (min hi through)]
+          (loop [start (max lo from)]
+            (when (<= start through)
+              (let [end (min through (+' start (dec limit)))]
+                (visit (assoc node :lo start :hi end))
+                (when (< end through) (recur (inc' end)))))))))))
+
+(defn visit-windows!
+  "Call consume for each disjoint assignment of alias windows. No product
+   of windows is materialized. Required presence anchors skip physical gaps;
+   each complete matching assignment belongs to exactly one combination."
+  [{:keys [nodes columns] :as context} budget consume]
+  (let [limit (quot budget (count nodes))
+        aliases (sort-by str (keys nodes))]
+    (letfn [(visit [selected remaining]
+              (if-let [alias (first remaining)]
+                (visit-node-windows! (get nodes alias) columns limit
+                  (fn [node] (visit (assoc selected alias node) (next remaining))))
+                (consume (assoc context :nodes selected))))]
+      (visit {} aliases))))
+
+(defn- combine-minima [prior values]
+  (if (nil? prior)
+    values
+    (mapv (fn [a b]
+            (cond (nil? a) b
+                  (nil? b) a
+                  (neg? (expr/ordered-compare b a)) b
+                  :else a))
+          prior values)))
+
+(defn- partitioned-minima [db context]
+  (let [best (volatile! nil)]
+    (visit-windows! context window-rows
+      (fn [{:keys [nodes graph columns minima]}]
+        (when-let [row (first (execute db nodes graph columns minima))]
+          (vswap! best combine-minima row))))
+    (if-some [row @best] (list row) (list))))
+
 (defn- with-plan [form db f]
   (when-let [{:keys [nodes edges minima]} (semijoin/plan form db)]
     (columns/with-read db
@@ -260,30 +331,36 @@
           (f {:empty? true :minima minima})
           (let [{:keys [nodes columns] :as context} (bounded-tree db {:nodes nodes :edges edges})
                 kernel (filtered-minimum nodes columns minima)]
-            (when (or kernel
-                      (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes))
-                           (<= (reduce +' 0 (map masks/size (vals nodes))) 536870912)))
-              (f (assoc context :minima minima :kernel kernel)))))))))
+            (let [rows (domain-rows nodes)
+                  windowed? (and (not kernel) (> rows window-rows)
+                                 (windowable? context window-rows))]
+              (cond
+                (some (fn [[_ node]] (> (:lo node) (:hi node))) nodes) (f {:empty? true :minima minima})
+                (or kernel windowed?
+                    (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes)) (<= rows 536870912)))
+                (f (assoc context :minima minima :kernel kernel :windowed? windowed?))))))))))
 
 (defn run
   "Return nil to defer to the general evaluator. A successful empty query returns ()."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? nodes graph columns minima kernel]}]
+    (fn [{:keys [empty? nodes graph columns minima kernel windowed?] :as context}]
       (cond
         empty? (list)
         kernel (if-some [value ((if (= :paged (:shape kernel)) minimum/filtered-blocks minimum/filtered)
                                  (first (vals nodes)) columns kernel)]
                  (list [value]) (list))
+        windowed? (partitioned-minima db context)
         :else (execute db nodes graph columns minima)))))
 
 (defn explain
   "Describe the same minima reduction that run would use."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? graph minima kernel]}]
+    (fn [{:keys [empty? graph minima kernel windowed?]}]
       (let [report (cond-> {:method :semijoin-minima :empty? (boolean empty?)
                             :joins graph :minima minima}
+                     windowed? (assoc :method :windowed-semijoin-minima :window-rows window-rows)
                      kernel (assoc :kernel (assoc kernel :op :filtered-minimum
                                                         :implementation :generated
                                                         :jank (if (= :paged (:shape kernel))

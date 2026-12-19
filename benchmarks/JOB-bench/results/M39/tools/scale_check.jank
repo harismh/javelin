@@ -1,0 +1,199 @@
+(ns scale-check
+  "Admit physical segments and verify independent expectations after reopen."
+  (:include "time.h" "cstdio" "dlmdb.h" "cstring")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.columns.transactional :as transactional]
+            [javelin.core :as d]
+            [javelin.lmdb :as lmdb]))
+
+(def schema
+  {:root/rank {:db/valueType :db.type/long}
+   :root/name {:db/valueType :db.type/string}
+   :root/ref {:db/valueType :db.type/ref}
+   :root/value {:db/valueType :db.type/long}
+   :dim/bucket {:db/valueType :db.type/long}
+   :dim/label {:db/valueType :db.type/string}})
+
+(defn nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (= 0 (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn check [expected actual]
+  (when-not (= expected actual)
+    (throw (ex-info "Scale result differs" {:expected expected :actual actual})))
+  actual)
+
+(defn emit [value]
+  (println (pr-str value))
+  (cpp/fflush cpp/nullptr))
+
+(defn fill! [database input name expected]
+  (let [start (nanos)
+        receipt (d/fill-columns-lazy! database schema (str input "/" name) expected)]
+    (check expected (:facts receipt))
+    (emit {:stage :fill :group name :elapsed-ns (-' (nanos) start) :receipt receipt})))
+
+(defn label [prefix n]
+  (let [digits (str n)]
+    (str prefix "d" (apply str (repeat (- 10 (count digits)) "0")) digits)))
+
+(defn verify-query! [db name form expected scalar?]
+  (let [plan (d/explain {} form db)
+        method (get-in plan [:preferred-access-plan :method])
+        selected? (:access-path-selected? plan)
+        large? (> (:high-id db) 134217728)
+        expected-method (case name
+                          (:rank-count :present-values :joined-count)
+                          (if large? :windowed-weighted-tree :weighted-tree)
+                          :rank-tail-min :semijoin-minima
+                          (if large? :windowed-semijoin-minima :semijoin-minima))]
+    (when-not (and selected? method (nil? (:typed-fallback-reason plan)))
+      (throw (ex-info "Expected a compiled column plan" {:name name :plan plan})))
+    (check expected-method method)
+    (let [start (nanos)
+          raw (d/q form db)
+          result (if scalar? raw (vec raw))
+          elapsed (-' (nanos) start)]
+      (check expected result)
+      (emit {:query name :elapsed-ns elapsed :method method
+             :kernel (get-in plan [:preferred-access-plan :kernel :shape])
+             :window-rows (get-in plan [:preferred-access-plan :window-rows])
+             :result result :form form}))))
+
+(defn layout! [db expected high-id expected-layout]
+  (check expected (:count db))
+  (check high-id (:high-id db))
+  (let [attributes
+        (into (sorted-map)
+              (map (fn [[attr col]]
+                     [attr {:facts (:count col)
+                            :segments (count (columns/pieces col))
+                            :max-values-bytes (reduce max 0 (map #(get-in % [2 :values :size]) (columns/pieces col)))
+                            :max-pool-bytes (reduce max 0 (map #(get-in % [2 :pool :size] 0) (columns/pieces col)))
+                            :values-bytes (reduce +' 0 (map #(get-in % [2 :values :size]) (columns/pieces col)))
+                            :pool-bytes (reduce +' 0 (map #(get-in % [2 :pool :size] 0) (columns/pieces col)))
+                            :bitmap-bytes (reduce +' 0 (map #(get-in % [2 :bitmap :size]) (columns/pieces col)))}]))
+              (:columns db))]
+    (check expected-layout
+           (into {} (map (fn [[attr row]] [attr (select-keys row [:facts :values-bytes :pool-bytes])]))
+                 attributes))
+    (emit {:stage :layout :facts (:count db) :revision (:revision db)
+           :high-id (:high-id db) :attributes attributes})))
+
+(defn root-layout [n]
+  {:root/rank {:facts n :values-bytes (*' n 8) :pool-bytes 0}
+   :root/name {:facts n :values-bytes (*' n 4) :pool-bytes (*' n 16)}})
+
+(defn stage-one! [database n]
+  (d/with-transactional-columns database
+    (fn [db]
+      (layout! db (*' 2 n) n (root-layout n))
+      (verify-query! db :rank-count
+        '[:find (count ?e) . :where [?e :root/rank ?rank]] n true)
+      (verify-query! db :rank-tail-min
+        (vector :find '(min ?rank) :where '[?e :root/rank ?rank] [(list '>= '?rank (- n 100))])
+        [[(- n 100)]] false)
+      (verify-query! db :full-name-min
+        '[:find (min ?name) :where [?e :root/name ?name]]
+        [[(label "r" 1)]] false)
+      (verify-query! db :tail-name-min
+        (vector :find '(min ?name) :where '[?e :root/name ?name] '[?e :root/rank ?rank]
+                [(list '>= '?rank (- n 100))])
+        [[(label "r" (- n 100))]] false)
+      (verify-query! db :tail-name-equality
+        (vector :find '(min ?rank) :where '[?e :root/name ?name] '[?e :root/rank ?rank]
+                [(list '= '?name (label "r" n))])
+        [[n]] false))))
+
+(defn eligible? [id]
+  (and (< (mod (dec id) 1024) 256) (not= 0 (mod id 17))))
+
+(defn join-count [n]
+  ;; 17 and 1024 are coprime. Count complete periods and the tail separately.
+  (let [period (* 17 1024)
+        complete (count (filter eligible? (range 1 (inc period))))
+        remainder (count (filter eligible? (range 1 (inc (mod n period)))))]
+    (+ (* (quot n period) complete) remainder)))
+
+(defn stage-two! [database n]
+  (d/with-transactional-columns database
+    (fn [db]
+      (layout! db (+' (*' 4 n) (- (quot n 17)) 2048) (+ n 1024)
+               (assoc (root-layout n)
+                 :root/ref {:facts n :values-bytes (*' n 4) :pool-bytes 0}
+                 :root/value {:facts (- n (quot n 17)) :values-bytes (*' n 8) :pool-bytes 0}
+                 :dim/bucket {:facts 1024 :values-bytes 8192 :pool-bytes 0}
+                 :dim/label {:facts 1024 :values-bytes 4096 :pool-bytes 16384}))
+      (verify-query! db :present-values
+        '[:find (count ?e) . :where [?e :root/value ?value]] (- n (quot n 17)) true)
+      (verify-query! db :joined-count
+        '[:find (count ?e) . :with ?d
+          :where [?e :root/ref ?d] [?d :dim/bucket ?bucket] [(< ?bucket 256)] [?e :root/value ?value]]
+        (join-count n) true)
+      (let [lo (max 1 (- n 10000))
+            candidates (filter eligible? (range lo (inc n)))
+            earliest (first candidates)
+            latest (last candidates)]
+        (verify-query! db :joined-minima
+          (vector :find '(min ?rank) '(min ?name) '(min ?label) '(min ?value)
+                  :where '[?e :root/ref ?d] '[?e :root/rank ?rank] '[?e :root/name ?name]
+                  '[?e :root/value ?value] '[?d :dim/bucket ?bucket] '[?d :dim/label ?label]
+                  '[(< ?bucket 256)] [(list '>= '?rank lo)])
+          [[earliest (label "r" earliest)
+            (label "g" (+ n 1 (reduce min (map #(mod (dec %) 1024) candidates)))) (- latest)]]
+          false)))))
+
+(defn verify-groups! [database input groups]
+  ;; Check every persisted byte against the independently prepared physical
+  ;; blobs. Map one source blob at a time; never materialize a whole attribute.
+  (lmdb/with-read-only database
+    (fn [txn]
+      (doseq [[group name] groups]
+        (transactional/with-group txn group
+          (fn [view]
+            (let [files (columns/blob-mappings view)
+                  bytes (reduce +' 0 (map #(get-in % [1 :size]) files))]
+              (doseq [[file {:keys [ptr size]}] files]
+                (let [mapping (io/read-map (str input "/" name "/" file))]
+                  (try
+                    (check size (:size mapping))
+                    (when (pos? size)
+                      (when-not (cpp/== 0 (cpp/memcmp (cpp/unbox (:* char) ptr)
+                                                      (cpp/unbox (:* char) (:ptr mapping))
+                                                      (cpp/size_t size)))
+                        (throw (ex-info "Persisted column bytes differ" {:group group :file file}))))
+                    (finally (io/unmap! mapping)))))
+              (emit {:stage :bytes :group name :files (count files) :bytes bytes}))))))))
+
+(defn reserve! [database]
+  ;; Native map sizing before any readers or column admissions. A committed
+  ;; ordinary key write persists the map size; remove the key before use.
+  (let [bytes 68719476736
+        env (lmdb/open database 0 0 0)]
+    (try
+      (lmdb/check :reserve-map (cpp/mdb_env_set_mapsize (cpp/unbox (:* MDB_env) (:env env)) bytes))
+      (lmdb/transact-growing env #(lmdb/store! % "m39-benchmark/reserve" "map capacity"))
+      (lmdb/transact-growing env #(lmdb/store! % "m39-benchmark/reserve" nil))
+      (check bytes (lmdb/map-size env))
+      (finally (lmdb/close-env env)))
+    (let [env (lmdb/open database 0 0 0)]
+      (try (emit {:stage :reserve :map-bytes (check bytes (lmdb/map-size env))})
+           (finally (lmdb/close-env env))))))
+
+(defn -main [mode database input root-count]
+  (let [n (parse-long root-count)]
+    (case mode
+      "reserve" (reserve! database)
+      "fill-one" (do (fill! database input "rank" n) (fill! database input "name" n))
+      "check-one" (stage-one! database n)
+      "verify-one" (verify-groups! database input [[1 "rank"] [2 "name"]])
+      "fill-two" (do (fill! database input "reference" n)
+                      (fill! database input "value" (- n (quot n 17)))
+                      (fill! database input "dimension" 2048))
+      "check-two" (stage-two! database n)
+      "verify-two" (verify-groups! database input [[3 "reference"] [4 "value"] [5 "dimension"]])
+      (throw (ex-info "Unknown scale-check mode" {:mode mode})))
+    (emit {:stage :done :mode mode :roots n})))

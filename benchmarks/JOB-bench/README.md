@@ -5,6 +5,9 @@ on a read-only IMDb snapshot. The [original SQL queries](https://github.com/hari
 come from the workload described by Viktor Leis et al. in
 [How Good Are Query Optimizers, Really?](https://www.vldb.org/pvldb/vol9/p204-leis.pdf).
 
+- [Segmented columns](results/M39/README.md) compares the original and
+  segmented IMDb layouts on all 113 queries. A separate synthetic test
+  exercises columns larger than one DLMDB value.
 - [The compiled-count build](results/2026-12-13-branches/README.md) reran
   all 113 JOB queries and compares them with the archived Datalevin JVM.
 - [Javelin and PostgreSQL 18.6](results/2026-12-12-paired/README.md) compares

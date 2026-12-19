@@ -23,7 +23,11 @@
                         (fn [out attr {:keys [type id] :as col}]
                           (let [pool (when (or (= "s" type) (= "t" type))
                                        (lmdb/borrowed txn (str key-prefix id ".pool")))]
-                            (assoc out attr (assoc col :group group :pool (or pool (:pool view))))))
+                            (assoc out attr
+                              (cond-> (assoc col :group group :pool (or pool (:pool view)))
+                                (:segments col)
+                                (update :segments
+                                  #(mapv (fn [[lo hi page]] [lo hi (assoc page :group group)]) %))))))
                         {} (:columns view))))))))
 
 (defn- merge-attributes [known descriptors]
@@ -51,7 +55,7 @@
     (assoc (first views)
       :columns cols
       :attribute-order (vec (sort (keys cols)))
-      :count (reduce + 0 (map :count (vals cols))))))
+      :count (reduce +' 0 (map :count (vals cols))))))
 
 (defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi many? owner-count] :as page}]
   (io/check (and (string? prefix) (re-matches #"column-page/[0-9]+/[0-9]+" prefix)
@@ -78,8 +82,8 @@
                          :owners (borrow ".e" nil) :offsets (borrow ".o" nil))]
           (columns/validate-many! page)
           page)
-        (assoc page :values (borrow ".v" (* width span))
-                    :bitmap (borrow ".b" (quot (+ span 7) 8)))))))
+        (assoc page :values (borrow ".v" (*' width span))
+                    :bitmap (borrow ".b" (quot (+' span 7) 8)))))))
 
 (defn- with-base [txn generation f]
   (let [generation (if (vector? generation) {:groups generation} generation)]
@@ -105,7 +109,7 @@
                      (:columns original) (:paged generation {}))]
           (f (assoc original :columns cols
                     :attribute-order (vec (sort (keys cols)))
-                    :count (reduce + 0 (map :count (vals cols))))))))))
+                    :count (reduce +' 0 (map :count (vals cols))))))))))
 
 (defn- replacement [key raw high-id]
   (let [eid (parse-long (subs key 2))
@@ -148,8 +152,8 @@
                          fixed rows)]
       (when *coverage-trace*
         (*coverage-trace* {:method :attribute-coverage :attributes attrs
-                          :row-ids (reduce + 0 (map (comp :records second) rows))
-                          :fixed-records (reduce + 0 (map :records (filter #(not= :rows (:kind %))
+                          :row-ids (reduce +' 0 (map (comp :records second) rows))
+                          :fixed-records (reduce +' 0 (map :records (filter #(not= :rows (:kind %))
                                                                (vals (:attributes manifest)))))
                           :patched-attributes (set (keys patches))}))
       patches)))
@@ -163,7 +167,10 @@
         (overlay/attribute-patches db rows))))
 
 (defn- detach-physical [col]
-  (when col (dissoc col :values :bitmap :owners :offsets :pool :piece-cache)))
+  (when col
+    (cond-> (dissoc col :values :bitmap :owners :offsets :pool :piece-cache)
+      (:segments col)
+      (update :segments #(mapv (fn [[lo hi page]] [lo hi (detach-physical page)]) %)))))
 
 (defn- detach-column [col]
   (if (:pages col)
@@ -190,13 +197,17 @@
   "Refresh a detached physical descriptor before reading, after any writes."
   [txn {:keys [group id type] page-prefix :prefix :as col}]
   (when col
-    (let [group-prefix (when-not page-prefix (prefix group))
+    (if (:segments col)
+      (assoc col :segments
+        (mapv (fn [[lo hi page]] [lo hi (borrow-physical txn page)]) (:segments col)))
+      (let [group-prefix (when-not page-prefix (prefix group))
           blob-prefix (or page-prefix (str group-prefix id))
           pooled? (contains? #{"s" "t"} type)
           values (lmdb/borrowed txn (str blob-prefix ".v"))
           borrow #(lmdb/borrowed txn (str blob-prefix %))
           pool (cond
                  page-prefix (lmdb/borrowed txn (str blob-prefix ".pool"))
+                 (:segment? col) (lmdb/borrowed txn (str blob-prefix ".pool"))
                  pooled? (or (lmdb/borrowed txn (str blob-prefix ".pool"))
                              (lmdb/borrowed txn (str group-prefix "strings.bin"))))]
       (io/check (and values (or pool (not pooled?)))
@@ -208,7 +219,7 @@
             col)
           (let [bitmap (borrow ".b")]
             (io/check bitmap "Missing physical bitmap during compaction" {:attribute (:attr col)})
-            (assoc col :bitmap bitmap)))))))
+            (assoc col :bitmap bitmap))))))))
 
 (defn- with-checked-base [txn {:keys [revision transactional-base] :as header} f]
   (io/check (and transactional-base (integer? (:revision transactional-base))
@@ -337,10 +348,10 @@
                         (loop [remaining bits]
                           (when (pos? remaining)
                             (let [bit-index (cpp/std.countr_zero (cpp/cast cpp/uint32_t remaining))
-                                  slot (+ (* byte-index 8) bit-index)]
+                                  slot (+' (*' byte-index 8) bit-index)]
                               (when (<= first-slot slot last-slot)
                                 (let [value (columns/read-cell (or pool (:pool db)) col slot)]
-                                  (add-values! entities (+ lo slot) attr (singleton! shared value))))
+                                  (add-values! entities (+' lo slot) attr (singleton! shared value))))
                               (recur (bit-and remaining (dec remaining))))))
                         (recur (inc byte-index))))))))))
         (persistent!
@@ -351,7 +362,7 @@
 (defn- bound [ids target after?]
   (loop [lo 0 hi (count ids)]
     (if (< lo hi)
-      (let [mid (+ lo (quot (- hi lo) 2))]
+      (let [mid (+' lo (quot (- hi lo) 2))]
         (if (if after? (<= (nth ids mid) target) (< (nth ids mid) target))
           (recur (inc mid) hi)
           (recur lo mid)))
@@ -377,7 +388,7 @@
                   (loop [i start]
                     (when (< i end)
                       (let [eid (nth ids i)
-                            value (if (or pages many?)
+                            value (if (or pages (:segments col) many?)
                                     (columns/cell-at pool col eid)
                                     (let [slot (- eid lo)
                                           bit (bit-shift-left 1 (bit-and slot 7))
@@ -405,4 +416,22 @@
         (doseq [[name mapping] files]
           (lmdb/store-mapping! txn (str key-prefix name) mapping cpp/MDB_NOOVERWRITE))
         receipt)
+      (finally (columns/close-db db)))))
+
+(defn stage-capacity
+  "Conservatively estimate the additional map space for one immutable group.
+   Include overflow-page rounding, B-tree and transaction metadata headroom."
+  [directory page-size]
+  (io/check (and (integer? page-size) (<= 512 page-size 1048576))
+            "Invalid DLMDB page size" {:page-size page-size})
+  (let [db (columns/open-db directory)]
+    (try
+      (let [pages (reduce (fn [n [_ {:keys [size]}]]
+                            (+' n (quot (+' size (dec page-size)) page-size) 4))
+                          0 (columns/blob-mappings db))
+            bytes (*' pages page-size)
+            estimate (+' bytes (quot bytes 10) 16777216)]
+        (io/check (<= estimate 9223372036854775807)
+                  "Column group exceeds DLMDB address space" {:bytes estimate})
+        (long estimate))
       (finally (columns/close-db db)))))

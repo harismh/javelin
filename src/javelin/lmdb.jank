@@ -382,7 +382,8 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
     (let [ready (volatile! false)]
       (try
         (when (pos? max-dbs) (check :max-dbs (cpp/mdb_env_set_maxdbs env max-dbs)))
-        (when (pos? bytes) (check :mapsize (cpp/mdb_env_set_mapsize env bytes)))
+        (when (pos? bytes)
+          (check :mapsize (cpp/mdb_env_set_mapsize env (cpp/cast cpp/size_t (long bytes)))))
         (check :open-env (if path
                            (cpp/mdb_env_open env path flags 384)
                            (cpp/mdb_env_open env cpp/nullptr flags 384)))
@@ -474,7 +475,7 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
       (check-open handle)
       (let [info (cpp/MDB_envinfo)]
         (check :env-info (cpp/mdb_env_info (cpp/unbox (:* MDB_env) env) (cpp/& info)))
-        (.-me_mapsize info)))))
+        (long (.-me_mapsize info))))))
 
 (defn map-capacity
   "Report committed high-water and appendable pages in this handle's mapping.
@@ -498,6 +499,32 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
            :last-txn (long (.-me_last_txnid info))
            :high-water-pages high-water :high-water-bytes (*' high-water page-size)
            :remaining-pages remaining :remaining-bytes (*' remaining page-size)})))))
+
+(defn ensure-capacity!
+  "Reserve space for a replayable bulk write while the environment is idle.
+   The reservation takes effect in the next committed write."
+  [handle additional]
+  (when-not (and (integer? additional) (<= 0 additional 9223372036854775807))
+    (throw (ex-info "Invalid DLMDB capacity request" {:bytes additional})))
+  (locked handle
+    (fn []
+      (check-open handle)
+      (let [{:keys [map-bytes high-water-bytes page-size]} (map-capacity handle)
+            required (+' high-water-bytes additional)
+            target (*' (quot (+' required (dec page-size)) page-size) page-size)]
+        (when (> target 9223372036854775807)
+          (throw (ex-info "DLMDB capacity exceeds signed address space" {:bytes target})))
+        (when (> target map-bytes)
+          (when (or @(:writing handle) (pos? @(:readers handle))
+                    (pos? @(:borrowed-readers handle))
+                    (not (probes-idle? (:probe-slots handle)))
+                    (pos? (bit-and (env-flags handle) cpp/MDB_INMEMORY)))
+            (throw (ex-info "DLMDB capacity requires an idle disk environment" {:op :map-busy})))
+          (drop-probe! (:probe handle))
+          (check :mapsize
+            (cpp/mdb_env_set_mapsize (cpp/unbox (:* MDB_env) (:env handle))
+                                     (cpp/cast cpp/size_t (long target)))))
+        (max map-bytes target)))))
 
 (defn env-flags [{:keys [env] :as handle}]
   (locked handle
@@ -537,7 +564,9 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
                 (when-not (probes-idle? (:probe-slots handle)) (throw result))
                 (drop-probe! (:probe handle))
                 (check :mapsize
-                       (cpp/mdb_env_set_mapsize (cpp/unbox (:* MDB_env) (:env handle)) (* size 2))))
+                       (cpp/mdb_env_set_mapsize
+                         (cpp/unbox (:* MDB_env) (:env handle))
+                         (cpp/cast cpp/size_t (long (*' size 2))))))
               (recur))))))))
 
 (defn stats [[box dbi]]
@@ -734,5 +763,5 @@ inline jank::runtime::object_ref box_transaction(MDB_txn *txn, jank::runtime::ob
           (when (pos? size)
             (cpp/memcpy (cpp/+ dst (cpp/size_t offset)) (cpp/unbox (:* char) ptr) (cpp/size_t size))
             nil)
-          (recur (+ offset size) (next remaining)))))
+          (recur (+' offset size) (next remaining)))))
     nil))

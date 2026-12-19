@@ -1,0 +1,31 @@
+(ns dump-job
+  "Export the private prepared JOB snapshot's original immutable group blobs."
+  (:include "cstring" "filesystem")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.columns.transactional :as transactional]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.lmdb :as lmdb]))
+
+(defn -main [dir output]
+  (d/with-transactional-columns dir
+    (fn [db]
+      (io/write-text! (str output "/schema.edn") (edn/encode (:schema db)))))
+  (lmdb/with-read-only dir
+    (fn [txn]
+      (doseq [group (range 1 22)]
+        (let [path (str output "/" group)]
+          (when-not (cpp/std.filesystem.create_directory
+                      (cpp/std.filesystem.path (cpp/cast cpp/std.string path)))
+            (throw (ex-info "Output exists" {:group group})))
+          (transactional/with-group txn group
+            (fn [db]
+              (doseq [[name {:keys [ptr size]}] (columns/blob-mappings db)]
+                (let [mapping (io/write-map (str path "/" name) size)]
+                  (try
+                    (when (pos? size)
+                      (cpp/memcpy (cpp/unbox (:* char) (:ptr mapping))
+                                  (cpp/unbox (:* char) ptr)
+                                  (cpp/size_t size)) nil)
+                    (finally (io/unmap! mapping))))))))))))

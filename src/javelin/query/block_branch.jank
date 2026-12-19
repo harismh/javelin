@@ -67,5 +67,5 @@
                     (let [stop (min through (+' start (dec blocks/block-rows)))]
                       (charge! (inc (- stop start)))
                       (f start stop physical cutoff add!)
-                      (when (< stop through) (recur (inc stop)))))))))
+                      (when (< stop through) (recur (inc' stop)))))))))
           true)))))

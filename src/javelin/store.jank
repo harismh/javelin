@@ -1242,7 +1242,7 @@
                    (not-any? #(contains? (:attributes transactional-base) %) (keys attributes)))
       (throw (ex-info "Column count, type, cardinality or overlap mismatch" {:expected expected :receipt receipt})))
     (let [base (merge (select-keys transactional-base [:paged])
-                      {:revision revision :facts (+ facts (:facts transactional-base 0))
+                      {:revision revision :facts (+' facts (:facts transactional-base 0))
                 :groups (conj (:groups transactional-base []) revision)
                 :attributes (merge (:attributes transactional-base) attributes)})]
       [(assoc receipt :revision revision)
@@ -1328,6 +1328,12 @@
                         (wal/transact-growing handle #(initialize! % schema opts))))
          writer (writer-env dir opts initialize)]
      (try
+       ;; Size the immutable group before opening the write transaction.
+       ;; A failed map-full retry must never repeatedly copy large blobs.
+       (let [handle (:handle writer)
+             page-size (:page-size (lmdb/map-capacity handle))
+             bytes (transactional/stage-capacity columns-dir page-size)]
+         (lmdb/ensure-capacity! handle bytes))
        (wal/transact-growing (:handle writer)
          (fn [txn]
            (let [before (initialize! txn schema opts)

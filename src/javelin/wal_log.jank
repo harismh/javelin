@@ -18,7 +18,7 @@
       (if (= op :mapping)
         (let [expected (edn/read-string value)
               _ (io/check (vector? expected) "Invalid journal block descriptor" {})
-              end (+ at (count expected))
+              end (+' at (count expected))
               _ (io/check (<= end (count chunks)) "Missing journal blocks" {})
               parts (subvec chunks at end)]
           (io/check (= expected (mapv :crc parts)) "Journal block order or checksum mismatch" {})
@@ -68,7 +68,7 @@
 
 (defn check-boundary! [{:keys [start through bytes end-chain]} offset lsn chain]
   (when (= lsn through)
-    (io/check (and (= offset (+ start bytes)) (= chain end-chain))
+    (io/check (and (= offset (+' start bytes)) (= chain end-chain))
               "Journal segment does not reach its declared end" {})))
 
 (defn seek!

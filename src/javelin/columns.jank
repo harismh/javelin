@@ -1,9 +1,11 @@
 (ns javelin.columns
   "Import and read immutable typed columns with scalar or multivalued attributes."
+  (:include "filesystem")
   (:require [clojure.string :as str]
             [javelin.columns.io :as io]))
 
 (def catalog-magic "JAVELIN-COLUMNS-LE-V1")
+(def segmented-magic "JAVELIN-COLUMNS-SEGMENTS-V1")
 (def ^:private u32-max 4294967295)
 (def ^:private i64-max 9223372036854775807)
 
@@ -60,7 +62,7 @@
 (defn- column-sizes [{:keys [name width lo hi count]}]
   (let [domain (if (zero? count) 0 (inc (- hi lo)))]
     (io/check (<= domain (quot i64-max width)) "Entity domain too wide" {:name name})
-    [(* domain width) (+ (quot domain 8) (if (zero? (rem domain 8)) 0 1))]))
+    [(*' domain width) (+' (quot domain 8) (if (zero? (rem domain 8)) 0 1))]))
 
 (defn- require-bytes [size at length message]
   (io/check (and (<= 0 at size) (<= length (- size at)))
@@ -73,14 +75,14 @@
       (do
         (require-bytes size start 9 "Truncated fact header")
         (let [e (io/be64 ptr start)
-              a (io/u8 ptr (+ start 8))
-              start (+ start 9)]
+              a (io/u8 ptr (+' start 8))
+              start (+' start 9)]
           (io/check (and (pos? e) (< a (count schema))) "Invalid entity/attribute" {:e e :a a})
           (let [{:keys [type name] :as col} (nth schema a)
                 length (case type
                          "s" (do
                                (require-bytes size start 4 "Truncated string length")
-                               (+ 4 (io/be32 ptr start)))
+                               (+' 4 (io/be32 ptr start)))
                          "t" 16
                          8)
                 pooled? (or (= type "s") (= type "t"))]
@@ -91,8 +93,8 @@
               (let [result (step acc e a col value start (if pooled? length 0))]
                 (if (reduced? result)
                   [(inc facts) @result]
-                  (recur (+ start length)
-                         (if pooled? (+ pool-offset length) pool-offset)
+                  (recur (+' start length)
+                         (if pooled? (+' pool-offset length) pool-offset)
                          (inc facts) result))))))))))
 
 (defn reduce-facts
@@ -105,8 +107,8 @@
         (walk-facts input schema
           (fn [acc e _ {:keys [attr type]} raw start length]
             (f acc [e attr (case type
-                             "s" (io/slice-string ptr (+ start 4) (- length 4))
-                             "t" [(io/be64 ptr start) (io/be64 ptr (+ start 8))]
+                             "s" (io/slice-string ptr (+' start 4) (- length 4))
+                             "t" [(io/be64 ptr start) (io/be64 ptr (+' start 8))]
                              "d" (io/double-value raw)
                              raw)]))
           init))
@@ -128,7 +130,7 @@
   (io/check (and (<= count (quot i64-max width))
                  (< owner-count (quot i64-max 8)))
             "Packed column is too large" {})
-  [(* count width) (* owner-count 8) (* (inc owner-count) 8)])
+  [(*' count width) (*' owner-count 8) (*' (inc owner-count) 8)])
 
 (defn- allocate-column! [staging mappings force-wide? id col]
   (let [col (assoc col :width (value-width col force-wide?))
@@ -143,11 +145,11 @@
             offsets (allocate "o" offsets-size)
             cursors (loop [rows (seq (:owner-counts col)) i (identity 0) start (identity 0)
                            out (transient {})]
-                      (io/write-value! (:ptr offsets) (* i 8) 8 start)
+                      (io/write-value! (:ptr offsets) (*' i 8) 8 start)
                       (if-let [[eid n] (first rows)]
-                        (do (io/write-value! (:ptr owners) (* i 8) 8 eid)
-                            (recur (next rows) (inc i) (+ start n)
-                                   (assoc! out eid [start (+ start n)])))
+                        (do (io/write-value! (:ptr owners) (*' i 8) 8 eid)
+                            (recur (next rows) (inc i) (+' start n)
+                                   (assoc! out eid [start (+' start n)])))
                         (persistent! out)))]
         (assoc (dissoc col :owner-counts) :values values :owners owners :offsets offsets
                :cursors (volatile! cursors)))
@@ -158,7 +160,7 @@
   (let [[slot end] (get @cursors eid)]
     (io/check (and slot (< slot end) (or (= width 8) (<= 0 raw u32-max)))
               "Packed fact stream changed during import" {:attribute name :entity eid})
-    (io/write-value! (:ptr values) (* slot width) width raw)
+    (io/write-value! (:ptr values) (*' slot width) width raw)
     (vswap! cursors assoc eid [(inc slot) end])))
 
 (declare validate-packed-values!)
@@ -175,7 +177,7 @@
     (io/check (zero? (bit-and byte mask)) "Multiple facts in cardinality-one column"
               {:attribute name :entity e})
     (io/write-byte! bit-ptr byte-index (bit-or byte mask))
-    (io/write-value! (:ptr values) (* i width) width raw)))
+    (io/write-value! (:ptr values) (*' i width) width raw)))
 
 (defn format-catalog
   "Encode column descriptors in their on-disk slot order."
@@ -196,11 +198,13 @@
   (io/remove-file! (path staging "catalog.tsv"))
   (io/remove-dir! staging))
 
-(defn- import-into! [input schema staging force-wide?]
+(defn- import-into! [input schema staging force-wide? sizes]
   (let [mappings (atom [])
-        [facts columns] (walk-facts input schema
-                          (fn [columns e a _ raw _ _] (update columns a observe e raw))
-                          schema)]
+        [facts columns] (if (and sizes (not-any? #(and (:many? %) (pos? (:count %))) sizes))
+                          [(reduce +' 0 (map :count sizes)) sizes]
+                          (walk-facts input schema
+                            (fn [columns e a _ raw _ _] (update columns a observe e raw))
+                            schema))]
     (try
       (let [cols (mapv (partial allocate-column! staging mappings force-wide?)
                        (range (count schema)) columns)
@@ -232,6 +236,151 @@
       (finally
         (doseq [mapping @mappings] (io/unmap! mapping))))))
 
+;; A DLMDB value is limited to 0xffffffff bytes. Keep each independently
+;; published physical file comfortably below that ceiling. These bindings
+;; also let tests exercise the production segmentation path with small data.
+(def ^:dynamic *segment-bytes* 1073741824)
+(def ^:dynamic *segment-domain* 1048576)
+
+(defn- size-observation [col e raw length]
+  (-> col
+      (update :lo #(if (zero? %) e (min % e)))
+      (update :hi max e)
+      (update :maximum max raw)
+      (update :count inc)
+      (update :pool-bytes +' length)))
+
+(defn- scan-sizes [input schema]
+  (second (walk-facts input schema
+            (fn [cols e a _ raw _ length] (update cols a size-observation e raw length))
+            (mapv #(assoc % :pool-bytes 0) schema))))
+
+(defn- fits-segment? [{:keys [lo hi count many? pool-bytes]}]
+  (or (zero? count)
+      (let [span (inc (- hi lo))
+            values (*' (if many? count span) 8)
+            auxiliary (if many? (*' (inc' count) 8) (quot (+' span 7) 8))]
+        (and (or (not many?) (<= count *segment-domain*))
+             (<= values *segment-bytes*) (<= auxiliary *segment-bytes*)
+             (<= pool-bytes *segment-bytes*)))))
+
+(defn- segmented-import? [cols]
+  (or (not-every? fits-segment? cols)
+      (> (reduce +' 0 (map :pool-bytes cols)) *segment-bytes*)))
+
+(defn- record-size [type length]
+  (+' 9 (case type "s" length "t" 16 8)))
+
+(defn- spool-name [work a block]
+  (str work "/" a "-" block ".facts"))
+
+(defn- spool! [input schema work]
+  ;; Bound the number of open files even for an unordered input stream.
+  (let [handles (volatile! {}) order (volatile! []) buckets (volatile! #{})]
+    (try
+      (walk-facts input schema
+        (fn [_ e a {:keys [type]} _ start length]
+          (let [block (quot (dec e) *segment-domain*)
+                key [a block]
+                handle (or (get @handles key)
+                           (do
+                             (when (= 32 (count @order))
+                               (let [old (first @order)]
+                                 (io/close-file (get @handles old))
+                                 (vswap! handles dissoc old)
+                                 (vswap! order #(subvec % 1))))
+                             (let [h (io/open-file (spool-name work a block) "ab")]
+                               (vswap! handles assoc key h)
+                               (vswap! order conj key)
+                               (vswap! buckets conj key)
+                               h)))]
+            (io/copy-bytes! handle (:ptr input) (- start 9) (record-size type length))
+            nil))
+        nil)
+      (sort @buckets)
+      (finally (doseq [h (vals @handles)] (io/close-file h))))))
+
+(defn- split-spool! [input schema middle left right]
+  (let [a (io/open-file left "wbx")]
+    (try
+      (let [b (io/open-file right "wbx")]
+        (try
+          (walk-facts input schema
+            (fn [_ e _ {:keys [type]} _ start length]
+              (io/copy-bytes! (if (<= e middle) a b) (:ptr input)
+                              (- start 9) (record-size type length))
+              nil)
+            nil)
+          (finally (io/close-file b))))
+      (finally (io/close-file a)))))
+
+(defn- segment-line [{:keys [name type width lo hi count many? owner-count]}]
+  (str (str/join "\t" (cond-> [name type width lo hi count] many? (conj owner-count))) "\n"))
+
+(declare read-catalog)
+
+(defn- import-segment! [input schema staging work force-wide? a id sizes]
+  (let [part (io/create-staging! (str work "/part"))]
+    (try
+      (import-into! input schema part force-wide? sizes)
+      (let [catalog (io/read-map (path part "catalog.tsv"))
+            col (try (nth (second (read-catalog catalog)) a)
+                     (finally (io/unmap! catalog)))
+            files (if (:many? col) ["v" "e" "o"] ["v" "b"])]
+        (doseq [ext files]
+          (io/replace-file! (column-path part a ext) (column-path staging id ext)))
+        (io/replace-file! (path part "strings.bin") (column-path staging id "pool"))
+        (assoc col :id id))
+      (finally (clear-staging! part (count schema))))))
+
+(defn- import-segmented! [input schema staging force-wide?]
+  (let [work (path staging "work")
+        next-id (volatile! 0)
+        serial (volatile! 0)
+        result (volatile! [])]
+    (io/ensure-directory! work)
+    (letfn [(consume! [file a]
+              (let [mapping (io/read-map file)]
+                (try
+                  (let [all-sizes (scan-sizes mapping schema)
+                        sizes (nth all-sizes a)]
+                    (if (fits-segment? sizes)
+                      (let [id @next-id
+                            col (import-segment! mapping schema staging work force-wide? a id all-sizes)]
+                        (vswap! next-id inc)
+                        (vswap! result conj col))
+                      (let [{:keys [lo hi]} sizes]
+                        (io/check (< lo hi) "A single owner exceeds the column segment limit"
+                                  {:attribute (:attr sizes) :entity lo :limit *segment-bytes*})
+                        (let [mid (+' lo (quot (- hi lo) 2))
+                              n (vswap! serial inc)
+                              left (str work "/left-" n) right (str work "/right-" n)]
+                          (split-spool! mapping schema mid left right)
+                          (consume! left a)
+                          (consume! right a)))))
+                  (finally (io/unmap! mapping) (io/remove-file! file)))))]
+      (let [buckets (spool! input schema work)
+            by-attr (group-by first buckets)
+            empty-file (path work "empty")]
+        (io/write-text! empty-file "")
+        (doseq [a (range (count schema))]
+          (if-let [entries (seq (get by-attr a))]
+            (doseq [[_ block] entries] (consume! (spool-name work a block) a))
+            ;; Retain declared empty attributes in the catalog.
+            (let [mapping (io/read-map empty-file)]
+              (try
+                (let [col (import-segment! mapping schema staging work force-wide? a @next-id schema)]
+                  (vswap! next-id inc)
+                  (vswap! result conj col))
+                (finally (io/unmap! mapping)))))))
+      (let [facts (reduce +' 0 (map :count @result))]
+        (io/write-text! (path staging "catalog.tsv")
+                        (str segmented-magic "\t" facts "\n" (apply str (map segment-line @result))))
+        facts))))
+
+(defn- remove-tree! [path]
+  (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string path))))
+
 (defn import!
   "Import canonical facts and a whitespace-delimited attribute/type schema.
   Publish the new directory after both passes succeed. Return the fact count."
@@ -239,16 +388,24 @@
    (import! facts-file schema-file target false))
   ([facts-file schema-file target force-wide?]
    (io/check (io/little-endian?) "Bulk layout requires a little-endian host" {})
+   (io/check (and (integer? *segment-bytes*) (<= 16 *segment-bytes* u32-max)
+                  (integer? *segment-domain*) (<= 1 *segment-domain* 1048576))
+             "Invalid internal column segment limits" {})
    (io/check (not (io/exists? target)) "Output already exists" {:path target})
    (let [schema (read-schema schema-file)
          input (io/read-map facts-file)]
      (try
        (let [staging (io/create-staging! target)]
          (try
-           (let [facts (import-into! input schema staging force-wide?)]
+           (let [sizes (scan-sizes input schema)
+                 facts (if (segmented-import? sizes)
+                         (let [facts (import-segmented! input schema staging force-wide?)]
+                           (remove-tree! (path staging "work"))
+                           facts)
+                         (import-into! input schema staging force-wide? sizes))]
              (io/publish! staging target)
              facts)
-           (finally (clear-staging! staging (count schema)))))
+           (finally (remove-tree! staging))))
        (finally (io/unmap! input))))))
 
 (defn- catalog-int [text]
@@ -276,10 +433,15 @@
   (let [lines (str/split (io/slice-string ptr 0 size) #"\r?\n" -1)
         [header & rows] (if (= "" (peek lines)) (pop lines) lines)
         [version count-token & extra] (words (or header ""))]
-    (io/check (and (= catalog-magic version) count-token (empty? extra))
+    (io/check (and (#{catalog-magic segmented-magic} version) count-token (empty? extra))
               "Invalid bulk catalog" {})
     (let [facts (catalog-int count-token)
-          cols (check-attributes (mapv parse-column (range (count rows)) rows))
+          segmented? (= segmented-magic version)
+          cols (mapv parse-column (range (count rows)) rows)
+          _ (if segmented?
+              (io/check (and (seq cols) (<= (count (set (map :attr cols))) 256))
+                        "Invalid segmented catalog" {})
+              (check-attributes cols))
           unaccounted (reduce (fn [remaining col]
                                 (let [n (:count col)]
                                   (io/check (<= n remaining) "Invalid bulk catalog fact count"
@@ -287,10 +449,10 @@
                                   (- remaining n)))
                               facts cols)]
       (io/check (zero? unaccounted) "Incomplete bulk catalog" {:count facts})
-      [facts cols])))
+      [facts cols segmented?])))
 
 (defn- packed-index [mapping at]
-  (io/little-value (:ptr mapping) (* 8 at) 8))
+  (io/little-value (:ptr mapping) (*' 8 at) 8))
 
 (defn validate-many!
   "Validate the sizes, owner ordering, and offsets of a packed physical column."
@@ -334,14 +496,49 @@
 (defn- open-blobs [load-blob mappings]
   (io/check (io/little-endian?) "Bulk layout requires a little-endian host" {})
   (let [catalog (load-blob "catalog.tsv")
-        [facts cols] (read-catalog catalog)
-        pool (load-blob "strings.bin")
-        columns (mapv (partial read-column load-blob) cols)]
+        [facts cols segmented?] (read-catalog catalog)
+        pool (when-not segmented? (load-blob "strings.bin"))
+        columns (if segmented?
+                  (let [bounded (fn [name]
+                                  (let [blob (load-blob name)]
+                                    (io/check (and blob (<= (:size blob) u32-max))
+                                              "Oversized or missing column segment" {:file name})
+                                    blob))]
+                    (mapv (fn [col]
+                            (assoc (read-column bounded col) :segment? true
+                                   :pool (bounded (str (:id col) ".pool"))))
+                          cols))
+                  (mapv (partial read-column load-blob) cols))
+        grouped (when segmented? (partition-by :attr columns))
+        _ (when segmented?
+            (io/check (= (count grouped) (count (set (map :attr columns))))
+                      "Segmented attributes must be contiguous" {}))
+        columns (if segmented?
+                  (mapv (fn [segments]
+                          (let [first-col (first segments)
+                                n (reduce +' 0 (map :count segments))
+                                _ (io/check (and
+                                              (every? #(and (= (:type first-col) (:type %))
+                                                            (= (boolean (:many? first-col)) (boolean (:many? %))))
+                                                      segments)
+                                              (or (= 1 (count segments)) (every? #(pos? (:count %)) segments))
+                                              (every? (fn [[a b]] (< (:hi a) (:lo b)))
+                                                      (partition 2 1 segments)))
+                                            "Overlapping or incompatible column segments"
+                                            {:attribute (:attr first-col)})]
+                            (cond-> (assoc (select-keys first-col [:id :attr :name :type :many?])
+                                           :count n :lo (if (pos? n) (:lo first-col) 0)
+                                           :hi (if (pos? n) (:hi (last segments)) 0)
+                                           :segments (mapv (fn [col] [(:lo col) (:hi col) col]) segments))
+                              (:many? first-col) (assoc :owner-count (reduce +' 0 (map :owner-count segments))))))
+                        grouped)
+                  columns)]
     {:count facts
      :attribute-order (mapv :attr columns)
      :columns (into {} (map (juxt :attr identity) columns))
      :catalog catalog
      :pool pool
+     :segmented? segmented?
      :mappings mappings
      :state (atom [true 0])}))
 
@@ -410,17 +607,17 @@
   (track-map! (:mappings db) mapping))
 
 (defn read-cell [{:keys [ptr size]} {:keys [type width values]} i]
-  (let [raw (io/little-value (:ptr values) (* i width) width)]
+  (let [raw (io/little-value (:ptr values) (*' i width) width)]
     (case type
       "s" (do
             (require-bytes size raw 4 "Invalid string offset")
             (let [length (io/be32 ptr raw)
-                  start (+ raw 4)]
+                  start (+' raw 4)]
               (require-bytes size start length "Invalid string length")
               (io/slice-string ptr start length)))
       "t" (do
             (require-bytes size raw 16 "Invalid tuple offset")
-            [(io/be64 ptr raw) (io/be64 ptr (+ raw 8))])
+            [(io/be64 ptr raw) (io/be64 ptr (+' raw 8))])
       "d" (io/double-value raw)
       raw)))
 
@@ -431,9 +628,35 @@
 (defn block-start [e size offset]
   (- e (mod (- e offset) size)))
 
+(defn- segment-at [segments eid]
+  (loop [lo 0 hi (count segments)]
+    (when (< lo hi)
+      (let [mid (+' lo (quot (- hi lo) 2))
+            [from through col] (nth segments mid)]
+        (cond
+          (< eid from) (recur lo mid)
+          (> eid through) (recur (inc mid) hi)
+          :else col)))))
+
+(defn- segment-slices [segments from through]
+  (let [start (loop [lo 0 hi (count segments)]
+                (if (< lo hi)
+                  (let [mid (+' lo (quot (- hi lo) 2))]
+                    (if (< (nth (nth segments mid) 1) from)
+                      (recur (inc mid) hi) (recur lo mid)))
+                  lo))]
+    (loop [i start out (transient [])]
+      (if (< i (count segments))
+        (let [[lo hi col] (nth segments i)]
+          (if (<= lo through)
+            (recur (inc i) (conj! out [(max lo from) (min hi through) col]))
+            (persistent! out)))
+        (persistent! out)))))
+
 (defn- build-pieces [{:keys [pages base count lo hi page-size] :as col}]
   (cond
     (zero? (or count 0)) []
+    (and (nil? pages) (:segments col)) (:segments col)
     (nil? pages) [[lo hi col]]
     :else
     (let [base? (pos? (:count base 0))
@@ -443,7 +666,10 @@
                    (let [start (max from base-lo)
                          end (min through base-hi)]
                      (if (and base? (<= start end))
-                       (conj! out [start end base]) out)))]
+                       (if-let [segments (:segments base)]
+                         (reduce conj! out (segment-slices segments start end))
+                         (conj! out [start end base]))
+                       out)))]
       (loop [out (transient []) start lo remaining (seq pages)]
         (if-let [[at page] (first remaining)]
           (let [out (shared out start (dec at))]
@@ -464,7 +690,7 @@
 (defn- first-piece-ending-at-or-after [sections lo]
   (loop [l 0 r (count sections)]
     (if (< l r)
-      (let [mid (+ l (quot (- r l) 2))]
+      (let [mid (+' l (quot (- r l) 2))]
         (if (< (nth (nth sections mid) 1) lo)
           (recur (inc mid) r)
           (recur l mid)))
@@ -489,7 +715,7 @@
 (defn- owner-bound [{:keys [owner-count owners]} eid]
   (loop [lo (identity 0) hi owner-count]
     (if (= lo hi) lo
-      (let [mid (+ lo (quot (- hi lo) 2))]
+      (let [mid (+' lo (quot (- hi lo) 2))]
         (if (< (packed-index owners mid) eid)
           (recur (inc mid) hi)
           (recur lo mid))))))
@@ -540,8 +766,12 @@
                       {:attribute attr :entity (packed-index (:owners col) i)})
             (recur (inc at) (conj! seen v))))))))
 
-(defn- physical-column [{:keys [pages base page-size page-offset] :as col} e]
-  (if pages (get pages (block-start e page-size page-offset) base) col))
+(defn- physical-column [{:keys [pages base page-size page-offset segments] :as col} e]
+  (cond
+    pages (let [page (get pages (block-start e page-size page-offset) base)]
+            (if-let [segments (:segments page)] (segment-at segments e) page))
+    segments (segment-at segments e)
+    :else col))
 
 (defn- scalar-cell [pool {:keys [lo hi bitmap count] :as col} e]
   (when (and (pos? (or count 0)) (<= lo e hi))
@@ -596,7 +826,7 @@
       (when (<= i last)
         (let [byte (io/u8 ptr (bit-shift-right i 3))]
           (cond
-            (zero? byte) (recur (+ i (- 8 (bit-and i 7))))
+            (zero? byte) (recur (+' i (- 8 (bit-and i 7))))
             (zero? (bit-and byte (bit-shift-left 1 (bit-and i 7)))) (recur (inc i))
             :else [i (read-cell (or (:pool col) pool) col i)]))))))
 
@@ -607,7 +837,7 @@
     (let [bounded (assoc col :hi (min hi end))]
       (loop [slot (- (max lo start) lo) out (transient {})]
         (if-let [[i value] (next-physical-cell pool bounded slot)]
-          (recur (inc i) (assoc! out (+ lo i) value))
+          (recur (inc i) (assoc! out (+' lo i) value))
           (persistent! out))))
     {}))
 
@@ -615,7 +845,7 @@
   "Read one physical column interval into a map of EIDs to values."
   [pool col start end]
   (cond
-    (:pages col)
+    (or (:pages col) (:segments col))
     (reduce (fn [out [lo hi physical]]
               (into out (physical-values pool physical (max start lo) (min end hi))))
             {} (pieces-between col start end))
@@ -635,7 +865,7 @@
 (defn- scan-column [db {:keys [attr lo] :as col} start]
   (lazy-seq
     (when-let [[i value] (next-cell db col start)]
-      (cons [(+ lo i) attr value] (scan-column db col (inc i))))))
+      (cons [(+' lo i) attr value] (scan-column db col (inc i))))))
 
 (defn- next-packed-cell [{:keys [pool] :as db}
                          {:keys [owners offsets owner-count hi] :as col} i slot]
@@ -671,45 +901,50 @@
   "Return named active blob mappings. Use only while holding the snapshot open."
   [db]
   (check-open! db)
-  (into [["catalog.tsv" (:catalog db)] ["strings.bin" (:pool db)]]
-        (mapcat (fn [{:keys [id values bitmap many? owners offsets]}]
-                  (if many?
-                    [[(str id ".v") values] [(str id ".e") owners] [(str id ".o") offsets]]
-                    [[(str id ".v") values] [(str id ".b") bitmap]]))
-                (vals (:columns db)))))
+  (let [physical (if (:segmented? db)
+                   (mapcat #(map (fn [[_ _ col]] col) (:segments %)) (vals (:columns db)))
+                   (vals (:columns db)))]
+    (into (cond-> [["catalog.tsv" (:catalog db)]]
+            (not (:segmented? db)) (conj ["strings.bin" (:pool db)]))
+          (mapcat (fn [{:keys [id values bitmap many? owners offsets pool]}]
+                    (cond-> (if many?
+                              [[(str id ".v") values] [(str id ".e") owners] [(str id ".o") offsets]]
+                              [[(str id ".v") values] [(str id ".b") bitmap]])
+                      (:segmented? db) (conj [(str id ".pool") pool])))
+                  physical))))
+
+(defn- validate-column! [db {:keys [attr count lo hi bitmap many?] :as col}]
+  (if many?
+    (do (validate-many! col)
+        (validate-packed-values! (or (:pool col) (:pool db)) col))
+    (let [{:keys [ptr size]} bitmap
+          used (when (pos? count) (rem (inc (- hi lo)) 8))]
+      (when (and used (pos? used))
+        (io/check (zero? (bit-shift-right (io/u8 ptr (dec size)) used))
+                  "Invalid occupancy tail" {:attribute attr}))
+      (let [words-end (- size (rem size 8))
+            occupied (loop [at 0 total 0]
+                       (cond
+                         (< at words-end) (recur (+' at 8) (+' total (io/popcount-word ptr at)))
+                         (< at size) (recur (inc at) (+' total (io/popcount-byte ptr at)))
+                         :else total))]
+        (io/check (= count occupied) "Invalid occupancy count" {:attribute attr})))))
 
 (defn summary
-  "Describe a snapshot after verifying each column's occupancy layout."
+  "Describe a snapshot after verifying each physical column's occupancy layout."
   [db]
   (with-read db
     (fn []
       (reduce
-        (fn [receipt {:keys [attr type count lo hi bitmap many?] :as col}]
-          (if many?
-            (do (validate-many! col)
-                (validate-packed-values! (or (:pool col) (:pool db)) col)
-                (cond-> (-> receipt
-                            (update :facts + count)
-                            (update :high-id max hi)
-                            (assoc-in [:schema attr] (get value-types type))
-                            (update :many-attrs (fnil conj #{}) attr))
-                  (pos? count) (assoc-in [:attributes attr] count)))
-            (let [{:keys [ptr size]} bitmap
-                  used (when (pos? count) (rem (inc (- hi lo)) 8))]
-              (when (and used (pos? used))
-                (io/check (zero? (bit-shift-right (io/u8 ptr (dec size)) used))
-                          "Invalid occupancy tail" {:attribute attr}))
-              (let [words-end (- size (rem size 8))
-                    occupied (loop [at 0 total 0]
-                               (cond
-                                 (< at words-end) (recur (+ at 8) (+ total (io/popcount-word ptr at)))
-                                 (< at size) (recur (inc at) (+ total (io/popcount-byte ptr at)))
-                                 :else total))]
-                (io/check (= count occupied) "Invalid occupancy count" {:attribute attr})
-                (cond-> (-> receipt
-                            (update :facts + count)
-                            (update :high-id max hi)
-                            (assoc-in [:schema attr] (get value-types type)))
-                  (pos? count) (assoc-in [:attributes attr] count))))))
+        (fn [receipt {:keys [attr type count hi many? segments] :as col}]
+          (if segments
+            (doseq [[_ _ page] segments] (validate-column! db page))
+            (validate-column! db col))
+          (cond-> (-> receipt
+                      (update :facts +' count)
+                      (update :high-id max hi)
+                      (assoc-in [:schema attr] (get value-types type)))
+            many? (update :many-attrs (fnil conj #{}) attr)
+            (pos? count) (assoc-in [:attributes attr] count)))
         {:facts 0 :high-id 0 :schema {} :attributes {}}
         (vals (:columns db))))))

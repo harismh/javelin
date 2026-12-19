@@ -87,7 +87,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
            (cpp/= ~base (cpp/+ ~base 1))
            (recur))))))
 
-(defn size [{:keys [lo hi]}] (inc (- hi lo)))
+(defn size [{:keys [lo hi]}] (inc' (-' hi lo)))
 
 (defn allocate [{:keys [lo hi] :as domain} initial]
   (let [n (size domain)]
@@ -258,6 +258,11 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
       (cpp/memset (cpp/+ p (cpp/long (- lo base))) 0 (cpp/size_t (inc (- hi lo)))))
     nil))
 
+(defn sectioned?
+  "A logical column with separately addressed physical intervals."
+  [col]
+  (or (:pages col) (:segments col)))
+
 (defn column-slices [mask col]
   (let [{base :lo high :hi ptr :ptr} mask
         data (cpp/unbox (:* char) ptr)]
@@ -269,7 +274,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
          (columns/pieces-between col base high))))
 
 (defn presence! [{base :lo high :hi ptr :ptr :as mask} col missing?]
-  (if (:pages col)
+  (if (sectioned? col)
     (loop [lo base slices (seq (columns/pieces-between col base high))]
       (if-let [[from through physical] (first slices)]
         (let [start (max base from)
@@ -277,7 +282,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
           (when-not missing? (zero-interval! ptr base lo (dec start)))
           (presence-interval! ptr (- start base) (inc (- end start)) start physical missing?)
           (when (< end high)
-            (recur (inc end) (next slices))))
+            (recur (inc' end) (next slices))))
         (when-not missing? (zero-interval! ptr base lo high))))
     (presence-dense! mask col missing?)))
 
@@ -286,7 +291,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
 (defmacro interval-values [[i v] col active start length & body]
   (let [emit (fn [width type]
                `(let [raw# (cpp/unbox (:* char) (get-in ~col [:values :ptr]))
-                      data# (cpp/+ raw# (cpp/long (* ~width (- ~start (:lo ~col)))))]
+                      data# (cpp/+ raw# (cpp/long (*' ~width (-' ~start (:lo ~col)))))]
                   (active-rows [~i ~length] ~active
                     (let [x# (~type)]
                       (cpp/memcpy (cpp/& x#) (cpp/+ data# (cpp/* ~i ~width)) ~width)
@@ -315,12 +320,19 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
       (finally (release! mask)))))
 
 (defn ref-bounds [col]
-  (if (:pages col)
-    (reduce (fn [bounds [lo hi physical]]
-              (let [part (ref-range {:lo lo :hi hi} physical)]
-                {:lo (min (:lo bounds) (:lo part)) :hi (max (:hi bounds) (:hi part))}))
-            {:lo 9223372036854775807 :hi 0} (columns/pieces col))
-    (ref-range col col)))
+  ;; Reference bounds must not allocate a mask spanning a whole large
+  ;; segment. Each partial reduction is disjoint and owns only its mask.
+  (let [work-rows 1048576]
+    (if (or (sectioned? col) (> (size col) 16777216))
+      (reduce (fn [bounds [lo hi physical]]
+                (loop [start lo best bounds]
+                  (let [end (min hi (+' start (dec work-rows)))
+                        part (ref-range {:lo start :hi end} physical)
+                        best {:lo (min (:lo best) (:lo part))
+                              :hi (max (:hi best) (:hi part))}]
+                    (if (= end hi) best (recur (inc' end) best)))))
+              {:lo 9223372036854775807 :hi 0} (columns/pieces col))
+      (ref-range col col))))
 
 (defn- gather-scalar! [from col to]
   (let [src (cpp/unbox (:* char) (:ptr from))
@@ -363,7 +375,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
   (let [src (cpp/unbox (:* char) (:ptr from))
         allowed (cpp/unbox (:* char) (:ptr to))
         values (cpp/unbox (:* char) (get-in col [:values :ptr]))
-        refs (cpp/+ values (cpp/long (* 4 (- (:lo from) (:lo col)))))
+        refs (cpp/+ values (cpp/long (*' 4 (-' (:lo from) (:lo col)))))
         base (cpp/uint32_t (:lo to))
         limit (cpp/uint32_t limit)
         length (cpp/long (size from))
@@ -417,7 +429,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
       (gather-scalar! from col to))))
 
 (defn gather! [from col to]
-  (if (:pages col)
+  (if (sectioned? col)
     (doseq [[slice physical] (column-slices from col)]
       (gather-dense! slice physical to))
     (gather-dense! from col to)))
@@ -438,7 +450,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
    Finish once after all source blocks have contributed."
   [from col to]
   (let [length (size to)]
-    (if (:pages col)
+    (if (sectioned? col)
       (doseq [[slice physical] (column-slices from col)]
         (mark-references! slice physical (:ptr to) (:lo to) length))
       (mark-references! from col (:ptr to) (:lo to) length))))
@@ -464,7 +476,7 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
 (defn numeric!
   "Filter candidates with known presence. Reuse the mask across physical pages."
   [{:keys [lo hi] :as mask} col low high invert?]
-  (if (:pages col)
+  (if (sectioned? col)
     (doseq [[from through physical] (columns/pieces-between col lo hi)]
       (numeric-interval! mask physical (max lo from) (min hi through) low high invert?))
     (let [start (max lo (:lo col)) end (min hi (:hi col))]

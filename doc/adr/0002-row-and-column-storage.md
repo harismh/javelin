@@ -24,7 +24,10 @@ Offsets count cells, so the difference between consecutive offsets gives
 the number of facts for one entity. The importer rejects duplicate values
 within an entity's set. A missing attribute occupies no cells.
 
-An immutable `JAVELIN-COLUMNS-LE-V1` directory can be mapped directly or
+For large inputs, the importer can split each attribute into
+[segments](0051-segmented-columns.md) with independent widths and pools.
+Both the original `JAVELIN-COLUMNS-LE-V1` directory and a
+`JAVELIN-COLUMNS-SEGMENTS-V1` directory can be mapped directly or
 loaded as [transactional column groups](../../src/javelin/columns/transactional.jank).
 On a transactional column store the base plus entity replacements supply
 the facts. The ordinary connection builds AVE in memory.

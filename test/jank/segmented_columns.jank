@@ -1,0 +1,149 @@
+(ns segmented-columns-test
+  (:include "filesystem")
+  (:require [javelin.core :as d]
+            [javelin.columns :as columns]
+            [javelin.columns.ingest :as ingest]
+            [javelin.columns.io :as io]
+            [javelin.columns.overlay :as overlay]
+            [javelin.lmdb :as lmdb]
+            [javelin.store :as store]))
+
+(def root (first *command-line-args*))
+(def schema {:n {:db/valueType :db.type/long}
+             :s {:db/valueType :db.type/string}
+             :tags {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :refs {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+             :empty {:db/valueType :db.type/double}})
+(defn fails? [f] (try (f) false (catch :default _ true)))
+
+;; Metadata totals must remain wide even when all operands fit in 32 bits.
+(let [base {:columns {:a {:count 1500000000} :b {:count 1200000000}}
+            :attribute-order [:a :b] :state (atom [true 0])}]
+  (assert (= 2700000000
+             (:count (overlay/with-patches base {:schema {}} {:unknown {}}
+                       identity))))
+  (assert (= 2200000000
+             (:a (overlay/attribute-counts base {:a {:page-starts [] :net 700000000}})))))
+(defn facts [db] (d/datoms db :eav))
+(defn check-view! [expected view]
+  (assert (= (facts expected) (facts view)))
+  (doseq [e [1 6 7 8 14 15 16 17 31 32 33 40 45 4294967301]]
+    (assert (= (d/entity expected e) (d/entity view e))))
+  (assert (= (d/q '[:find ?e ?s :where [?e :s ?s]] expected)
+             (d/q '[:find ?e ?s :where [?e :s ?s]] view)))
+  (assert (= (d/q '[:find ?e ?v :where [?e :tags ?v]] expected)
+             (d/q '[:find ?e ?v :where [?e :tags ?v]] view)))
+  (assert (= (d/q '[:find ?e ?v :where [?e :refs ?v]] expected)
+             (d/q '[:find ?e ?v :where [?e :refs ?v]] view))))
+
+(let [rows (vec (concat
+                  (map (fn [e]
+                         {:db/id e :n (- e 20) :s (str "value-" e "-東京")
+                          :tags [(str "tag-" (mod e 3)) (str "😀-" e)]
+                          :refs [1 (+ e 100)]})
+                       (range 1 46))
+                  [{:db/id 4294967301 :n -9223372036854775807 :s "far"
+                    :tags ["far" "😀"] :refs [1 4294967302]}]))
+      directory (str root "/columns")
+      store (str root "/store")
+      checkpoint (str root "/checkpoint")
+      journal (str root "/journal")
+      restored (str root "/restored")]
+  (binding [columns/*segment-bytes* 128 columns/*segment-domain* 7
+            overlay/*block-size* 16]
+    (d/with-conn [source (d/create-conn nil schema)]
+      (d/transact! source rows)
+      (assert (= (count (facts @source)) (d/export-columns! @source directory)))
+      ;; More than 32 attribute/block spool files exercises handle eviction.
+      (assert (not (io/exists? (str directory "/work"))))
+      (let [raw (columns/open-db directory)]
+        (try
+          (assert (:segmented? raw))
+          (assert (> (count (columns/pieces (get-in raw [:columns :s]))) 2))
+          (assert (= (count (facts @source)) (:facts (columns/summary raw))))
+          (doseq [e [1 7 8 14 15 45 4294967301]]
+            (assert (= (:s (d/entity @source e)) (columns/probe raw :s e))))
+          (assert (nil? (columns/probe raw :s 46)))
+          (finally (columns/close-db raw))))
+      (d/with-conn [conn (d/create-conn store schema {:wal? true})]
+        ;; Capture a base before the mapped group exists. The sealed suffix
+        ;; must replay the segment blobs as well as subsequent page rewrites.
+        (d/checkpoint! conn checkpoint)
+        (d/fill-transactional-columns! conn directory (count (facts @source)))
+        (check-view! @source @conn)
+        (d/with-transactional-columns store
+          (fn [pinned]
+            (let [old (facts pinned)]
+              ;; The compacted 16-ID page crosses multiple 7-ID base segments.
+              (d/transact! conn [[:db/add 7 :n 777] [:db/add 8 :s "changed-東京"]
+                                  [:db/retract 15 :tags "tag-0"]
+                                  [:db/add 16 :tags "new"]
+                                  [:db/retract 7 :refs 107]
+                                  [:db/add 8 :refs 4294967301]])
+              (assert (pos? (:pages (d/compact-transactional-columns! conn))))
+              (assert (= old (facts pinned)))
+              (assert (= "value-8-東京" (:s (d/entity pinned 8)))))))
+        (assert (= 777 (:n (d/entity @conn 7))))
+        (assert (= "changed-東京" (:s (d/entity @conn 8))))
+        (assert (= "value-9-東京" (:s (d/entity @conn 9))))
+        (assert (= #{"tag-1" "😀-16" "new"} (:tags (d/entity @conn 16))))
+        (assert (= #{1 108 4294967301} (:refs (d/entity @conn 8))))
+        (d/with-transactional-columns store
+          (fn [view] (check-view! @conn view)))
+        (d/transact! conn [[:db/add 4294967301 :s "later"]])
+        (d/compact-transactional-columns! conn)
+        (d/export-journal! conn checkpoint journal)
+        (d/restore-checkpoint! checkpoint journal restored)
+        (d/with-conn [recovered (d/get-conn restored schema {:wal? true})]
+          (check-view! @conn @recovered)
+          (d/with-transactional-columns restored (fn [view] (check-view! @conn view)))))
+      (d/with-conn [conn (d/get-conn store schema {:wal? true})]
+        (assert (= "later" (:s (d/entity @conn 4294967301))))
+        (assert (= 777 (:n (d/entity @conn 7))))
+        (d/with-transactional-columns store (fn [view] (check-view! @conn view))))
+    ;; The lazy writer preflights map capacity before its atomic admission.
+    ;; Verify the reservation survives reopening and the WAL can replay it.
+    (let [lazy-db (str root "/lazy")
+          lazy-base (str root "/lazy-base")
+          lazy-journal (str root "/lazy-journal")
+          lazy-restored (str root "/lazy-restored")]
+      (d/with-conn [conn (d/create-conn lazy-db schema {:wal? true})]
+        (d/checkpoint! conn lazy-base))
+      (d/fill-columns-lazy! lazy-db schema directory (count (facts @source)) {:wal? true})
+      (let [writer (d/open-column-writer lazy-db)]
+        (try
+          (assert (>= (lmdb/map-size (store/checkpoint-handle writer)) 16777216))
+          (d/transact-columns! writer [[:db/add 7 :n 777]])
+          (d/compact-columns-lazy! writer)
+          (d/export-journal! writer lazy-base lazy-journal)
+          (d/restore-checkpoint! lazy-base lazy-journal lazy-restored)
+          (let [restored (d/open-column-writer lazy-restored)]
+            (try
+              (d/with-transactional-columns lazy-restored
+                (fn [view] (assert (= 777 (:n (d/entity view 7))))))
+              (finally (d/close-column-writer! restored))))
+          (finally (d/close-column-writer! writer)))))
+    ;; A missing physical segment must fail admission without publishing
+    ;; either a header or any of the already staged blobs.
+    (io/remove-file! (str directory "/0.pool"))
+    (let [bad-store (str root "/bad-store")]
+      (d/with-conn [conn (d/create-conn bad-store schema {:wal? true})]
+        (assert (fails? #(d/fill-transactional-columns! conn directory (count (facts @source)))))
+        (assert (= 0 (:revision @conn)))
+        (assert (empty? (facts @conn))))
+      (d/with-conn [conn (d/get-conn bad-store schema {:wal? true})]
+        (assert (= 0 (:revision @conn)))
+        (assert (empty? (facts @conn))))))))
+
+;; A single oversized cell cannot be split across owner segments. Publication
+;; must fail atomically and remove all staging files.
+(let [directory (str root "/oversized")
+      input (str root "/oversized.facts")
+      manifest (str root "/oversized.tsv")]
+  (d/with-conn [source (d/create-conn nil {:s {:db/valueType :db.type/string}})]
+    (d/transact! source [{:db/id 1 :s (apply str (repeat 200 "x"))}])
+    (ingest/write-facts! input manifest (:schema @source) (d/datoms @source :eav))
+    (binding [columns/*segment-bytes* 64 columns/*segment-domain* 7]
+      (assert (fails? #(columns/import! input manifest directory)))
+      (assert (not (io/exists? directory))))))
+(prn :segmented-columns-passed)

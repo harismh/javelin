@@ -124,7 +124,7 @@ bool directory_path(int dir, const char *path) {
                           (>= last-lsn (:through segment 0)))
                      (< end extent)))
               "Journal does not reach the committed position" {})
-    (assoc batch :offset offset :scanned-commits (+ seek-commits scanned-commits)
+    (assoc batch :offset offset :scanned-commits (+' seek-commits scanned-commits)
                  :continuation {:generation generation :origin segment
                                 :offsets (assoc {base offset}
                                            (assoc base :applied-lsn last-lsn :chain chain) end)})))
@@ -147,7 +147,7 @@ bool directory_path(int dir, const char *path) {
       (when (< at end)
         (let [n (min frame/chunk-size (- end at))]
           (file/append-bytes! fd (frame/slice (:ptr mapping) at) n)
-          (recur (+ at n)))))
+          (recur (+' at n)))))
     (cond-> metadata
       (seq opts) (assoc :captured-lsn (:committed state)
                         :caught-up? (= last-lsn (:committed state)))
