@@ -19,7 +19,9 @@ native resources before a fallback runs.
 
 A retained or simulated value keeps its own data. A selective probe can
 stay on AVE. `d/explain` reports the selected plan and, when applicable,
-`:typed-fallback-reason`.
+`:typed-fallback-reason`. [ADR-0049](0049-costed-search-access.md)
+describes decisions deferred until search returns its candidates and
+the optional execution report from `d/explain {:run? true}`.
 
 ## Consequences
 

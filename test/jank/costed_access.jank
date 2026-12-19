@@ -1,0 +1,169 @@
+(ns costed-access-checks
+  (:require [javelin.core :as d]
+            [javelin.columns.delta :as delta]
+            [javelin.query.group-access :as access]
+            [javelin.query.hybrid :as hybrid]))
+
+(def path (first *command-line-args*))
+(def typed {:root/rank {:db/valueType :db.type/long}
+            :root/team {:db/valueType :db.type/ref}
+            :root/genre {:db/valueType :db.type/string}
+            :team/name {:db/valueType :db.type/string}
+            :child/root {:db/valueType :db.type/ref}
+            :child/year {:db/valueType :db.type/long}})
+(def schema (assoc typed :root/doc {:db/valueType :db.type/idoc :db/domain "root"}))
+(def roots
+  (into {} (map (fn [eid] [eid {:db/id eid :root/rank (mod eid 100)
+                               :root/team (+ 2000 (mod eid 4))
+                               :root/genre (str "genre" (mod eid 3))}]))
+        (range 1 1501)))
+(def teams
+  (into {} (map (fn [i] [(+ 2000 i) {:db/id (+ 2000 i) :team/name (if (zero? i) "" (str "队" i))}]))
+        (range 4)))
+(def children
+  (into {} (for [eid (range 1 1501) i (range 2)]
+             (let [id (+ 3000 (* 2 eid) i)]
+               [id {:db/id id :child/root eid :child/year (+ 2000 (mod (+ eid i) 20))}]))))
+(defn tag? [cohort eid]
+  (case cohort :tiny (<= eid 8)
+        :sparse (and (<= eid 1200) (zero? (mod eid 13)))
+        :dense (<= eid 700)
+        :wide (or (= eid 1) (>= eid 4294967296))
+        false))
+(defn document [eid]
+  (into {} (map (fn [cohort] [cohort (tag? cohort eid)])) [:tiny :sparse :dense :wide]))
+(def docs (mapv (fn [eid] {:db/id eid :root/doc (document eid)}) (keys roots)))
+(defn search [cohort] [(list 'idoc-match '$ :root/doc {cohort true}) '[[?e _ _]]])
+
+(defn forward [cohort minimum]
+  {:find '[?e ?rank ?label]
+   :where [(search cohort) '[?e :root/rank ?rank] [(list '>= '?rank minimum)]
+           '[?e :root/team ?t] '[?t :team/name ?label]]})
+
+(defn forward-oracle [rows cohort minimum]
+  (into #{} (keep (fn [[eid {:keys [root/rank root/team]}]]
+                    (when (and (tag? cohort eid) (>= rank minimum))
+                      [eid rank (get-in teams [team :team/name])])))
+        rows))
+
+(defn grouped [cohort filtered?]
+  {:find '[?genre (count ?c)]
+   :where (cond-> [(search cohort) '[?e :root/genre ?genre] '[?c :child/root ?e]]
+            filtered? (into '[[?c :child/year ?year] [(>= ?year 2010)]]))})
+
+(defn group-oracle [rows credits cohort filtered?]
+  (into #{} (frequencies
+              (keep (fn [{:keys [child/root child/year]}]
+                      (when (and (tag? cohort root) (or (not filtered?) (>= year 2010)))
+                        (get-in rows [root :root/genre])))
+                    (vals credits)))))
+
+(defn event [report operation]
+  (last (filter #(= operation (:operation %)) (get-in report [:execution :events]))))
+
+(defn check-forward [db rows cohort minimum]
+  (let [q (forward cohort minimum)
+        expected (forward-oracle rows cohort minimum)
+        trace (volatile! nil)
+        actual (binding [hybrid/*forward-trace* trace] (d/q q db))
+        auto @trace
+        report (d/explain {:run? true} q db)
+        measured (event report :hybrid)]
+    (assert (= expected actual (get-in report [:execution :result])) [cohort minimum expected actual])
+    (doseq [route [:point :typed-id :dense]]
+      (assert (= expected (binding [hybrid/*forward-strategy* route] (d/q q db))) [cohort route]))
+    (assert (= (count expected) ((d/prepare-q db q {:result :count}) db [])))
+    (assert (= (:route auto) (:route measured) (get-in report [:execution :route])) [auto measured])
+    (assert (= (count expected) (:actual-rows measured)))
+    (assert (= 3 (count (:alternatives measured))) measured)
+    (assert (<= 0 (:setup-ns measured) (:elapsed-ns measured)) measured)
+    (assert (= (:planned-route measured)
+               (:route (first (sort-by :estimated-work (remove :reason (:alternatives measured)))))) measured)
+    auto))
+
+(defn check-group [db rows credits cohort filtered?]
+  (let [q (grouped cohort filtered?)
+        expected (group-oracle rows credits cohort filtered?)
+        trace (volatile! nil)
+        actual (binding [access/*trace* trace] (d/q q db))
+        outer (:outer-access @trace)
+        report (d/explain {:run? true} q db)
+        measured (event report :group)]
+    (assert (= expected (set actual) (set (get-in report [:execution :result]))) [cohort filtered? expected actual])
+    (doseq [route [:point :fields]]
+      (assert (= expected (set (binding [access/*group-strategy* route] (d/q q db)))) [cohort filtered? route]))
+    (assert (= (:route outer) (:route measured) (get-in report [:execution :route])) [outer measured])
+    (assert (= (count expected) (:actual-rows measured)))
+    (assert (= 2 (count (:alternatives measured))) measured)
+    (assert (<= 0 (:setup-ns measured) (:elapsed-ns measured)) measured)
+    measured))
+
+(d/with-conn [source (d/create-conn nil typed)]
+  (d/transact! source (vec (concat (vals roots) (vals teams) (vals children))))
+  (d/with-conn [conn (d/create-conn path schema {:wal? true})]
+    (let [dir (str path "-columns")]
+      (d/fill-transactional-columns! conn dir (d/export-columns! @source dir)))
+    (d/transact! conn docs)
+    (let [old @conn
+          tiny (check-forward old roots :tiny 30)
+          sparse (check-forward old roots :sparse 30)
+          dense (check-forward old roots :dense 99)]
+      (assert (= :point-forward (:route tiny)) tiny)
+      (assert (= :typed-id-forward (:route sparse)) sparse)
+      (assert (> (:span sparse) (* 8 (:candidates sparse))) sparse)
+      (assert (= :dense-forward (:route dense)) dense)
+      (assert (= :point-group (:route (check-group old roots children :tiny false))))
+      ;; A relevant dirty root makes a scoped ID gather profitable even
+      ;; when the candidate domain is too sparse for a bounded mask.
+      (d/transact! conn [[:db/add 13 :root/rank 99]])
+      (let [rows (assoc-in roots [13 :root/rank] 99)
+            dirty (check-forward @conn rows :sparse 30)]
+        (assert (= :typed-id-forward (:route dirty)) dirty)
+        (assert (pos? (:changed-owners dirty)) dirty)
+        (assert (= 1 (get-in dirty [:setup-estimate :records])) dirty)
+        (assert (= :scoped (get-in dirty [:setup-estimate :mode])) dirty)
+        ;; Add widely separated replacement-only roots. No dense mask can
+        ;; allocate their span, but the scoped ID gather remains exact.
+        (let [wide [4294967296 4295067296]
+              replacements (mapv (fn [eid] {:db/id eid :root/rank 88 :root/team 2001
+                                             :root/genre "wide" :root/doc (document eid)}) wide)
+              rows (into rows (map (juxt :db/id identity)) replacements)]
+          (d/transact! conn replacements)
+          (let [trace (volatile! nil)
+                q (forward :wide 0)
+                got (binding [hybrid/*forward-strategy* :typed-id hybrid/*forward-trace* trace] (d/q q @conn))]
+            (assert (= (forward-oracle rows :wide 0) got))
+            (assert (= :typed-id-forward (:route @trace)) @trace)
+            (assert (> (:span @trace) 65536) @trace)
+            (assert (= :bounded-mask-unavailable (get-in @trace [:alternatives 2 :reason])) @trace))
+          ;; Many incoming children at one selected parent still support a
+          ;; count-only index lookup. Filtering each child changes the cost.
+          (let [ids (take 1200 (sort (keys children)))
+                credits (reduce #(assoc-in %1 [%2 :child/root] 1) children ids)]
+            (d/transact! conn (mapv #(vector :db/add % :child/root 1) ids))
+            (let [counted (check-group @conn rows credits :tiny false)
+                  filtered (check-group @conn rows credits :tiny true)]
+              (assert (= :point-group (:route counted)) counted)
+              (assert (not= :point-group (:route filtered)) filtered)
+              (assert (> (:estimated-fanout filtered) 1000) filtered)
+              (assert (= :incoming (:direction filtered)) filtered)
+              (assert (< (get-in filtered [:setup-estimate :touched-blocks]) 8) filtered)
+              (assert (> (get-in filtered [:setup-estimate :touched-block-upper-bound]) 1000) filtered)
+              (assert (< (get-in filtered [:setup-estimate :copied-bytes]) 1048576) filtered)
+              (assert (seq (:work filtered)) filtered)
+              (assert (zero? (get-in counted [:work :child-probes])) counted)))
+          ;; A legacy history without scoped coverage retains its guarded
+          ;; point fallback for sparse candidate domains.
+          (with-redefs [delta/record! (fn [_ _ after _] (dissoc after :column-delta))]
+            (d/transact! conn [[:db/add 26 :root/rank 99]]))
+          (let [rows (assoc-in rows [26 :root/rank] 99)
+                trace (volatile! nil)]
+            (assert (= (forward-oracle rows :sparse 30)
+                       (binding [hybrid/*forward-strategy* :typed-id hybrid/*forward-trace* trace]
+                         (d/q (forward :sparse 30) @conn))))
+            (assert (= :point-forward (:route @trace)) @trace)
+            (assert (= :uncovered-small-domain (get-in @trace [:alternatives 1 :reason])) @trace))))
+      (let [report (d/explain {:run? true} (forward :dense 99) old)]
+        (assert (= (forward-oracle roots :dense 99) (get-in report [:execution :result])))
+        (assert (= :generic (get-in report [:execution :route])) report)))))
+(println :costed-access-passed)

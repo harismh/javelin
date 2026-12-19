@@ -1,0 +1,85 @@
+(ns javelin.query.measurement
+  "Scoped execution measurements for opt-in local explanations."
+  (:include "cstdint" "time.h"))
+
+(cpp/raw "
+namespace javelin_measurement {
+inline std::uintptr_t owner() {
+  static thread_local char token;
+  return reinterpret_cast<std::uintptr_t>(&token);
+}
+}
+")
+
+(def ^:dynamic *session* nil)
+(def ^:dynamic *depth* 0)
+
+(defn- owner [] (long (cpp/javelin_measurement.owner)))
+
+(defn nanos []
+  (let [ts (cpp/timespec)]
+    (when-not (zero? (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts)))
+      (throw (ex-info "Cannot read the monotonic clock" {})))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn observing? []
+  (and (some? *session*) (= (:owner *session*) (owner))))
+
+(defn active? []
+  (and (= 1 *depth*) (observing?)))
+
+(defn invoke
+  "Mark a query invocation so nested queries cannot contribute to its report."
+  [f]
+  (if (observing?)
+    (binding [*depth* (inc *depth*)] (f))
+    (f)))
+
+(defn record!
+  "Record owned, immutable operator facts for the current invocation only."
+  [event]
+  (when (active?)
+    (let [events (:events *session*)]
+      (if (< (count @events) 64)
+        (vswap! events conj event)
+        (vswap! (:dropped *session*) inc)))))
+
+(defn selected
+  "Pass through a specialized planner result while recording its route."
+  [route result]
+  (when (and (= :result (first result)) (active?))
+    (record! {:operation :planner :route route}))
+  result)
+
+(defn route! [route & [reason]]
+  (when (active?)
+    (record! (cond-> {:operation :planner :route route}
+               (some? reason) (assoc :fallback-reason reason)))))
+
+(defn run
+  "Execute once with an isolated collector. No database or callback is retained."
+  [f result-size]
+  (let [session {:owner (owner) :events (volatile! []) :dropped (volatile! 0)}
+        start (nanos)
+        value (binding [*session* session *depth* 0] (f))
+        elapsed (- (nanos) start)
+        events @(:events session)
+        planner (last (filter #(= :planner (:operation %)) events))
+        ;; A specialized attempt may decline before the planner selects a
+        ;; different implementation. Keep its event for diagnosis only.
+        operation (case (:route planner) :hybrid :hybrid :grouped-count :group nil)
+        detail (when operation (last (filter #(= operation (:operation %)) events)))
+        route (or (:route detail) (:route planner) :unknown)
+        size (result-size value)
+        plan (assoc (select-keys detail [:alternatives :estimated-rows :candidates :span
+                                         :dirty-owners :setup-estimate :planned-route])
+                    :method route)
+        reason (or (:fallback-reason planner) (:fallback-reason detail))]
+    {:access-path-selected? (not (contains? #{:generic :unknown} route))
+     :preferred-access-plan plan
+     :selected-plan-alternative plan
+     :execution (cond-> {:route route :events events :elapsed-ns elapsed
+                         :result value :result-size size}
+                  (some? (:setup-ns detail)) (assoc :setup-ns (:setup-ns detail))
+                  (some? reason) (assoc :fallback-reason reason)
+                  (pos? @(:dropped session)) (assoc :dropped-events @(:dropped session)))}))

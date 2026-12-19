@@ -3,8 +3,7 @@
             [javelin.int64 :as int64]
             [javelin.query :as query]
             [javelin.query.forward-gather :as gather]
-            [javelin.query.hybrid :as hybrid]
-            [javelin.query.selection :as selection]))
+            [javelin.query.hybrid :as hybrid]))
 
 (def path (first *command-line-args*))
 (def typed {:root/rank {:db/valueType :db.type/long}
@@ -63,10 +62,13 @@
   (doseq [form cases minimum [int64/minimum 0 7]]
     (let [expected (with-redefs [gather/plan (constantly nil)] (d/q form db minimum))
           trace (volatile! nil)
-          actual (binding [hybrid/*forward-trace* trace] (d/q form db minimum))
-          point (with-redefs [selection/domain (constantly nil)] (d/q form db minimum))]
+          actual (binding [hybrid/*forward-strategy* (if (= form small) :point :dense)
+                           hybrid/*forward-trace* trace] (d/q form db minimum))
+          point (binding [hybrid/*forward-strategy* :point] (d/q form db minimum))
+          typed-id (binding [hybrid/*forward-strategy* :typed-id] (d/q form db minimum))]
       (assert (same-result form expected actual) [form minimum expected actual])
       (assert (same-result form expected point) [form minimum expected point])
+      (assert (same-result form expected typed-id) [form minimum expected typed-id])
       (assert (= (count expected) ((d/prepare-q db form {:result :count}) db [minimum]))
               [form minimum expected])
       (when current?
@@ -74,17 +76,17 @@
         (assert (= (if (= form small) :point-forward :dense-forward) (:method @trace)) @trace))))
   (when current?
     (let [trace (volatile! nil)]
-      (binding [hybrid/*forward-trace* trace] (d/q q db 0))
+      (binding [hybrid/*forward-strategy* :dense hybrid/*forward-trace* trace] (d/q q db 0))
       ;; ?unused is existential, ?t remains a reference register but is
       ;; never boxed into an output row.
       (assert (= 4 (:registers @trace)) @trace)
       (assert (= 3 (:output-slots @trace)) @trace)
-      (binding [hybrid/*forward-trace* trace]
-        (with-redefs [selection/domain (constantly nil)] (d/q q db 0)))
+      (binding [hybrid/*forward-strategy* :point hybrid/*forward-trace* trace] (d/q q db 0))
       (assert (= :point-forward (:method @trace)) @trace)
       (assert (zero? (:pushed @trace)) @trace)
-      (assert (= 513 (get-in (d/explain {} (assoc q :limit 7 :offset 3) db 0)
-                             [:selected-plan-alternative :bounded-forward-selection :minimum-candidates])))
+      (assert (= [:point-forward :typed-id-forward :dense-forward]
+                 (get-in (d/explain {} (assoc q :limit 7 :offset 3) db 0)
+                         [:selected-plan-alternative :typed-forward-projection :alternatives])))
       (let [unsupported (add-clauses q '[(identity ?rank) ?extra])]
         (vreset! trace nil)
         (assert (= (d/q q db 0)

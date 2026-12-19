@@ -11,6 +11,7 @@
             [javelin.query.group-count :as group-count]
             [javelin.query.group-plan :as group-plan]
             [javelin.query.hybrid :as hybrid]
+            [javelin.query.measurement :as measurement]
             [javelin.query.pipeline :as pipeline]
             [javelin.query.projection :as projection]
             [javelin.query.reduce-tree :as tree]
@@ -93,6 +94,8 @@
           (assoc (dissoc query :with) :find (vec (distinct (cons variable with)))))))))
 
 (defn- generic-query [mode count? form inputs source reason]
+  (when (and (= mode :execute) (measurement/active?))
+    (measurement/route! :generic reason))
   (let [inputs (query/map-sources form source inputs)]
     (case mode
       :explain (with-fallback (apply query/explain (if count? {:result :count} {}) form inputs) reason)
@@ -142,7 +145,8 @@
         args (next inputs)]
     (if-let [indexed (when-not count? (projection/plan database form args))]
       (if (= mode :execute)
-        (let [rows (projection/execute indexed database args)]
+        (let [_ (when (measurement/active?) (measurement/route! :indexed-projection))
+              rows (projection/execute indexed database args)]
           (if (and (nil? rows) (= :ave-range (:method indexed)))
             (generic-query mode count? form inputs source :range-unavailable)
             rows))
@@ -154,18 +158,23 @@
           (if (= mode :explain) result (when (pos? result) result)))
         (let [template (if (= :auto binder) :auto (::template binder))
               binder (if (::template binder) (::binder binder) binder)
-              specialized (or (cyclic/dispatch mode count? form inputs)
-                              (filtered-sum/dispatch mode count? form inputs)
-                              (group-count/dispatch mode count? form inputs binder source))
+              specialized (or (measurement/selected :cyclic (cyclic/dispatch mode count? form inputs))
+                              (measurement/selected :filtered-sum (filtered-sum/dispatch mode count? form inputs))
+                              (measurement/selected :grouped-count
+                                (group-count/dispatch mode count? form inputs binder source)))
               ;; A single-count reducer can reject a valid mixed aggregate.
               ;; Keep successful kernels and try composition before falling back.
               [status result] (if (= :result (first specialized)) specialized
-                                (or (pipeline/dispatch mode count? form inputs template)
+                                (or (measurement/selected :pipeline (pipeline/dispatch mode count? form inputs template))
                                     specialized))]
           (cond
             (= status :result) result
             (= status :fallback) (generic-query mode count? form inputs source result)
             :else (if-let [plan (hybrid/plan database form inputs source)]
-                    (hybrid/run mode count? database plan
-                      #(generic-query mode count? form inputs source %))
-                    (dispatch-other mode count? form inputs (when-not (map? binder) binder) source))))))))
+                    (do
+                      (when (and (= mode :execute) (measurement/active?)) (measurement/route! :hybrid))
+                      (hybrid/run mode count? database plan
+                        #(generic-query mode count? form inputs source %)))
+                    (do
+                      (when (and (= mode :execute) (measurement/active?)) (measurement/route! :columns))
+                      (dispatch-other mode count? form inputs (when-not (map? binder) binder) source)))))))))

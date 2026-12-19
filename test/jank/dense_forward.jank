@@ -60,11 +60,12 @@
 (defn check [db live?]
   (doseq [form [forward reversed] minimum [0 3 7 10]]
     (let [trace (volatile! nil)
-          expected (with-redefs [selection/domain (constantly nil)]
-                     (binding [hybrid/*selection-trace* trace] (d/q form db minimum)))
+          expected (binding [hybrid/*forward-strategy* :point hybrid/*selection-trace* trace]
+                     (d/q form db minimum))
           prepared (d/prepare-q db form)
           _ (assert (nil? @trace) @trace)
-          actual (binding [hybrid/*selection-trace* trace] (prepared db [minimum]))]
+          actual (binding [hybrid/*forward-strategy* :dense hybrid/*selection-trace* trace]
+                   (prepared db [minimum]))]
       (assert (= expected actual) [minimum expected actual])
       (assert (= (count expected) ((d/prepare-q db form {:result :count}) db [minimum])))
       (when (and live? (< minimum 10))
@@ -72,7 +73,7 @@
         (assert (pos? (:pushed @trace)) @trace))))
   (doseq [form [(assoc (query/sections forward) :limit 7 :offset 3)
                 (dissoc (query/sections forward) :order-by)]]
-    (assert (= (frequencies (with-redefs [selection/domain (constantly nil)] (d/q form db 4)))
+    (assert (= (frequencies (binding [hybrid/*forward-strategy* :point] (d/q form db 4)))
                (frequencies (d/q form db 4))))))
 
 (d/with-conn [source (d/create-conn nil typed)]
@@ -97,8 +98,9 @@
                                        (assoc clause 0 (list 'idoc-match '$ :root/doc {:small true})) clause)) %))]
           (assert (= (d/q small (general old) 3) (d/q small old 3))))
         (let [trace (volatile! nil)]
-          (assert (= (with-redefs [selection/domain (constantly nil)] (d/q cohort old 3))
-                     (binding [hybrid/*selection-trace* trace] (d/q cohort old 3))))
+          (assert (= (binding [hybrid/*forward-strategy* :point] (d/q cohort old 3))
+                     (binding [hybrid/*forward-strategy* :dense hybrid/*selection-trace* trace]
+                       (d/q cohort old 3))))
           ;; Search-only writes leave these root attributes covered.
           (assert (= :dense-forward (:method @trace)) @trace))
         (check old true)
@@ -113,8 +115,9 @@
         (with-redefs [delta/record! (fn [_ _ after _] (dissoc after :column-delta))]
           (d/transact! conn [[:db/add (+ base 800) :root/rank 99]]))
         (let [db @conn trace (volatile! nil)]
-          (assert (= (with-redefs [selection/domain (constantly nil)] (d/q cohort db 3))
-                     (binding [hybrid/*selection-trace* trace] (d/q cohort db 3))))
+          (assert (= (binding [hybrid/*forward-strategy* :point] (d/q cohort db 3))
+                     (binding [hybrid/*forward-strategy* :dense hybrid/*selection-trace* trace]
+                       (d/q cohort db 3))))
           (assert (nil? @trace) @trace))))))
 (assert (nil? (selection/domain nil #{0 9223372036854775807})))
 (assert (nil? (selection/domain nil (set (map #(* 1000 %) (range 1000))))))

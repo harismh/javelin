@@ -13,6 +13,7 @@
             [javelin.query.count-tree :as count-tree]
             [javelin.query.expression :as expr]
             [javelin.query.group-plan :as group-plan]
+            [javelin.query.measurement :as measurement]
             [javelin.query.planner :as planner]
             [javelin.remote-client :as remote]
             [javelin.replica :as replica]
@@ -440,7 +441,9 @@
 (defn- plan-query [mode count? form inputs binder]
   (let [database (first inputs)]
     (when (db? database) (checked database))
-    (planner/dispatch mode count? form inputs binder source)))
+    (if (measurement/observing?)
+      (measurement/invoke #(planner/dispatch mode count? form inputs binder source))
+      (planner/dispatch mode count? form inputs binder source))))
 
 (defn q [form & inputs]
   (if (remote/view? (first inputs))
@@ -460,15 +463,40 @@
         (throw (ex-info "Runtime compilation requires a dynamic jank runtime" {})))
     :else (throw (ex-info "Unsupported prepared query options" {:options options}))))
 
-(defn explain [options form & inputs]
-  (if (remote/view? (first inputs))
-    (remote/call! (first inputs) :explain options form (vec (rest inputs)))
+(defn- result-size [form count? value]
+  (let [find (:find (query/sections form))]
     (cond
-      (or (= :count (:result options)) (= {:compile :jit} options))
-      (binding [count-tree/*compiler* (count-compiler form options)]
-        (plan-query :explain (= :count (:result options)) form inputs :auto))
-      (= {} options) (plan-query :explain false form inputs :auto)
-      :else (throw (ex-info "Unsupported explain options" {:options options})))))
+      count? value
+      (= '. (peek (vec find))) (if (nil? value) 0 1)
+      (and (= 1 (count find)) (vector? (first find))
+           (not= '... (peek (first find)))) (if (nil? value) 0 1)
+      :else (count value))))
+
+(defn explain
+  "Describe a query plan. With {:run? true}, execute once locally and include
+   the result and measured execution facts. The option can accompany :result
+   :count and :compile :jit."
+  [options form & inputs]
+  (when-not (map? options)
+    (throw (ex-info "Expected explain options" {:options options})))
+  (when (and (contains? options :run?) (not (boolean? (:run? options))))
+    (throw (ex-info "Expected a boolean :run? option" {:options options})))
+  (let [run? (:run? options)
+        options (dissoc options :run?)]
+    (when (and run? (remote/view? (first inputs)))
+      (throw (ex-info "Measured explain requires a local database" {})))
+    (if (remote/view? (first inputs))
+      (remote/call! (first inputs) :explain options form (vec (rest inputs)))
+      (let [count? (= :count (:result options))
+            compiler (when (seq options) (count-compiler form options))
+            execute (fn [mode]
+                      (if compiler
+                        (binding [count-tree/*compiler* compiler]
+                          (plan-query mode count? form inputs :auto))
+                        (plan-query mode count? form inputs :auto)))]
+        (if run?
+          (measurement/run #(execute :execute) #(result-size form count? %))
+          (execute :explain))))))
 
 (defn- prepared-source [database conn point?]
   ;; A following query needs the connection and any scope checks, not the

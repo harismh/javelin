@@ -2,14 +2,22 @@
   "Select incoming reference probes independently for each direct root leaf."
   (:require [clojure.set :as set]
             [javelin.columns :as columns]
+            [javelin.query.access-cost :as cost]
             [javelin.query.block-counts :as blocks]
             [javelin.query.postings :as postings]
-            [javelin.query.probe-leaf :as probe]))
+            [javelin.query.probe-leaf :as probe]
+            [javelin.query.selection :as selection]))
 
 ;; Internal controls for differential tests and the crossover benchmark.
 ;; Neither the trace nor the compiled branch cache retains postings or IDs.
 (def ^:dynamic *strategy* :auto)
+(def ^:dynamic *group-strategy* :auto)
 (def ^:dynamic *trace* nil)
+(def ^:dynamic *execution-report* nil)
+
+(defn report! [report]
+  (when *trace* (vreset! *trace* report))
+  (when *execution-report* (vreset! *execution-report* report)))
 
 ;; Approximate costs in sequential reference rows. With a mapped index
 ;; a filtered probe looks up the range twice, first to estimate fan-out
@@ -107,6 +115,64 @@
   {:root-access (dissoc selection :ids)
    :leaf-access [{:reference reference :method :point-probe}]})
 
+(defn- bounded-fanout [index ids limit]
+  (reduce (fn [n eid]
+            (let [n (+' n ((:estimate index) eid))]
+              (if (> n limit) (reduced n) n))) 0 ids))
+
+(defn group-choice
+  "Cost the two outer group access scopes. The field estimate uses the
+   incoming leaf's existing index-versus-scan crossover and the relevant
+   immutable overlay work. Fan-out limits remain hard point constraints."
+  [db {:keys [root tree group-fields attrs]} selection reference index child-limit filtered-limit]
+  (let [[child _ _] (first (:edges tree))
+        root-attrs (get-in tree [:nodes root :attrs])
+        child-node (get-in tree [:nodes child])
+        child-attrs (:attrs child-node)
+        count-only? (probe/count-only? child-node reference)
+        limit (if count-only? child-limit filtered-limit)
+        ids (:ids selection)
+        n (count ids)
+        fanout (bounded-fanout index ids limit)
+        bounded? (<= fanout limit)
+        setup (cost/field-setup db attrs)
+        roots (cost/owner-probes setup root-attrs n true)
+        children (cost/owner-probes setup child-attrs (if count-only? 0 fanout) false)
+        point-work (+' cost/base-lease-work
+                       (*' n (+' 3000 (*' 900 (count root-attrs)) (*' 200 (count group-fields))))
+                       (if count-only? 0 (*' fanout (+' 1500 (*' 900 (count child-attrs)))))
+                       (:estimated-work roots) (:estimated-work children))
+        rows (or (get-in setup [:populations reference]) 0)
+        seek (if (= :vae (:kind index)) 4 (if count-only? 9 24))
+        index-work (+' (*' n seek) (if count-only? 0 (*' child-cost fanout)))
+        scan? (or (>= index-work rows)
+                  (> n (if count-only? max-vae-counts max-probes)))
+        dense? (and scan? (some? (selection/domain db ids)))
+        field-work (+' cost/base-lease-work 90000 (:estimated-work setup)
+                       (if scan?
+                         (+' (*' n (if dense? 600 2000))
+                             (*' rows (if dense? (+' 50 (*' 20 (count child-attrs))) 300)))
+                         (+' (*' n 4300) (if count-only? 0 (*' fanout 4200)))))
+        alternatives [(cond-> {:route :point-group :estimated-work point-work}
+                        (not bounded?) (assoc :reason :fanout-limit))
+                      {:route :typed-fields-group :estimated-work field-work
+                       :leaf-estimate (if scan? :block-scan :index-probe)}]
+        group-bound (reduce (fn [bound field]
+                              (min n (*' bound (if-let [values (get-in db [:ave field])]
+                                                (count values) n))))
+                            1 group-fields)
+        route (cond
+                (or (not bounded?) (= :scan *strategy*) (= :fields *group-strategy*)) :typed-fields-group
+                (= :point *group-strategy*) :point-group
+                (<= point-work field-work) :point-group
+                :else :typed-fields-group)]
+    {:route route :alternatives alternatives :candidates n :direction :incoming :work-unit :estimated-ns
+     :estimated-rows group-bound :estimated-rows-upper-bound? true
+     :reference reference :count-only? count-only? :estimated-fanout fanout
+     :fanout-bounded? bounded? :fanout-limit limit :index-work index-work
+     :setup-estimate setup :dirty-owners (+' (:dirty-owners roots) (:dirty-owners children))
+     :changed-owners (+' (:changed-owners roots) (:changed-owners children))}))
+
 (defn dense-report [access {:keys [domain scan-rows] :as physical}]
   (-> (:report access)
       (assoc-in [:root-access :bitmap-span] (inc (-' (:hi domain) (:lo domain))))
@@ -129,20 +195,30 @@
 
 (defn- choose [db {:keys [ids deferred? source]} {:keys [reason parent-limit reference
                                                           count-only? seek-cost scan-rows] :as opt}]
-  (let [scan (assoc opt :method :block-scan)]
+  (let [scan (assoc opt :method :block-scan :direction :incoming :work-unit :reference-rows)
+        blocked (fn [reason]
+                  (assoc scan :reason reason
+                         :alternatives [{:route :index-probe :reason reason
+                                         :estimated-work (when (and ids seek-cost) (*' (count ids) seek-cost))
+                                         :lower-bound? true}
+                                        {:route :block-scan :estimated-work scan-rows}]))]
     (cond
-      reason [scan nil]
+      reason [(blocked reason) nil]
       deferred? [(assoc opt :method :adaptive) nil]
-      (= source :all) [(assoc scan :reason :unrestricted-root) nil]
-      (or (nil? ids) (> (count ids) parent-limit)) [(assoc scan :reason :many-parents) nil]
+      (= source :all) [(blocked :unrestricted-root) nil]
+      (or (nil? ids) (> (count ids) parent-limit)) [(blocked :many-parents) nil]
       (empty? ids) [(assoc opt :method :empty) nil]
       :else
       (if-let [index (postings/open-index db reference)]
         (let [work (weighted-work index ids seek-cost count-only? scan-rows)]
           (if (or (= *strategy* :probe) (< work scan-rows))
-            [(assoc opt :method :index-probe :probe-cost work) index]
-            [(assoc scan :reason :probe-cost :probe-cost-lower-bound work) nil]))
-        [(assoc scan :reason :index-unavailable) nil]))))
+            [(assoc opt :method :index-probe :probe-cost work :direction :incoming :work-unit :reference-rows
+                        :alternatives [{:route :index-probe :estimated-work work}
+                                       {:route :block-scan :estimated-work scan-rows}]) index]
+            [(assoc scan :reason :probe-cost :probe-cost-lower-bound work :direction :incoming :work-unit :reference-rows
+                         :alternatives [{:route :index-probe :estimated-work work :lower-bound? true}
+                                        {:route :block-scan :estimated-work scan-rows}]) nil]))
+        [(blocked :index-unavailable) nil]))))
 
 (defn plan
   "Plan against one pinned database value. Explain never executes a search
@@ -155,7 +231,7 @@
         report {:root-access (assoc (dissoc selection :ids) :parent-limit limit)
                 :leaf-access (mapv first choices)}
         indexes (into {} (keep (fn [[desc idx]] (when idx [(:leaf desc) idx]))) choices)]
-    (when (and *trace* (not explain?)) (vreset! *trace* report))
+    (when-not explain? (report! report))
     {:report report :indexes indexes :ids (:ids selection)
      :tree (cond-> tree
              (:rows selection) (assoc :root-scan-rows (:rows selection))

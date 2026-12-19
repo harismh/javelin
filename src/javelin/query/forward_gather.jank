@@ -5,6 +5,19 @@
             [javelin.query.expression :as expr]
             [javelin.query.fused-rows :as fused]))
 
+(defn- native-checks [entity instructions checks]
+  ;; Apply a pure comparison as soon as its operands are bound. The mask
+  ;; producer already checked these comparisons, so only the ID gather
+  ;; needs the native test instructions.
+  (loop [pending instructions bound #{entity} checks checks output []]
+    (if-let [[[e a term :as step] _ match?] (first pending)]
+      (let [bound (if (expr/variable? term) (conj bound term) bound)
+            ready? #(every? bound (expr/variables %))
+            ready (filterv ready? checks)]
+        (recur (next pending) bound (remove ready? checks)
+               (conj output [step ready match?])))
+      output)))
+
 (defn plan
   [db entity steps checks q]
   (let [refs (set (concat [entity] (:find q) (:with q)))
@@ -35,6 +48,7 @@
         (when (every? (set variables) refs)
           {:variables (filterv refs variables) :basis #{entity}
            :registers variables :checks checks
+           :id-steps (native-checks entity instructions checks)
            :native {:variables variables :types types :root entity
                     :anchor (second (first steps)) :steps instructions :schema schema}})))))
 
@@ -85,3 +99,8 @@
   "Gather live slots via the native typed register engine for selected roots."
   [db {:keys [variables native]} visit! emit!]
   (fused/produce-selected! db native variables visit! emit!))
+
+(defn produce-ids!
+  "Gather slots using a scoped typed field view and individual candidate IDs."
+  [db {:keys [variables native id-steps]} visit! emit!]
+  (fused/produce-selected! db (assoc native :steps id-steps) variables visit! emit!))

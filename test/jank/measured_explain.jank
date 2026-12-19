@@ -1,0 +1,114 @@
+(ns measured-explain-checks
+  (:require [javelin.core :as d]
+            [javelin.query.measurement :as measurement]
+            [javelin.remote-client :as remote]))
+
+(defn fails? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(def schema {:title {:db/valueType :db.type/string
+                     :db/fulltext true :db.fulltext/autoDomain true}
+             :score {:db/valueType :db.type/long}})
+(def search-form
+  '[:find ?e :in $ ?term
+    :where [(fulltext $ :title ?term {:top 10}) [[?e _ _]]]])
+(def point-form '[:find ?e :where [?e :title "Night Train"]])
+(def callback-form '[:find ?v :in $ ?f ?v :where [(?f ?v)]])
+
+(defn check-result [db form args options]
+  (let [report (apply d/explain (assoc options :run? true) form db args)
+        execution (:execution report)
+        expected (if (= :count (:result options))
+                   ((d/prepare-q db form {:result :count}) db (vec args))
+                   (apply d/q form db args))]
+    (assert (= expected (:result execution)) [form expected execution])
+    (assert (integer? (:elapsed-ns execution)))
+    (assert (<= 0 (:elapsed-ns execution)))
+    (assert (keyword? (:route execution)) execution)
+    (assert (vector? (:events execution)))
+    report))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn [{:db/id 1 :title "Night Train" :score 10}
+                     {:db/id 2 :title "Night Train" :score 20}
+                     {:db/id 3 :title "Daylight" :score 30}])
+  (let [old @conn]
+    (d/transact! conn [[:db/add 2 :title "Daylight"]])
+    (let [report (check-result old search-form ["Night Train"] {})]
+      (assert (= 2 (get-in report [:execution :result-size])))
+      (assert (= #{[1] [2]} (get-in report [:execution :result]))))
+    (assert (= 1 (get-in (check-result @conn search-form ["Night Train"] {})
+                        [:execution :result-size])))
+    (assert (= 2 (get-in (check-result old search-form ["Night Train"] {:result :count})
+                        [:execution :result-size])))
+    (doseq [[form size]
+            [['[:find ?e . :where [?e :score 10]] 1]
+             ['[:find ?e . :where [?e :score 999]] 0]
+             ['[:find [?e ?s] :where [?e :score ?s] [?e :score 10]] 1]
+             ['[:find [?e ...] :where [?e :score ?s]] 3]
+             ['[:find ?e ?s :where [?e :score ?s]] 3]]]
+      (assert (= size (get-in (check-result old form [] {}) [:execution :result-size])) form))
+    (let [calls (atom 0)
+          inner (atom nil)
+          callback (fn [v]
+                     (swap! calls inc)
+                     (d/q point-form old)
+                     (reset! inner (d/explain {:run? true} point-form old))
+                     true)]
+      (assert (= (d/explain {} callback-form old callback 7)
+                 (d/explain {:run? false} callback-form old callback 7)))
+      (assert (zero? @calls))
+      (let [report (d/explain {:run? true} callback-form old callback 7)
+            events (get-in report [:execution :events])]
+        (assert (= 1 @calls))
+        (assert (= #{[7]} (get-in report [:execution :result])))
+        (assert (= 1 (get-in report [:execution :result-size])))
+        (assert (= :generic (get-in report [:execution :route])))
+        (assert (some? (get-in report [:execution :fallback-reason])))
+        (assert (some? (get-in @inner [:execution :result])))
+        (assert (not-any? #(= :indexed-projection (:route %)) events) events)))
+    (let [callback (fn [_]
+                     (let [session measurement/*session*]
+                       @(future
+                          (binding [measurement/*session* session measurement/*depth* 1]
+                            (assert (not (measurement/active?)))
+                            (measurement/record! {:operation :foreign :route :foreign})
+                            (d/q point-form old))))
+                     true)
+          report (d/explain {:run? true} callback-form old callback 1)]
+      (assert (not-any? #(= :foreign (:route %)) (get-in report [:execution :events]))))
+    (assert (fails? #(d/explain {:run? :yes} point-form old)))
+    (assert (fails? #(d/explain {:run? true :unknown true} point-form old)))
+    (let [called (atom false)]
+      (with-redefs [remote/view? (constantly true)
+                    remote/call! (fn [& _] (reset! called true))]
+        (assert (fails? #(d/explain {:run? true} point-form old)))
+        (assert (false? @called))))
+    (assert (fails? #(d/explain {:run? true} callback-form old
+                               (fn [_] (throw (ex-info "Callback failed" {}))) 7)))
+    (assert (not (measurement/observing?)))
+    (check-result old search-form ["Night Train"] {})))
+(let [dir (str (first *command-line-args*) "/columns")
+      schema {:region {:db/valueType :db.type/string}
+              :value {:db/valueType :db.type/long}}
+      form '[:find ?region (sum ?v) (count ?e)
+             :where [?e :region ?region] [?e :value ?v]]]
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (d/transact! conn [{:db/id 1 :region "east" :value 2}
+                       {:db/id 2 :region "east" :value 3}
+                       {:db/id 3 :region "west" :value 7}])
+    (d/export-columns! @conn dir)
+    (let [db (d/open-column-db dir)]
+      (try
+        (let [report (d/explain {:run? true} form db)
+              execution (:execution report)
+              events (:events execution)]
+          (assert (= (d/q form db) (:result execution)))
+          (assert (some #(and (= :group (:operation %))
+                              (= :generic (:route %))
+                              (= :unsupported-group-projection (:fallback-reason %))) events) events)
+          (assert (= :pipeline (:route execution)) execution)
+          (assert (= :pipeline (get-in report [:selected-plan-alternative :method])) report)
+          (assert (nil? (:fallback-reason execution)) execution))
+        (finally (d/close-db db))))))
+(println :measured-explain-passed)

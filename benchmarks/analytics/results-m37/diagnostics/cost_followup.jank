@@ -1,0 +1,30 @@
+(ns cost-followup
+  "Recheck the four noisy controls on an idle machine and fresh fixtures."
+  (:require [cost-crossover :as forward]
+            [group-crossover :as grouped]
+            [unified-search :as w]
+            [javelin.core :as d]))
+
+(defn -main [path]
+  (let [data (forward/fixture)]
+    (d/with-conn [conn (d/create-conn (str path "-forward") w/schema w/options)]
+      (w/ingest! conn (str path "-forward") 5000 data)
+      (let [[edits updated] (w/updates 5000 data)]
+        (d/transact! conn edits)
+        (forward/sample! @conn updated :fixed-edit [:compact 5000 30] 12)
+        (forward/sample! @conn updated :fixed-edit [:scattered 1024 30] 12)
+        (d/transact! conn [[:db/add 5003 :studio/name "edited studio"]])
+        (forward/sample! @conn (assoc-in updated [:studios 5003 :studio/name] "edited studio")
+                         :pooled-edit [:compact 384 30] 12)))
+    (d/with-conn [conn (d/create-conn (str path "-group") w/schema w/options)]
+      (w/ingest! conn (str path "-group") 5000 data)
+      (let [[edits updated] (w/updates 5000 data)]
+        (d/transact! conn edits)
+        (d/transact! conn [[:db/add 10 :movie/genre "edited"]])
+        (let [updated (assoc-in updated [:movies 10 :movie/genre] "edited")]
+          (grouped/observe! @conn updated :root-edit 384 true 12)
+          (let [ids (take 1400 (sort (keys (:credits updated))))
+                updated (reduce #(assoc-in %1 [:credits %2 :credit/movie] 1) updated ids)]
+            (d/transact! conn (mapv #(vector :db/add % :credit/movie 1) ids))
+            (grouped/observe! @conn updated :high-fanout 384 true 12))))))
+  (w/emit {:phase :passed}))

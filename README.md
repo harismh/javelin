@@ -74,6 +74,11 @@ The analytics workload combines TPC-H Q1 and Q3 with three graph traversals
 on LDBC SNB data. YCSB C shows the mean of two runs returning ten fields per read.
 YCSB A shows the range of two runs with [different sync policies](benchmarks/ycsb/sync.md#what-each-engine-syncs).
 
+The [M34–M37 benchmark report](benchmarks/analytics/M34-M37.md)
+compares four Javelin revisions with Datalevin on the same 19 queries.
+It separates document and text queries from vector search and shows
+how the cost of a join changes after a transaction.
+
 ## Run locally
 
 From the repository root on Apple silicon with the macOS command line tools
@@ -224,6 +229,16 @@ execution. Use a scalar count when only the number of results is needed.
 The planner starts with the title index. Once it knows the film ID,
 it can look up the matching credits and read their names.
 
+Use `(d/explain {} …)` to inspect a plan without executing the query.
+To see which route a local query actually took, pass `:run? true`.
+This runs the query once and includes its result in the report.
+
+```clojure
+(def run (:execution (d/explain {:run? true} cast-of after "Night Train")))
+(:result-size run)  ;; 2
+(select-keys run [:route :elapsed-ns :events])
+```
+
 To preview an edit without writing to the store, pass the facts to `d/db-with`.
 It returns another database value.
 
@@ -338,7 +353,10 @@ for transactional edits.
 
 ### Reading columns after a transaction
 
-An edit records the changed entity. For eligible integers and references,
+An edit records the changed entity. The [change manifest](doc/adr/0047-attribute-coverage.md)
+tracks which attributes have changed since import or compaction.
+Updating a movie's document can leave its rating and studio columns
+untouched. For eligible integers and references,
 the writer also records a [cell delta](src/javelin/columns/delta.jank).
 When a reader opens a view, it borrows untouched ranges and builds
 [private pages](src/javelin/columns/overlay.jank) for the ranges that

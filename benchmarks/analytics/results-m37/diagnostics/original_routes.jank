@@ -1,0 +1,29 @@
+(ns original-routes
+  "Independently verify measured route reports on the original scored workload."
+  (:require [unified-search :as w]
+            [javelin.core :as d]))
+
+(defn observe! [db data phase]
+  (doseq [item w/scenarios]
+    (let [report (d/explain {:run? true} (:query item) db)
+          execution (:execution report)
+          expected (w/expected data item)
+          actual (set (:result execution))]
+      (w/check expected actual [phase (:name item) :measured])
+      (assert (= (count expected) (:result-size execution)))
+      (w/emit (assoc (select-keys execution [:route :result-size :elapsed-ns :setup-ns :events
+                                            :fallback-reason])
+                     :phase phase :shape (:name item))))))
+
+(defn -main [path]
+  (let [oracle (deref #'w/oracle-state)
+        data (oracle (w/fixture 5000))]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path 5000 data)
+      (let [sealed @conn [edits updated] (w/updates 5000 data)]
+        (observe! sealed data :sealed)
+        (d/transact! conn edits)
+        (observe! @conn (oracle updated) :updated)
+        (doseq [item w/scenarios]
+          (w/check (w/expected data item) (w/actual sealed (:query item)) [:retained (:name item)])))))
+  (w/emit {:phase :passed :rows 5000}))

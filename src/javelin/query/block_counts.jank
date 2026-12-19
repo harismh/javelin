@@ -12,6 +12,7 @@
 (def ^:private max-scanned-rows 67108864)
 (def limits {:live-entries max-live-entries :candidate-ids max-live-entries
              :scanned-rows max-scanned-rows})
+(def ^:dynamic *work-trace* nil)
 
 (defn fallback?
   "Whether an exception requests ordinary query evaluation."
@@ -224,4 +225,5 @@
     (subtree! {:db db :nodes nodes :adjacency graph :budget (volatile! 0)
                :charge! charge! :leaf! leaf!}
               root nil candidates emit!)
+    (when *work-trace* (vreset! *work-trace* {:charged-rows @work}))
     true))

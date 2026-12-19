@@ -884,6 +884,29 @@ points and typed reads after a transaction remains important.
 See [ADR-0048](doc/adr/0048-search-relations.md) and the
 [M36 study](benchmarks/analytics/M36.md).
 
+## M37 Costed search access and measured explain
+
+Choose how to read a set of search matches once their IDs are known.
+A forward join can probe a few entities, gather typed values by ID or
+filter a dense interval. For an incoming join, count directly from
+the index when possible and account for the cost of reading children
+when a predicate needs their values. Check snapshot eligibility and
+memory limits independently of the cost estimate.
+
+Use `d/explain {:run? true}` on a local query to see the completed
+route, elapsed time, result and available operator measurements.
+The default explanation still describes the plan without running it.
+
+On 5,000 films, the selective forward join took 0.984 ms, down from
+1.645 ms in M36. After the mixed transaction it fell from 7.693 to
+1.123 ms. A second run confirmed the improvement and a smaller
+regression in ranked grouping. Broad grouping still consumed 48% of
+the total time for one call to each of the 14 non-vector queries.
+
+See [ADR-0049](doc/adr/0049-costed-search-access.md), the
+[M37 study](benchmarks/analytics/M37.md) and the
+[M34–M37 benchmark report](benchmarks/analytics/M34-M37.md).
+
 ## How to evaluate a change
 
 Use the same workload, output contract, durability and validation on

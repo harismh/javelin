@@ -1,0 +1,54 @@
+(ns group-crossover
+  "Compare incoming leaf reduction costs under exact reference fan-out."
+  (:require [cost-crossover :as c]
+            [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.query.group-access :as access]))
+
+(def cohorts [16 64 128 256 384 512])
+(defn form [n filtered?]
+  {:find '[?genre (count ?c)]
+   :where (into [[(list 'idoc-match '$ :movie/doc {(c/tag :compact n) true}) '[[?e _ _]]]]
+                (if filtered? w/filtered-groups w/groups))})
+
+(defn oracle [data n filtered?]
+  (into #{} (frequencies (keep (fn [{:keys [credit/movie credit/year]}]
+                               (when (and (<= movie n) (or (not filtered?) (>= year 2005)))
+                                 (get-in data [:movies movie :movie/genre])))
+                             (vals (:credits data))))))
+
+(defn observe! [db data phase n filtered? iterations]
+  (let [q (form n filtered?)
+        expected (oracle data n filtered?)
+        routes [:point :fields :auto]]
+    (doseq [route routes]
+      (let [trace (volatile! nil)
+            got (binding [access/*group-strategy* route access/*trace* trace] (w/actual db q))]
+        (w/check expected got [phase n filtered? route :warm])
+        (w/emit {:phase phase :candidates n :filtered? filtered? :route route :trace @trace})))
+    (dotimes [i iterations]
+      (doseq [route (concat (drop (mod i 3) routes) (take (mod i 3) routes))]
+        (let [[got ns] (binding [access/*group-strategy* route] (w/measure #(w/actual db q)))]
+          (w/check expected got [phase n filtered? route i])
+          (w/emit {:phase phase :candidates n :filtered? filtered? :route route :iteration i :ns ns}))))))
+(defn phase! [db data phase iterations]
+  (doseq [n cohorts filtered? [false true]] (observe! db data phase n filtered? iterations)))
+
+(defn -main [path samples]
+  (let [data (c/fixture)
+        iterations (parse-long samples)]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path 5000 data)
+      (let [sealed @conn [edits updated] (w/updates 5000 data)]
+        (phase! sealed data :sealed iterations)
+        (d/transact! conn edits)
+        (phase! @conn updated :child-edit iterations)
+        (d/transact! conn [[:db/add 10 :movie/genre "edited"]])
+        (let [updated (assoc-in updated [:movies 10 :movie/genre] "edited")]
+          (phase! @conn updated :root-edit iterations)
+          (let [ids (take 1400 (sort (keys (:credits updated))))
+                updated (reduce #(assoc-in %1 [:credits %2 :credit/movie] 1) updated ids)]
+            (d/transact! conn (mapv #(vector :db/add % :credit/movie 1) ids))
+            (phase! @conn updated :high-fanout iterations)))
+        (w/check (oracle data 384 true) (w/actual sealed (form 384 true)) [:retained]))))
+  (w/emit {:phase :passed}))

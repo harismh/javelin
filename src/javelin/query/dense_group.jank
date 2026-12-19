@@ -83,6 +83,9 @@
       (columns/with-read db
         #(selection/select! db root-node (:lo domain) (:hi domain) (:ids domain)
            (fn [root]
+             (when blocks/*work-trace*
+               (vreset! blocks/*work-trace* {:root-span (masks/size root)
+                                             :leaf-scanned-rows 0}))
              (when (masks/nonempty? root)
                (let [p (cpp/calloc (cpp/size_t (masks/size root)) 8)]
                  (when (cpp/== p cpp/nullptr)
@@ -90,6 +93,8 @@
                  (let [weights (cpp/box (cpp/cast (:* uint64_t) p))]
                    (try
                      (scan-leaf! db physical root weights)
+                     (when blocks/*work-trace*
+                       (vswap! blocks/*work-trace* assoc :leaf-scanned-rows (:scan-rows physical)))
                      (project! db group-fields mode physical root weights emit!)
                      (finally (cpp/free p))))))))))
     rf init))

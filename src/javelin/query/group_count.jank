@@ -2,6 +2,9 @@
   "Execute grouped counts on typed blocks, keeping all physical data inside
    the current read scope and applying the result window after grouping."
   (:require [javelin.query :as query]
+            [javelin.columns :as columns]
+            [javelin.columns.delta :as delta]
+            [javelin.query.access-cost :as cost]
             [javelin.query.block-branch :as branch]
             [javelin.query.block-counts :as blocks]
             [javelin.query.dense-group :as dense]
@@ -11,6 +14,7 @@
             [javelin.query.group-exists :as exists]
             [javelin.query.hybrid :as hybrid]
             [javelin.query.many-count :as many]
+            [javelin.query.measurement :as measurement]
             [javelin.query.postings :as postings]
             [javelin.query.probe-leaf :as probe]
             [javelin.query.spill :as spill]
@@ -34,18 +38,12 @@
                (every? #(or (= :db/id %) (contains? (:columns db) %)) group-fields))
       {:root-match root-match :child-match child-match :child-node child-node :reference ref})))
 
-(defn- bounded-fanout? [index ids limit]
-  (<= (reduce (fn [n eid]
-                (let [n (+' n ((:estimate index) eid))]
-                  (if (> n limit) (reduced n) n)))
-              0 ids)
-      limit))
-
-(defn- child-weight [read! {:keys [child-match child-node reference]} index eid]
+(defn- child-weight [read! {:keys [child-match child-node reference]} index eid visit!]
   (let [exists? (:exists-only? child-node)
         n (if (probe/count-only? child-node reference)
             ((:estimate index) eid)
             (reduce (fn [n child-id]
+                      (when visit! (visit!))
                       (if (child-match read! child-id)
                         (if exists? (reduced 1) (inc n))
                         n))
@@ -53,33 +51,52 @@
     (if (and exists? (pos? n)) 1 n)))
 
 (defn- point-produce! [read! {:keys [root-match] :as shape} index ids group-fields add!]
-  (doseq [eid ids :when (root-match read! eid)]
-    (let [key (mapv #(if (= :db/id %) eid (read! eid %)) group-fields)]
-      (when (every? some? key)
-        (let [n (child-weight read! shape index eid)]
-          (when (pos? n) (add! key n)))))))
+  (let [work (when blocks/*work-trace* (volatile! 0))
+        visit! (when work #(vswap! work inc))]
+    (doseq [eid ids :when (root-match read! eid)]
+      (let [key (mapv #(if (= :db/id %) eid (read! eid %)) group-fields)]
+        (when (every? some? key)
+          (let [n (child-weight read! shape index eid visit!)]
+            (when (pos? n) (add! key n))))))
+    (when work
+      (vreset! blocks/*work-trace* {:root-probes (count ids) :child-probes @work}))))
+
+(defn- point-candidate
+  "Resolve a logical point shape using publication metadata. Its artificial
+   bounds are never used for a scan or a read; point matching ignores base
+   bounds and is validated again against the leased columns."
+  [db {:keys [attrs ranked] :as request} ids]
+  (when (and ranked (set? ids) (<= (count ids) point-root-limit) (:vae db))
+    (let [manifest (delta/coverage db)
+          catalog (into {} (keep (fn [attr]
+                                  (let [spec (get-in db [:schema attr])]
+                                    (when-let [type (columns/type-codes (:db/valueType spec))]
+                                      [attr {:type type :count (or (cost/population db attr manifest) 0)
+                                             :lo 0 :hi (:high-id db)
+                                             :many? (= :db.cardinality/many (:db/cardinality spec))}]))) attrs))
+          view (assoc db :columns catalog)
+          physical (try (plan/plan view request)
+                        (catch cpp/jank.runtime.object_ref e
+                          (when-not (plan/rejection e) (throw e))))]
+      (when-let [{:keys [reference]} (when physical (point-shape view physical))]
+        (when-let [index (postings/open-index db reference)]
+          (let [selection (access/point-selection db (get-in physical [:tree :nodes (:root physical)])
+                                                 ranked ids point-root-limit)]
+            {:physical physical :selection selection
+             :choice (access/group-choice db physical selection reference index
+                                          point-child-limit point-filtered-child-limit)}))))))
 
 (defn- point-count
   "Reduce a proven bounded incoming leaf inside the checked snapshot lease."
-  [db read! request ids count?]
-  (when-let [physical (try (plan/plan db request)
-                           (catch cpp/jank.runtime.object_ref e
-                             (when-not (plan/rejection e) (throw e))))]
-    (when-let [{:keys [child-node reference] :as shape} (point-shape db physical)]
-      (let [selection (access/point-selection db (get-in physical [:tree :nodes (:root physical)])
-                                               (:ranked request) ids point-root-limit)
-            ids (:ids selection)
-            limit (if (probe/count-only? child-node reference)
-                    point-child-limit point-filtered-child-limit)]
-        (when-let [index (postings/open-index db reference)]
-          (when (bounded-fanout? index ids limit)
-            (when access/*trace*
-              (vreset! access/*trace* (access/point-report selection reference)))
-            [:result
-             (finish request count?
-               #(grouped/reduce-groups
-                  (partial point-produce! read! shape index ids (:group-fields physical))
-                  %1 %2))]))))))
+  [db read! request {:keys [physical selection]} count?]
+  (when-let [{:keys [reference] :as shape} (point-shape db physical)]
+    (when-let [index (postings/open-index db reference)]
+      (access/report! (access/point-report selection reference))
+      [:result
+       (finish request count?
+         #(grouped/reduce-groups
+            (partial point-produce! read! shape index (:ids selection) (:group-fields physical))
+            %1 %2))])))
 
 (defn selected [{:keys [query values]} report]
   (let [window (query/describe-window query values)
@@ -124,7 +141,9 @@
   (if-let [physical (many/plan db request)]
     (if (= :explain mode)
       [:result (selected request (many/describe physical))]
-      [:result (finish request count? #(many/execute db physical %1 %2))])
+      (do
+        (when access/*execution-report* (access/report! (many/describe physical)))
+        [:result (finish request count? #(many/execute db physical %1 %2))]))
     [:fallback :unsupported-multivalued-group]))
 
 (defn- reduce-groups [db {:keys [root mode group-fields] :as physical} leaves {:keys [tree ids] :as access} rf init]
@@ -136,8 +155,8 @@
                     (dense/plan db shape ids)))]
       (if fused
         (do
-          (when access/*trace*
-            (vreset! access/*trace* (access/dense-report access fused)))
+          (when (or access/*trace* access/*execution-report*)
+            (access/report! (access/dense-report access fused)))
           (dense/aggregate db group-fields mode fused rf init))
         (grouped/aggregate db group-fields mode
           (fn [emit!]
@@ -145,42 +164,104 @@
               (blocks/produce! db tree root ids (access/executor db access scan!) emit!)))
           rf init)))))
 
+(defn- leased-group [database {:keys [attrs ranked] :as request} ids count? mode run details]
+  (let [candidate (when (and (= :execute mode) (not= :scan access/*strategy*))
+                    (point-candidate database request ids))
+        choice (or (:choice candidate)
+                   (when details
+                     (let [setup (cost/field-setup database attrs)]
+                       {:route :typed-fields-group :candidates (when ids (count ids))
+                      :setup-estimate setup :work-unit :estimated-ns
+                      :alternatives [{:route :point-group
+                                      :reason (cond
+                                                (nil? ranked) :unrestricted-root
+                                                (> (count ids) point-root-limit) :root-limit
+                                                (= :scan access/*strategy*) :forced-scan
+                                                :else :unsupported-point-shape)}
+                                     {:route :typed-fields-group
+                                      :estimated-work (+' cost/base-lease-work (:estimated-work setup))
+                                      :setup-only? true}]})))
+        point-start (when details (measurement/nanos))
+        point (when (= :point-group (:route choice))
+                (store/with-group-probes database #(vector :declined %)
+                  (fn [db read!]
+                    (when details (vswap! details assoc :setup-ns (- (measurement/nanos) point-start)))
+                    (or (point-count db read! request candidate count?) [:declined :point-shape-unavailable]))))
+        failure (when (= :declined (first point)) (second point))]
+    (when details
+      (vswap! details merge {:decision choice}
+              (when failure {:fallback-reason failure
+                             :failed-attempt-ns (- (measurement/nanos) point-start)})))
+    (if (= :result (first point)) point
+      (let [field-start (when details (measurement/nanos))]
+        (store/with-query-fields database attrs #(vector :fallback %)
+          (fn [db]
+            (when details (vswap! details assoc :setup-ns (- (measurement/nanos) field-start)))
+            (run db)))))))
+
+(defn- execute [database mode count? prepared inputs source details]
+  (try
+    (let [{:keys [attrs ranked] :as request} (plan/request prepared inputs source)
+          ids (when (and ranked (= :execute mode)) (hybrid/candidate-ids ranked))
+          run (fn [db]
+                (if-let [physical (exists/plan db request)]
+                  (if (= :explain mode)
+                    [:result (selected request (exists/describe physical))]
+                    (do
+                      (when details (access/report! (exists/describe physical)))
+                      [:result (finish request count? #(exists/execute db physical %1 %2))]))
+                  (if (some #(get-in db [:columns % :many?]) attrs)
+                    (packed-count mode db request count?)
+                    (let [{:keys [root tree] :as physical} (plan/plan db request)
+                          leaves (branch/leaves tree root (:columns db))
+                          selected (access/plan db physical ids (= :explain mode))]
+                      (if (= :explain mode)
+                        [:result (describe db physical leaves selected
+                                   (and (not (:columns database)) (not= :scan access/*strategy*)
+                                        (some? (store/connection database))))]
+                        [:result (finish request count?
+                                   #(reduce-groups db physical leaves selected %1 %2))])))))]
+      (cond
+        (:columns database) (run database)
+        (:scan database) [:fallback :sparse-column-overlay]
+        (or (neg? (:revision database)) (not (store/connection database)))
+        [:fallback :unpublished-snapshot]
+        :else (leased-group database request ids count? mode run details)))
+    (catch cpp/jank.runtime.object_ref e
+      (if-let [reason (or (plan/rejection e) (when (blocks/fallback? e) (:reason (ex-data e))))]
+        [:fallback reason]
+        (throw e)))))
+
+(defn- group-event [result count? report work details start]
+  (let [[status value] result
+        methods (set (map :method (:leaf-access report)))
+        route (cond
+                (= status :fallback) :generic
+                (= methods #{:point-probe}) :point-group
+                (= 1 (count methods)) (first methods)
+                (seq methods) :typed-fields-group
+                :else (or (:method report) :typed-fields-group))
+        choice (:decision details)]
+    (cond-> (merge choice (dissoc details :decision)
+                   {:operation :group :route route :planned-route (:route choice)
+                    :root-access (:root-access report) :leaf-access (:leaf-access report)
+                    :actual-rows (when (= status :result) (if count? value (count value)))
+                    :work work :elapsed-ns (- (measurement/nanos) start)})
+      (= status :fallback) (assoc :fallback-reason value))))
+
 (defn dispatch [mode count? form inputs binder source]
   (let [database (first inputs)
         prepared (when (or (:columns database) (:transactional-base database))
                    (cond (map? binder) binder (= :auto binder) (plan/prepare form)))]
     (when prepared
-      (try
-        (let [{:keys [attrs ranked] :as request} (plan/request prepared inputs source)
-              ids (when (and ranked (= :execute mode)) (hybrid/candidate-ids ranked))
-              run (fn [db]
-                    (if-let [physical (exists/plan db request)]
-                      (if (= :explain mode)
-                        [:result (selected request (exists/describe physical))]
-                        [:result (finish request count? #(exists/execute db physical %1 %2))])
-                      (if (some #(get-in db [:columns % :many?]) attrs)
-                        (packed-count mode db request count?)
-                        (let [{:keys [root tree] :as physical} (plan/plan db request)
-                              leaves (branch/leaves tree root (:columns db))
-                              selected (access/plan db physical ids (= :explain mode))]
-                          (if (= :explain mode)
-                            [:result (describe db physical leaves selected
-                                       (and (not (:columns database)) (not= :scan access/*strategy*)
-                                            (some? (store/connection database))))]
-                            [:result (finish request count?
-                                       #(reduce-groups db physical leaves selected %1 %2))])))))]
-          (cond
-            (:columns database) (run database)
-            (:scan database) [:fallback :sparse-column-overlay]
-            (or (neg? (:revision database)) (not (store/connection database)))
-            [:fallback :unpublished-snapshot]
-            :else
-            (or (when (and (= :execute mode) ranked (set? ids)
-                           (<= (count ids) point-root-limit) (not= :scan access/*strategy*))
-                  (store/with-group-probes database (constantly nil)
-                    (fn [db read!] (point-count db read! request ids count?))))
-                (store/with-query-fields database attrs #(vector :fallback %) run))))
-        (catch cpp/jank.runtime.object_ref e
-          (if-let [reason (or (plan/rejection e) (when (blocks/fallback? e) (:reason (ex-data e))))]
-            [:fallback reason]
-            (throw e)))))))
+      (if (and (= :execute mode) (or access/*trace* (measurement/active?)))
+        (let [start (measurement/nanos)
+              report (volatile! nil) work (volatile! nil) details (volatile! {})]
+          (binding [access/*execution-report* report blocks/*work-trace* work]
+            (let [result (execute database mode count? prepared inputs source details)
+                  event (group-event result count? @report @work @details start)]
+              (when access/*trace*
+                (vreset! access/*trace* (assoc @report :outer-access event)))
+              (measurement/record! event)
+              result)))
+        (execute database mode count? prepared inputs source nil)))))

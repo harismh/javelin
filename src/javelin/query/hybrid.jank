@@ -5,11 +5,13 @@
             [javelin.int64 :as int64]
             [javelin.columns.delta :as delta]
             [javelin.query :as query]
+            [javelin.query.access-cost :as cost]
             [javelin.query.expression :as expr]
             [javelin.query.candidate-relation :as candidate]
             [javelin.query.forward-gather :as gather]
             [javelin.query.postings :as postings]
             [javelin.query.masks :as masks]
+            [javelin.query.measurement :as measurement]
             [javelin.query.project-rows :as project]
             [javelin.query.selection :as selection]
             [javelin.store :as store]))
@@ -186,12 +188,14 @@
         shape (or typed (dense-shape database plan))
         report (cond-> report
                  shape (assoc :bounded-forward-selection
-                              {:max-span selection/max-span :minimum-density 1/8 :minimum-candidates 513
-                               :root-filters (count (get-in shape [:node :filters]))
-                               :dirty-min-coverage [1 4] :deferred? true})
+                              (cond-> {:max-span selection/max-span :minimum-density 1/8
+                                       :root-filters (count (get-in shape [:node :filters]))
+                                       :dirty-min-coverage [1 4] :deferred? true}
+                                (not typed) (assoc :minimum-candidates 513)))
                  typed (assoc :typed-forward-projection
                               (assoc (project/describe (:projection typed))
                                      :registers (count (:registers (:gather typed)))
+                                     :alternatives [:point-forward :typed-id-forward :dense-forward]
                                      :deferred? true))
                  ids-projection (assoc :typed-candidate-projection
                                        (assoc (project/describe ids-projection) :deferred? true)))]
@@ -201,6 +205,7 @@
 ;; Trace the route actually consumed, independently of the static explain plan.
 (def ^:dynamic *selection-trace* nil)
 (def ^:dynamic *forward-trace* nil)
+(def ^:dynamic *forward-strategy* :auto)
 
 (defn- scalar-literal? [type x]
   (case type
@@ -291,6 +296,11 @@
         (reduce (fn [row i] (assoc row (nth variables i) (nth values i)))
                 input (range (count variables)))))))
 
+(defn- enough-root-coverage? [db attrs n]
+  (let [sizes (mapv #(get-in db [:transactional-base :attributes %]) attrs)]
+    (and (seq sizes) (every? #(and (integer? %) (pos? %)) sizes)
+         (>= (*' 4 n) (apply min sizes)))))
+
 (defn forward-coverage?
   "Avoid preparing a full overlay for a small part of a dirty base.
    Clean views and complete fixed-width deltas do not need this restriction."
@@ -298,14 +308,13 @@
   (or (and (some? (:transactional-base db))
            (= (:revision db) (get-in db [:transactional-base :revision])))
       (some? (delta/scoped db attrs))
-      (let [sizes (mapv #(get-in db [:transactional-base :attributes %]) attrs)]
-        (and (seq sizes) (every? #(and (integer? %) (pos? %)) sizes)
-             (>= (*' 4 n) (apply min sizes))))))
+      (enough-root-coverage? db attrs n)))
 
 (defn- typed-result [shape ids route count? produce!]
-  (let [trace? (or *forward-trace* (and (= route :dense-forward) *selection-trace*))
-        selected (volatile! 0)
-        survivors (volatile! 0)
+  (let [trace? (or *forward-trace* (and (= route :dense-forward) *selection-trace*)
+                   (measurement/active?))
+        selected (when trace? (volatile! 0))
+        survivors (when trace? (volatile! 0))
         value (project/execute (:projection shape) count?
                 (fn [emit!]
                   (produce! (when trace? #(vswap! selected inc))
@@ -314,7 +323,7 @@
                               emit!))))
         report (when trace?
                  {:method route :candidates (count ids) :survivors @survivors
-                  :selected (if (= route :point-forward) (count ids) @selected)
+                  :selected (if (= route :dense-forward) @selected (count ids))
                   :pushed (if (= route :dense-forward) (count (get-in shape [:node :filters])) 0)
                   :projection :typed-slots
                   :registers (count (get-in shape [:gather :registers]))
@@ -322,54 +331,107 @@
     (when *forward-trace* (vreset! *forward-trace* report))
     (when (and *selection-trace* (= route :dense-forward))
       (vreset! *selection-trace* report))
-    [:value value]))
+    [:value value report]))
 
-(defn- typed-dense [database {:keys [attrs node gather] :as shape} ids domain count?]
+(defn- typed-fields [database {:keys [attrs node gather] :as shape} ids domain route count? setup!]
   (try
-    (store/with-query-fields database attrs (constantly nil)
+    (store/with-query-fields database attrs (fn [reason] [:declined reason])
       (fn [db]
-        (typed-result shape ids :dense-forward count?
+        (when setup! (setup!))
+        (typed-result shape ids route count?
           (fn [selected! emit!]
-            (gather/produce-selected! db gather
-              (fn [visit!]
-                (selection/select! db node (:lo domain) (:hi domain) ids
-                  (fn [{:keys [lo ptr] :as mask}]
-                    (let [active (cpp/unbox (:* char) ptr)]
-                      (masks/active-rows [i (masks/size mask)] active
-                        (when selected! (selected!))
-                        (visit! (+' lo (long i))))))))
-              emit!)))))
+            (if (= route :dense-forward)
+              (gather/produce-selected! db gather
+                (fn [visit!]
+                  (selection/select! db node (:lo domain) (:hi domain) ids
+                    (fn [{:keys [lo ptr] :as mask}]
+                      (let [active (cpp/unbox (:* char) ptr)]
+                        (masks/active-rows [i (masks/size mask)] active
+                          (when selected! (selected!))
+                          (visit! (+' lo (long i))))))))
+                emit!)
+              (gather/produce-ids! db gather
+                (fn [visit!] (doseq [eid ids] (visit! eid))) emit!))))))
     (catch cpp/jank.runtime.object_ref ex
-      (if (:javelin.query.fusion/retry (ex-data ex)) nil (throw ex)))))
+      (if (:javelin.query.fusion/retry (ex-data ex)) [:declined :typed-source-retry] (throw ex)))))
 
-(defn- typed-join [database {:keys [prepared entity searches] :as plan} count?]
+(defn- candidate-span [ids]
+  (when (seq ids)
+    (let [[lo hi] (reduce (fn [[lo hi] id] [(min lo id) (max hi id)])
+                          [9223372036854775807 0] ids)]
+      (inc' (-' hi lo)))))
+
+(defn- preferred-route [decision]
+  (let [requested (case *forward-strategy*
+                    :point :point-forward :typed-id :typed-id-forward
+                    :dense :dense-forward nil)
+        legal (some #(and (= requested (:route %)) (not (:reason %))) (:alternatives decision))]
+    (if requested
+      (if legal requested :point-forward)
+      (:route decision))))
+
+(defn- typed-join [database {:keys [prepared entity searches steps] :as plan} count?]
   (when-let [shape (typed-shape database plan)]
     (when-let [source (candidate/search-source prepared searches entity)]
       ;; Search owns no page borrows. Complete each ranked input before
       ;; applying any typed membership or scalar predicate.
-      (let [ids (candidate/id-set source)
-            domain (when (and (> (count ids) 512)
-                              (forward-coverage? database (get-in shape [:node :attrs]) (count ids)))
-                     (selection/domain database ids))]
-        (or (when domain (typed-dense database shape ids domain count?))
-            (store/with-query-probes database (fn [reason] [:fallback reason])
-              (fn [probe]
-                (typed-result shape ids :point-forward count?
-                  (fn [_ emit!]
-                    (gather/produce-points! probe (:gather shape) ids emit!))))))))))
+      (let [observed? (or *forward-trace* (measurement/active?))
+            start (when observed? (measurement/nanos))
+            ids (candidate/id-set source)
+            ranked (when observed? (measurement/nanos))
+            setup (cost/field-setup database (:attrs shape))
+            covered? (or (:covered? setup)
+                         (enough-root-coverage? database (get-in shape [:node :attrs]) (count ids)))
+            domain (when covered? (selection/domain database ids))
+            decision (cost/forward database entity steps shape ids domain covered? setup)
+            route (preferred-route decision)
+            setup-time (when observed? (volatile! 0))
+            lease-start (when observed? (volatile! (measurement/nanos)))
+            mark-setup! (when observed? #(vreset! setup-time (- (measurement/nanos) @lease-start)))
+            typed (when (not= route :point-forward)
+                    (typed-fields database shape ids domain route count? mark-setup!))
+            failure (when (= :declined (first typed)) (second typed))
+            failed-time (when (and observed? failure) (- (measurement/nanos) @lease-start))
+            [status value report :as result]
+            (if (= :value (first typed)) typed
+              (do
+                (when observed? (vreset! lease-start (measurement/nanos)))
+                (store/with-query-probes database (fn [reason] [:fallback reason])
+                  (fn [probe]
+                    (when mark-setup! (mark-setup!))
+                    (typed-result shape ids :point-forward count?
+                      (fn [_ emit!]
+                        (gather/produce-points! probe (:gather shape) ids emit!)))))))]
+        (when observed?
+          (let [event (cond-> (merge decision report
+                                     {:operation :hybrid :route (or (:method report) :generic)
+                                      :planned-route route :span (or (:span decision) (candidate-span ids))
+                                      :actual-rows (:survivors report) :setup-ns @setup-time
+                                      :rank-ns (- ranked start) :elapsed-ns (- (measurement/nanos) start)})
+                        (or failure (= status :fallback))
+                        (assoc :fallback-reason (or (when (= status :fallback) value) failure))
+                        failed-time (assoc :failed-attempt-ns failed-time))]
+            (when *forward-trace* (vreset! *forward-trace* event))
+            (measurement/record! event)))
+        result))))
 
 (defn- typed-search [{:keys [ids-projection ids-source]} count?]
   (when ids-projection
-    (let [produce! (:produce! ids-source)
-          n (volatile! 0)
+    (let [observed? (or *forward-trace* (measurement/active?))
+          start (when observed? (measurement/nanos))
+          produce! (:produce! ids-source)
+          n (when observed? (volatile! 0))
           value (project/execute ids-projection count?
-                  (if *forward-trace*
+                  (if observed?
                     (fn [emit!]
                       (produce! (fn [row] (vswap! n inc) (emit! row))))
                     produce!))]
-      (when *forward-trace*
-        (vreset! *forward-trace* {:method :candidate-relation :projection :typed-slots
-                                  :survivors @n :registers 1 :output-slots 1}))
+      (when observed?
+        (let [event {:operation :hybrid :route :candidate-relation :method :candidate-relation
+                     :projection :typed-slots :survivors @n :actual-rows @n
+                     :registers 1 :output-slots 1 :elapsed-ns (- (measurement/nanos) start)}]
+          (when *forward-trace* (vreset! *forward-trace* event))
+          (measurement/record! event)))
       [:value value])))
 
 (defn- dense-join

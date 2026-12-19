@@ -1,0 +1,178 @@
+(ns javelin.query.access-cost
+  "Query-local access estimates derived from one immutable publication.
+   Work units approximate nanoseconds on the calibration machine; they
+   are comparative estimates, not measured latency."
+  (:require [javelin.columns.delta :as delta]
+            [javelin.columns.overlay :as overlay]))
+
+(def base-lease-work 600000)
+(def ^:private lookup-work 1200)
+(def ^:private replacement-work 18800)
+
+(defn population
+  ([db attr] (population db attr (delta/coverage db)))
+  ([db attr manifest]
+   (let [base (get-in db [:transactional-base :attributes attr])
+         current (get-in db [:columns attr :count])]
+     (if (some? current)
+       current
+       (when (some? base)
+         (max 0 (+' base (get-in manifest [:attributes attr :net] 0))))))))
+
+(defn- ceil-div [n d] (quot (+' n (dec d)) d))
+
+(defn- block-estimate [db attr records net width extent rows]
+  (let [upper (min records (ceil-div extent width))
+        values (get-in db [:ave attr])
+        groups (min 16 (count values))
+        ;; The global high ID is only an upper bound. Sample the current
+        ;; attribute's owner postings to distinguish a compact column from
+        ;; unrelated sparse high IDs and from owners spread across pages.
+        sample (when (and (> upper 1) (pos? groups))
+                 (vec (mapcat #(take (quot 64 groups) %) (take groups (vals values)))))
+        buckets (when (seq sample) (frequencies (map #(quot % width) sample)))
+        singletons (count (filter #(= 1 %) (vals buckets)))
+        observed (count buckets)
+        rows (or rows extent)
+        base-blocks (max (ceil-div rows width)
+                         (+' observed (if (seq sample)
+                                        (ceil-div (*' records singletons) (count sample)) 0)))
+        blocks (if (seq sample) (min upper (+' base-blocks (max 0 (or net 0)))) upper)
+        span (if (seq sample)
+               (max rows (inc' (-' (apply max sample) (apply min sample)))) extent)
+        slots (min extent (*' blocks width)
+                   (if (and (seq sample) (zero? singletons) (not (pos? (or net 0)))) span extent))]
+    {:blocks blocks :upper upper :slots slots :sampled (count sample)}))
+
+(defn field-setup
+  "Estimate relevant overlay work without reading replacement records.
+   Until the lease resolves exact pages, record and block counts are
+   bounded using the immutable manifest and admitted entity range."
+  [db attrs]
+  (let [clean? (= (:revision db) (get-in db [:transactional-base :revision]))
+        manifest (when-not clean? (delta/coverage db))
+        dirty (if clean? #{}
+                (into #{} (remove #(delta/clean-attribute? manifest %)) attrs))
+        entries (select-keys (:attributes manifest) attrs)
+        populations (into {} (map (fn [attr] [attr (population db attr manifest)])) attrs)
+        covered? (or clean? (and manifest (every? #(not= :unknown (:kind %)) (vals entries))))
+        block-size (overlay/block-size)
+        extent (inc' (max 0 (or (:high-id db) 0)))
+        estimate (if covered?
+                   (reduce-kv
+                    (fn [out attr {:keys [records kind net]}]
+                      (if (pos? (or records 0))
+                        (let [{:keys [blocks upper slots sampled]}
+                              (block-estimate db attr records net block-size extent (populations attr))
+                              decoded (if (= kind :rows)
+                                        (min slots (or (populations attr) slots)) 0)
+                              bytes (if (= kind :rows) 0 (+' (*' slots 8) (ceil-div slots 8)))]
+                          (-> out (update :records +' records)
+                              (update :touched-blocks +' blocks)
+                              (update :touched-block-upper-bound +' upper)
+                              (update :sampled-owners +' sampled)
+                              (update :copied-bytes +' bytes)
+                              (update :decoded-rows +' decoded)))
+                        out))
+                    {:records 0 :touched-blocks 0 :touched-block-upper-bound 0
+                     :sampled-owners 0 :copied-bytes 0 :decoded-rows 0} entries)
+                   {})]
+    (assoc estimate :mode (cond clean? :clean covered? :scoped :else :replacement-scan)
+           :dirty-attributes dirty :covered? (boolean covered?)
+           :populations populations
+           :record-counts (into {} (keep (fn [[attr entry]]
+                                           (when (:records entry) [attr (:records entry)]))) entries)
+           :untracked-history? (boolean (some #(= :unknown (:kind %)) (vals (:attributes manifest))))
+           :estimated-work (if covered?
+                             (+' (*' 80000 (:touched-blocks estimate))
+                                 (*' 200 (:records estimate))
+                                 (quot (:copied-bytes estimate) 10)
+                                 (*' 2000 (:decoded-rows estimate)))
+                             ;; Legacy coverage has no trustworthy touched
+                             ;; row count. Charge a conservative scan proxy.
+                             (*' 1800 (count (:entities db)))))))
+
+(defn owner-probes
+  "Estimate replacement lookups and owners with replacement rows. A
+   ranked root can have search-only replacements outside the typed manifest."
+  [setup attrs n ranked-root?]
+  (if (some (:dirty-attributes setup) attrs)
+    (let [changed (if (or (not (:covered? setup))
+                          (and ranked-root? (:untracked-history? setup)))
+                    n
+                    (min n (reduce +' 0 (map #(get-in setup [:record-counts %] 0) attrs))))]
+      {:dirty-owners n :changed-owners changed
+       :estimated-work (+' (*' lookup-work n) (*' replacement-work changed))})
+    {:dirty-owners 0 :changed-owners 0 :estimated-work 0}))
+
+(defn- forward-owner-probes [setup root owner-fields candidates]
+  (reduce-kv
+   (fn [out owner attrs]
+     (let [n (if (= root owner) candidates
+                 (reduce min candidates (keep (:populations setup) attrs)))]
+       (merge-with +' out (owner-probes setup attrs n (= root owner)))))
+   {:dirty-owners 0 :changed-owners 0 :estimated-work 0} owner-fields))
+
+(defn- filter-fraction [db setup [op a b] detailed?]
+  (let [[attr literal] (if (keyword? a) [a b] [b a])
+        reverse? (not= attr a)
+        values (get-in db [:ave attr])
+        total (get-in setup [:populations attr])]
+    (cond
+      (and (some? total) (pos? total) (some? values) (#{'= 'not=} op))
+      (let [n (min total (count (get values literal)))]
+        (quot (*' 1000 (if (= '= op) n (- total n))) total))
+
+      (and detailed? (integer? literal) (seq values) (<= (count values) 256)
+           (pos? (or total 0)))
+      (let [accept (case op < < <= <= > > >= >= nil)]
+        (if accept
+          (if (every? integer? (keys values))
+            (let [n (reduce-kv (fn [n value ids]
+                                 (if (if reverse? (accept literal value) (accept value literal))
+                                   (+' n (count ids)) n)) 0 values)]
+              (min 1000 (quot (*' 1000 n) total)))
+            650)
+          650))
+      :else 650)))
+
+(defn expected-rows [db setup filters n]
+  (let [fraction (reduce (fn [f predicate]
+                           (quot (*' f (filter-fraction db setup predicate (>= n 256))) 1000))
+                         1000 filters)]
+    (min n (ceil-div (*' fraction n) 1000))))
+
+(defn forward
+  [db root steps shape ids domain coverage? setup]
+  (let [n (count ids)
+        owners (reduce (fn [out [owner attr]] (update out owner (fnil conj #{}) attr)) {} steps)
+        probes (forward-owner-probes setup root owners n)
+        root-steps (count (filter #(= root (first %)) steps))
+        num-steps (count steps)
+        root-filters (get-in shape [:node :filters])
+        expected (expected-rows db setup root-filters n)
+        outputs (count (get-in shape [:gather :variables]))
+        span (when domain (inc' (-' (:hi domain) (:lo domain))))
+        point-work (+' base-lease-work (*' n (+' 250 (*' 900 num-steps) (*' 180 outputs)))
+                       (:estimated-work probes))
+        typed-setup (+' base-lease-work 90000 (:estimated-work setup))
+        id-work (+' typed-setup
+                    (*' n (+' 180 (*' 80 root-steps) (*' 20 (count root-filters))))
+                    (*' expected (+' (*' 80 (- num-steps root-steps)) (*' 140 outputs))))
+        dense-work (when span
+                     (+' typed-setup 25000 (*' n 50)
+                         (*' span (+' 12 (*' 12 (+' (count (get-in shape [:node :attrs]))
+                                                    (count root-filters)))))
+                         (*' expected (+' 180 (*' 80 num-steps) (*' 140 outputs)))))
+        alternatives [{:route :point-forward :estimated-work point-work}
+                      (cond-> {:route :typed-id-forward :estimated-work id-work}
+                        (not coverage?) (assoc :reason :uncovered-small-domain))
+                      (cond-> {:route :dense-forward :estimated-work dense-work}
+                        (not coverage?) (assoc :reason :uncovered-small-domain)
+                        (and coverage? (nil? span)) (assoc :reason :bounded-mask-unavailable))]
+        choice (first (sort-by :estimated-work (remove :reason alternatives)))]
+    {:route (:route choice) :alternatives alternatives
+     :work-unit :estimated-ns
+     :estimated-rows expected :candidates n :span span
+     :dirty-owners (:dirty-owners probes) :changed-owners (:changed-owners probes)
+     :setup-estimate setup :root-steps root-steps :projection-slots outputs}))

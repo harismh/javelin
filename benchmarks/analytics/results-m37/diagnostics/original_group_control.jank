@@ -1,0 +1,41 @@
+(ns original-group-control
+  "Compare fused, indexed and ordinary block group access on original queries."
+  (:require [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.query.group-access :as access]))
+
+(def routes [:auto :probe :scan])
+(defn with-route [route f]
+  (binding [access/*strategy* route
+            access/*group-strategy* (if (= route :auto) :auto :fields)]
+    (f)))
+
+(defn sample! [db data phase item]
+  (let [q (:query item) expected (w/expected data item)]
+    (doseq [route routes]
+      (let [trace (volatile! nil)
+            got (with-route route #(binding [access/*trace* trace] (w/actual db q)))
+            method (get-in @trace [:leaf-access 0 :method])
+            want (case route :probe :index-probe :scan :block-scan
+                        (if (= :doc-broad-group (:name item)) :fused-dense-block :point-probe))]
+        (w/check expected got [phase (:name item) route :warm])
+        (assert (= want method) [phase (:name item) route @trace])
+        (w/emit {:phase phase :shape (:name item) :route route :trace @trace})))
+    (dotimes [i 12]
+      (doseq [route (concat (drop (mod i 3) routes) (take (mod i 3) routes))]
+        (let [[got ns] (with-route route #(w/measure (fn [] (w/actual db q))))]
+          (w/check expected got [phase (:name item) route i])
+          (w/emit {:phase phase :shape (:name item) :route route :iteration i :ns ns
+                   :matches (count got)}))))))
+
+(defn -main [path]
+  (let [oracle (deref #'w/oracle-state)
+        data (oracle (w/fixture 5000))
+        items (filter #(contains? #{:doc-small-group :doc-broad-group} (:name %)) w/scenarios)]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path 5000 data)
+      (let [sealed @conn [edits updated] (w/updates 5000 data)]
+        (doseq [item items] (sample! sealed data :sealed item))
+        (d/transact! conn edits)
+        (doseq [item items] (sample! @conn (oracle updated) :updated item)))))
+  (w/emit {:phase :passed :rows 5000}))

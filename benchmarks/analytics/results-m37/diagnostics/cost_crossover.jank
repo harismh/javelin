@@ -1,0 +1,85 @@
+(ns cost-crossover
+  "Compare candidate access routes using the unchanged film fixture."
+  (:require [unified-search :as w]
+            [javelin.core :as d]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.columns.transactional :as transactional]))
+
+(def cohorts [16 32 64 128 256 384 512 768 1024 1280 2048 3200 5000])
+(def scattered [128 384 1024])
+(def held-out [71 617 1733])
+(defn cases []
+  (vec (concat (for [n (sort (concat cohorts held-out))] [:compact n 30])
+               (for [n scattered] [:scattered n 30])
+               [[:compact 384 95] [:compact 2048 95] [:compact 5000 95]
+                [:compact 384 0] [:compact 2048 0] [:compact 5000 0]])))
+(defn tag [layout n] (keyword (str (name layout) n)))
+(defn member? [layout n e]
+  (case layout :compact (<= e n) :scattered (< (mod (* e 7919) 5000) n)))
+(defn fixture []
+  (update (w/fixture 5000) :movies
+    (fn [rows]
+      (into {} (map (fn [[eid row]]
+                      [eid (update row :movie/doc
+                             (fn [doc]
+                               (reduce (fn [doc [layout n]]
+                                         (assoc doc (tag layout n) (member? layout n eid)))
+                                       doc (distinct (map #(subvec % 0 2) (cases))))))])) rows))))
+(defn form [[layout n minimum]]
+  {:find '[?e ?rating ?label]
+   :where (into [[(list 'idoc-match '$ :movie/doc {(tag layout n) true}) '[[?e _ _]]]]
+                (mapv #(if (= % '[(>= ?rating 30)]) [(list '>= '?rating minimum)] %) w/forward))})
+(defn oracle [data [layout n minimum]]
+  (into #{} (keep (fn [[eid row]]
+                    (when (and (member? layout n eid) (>= (:movie/rating row) minimum))
+                      [eid (:movie/rating row) (get-in data [:studios (:movie/studio row) :studio/name])])))
+        (:movies data)))
+(defn routes [[layout n _]]
+  (if (and (= layout :scattered) (< n 625)) [:point :typed-id :auto]
+      [:point :typed-id :dense :auto]))
+
+(defn sample! [db data phase c iterations]
+  (let [q (form c)
+        expected (oracle data c)
+        alternatives (routes c)]
+    (doseq [route alternatives]
+      (let [trace (volatile! nil)
+            coverage (volatile! [])
+            got (binding [hybrid/*forward-strategy* route hybrid/*forward-trace* trace
+                          transactional/*coverage-trace* #(vswap! coverage conj %)]
+                  (w/actual db q))]
+        (w/check expected got [phase c route :trace])
+        (assert (= (case route :point :point-forward :typed-id :typed-id-forward :dense :dense-forward
+                         (:method @trace)) (:method @trace)) [c route @trace])
+        (w/emit {:phase phase :case c :route route :trace @trace :coverage @coverage})))
+    (dotimes [i iterations]
+      (doseq [route (concat (drop (mod i (count alternatives)) alternatives)
+                            (take (mod i (count alternatives)) alternatives))]
+        (let [[got ns] (binding [hybrid/*forward-strategy* route]
+                         (w/measure #(w/actual db q)))]
+          (w/check expected got [phase c route i])
+          (w/emit {:phase phase :case c :route route :iteration i :ns ns :matches (count got)}))))))
+
+(defn phase! [db data phase iterations]
+  (doseq [c (cases)] (sample! db data phase c iterations)))
+
+(defn -main [path samples]
+  (let [iterations (parse-long samples)
+        data (fixture)]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path 5000 data)
+      (let [sealed @conn [edits updated] (w/updates 5000 data)]
+        (phase! sealed data :sealed iterations)
+        (d/transact! conn edits)
+        (phase! @conn updated :fixed-edit iterations)
+        (let [studio (+ 5000 3)
+              updated (assoc-in updated [:studios studio :studio/name] "edited studio")]
+          (d/transact! conn [[:db/add studio :studio/name "edited studio"]])
+          (phase! @conn updated :pooled-edit iterations)
+          (let [ids (range 200 1200)
+                updated (reduce #(assoc-in %1 [:movies %2 :movie/rating] -1) updated ids)]
+            (d/transact! conn (mapv #(vector :db/add % :movie/rating -1) ids))
+            (phase! @conn updated :many-edits iterations)))
+        (doseq [c [[:compact 384 30] [:compact 5000 30] [:scattered 384 30]]]
+          (w/check (oracle data c) (w/actual sealed (form c)) [:retained c])))))
+  (w/emit {:phase :passed}))
