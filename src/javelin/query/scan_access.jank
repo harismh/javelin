@@ -1,6 +1,7 @@
 (ns javelin.query.scan-access
   "Bounded, best-effort access policy for dense borrowed column scans."
-  (:include "algorithm" "cstdint" "cstddef" "sys/mman.h" "unistd.h"))
+  (:include "algorithm" "cstdint" "cstddef" "sys/mman.h" "unistd.h")
+  (:require [javelin.columns.integer-codec :as codec]))
 
 (cpp/raw "
 namespace javelin_scan_access {
@@ -72,6 +73,36 @@ inline bool advise(const char *base, size_t size, size_t offset, size_t length) 
         (if (< rows 4096) rows (* (quot rows 4096) 4096)))
       base-rows)))
 
+(defn- scan-width [col]
+  ;; Segments can have different widths. Overlay pages can widen independently
+  ;; of the base, so use the largest supported width for an edited view.
+  (let [valid-width (fn [physical] (if (= 4 (:width physical)) 4 8))]
+    (cond
+      (:pages col) 8
+      (:segments col) (reduce max 4 (map (fn [[_ _ physical]] (valid-width physical)) (:segments col)))
+      :else (valid-width col))))
+
+(defn physical-window-rows
+  "Bound a fused scan over physical columns by the same logical byte limits."
+  [cols]
+  (let [widths (map scan-width cols)
+        rows (min max-rows (quot column-read-bytes (reduce max 1 widths))
+                  (quot window-read-bytes (reduce +' 0 widths)))]
+    (when (>= rows 4096) (* (quot rows 4096) 4096))))
+
+(defn scan-window-rows
+  "Size a broad single-alias scan by logical value bytes. A nil result keeps
+   the existing window policy. Physical pruning and mask checks still decide
+   which ranges receive advice. This policy never partitions a join."
+  [{:keys [attrs filters]} cols]
+  (when (and (seq attrs)
+             (every? #(scan-filter? cols %) filters)
+             (every? (fn [attr]
+                       (let [{:keys [lo hi count]} (get cols attr)]
+                         (and (some? count) (pos? count) (<= lo hi)
+                              (>= (*' count 4) (*' (inc' (-' hi lo)) 3))))) attrs))
+    (physical-window-rows (map cols attrs))))
+
 (defn numeric-hint?
   "Only advise positive ranges when their overlap covers a substantial part
    of the physical value bounds. Unknown bounds cannot justify read-ahead."
@@ -106,9 +137,12 @@ inline bool advise(const char *base, size_t size, size_t offset, size_t length) 
   [col start end]
   (when (and (:group col) (<= (:lo col) start end (:hi col))
              (contains? #{4 8} (:width col)) (get-in col [:values :ptr]))
-    (let [width (:width col)
-          offset (*' width (-' start (:lo col)))
-          bytes (*' width (inc' (-' end start)))
+    (let [[bits entries] (if (:encoding col) (codec/payload-info col) [(* 8 (:width col)) nil])
+          first-bit (*' bits (-' start (:lo col)))
+          last-bit (*' bits (inc' (-' end (:lo col))))
+          prefix (if (:encoding col) (+' 32 (*' 8 entries)) 0)
+          offset (+' prefix (quot first-bit 8))
+          bytes (-' (quot (+' last-bit 7) 8) (quot first-bit 8))
           length (min bytes column-read-bytes)
           size (get-in col [:values :size])]
       (when (and (>= length min-hint-bytes) (<= 0 offset size) (<= length (-' size offset)))

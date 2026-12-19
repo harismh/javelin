@@ -1,0 +1,133 @@
+(ns sustained46
+  "Paced local commits, compactions and concurrent checked fresh/retained readers."
+  (:include "unistd.h")
+  (:require [javelin.columns :as columns]
+            [javelin.core :as d]
+            [mixed-bench :as mixed]
+            [writes :as w]))
+
+(defn- user-count [physical every]
+  (- physical (quot physical (inc every))))
+
+(defn- point! [db rows count]
+  (let [eid (if (zero? count) 1 (inc (mod (dec count) rows)))
+        entity (d/entity db eid)]
+    (w/check! (= eid (:row/key entity)) "Point key differs")
+    (w/check! (= count (:row/score entity)) "Point score differs")))
+
+(defn- plan! [database label rows count]
+  (let [explained (d/explain {:run? true} mixed/total database)
+        preferred (:preferred-access-plan explained)
+        execution (:execution explained)]
+    (w/check! (= [[(mixed/expected-total rows count)]] (:result execution)) "Plan diagnostic answer differs")
+    (w/emit! "plan" label (pr-str {:revision (:revision database)
+                                    :user-writes count
+                                    :preferred (select-keys preferred [:method :kernel :block-rows])
+                                    :access-path-selected? (:access-path-selected? explained)
+                                    :typed-fallback-reason (:typed-fallback-reason explained)
+                                    :route (:route execution)
+                                    :parallel-events (vec (keep (fn [event]
+                                                                  (when (contains? event :parallel-workers)
+                                                                    (select-keys event [:parallel-workers :parallel-tasks :parallel-reserved])))
+                                                                (:events execution)))}))))
+
+(defn- storage! [db label]
+  (w/emit! "storage" label
+    (pr-str {:revision (:revision db)
+             :attributes (into (sorted-map)
+                            (map (fn [[attr col]]
+                                   (let [pieces (columns/pieces col)]
+                                     [attr {:segments (count pieces)
+                                            :encoded (count (filter #(= :integer-v1 (get-in % [2 :encoding])) pieces))}]))
+                                 (:columns db)))})))
+
+(defn- capacity! [primary label]
+  (w/emit! "capacity" label (pr-str (d/storage-stats primary))))
+
+(defn- observe! [primary pinned initial rows every]
+  (let [start (w/nanos)
+        current @primary
+        revision (:revision current)
+        count (user-count (- revision (:revision initial)) every)
+        a (w/nanos)
+        _ (point! current rows count)
+        b (w/nanos)
+        [total-ns hit-ns miss-ns] (mixed/check-read! current rows count every)
+        c (w/nanos)
+        _ (point! initial rows 0)
+        e (w/nanos)
+        _ (w/check! (= [[0]] (d/q mixed/total pinned)) "Pinned sum differs")
+        f (w/nanos)
+        _ (w/check! (= #{[1]} (d/q mixed/search initial "amber")) "Pinned search differs")
+        g (w/nanos)
+        _ (w/check! (empty? (d/q mixed/search initial "violet")) "Pinned search includes new term")
+        h (w/nanos)]
+    [start h revision count (- b a) total-ns hit-ns miss-ns (- e c) (- f e) (- g f) (- h g)]))
+
+(defn- run-mixed! [primary path rows n rate every]
+  (let [forms (mixed/requests rows n every)
+        initial @primary
+        completed (atom 0)
+        compacted (volatile! [])
+        edited-plan (volatile! false)
+        compact! (fn [through]
+                   (when (zero? (mod through every))
+                     (let [start (w/nanos)
+                           receipt (d/compact-transactional-columns! primary)
+                           end (w/nanos)]
+                       (w/check! (pos? (:pages receipt)) "Compaction did not replace pages")
+                       (vswap! compacted conj [through start end (:revision receipt) (:pages receipt)]))))]
+    (d/with-transactional-columns path
+      (fn [pinned]
+        (w/check! (= (:revision pinned) (:revision initial)) "Pinned initial revision differs")
+        (observe! primary pinned initial rows every)
+        (w/emit! "initial" (:revision initial) rows n rate every)
+        (plan! pinned "pinned" rows 0)
+        (plan! initial "fresh-initial" rows 0)
+        (storage! pinned "retained-base")
+        (capacity! primary "retained-start")
+        (let [writer (future (w/write-scheduled! primary forms completed rate compact!))]
+          (try
+            (let [samples (loop [out (transient [])]
+                            (let [sample (observe! primary pinned initial rows every)
+                                  out (conj! out sample)]
+                              (when (and (not @edited-plan) (pos? (nth sample 3)))
+                                (let [current @primary
+                                      count (user-count (- (:revision current) (:revision initial)) every)]
+                                  (plan! current "fresh-edited" rows count)
+                                  (vreset! edited-plan true)))
+                              (if (realized? writer)
+                                (persistent! out)
+                                (do (cpp/usleep 10000) (recur out)))))
+                  writes @writer
+                  final-read (observe! primary pinned initial rows every)]
+              (w/check! (= n @completed (nth final-read 3)) "Missing completed writes")
+              (w/check! (= (quot n every) (count @compacted)) "Missing compactions")
+              (doseq [sample (conj samples final-read)] (apply w/emit! "read" sample))
+              (doseq [sample @compacted] (apply w/emit! "compact" sample))
+              (w/report! writes)
+              (capacity! primary "retained-end")
+              (w/emit! "retained-end" (w/nanos) (:revision pinned)))
+            (finally @writer)))))))
+
+(defn -main [root rows-text n-text rate-text every-text]
+  (let [rows (parse-long rows-text) n (parse-long n-text)
+        rate (parse-long rate-text) every (parse-long every-text)
+        path (str root "/primary")]
+    (w/check! (and (<= 128 rows) (<= 1 every n) (zero? (mod n every)) (pos-int? rate)) "Invalid schedule")
+    ;; The initial read transaction lives through every compaction publication.
+    ;; Both arms receive the same capacity for unreclaimed physical pages.
+    (d/with-conn [primary (d/create-conn path mixed/schema {:wal? true :kv-opts {:mapsize 16384}})]
+      (mixed/seed! primary (str root "/columns") rows)
+      (capacity! primary "seed-unpinned")
+      (run-mixed! primary path rows n rate every)
+      (capacity! primary "released")
+      (w/verify! primary rows n)
+      (mixed/check-read! @primary rows n every)
+      (d/with-transactional-columns path #(storage! % "compacted-final")))
+    (d/with-conn [reopened (d/get-conn path)]
+      (w/verify! reopened rows n)
+      (mixed/check-read! @reopened rows n every)
+      (point! @reopened rows n)
+      (capacity! reopened "reopened"))
+    (w/emit! "reopened" n)))

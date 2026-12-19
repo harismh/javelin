@@ -2,10 +2,12 @@
   "Cardinality-one join counts using sum/product messages on an alias tree."
   (:include "cstdint" "cstdlib" "cstring")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.query.branch :as branch]
             [javelin.query.count-kernel :as kernel]
             [javelin.query.masks :as masks]
             [javelin.query.local-join :as local]
+            [javelin.query.parallel-scan :as parallel]
             [javelin.query.reduce-tree :as tree]
             [javelin.query.semijoin :as plan]))
 
@@ -149,7 +151,8 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
               ;; A paged reference may change width between physical pieces.
               ;; Paged presence and filter columns can share the same kernel
               ;; by intersecting their physical intervals at execution time.
-              (if (and leaf (not (masks/sectioned? (get columns attr))))
+              (if (and leaf (not (masks/sectioned? (get columns attr)))
+                       (not (codec/encoded? (last (map columns (:columns leaf))))))
                 (assoc out alias (assoc leaf :parent other))
                 out))
             out)))
@@ -245,24 +248,29 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
             ;; Legacy trees retain their original guard. Segmented reference
             ;; bounds are themselves reduced in bounded physical intervals.
             (or segmented?
+                (parallel/plan (assoc shape :columns (:columns db)) nil)
                 (and (<= (reduce +' 0 (map masks/size real)) max-domain-rows)
                      (every? #(<= (masks/size (get-in db [:columns (second %)])) max-domain-rows)
                              (:edges shape))))
             (let [{:keys [nodes graph] :as context} (tree/bounded-tree db shape)
                   rows (tree/domain-rows nodes)
-                  windowed? (and (> rows max-domain-rows)
-                                 (tree/windowable? context max-domain-rows))
+                  parallel-plan (parallel/plan context nil)
+                  scan-rows (when-not parallel-plan (tree/scan-window context))
+                  windowed? (and (not parallel-plan) (or (some? scan-rows)
+                                (and (> rows max-domain-rows)
+                                     (tree/windowable? context max-domain-rows))))
                   locality (when windowed? (local/plan context max-domain-rows nil))]
               (cond
                 (some empty-node? (vals nodes)) (f {:empty? true})
-                (or windowed?
+                (or parallel-plan windowed?
                     (and (every? #(pos? (:lo %)) (vals nodes))
                          (<= rows max-domain-rows)))
                 (let [root (first (sort-by (fn [node] [(- (count (get graph node)))
                                                        (masks/size (get nodes node)) (str node)])
                                            (keys nodes)))
                       rooted (assoc context :root root :windowed? windowed? :locality locality)]
-                  (f (assoc rooted :leaves (when-not locality (leaf-branches rooted)))))))))))))
+                  (f (assoc rooted :scan-window-rows scan-rows :parallel parallel-plan
+                                   :leaves (when-not (or locality parallel-plan) (leaf-branches rooted)))))))))))))
 
 (defn- count-context [db {:keys [root] :as context}]
   (try
@@ -276,12 +284,13 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
   "Count a supported typed-column tree, or return nil for general execution."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? windowed? locality columns] :as context}]
+    (fn [{:keys [empty? windowed? locality columns parallel] :as context}]
       (cond
         empty? 0
+        parallel (:count (parallel/run context parallel))
         locality (local/run context locality (partial tree/select-window! columns) nil)
         windowed? (let [total (volatile! 0)]
-                    (tree/visit-windows! context max-domain-rows
+                    (tree/visit-windows! context (or (:scan-window-rows context) max-domain-rows)
                       (fn [window] (vswap! total +' (count-context db window))))
                     @total)
         :else (count-context db context)))))
@@ -290,7 +299,7 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
   "Inspect the selected count plan without compiling a function or executing the join."
   [form db]
   (with-plan form db
-    (fn [{:keys [root empty? leaves graph windowed? locality]}]
+    (fn [{:keys [root empty? leaves graph windowed? locality scan-window-rows parallel]}]
       (let [describe (fn [[alias {:keys [shape] :as leaf}]]
                        (assoc leaf :leaf alias :implementation (:kind *compiler*)
                               :cached? (boolean (branch/cached? (:cache *compiler*) shape))
@@ -298,7 +307,8 @@ inline bool multiply(int64_t a, int64_t b, int64_t *out) {
             report (cond-> {:method :weighted-tree :root root :empty? (boolean empty?)
                              :joins graph :branches (mapv describe (sort-by first leaves))}
                      (and windowed? (not locality))
-                     (assoc :method :windowed-weighted-tree :window-rows max-domain-rows)
+                     (assoc :method :windowed-weighted-tree :window-rows (or scan-window-rows max-domain-rows))
+                     parallel (merge (parallel/describe parallel))
                      locality (merge (local/describe locality)))]
         {:access-path-selected? true
          :preferred-access-plan report

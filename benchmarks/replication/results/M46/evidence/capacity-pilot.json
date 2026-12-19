@@ -1,0 +1,31 @@
+{
+  "engine": "m42",
+  "map_limit_bytes": 1073741824,
+  "rows": 16384,
+  "scheduled_writes": 30720,
+  "offered_rate": 512,
+  "compaction_every": 1024,
+  "exception": "put MDB_MAP_FULL: Environment mapsize limit reached",
+  "verified_schedule": false,
+  "native_prefix": [
+    "initial,258,16384,30720,512,1024",
+    "plan,pinned,{:revision 258, :user-writes 0, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}",
+    "plan,fresh-initial,{:revision 258, :user-writes 0, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}",
+    "storage,retained-base,{:revision 258, :attributes {:row/key {:segments 1, :encoded 0}, :row/note {:segments 1, :encoded 0}, :row/parent {:segments 1, :encoded 0}, :row/score {:segments 1, :encoded 0}, :row/unit {:segments 1, :encoded 0}}}",
+    "plan,fresh-edited,{:revision 272, :user-writes 14, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}"
+  ],
+  "process_memory": {
+    "elapsed_seconds": 23.325545750092715,
+    "sample_interval_seconds": 0.1,
+    "samples": 221,
+    "peak_resident_bytes": 1255473152,
+    "peak_physical_footprint_bytes": 263684768,
+    "last_sample_pageins": 787,
+    "last_sample_disk_read_bytes": 101384192,
+    "exit_code": 0
+  },
+  "partial_data_file_bytes": 1073692672,
+  "partial_data_allocated_bytes": 1073790976,
+  "partial_wal_bytes": 26447430,
+  "native_binary_sha256": "7389e8bd165b5acb7f7f3db9160b623f9eeb5eec1b00130b9f2171507fb74806"
+}

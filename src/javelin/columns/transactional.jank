@@ -2,6 +2,7 @@
   "Publish and borrow column groups within the caller's DLMDB transaction."
   (:include "dlmdb.h")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.columns.delta :as delta]
             [javelin.columns.io :as io]
             [javelin.columns.overlay :as overlay]
@@ -58,8 +59,9 @@
       :attribute-order (vec (sort (keys cols)))
       :count (reduce +' 0 (map :count (vals cols))))))
 
-(defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi many? owner-count] :as page}]
+(defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi many? owner-count encoding] :as page}]
   (io/check (and (string? prefix) (re-matches #"column-page/[0-9]+/[0-9]+" prefix)
+                 (or (nil? encoding) (and (= :integer-v1 encoding) (= "l" type) (not many?)))
                  (= type (:type page))
                  (if (= "r" type) (contains? #{4 8} width)
                    (= width (get {"l" 8 "s" 4 "t" 4 "d" 8} type)))
@@ -83,8 +85,11 @@
                          :owners (borrow ".e" nil) :offsets (borrow ".o" nil))]
           (columns/validate-many! page)
           page)
-        (assoc page :values (borrow ".v" (*' width span))
-                    :bitmap (borrow ".b" (quot (+' span 7) 8)))))))
+        (let [values (borrow ".v" (when-not encoding (*' width span)))]
+          (when encoding
+            (io/check (and (= encoding :integer-v1) (= type "l") (codec/valid? values span))
+                      "Invalid encoded integer page" {:attribute attr :page at}))
+          (assoc page :values values :bitmap (borrow ".b" (quot (+' span 7) 8))))))))
 
 (defn- with-base [txn generation f]
   (let [generation (if (vector? generation) {:groups generation} generation)]
@@ -213,6 +218,10 @@
                              (lmdb/borrowed txn (str group-prefix "strings.bin"))))]
       (io/check (and values (or pool (not pooled?)))
                 "Missing physical column page during compaction" {:attribute (:attr col)})
+      (when (:encoding col)
+        (io/check (and (= :integer-v1 (:encoding col)) (= "l" type) (not (:many? col))
+                       (codec/valid? values (if (pos? (:count col)) (inc' (-' (:hi col) (:lo col))) 0)))
+                  "Invalid rebound integer column" {:attribute (:attr col)}))
       (let [col (assoc col :values values :pool pool)]
         (if (:many? col)
           (let [col (assoc col :owners (borrow ".e") :offsets (borrow ".o"))]
@@ -417,8 +426,18 @@
         (doseq [[name _] files]
           (io/check (nil? (lmdb/borrowed txn (str key-prefix name)))
                     "Transactional column blob already exists" {:group group :file name}))
-        (doseq [[name mapping] files]
-          (lmdb/store-mapping! txn (str key-prefix name) mapping cpp/MDB_NOOVERWRITE))
+        (let [physical (into {} (map (fn [col] [(str (:id col) ".v") col])) (columns/physical-columns db))
+              encoded (volatile! #{})]
+          (doseq [[name mapping] files]
+            (let [col (get physical name)
+                  store (fn [packed]
+                          (when packed (vswap! encoded conj (:id col)))
+                          (lmdb/store-mapping! txn (str key-prefix name) (or packed mapping) cpp/MDB_NOOVERWRITE))]
+              (if (and col (= "l" (:type col)) (not (:many? col)) (pos? (:count col)))
+                (codec/with-encoded mapping (:bitmap col) (inc' (-' (:hi col) (:lo col))) store)
+                (store nil))))
+          (when (seq @encoded)
+            (lmdb/store! txn (str key-prefix "integer-codecs.edn") (pr-str @encoded))))
         (when bounds (lmdb/store! txn (str key-prefix "stats.edn") bounds))
         receipt)
       (finally (columns/close-db db)))))

@@ -1,0 +1,65 @@
+--- a/src/javelin/columns/integer_codec.jank
++++ b/src/javelin/columns/integer_codec.jank
+@@ -31,24 +31,43 @@
+   size_t need;
+   return payload(rows, bits, size_t(entries)*8, &need) && need == size;
+ }
+-inline uint64_t read_bits(const char *p, size_t row, unsigned bits) {
++// The payload size is validated once when the physical segment opens.
++// The common path loads a fixed eight bytes. Only the final bytes need a
++// bounded short copy. Callers pass a row within the validated row count.
++inline uint64_t read_bits(const char *p, size_t row, unsigned bits, size_t bytes) {
+   if (!bits) return 0;
++  if (bits == 8) return uint8_t(p[row]);
++  if (bits == 16) { uint16_t x; memcpy(&x,p+row*2,2); return x; }
++  if (bits == 32) { uint32_t x; memcpy(&x,p+row*4,4); return x; }
++  if (bits == 64) { uint64_t x; memcpy(&x,p+row*8,8); return x; }
+   size_t bit = row * bits, byte = bit / 8;
+   unsigned shift = bit % 8;
+   uint64_t x = 0;
+-  unsigned take = std::min(64u-shift, bits);
+-  unsigned bytes = (shift + take + 7) / 8;
+-  memcpy(&x,p+byte,bytes);
+-  x >>= shift;
+-  if (take < bits) x |= uint64_t(uint8_t(p[byte+8])) << take;
++  if (byte >= bytes) throw std::runtime_error(\"Invalid integer frame row\");
++  size_t remaining = bytes - byte;
++  if (remaining >= 8) {
++    memcpy(&x,p+byte,8);
++    x >>= shift;
++    if (bits > 64u-shift) {
++      if (remaining < 9) throw std::runtime_error(\"Invalid integer frame tail\");
++      x |= uint64_t(uint8_t(p[byte+8])) << (64u-shift);
++    }
++  } else {
++    if (shift+bits > remaining*8) throw std::runtime_error(\"Invalid integer frame tail\");
++    memcpy(&x,p+byte,remaining);
++    x >>= shift;
++  }
+   if (bits < 64) x &= (uint64_t(1) << bits)-1;
+   return x;
+ }
+-struct view { const char *data; const char *dict; uint64_t base; unsigned bits, kind, width, entries; };
++struct view { const char *data; const char *dict; uint64_t base; unsigned bits, kind, width, entries; size_t payload_bytes; };
+ inline view open(const char *p, unsigned width, bool encoded) {
+-  if (!encoded) return {p,nullptr,0,0,0,width,0};
++  if (!encoded) return {p,nullptr,0,0,0,width,0,0};
+   unsigned entries = u32(p+24);
+-  return {p+header+entries*8,p+header,u64(p+16),(uint8_t)p[29],(uint8_t)p[28],width,entries};
++  unsigned bits = uint8_t(p[29]);
++  size_t length;
++  if (!payload(size_t(u64(p+8)),bits,0,&length)) throw std::runtime_error(\"Invalid integer frame size\");
++  return {p+header+entries*8,p+header,u64(p+16),bits,(uint8_t)p[28],width,entries,length-header};
+ }
+ inline unsigned kind(const char *p) { return uint8_t(p[28]); }
+ inline unsigned bits(const char *p) { return uint8_t(p[29]); }
+@@ -58,7 +77,8 @@
+     if (v.width == 4) return u32(v.data+row*4);
+     return signed_bits(u64(v.data+row*8));
+   }
+-  uint64_t code = read_bits(v.data,row,v.bits);
++  if (!v.bits) return signed_bits(v.kind == 2 ? u64(v.dict) : v.base);
++  uint64_t code = read_bits(v.data,row,v.bits,v.payload_bytes);
+   if (v.kind == 2) {
+     if (code >= v.entries) throw std::runtime_error(\"Invalid integer dictionary code\");
+     return signed_bits(u64(v.dict+code*8));

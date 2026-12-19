@@ -1,0 +1,195 @@
+(ns forward-followup
+  "Compare encoded forward and ordinary row routes on the original M38 fixture."
+  (:include "cstdint")
+  (:require [unified-search :as w]
+            [stats-bench :as stats]
+            [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.int64 :as int64]
+            [javelin.query.fused-rows :as fused]
+            [javelin.query.hybrid :as hybrid]
+            [javelin.query.row-source :as rows]
+            [javelin.store :as store]))
+
+(cpp/raw "namespace followup_rows { inline char *address(int64_t x) { return reinterpret_cast<char *>(uintptr_t(x)); } }")
+
+(def selected
+  {:doc-broad-forward [:auto :dense :typed-id :point]
+   :doc-small-forward [:auto :typed-id]
+   :text-forward [:auto :typed-id]
+   :doc-broad [:auto]
+   :text-control [:auto]
+   :doc-broad-group [:auto]})
+
+(defn- query-cases [data]
+  (let [ordinary (w/scenario :ordinary-forward nil false false :forward)
+        broad (first (filter #(= :doc-broad-forward (:name %)) w/scenarios))
+        all-ratings (update (:query broad) :where #(vec (remove #{'[(>= ?rating 30)]} %)))
+        all-expected (into #{}
+                       (keep (fn [[e movie]]
+                               (when (w/matches? (:movie/doc movie) :broad)
+                                 [e (:movie/rating movie)
+                                  (get-in data [:studios (:movie/studio movie) :studio/name])])))
+                       (:movies data))]
+    (conj (into []
+            (for [item (conj (vec (filter #(contains? selected (:name %)) w/scenarios)) ordinary)]
+              {:shape (:name item) :query (:query item) :want (w/expected data item)
+               :policies (get selected (:name item) [:auto])}))
+          {:shape :doc-broad-all-ratings :query all-ratings :want all-expected
+           :policies [:dense :typed-id]})))
+
+(defn- trace! [db fixture state {:keys [shape query want]} policy]
+  (let [plan (binding [hybrid/*forward-strategy* policy]
+               (:selected-plan-alternative (d/explain {} query db)))
+        report (binding [hybrid/*forward-strategy* policy] (d/explain {:run? true} query db))
+        execution (:execution report)
+        detail (last (filter #(= :hybrid (:operation %)) (:events execution)))
+        actual (set (:result execution))]
+    (w/check want actual [fixture state shape policy :trace])
+    (assert (= (count want) (:result-size execution)))
+    (w/emit {:phase :trace :fixture fixture :state state :shape shape :policy policy
+             :matches (count want) :actual-route (:route execution)
+             :intended-route (:planned-route detail) :route-fallback (:fallback-reason execution)
+             :preferred-kernel (:kernel plan)
+             :preferred (select-keys plan [:method :kernel :projection :strategy :batch-rows :basis-stage])
+             :events (mapv #(select-keys % [:operation :route :planned-route :fallback-reason
+                                           :projection :candidates :selected :survivors :actual-rows
+                                           :registers :output-slots :pushed :method]) (:events execution))})))
+
+(defn- measure! [db fixture state {:keys [shape query want]} policy phase trial]
+  (let [[actual elapsed] (binding [hybrid/*forward-strategy* policy]
+                           (w/measure #(w/actual db query)))]
+    (w/check want actual [fixture state shape policy phase trial])
+    (w/emit {:phase phase :fixture fixture :state state :shape shape :policy policy
+             :trial trial :ns elapsed :matches (count want)})))
+
+(defn- sample! [db fixture state cases iterations]
+  (let [arms (vec (for [item cases policy (:policies item)] [item policy]))]
+    (doseq [[item policy] arms] (trace! db fixture state item policy))
+    (doseq [[phase rounds] [[:warm 2] [:score iterations]] trial (range rounds)
+            [item policy] (if (even? trial) arms (reverse arms))]
+      (measure! db fixture state item policy phase trial))))
+
+(defn- encoding! [db fixture state]
+  (store/with-query-fields db #{:movie/rating}
+    (fn [reason] (throw (ex-info "Encoded rating view declined" {:reason reason})))
+    (fn [view]
+      (let [pieces (mapv (fn [[lo hi col]]
+                          (cond-> {:lo lo :hi hi :kind (codec/kind col)}
+                            (:encoding col) (assoc :payload (codec/payload-info col))))
+                        (columns/pieces (get-in view [:columns :movie/rating])))]
+        (when (= state :sealed) (assert (some #(= fixture (:kind %)) pieces) pieces))
+        (w/emit {:phase :encoding :fixture fixture :state state :attribute :movie/rating :pieces pieces})))))
+
+(defn- batch-row [ptr i variables types]
+  (let [p (cpp/unbox (:* int64_t) ptr) start (* i (count variables))]
+    (mapv (fn [j v]
+            (let [x (long (cpp/aget p (cpp/size_t (+ start j))))]
+              (if (= "s" (get types v))
+                (let [s (cpp/box (cpp/followup_rows.address (cpp/int64_t x)))]
+                  (io/slice-string s 4 (io/be32 s 0)))
+                x)))
+          (range) variables)))
+
+(defn- ordinary-source! [db data fixture state]
+  (let [patterns '[[?e :movie/rating ?rating] [?e :movie/studio ?s] [?s :studio/name ?label]]
+        predicates []
+        attrs #{:movie/rating :movie/studio :studio/name}
+        independent (into #{}
+                         (map (fn [[e movie]]
+                                {'?e e '?rating (:movie/rating movie) '?s (:movie/studio movie)
+                                 '?label (get-in data [:studios (:movie/studio movie) :studio/name])}))
+                         (:movies data))]
+    (store/with-query-fields db attrs
+      (fn [reason] (throw (ex-info "Ordinary typed view declined" {:reason reason})))
+      (fn [view]
+        (let [plan (rows/plan view patterns predicates)
+              _ (assert plan)
+              native (fused/plan view plan)
+              expected (set (map #(mapv % (:variables plan)) independent))
+              actual (volatile! []) native-rows (volatile! []) sizes (volatile! [])]
+          (rows/produce! view plan #(vswap! actual conj %))
+          (w/check expected (set @actual) [fixture state :ordinary-source])
+          (assert (= (count expected) (count @actual)))
+          (when native
+            (columns/with-read view
+              (fn []
+                (fused/produce! view native
+                  (fn [ptr n]
+                    (assert (<= 1 n 4096))
+                    (vswap! sizes conj n)
+                    (dotimes [i n]
+                      (vswap! native-rows conj (batch-row ptr i (:variables plan) (:types plan))))))))
+            (w/check expected (set @native-rows) [fixture state :native-fused-source])
+            (assert (= (count expected) (count @native-rows) (reduce + @sizes))))
+          (w/emit {:phase :typed-source :fixture fixture :state state
+                   :fused-plan? (boolean native) :matches (count @actual)
+                   :native-matches (count @native-rows) :native-batch-sizes @sizes}))))))
+
+(defn- fixture-data [n kind]
+  (let [data (w/fixture n)]
+    (if (= kind :dictionary)
+      (update data :movies
+              (fn [movies]
+                (reduce-kv (fn [out e movie]
+                             (assoc out e (assoc movie :movie/rating
+                                                (nth [int64/minimum -17 41 int64/maximum] (mod e 4)))))
+                           {} movies)))
+      data)))
+
+(defn- search-fixture! [root kind n iterations]
+  (let [oracle (deref #'w/oracle-state)
+        path (str root "/" (name kind))
+        data (oracle (fixture-data n kind))]
+    (d/with-conn [conn (d/create-conn path w/schema w/options)]
+      (w/ingest! conn path n data)
+      (let [sealed @conn [edits updated] (w/updates n data)
+            updated (oracle updated)]
+        (assert (= (+ (* 6 n) 16 (* 2 (count (:credits data)))) (d/count-datoms sealed nil nil nil)))
+        (encoding! sealed kind :sealed)
+        (ordinary-source! sealed data kind :sealed)
+        (sample! sealed kind :sealed (query-cases data) iterations)
+        (d/transact! conn edits)
+        (encoding! @conn kind :updated)
+        (ordinary-source! @conn updated kind :updated)
+        (sample! @conn kind :updated (query-cases updated) iterations)
+        (doseq [item (query-cases data) policy (:policies item)]
+          (let [actual (binding [hybrid/*forward-strategy* policy] (w/actual sealed (:query item)))]
+            (w/check (:want item) actual [kind (:shape item) policy :retained])
+            (w/emit {:phase :retained :fixture kind :shape (:shape item) :policy policy :matches (count actual)})))))))
+
+(def sum-schema {:sum/value {:db/valueType :db.type/long} :sum/weight {:db/valueType :db.type/long}})
+(def sum-query '[:find (sum ?weighted) :with ?e
+                  :where [?e :sum/value ?s] [?e :sum/weight ?u] [(* ?s ?u) ?weighted]])
+
+(defn- filtered-sum! [root iterations]
+  (let [n 2048
+        facts (mapv (fn [e] {:db/id e :sum/value (- (mod e 31) 15) :sum/weight (inc (mod e 3))})
+                    (range 1 (inc n)))
+        total (reduce +' (map #(*' (:sum/value %) (:sum/weight %)) facts))
+        path (str root "/sum") columns-path (str root "/sum-columns")]
+    (d/with-conn [seed (d/create-conn nil sum-schema)]
+      (d/transact! seed facts)
+      (d/with-conn [conn (d/create-conn path sum-schema)]
+        (d/fill-transactional-columns! conn columns-path (d/export-columns! @seed columns-path))
+        (let [sealed @conn
+              initial {:shape :filtered-sum :query sum-query :want #{[total]} :policies [:auto]}
+              changed (+' total (*' (-' 29 (:sum/value (first facts))) (:sum/weight (first facts))))
+              edited (assoc initial :want #{[changed]})]
+          (sample! sealed :sum :sealed [initial] iterations)
+          (d/transact! conn [[:db/add 1 :sum/value 29]])
+          (sample! @conn :sum :updated [edited] iterations)
+          (w/check (:want initial) (w/actual sealed sum-query) :retained-sum)
+          (w/emit {:phase :retained :fixture :sum :shape :filtered-sum :policy :auto :matches 1}))))))
+
+(defn -main [root stats-path iterations-text]
+  (let [iterations (parse-long iterations-text)]
+    (search-fixture! root :frame 5000 iterations)
+    (search-fixture! root :dictionary 1000 iterations)
+    (filtered-sum! root iterations)
+    (doseq [pass [:prime :score-0 :score-1]]
+      (w/emit {:phase :stats :pass pass})
+      (stats/-main stats-path "1"))
+    (w/emit {:phase :passed :iterations iterations})))

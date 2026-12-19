@@ -1,0 +1,77 @@
+[
+  {
+    "shape": "payload-source-broad",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 49.690099,
+    "median_cpu_seconds": 32.508311,
+    "observations": [
+      {
+        "shape": "payload-source-broad",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 147250014,
+        "wall_seconds": 49.690099,
+        "cpu_seconds": 32.508311,
+        "cpu_to_wall": 0.6542210954339214,
+        "disk_read_bytes": 38938075136,
+        "peak_physical_footprint_bytes": 98938984,
+        "peak_resident_bytes": 7185940480,
+        "samples": 490,
+        "plan_and_result": "{:shape \"payload-source-broad\", :requested-workers :default, :revision 15, :elapsed-ns 49690099000, :cpu-ns 32508311000, :result 147250014, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 32, :predicates 32, :outputs 0}}"
+      }
+    ]
+  },
+  {
+    "shape": "payload-source-broad",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 26.820013,
+    "median_cpu_seconds": 8.236561,
+    "observations": [
+      {
+        "shape": "payload-source-broad",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 147250014,
+        "wall_seconds": 26.820013,
+        "cpu_seconds": 8.236561,
+        "cpu_to_wall": 0.3071050338417062,
+        "disk_read_bytes": 38723035136,
+        "peak_physical_footprint_bytes": 127987792,
+        "peak_resident_bytes": 7308607488,
+        "samples": 258,
+        "plan_and_result": "{:shape \"payload-source-broad\", :requested-workers :predecessor, :revision 15, :elapsed-ns 26820013000, :cpu-ns 8236561000, :result 147250014, :plan {:method :windowed-weighted-tree, :window-rows 4194304}}"
+      }
+    ]
+  },
+  {
+    "shape": "payload-source-broad",
+    "arm": "one",
+    "mode": "plain",
+    "median_wall_seconds": 348.451081,
+    "median_cpu_seconds": 29.81975,
+    "observations": [
+      {
+        "shape": "payload-source-broad",
+        "arm": "one",
+        "requested_workers": "1",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 147250014,
+        "wall_seconds": 348.451081,
+        "cpu_seconds": 29.81975,
+        "cpu_to_wall": 0.0855780097292911,
+        "disk_read_bytes": 38959915008,
+        "peak_physical_footprint_bytes": 98185320,
+        "peak_resident_bytes": 6502367232,
+        "samples": 3271,
+        "plan_and_result": "{:shape \"payload-source-broad\", :requested-workers 1, :revision 15, :elapsed-ns 348451081000, :cpu-ns 29819750000, :result 147250014, :plan {:method :parallel-column-scan, :worker-limit 1, :grain-rows 262144, :columns 32, :predicates 32, :outputs 0}}"
+      }
+    ]
+  }
+]

@@ -1,0 +1,166 @@
+[
+  {
+    "shape": "target-prefix32",
+    "arm": "final",
+    "mode": "plain",
+    "median_wall_seconds": 0.1984465,
+    "median_cpu_seconds": 1.349361,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "final",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 0.199477,
+        "cpu_seconds": 1.355409,
+        "cpu_to_wall": 6.794813437138117,
+        "disk_read_bytes": 73728,
+        "peak_physical_footprint_bytes": 75271960,
+        "peak_resident_bytes": 3223568384,
+        "samples": 4,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :default, :revision 15, :elapsed-ns 199477000, :cpu-ns 1355409000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      },
+      {
+        "shape": "target-prefix32",
+        "arm": "final",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": 18406378,
+        "wall_seconds": 0.197416,
+        "cpu_seconds": 1.343313,
+        "cpu_to_wall": 6.804478866961137,
+        "disk_read_bytes": 16384,
+        "peak_physical_footprint_bytes": 73748656,
+        "peak_resident_bytes": 3323346944,
+        "samples": 4,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :default, :revision 15, :elapsed-ns 197416000, :cpu-ns 1343313000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      }
+    ]
+  },
+  {
+    "shape": "target-prefix32",
+    "arm": "frozen",
+    "mode": "plain",
+    "median_wall_seconds": 0.200506,
+    "median_cpu_seconds": 1.3629825000000002,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "frozen",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 0.200952,
+        "cpu_seconds": 1.340564,
+        "cpu_to_wall": 6.67106572713882,
+        "disk_read_bytes": 12967936,
+        "peak_physical_footprint_bytes": 74175528,
+        "peak_resident_bytes": 5031837696,
+        "samples": 5,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :default, :revision 15, :elapsed-ns 200952000, :cpu-ns 1340564000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      },
+      {
+        "shape": "target-prefix32",
+        "arm": "frozen",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": 18406378,
+        "wall_seconds": 0.20006,
+        "cpu_seconds": 1.385401,
+        "cpu_to_wall": 6.924927521743478,
+        "disk_read_bytes": 49152,
+        "peak_physical_footprint_bytes": 73797856,
+        "peak_resident_bytes": 3682025472,
+        "samples": 4,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :default, :revision 15, :elapsed-ns 200060000, :cpu-ns 1385401000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      }
+    ]
+  },
+  {
+    "shape": "target-prefix32",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 1.018974,
+    "median_cpu_seconds": 0.889588,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 1.160295,
+        "cpu_seconds": 0.902187,
+        "cpu_to_wall": 0.7775496748671673,
+        "disk_read_bytes": 548343808,
+        "peak_physical_footprint_bytes": 110695488,
+        "peak_resident_bytes": 5031903232,
+        "samples": 15,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :predecessor, :revision 15, :elapsed-ns 1160295000, :cpu-ns 902187000, :result 18406378, :plan {:method :windowed-weighted-tree, :window-rows 4063232}}"
+      },
+      {
+        "shape": "target-prefix32",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": 18406378,
+        "wall_seconds": 0.877653,
+        "cpu_seconds": 0.876989,
+        "cpu_to_wall": 0.999243436756896,
+        "disk_read_bytes": 229376,
+        "peak_physical_footprint_bytes": 110744592,
+        "peak_resident_bytes": 5015715840,
+        "samples": 11,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :predecessor, :revision 15, :elapsed-ns 877653000, :cpu-ns 876989000, :result 18406378, :plan {:method :windowed-weighted-tree, :window-rows 4063232}}"
+      }
+    ]
+  },
+  {
+    "shape": "target-prefix32",
+    "arm": "one",
+    "mode": "plain",
+    "median_wall_seconds": 1.2376420000000001,
+    "median_cpu_seconds": 1.192355,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "one",
+        "requested_workers": "1",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 1.285317,
+        "cpu_seconds": 1.196801,
+        "cpu_to_wall": 0.9311329423013933,
+        "disk_read_bytes": 15810560,
+        "peak_physical_footprint_bytes": 77874784,
+        "peak_resident_bytes": 4970004480,
+        "samples": 15,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers 1, :revision 15, :elapsed-ns 1285317000, :cpu-ns 1196801000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 1, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      },
+      {
+        "shape": "target-prefix32",
+        "arm": "one",
+        "requested_workers": "1",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": 18406378,
+        "wall_seconds": 1.189967,
+        "cpu_seconds": 1.187909,
+        "cpu_to_wall": 0.9982705402754867,
+        "disk_read_bytes": 16384,
+        "peak_physical_footprint_bytes": 82023560,
+        "peak_resident_bytes": 5144018944,
+        "samples": 14,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers 1, :revision 15, :elapsed-ns 1189967000, :cpu-ns 1187909000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 1, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      }
+    ]
+  }
+]

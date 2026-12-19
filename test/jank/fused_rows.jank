@@ -1,6 +1,7 @@
 (ns fused-rows-checks
   (:include "filesystem" "string" "cstdint")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.columns.io :as io]
             [javelin.columns.overlay :as overlay]
             [javelin.core :as d]
@@ -88,10 +89,13 @@ inline char *address(int64_t value) { return reinterpret_cast<char *>(uintptr_t(
                    (mapcat (fn [i] [[(+ 10000 i) 0 "large"] [(+ 10000 i) 1 i]]) (range 4105)))]
   (try
     (io/write-text! schema-path ":node/name s\n:node/score l\n:node/next r\n:node/links r+\n")
-    (io/write-text! facts-path (apply str (map encoded rows)))
+    ;; The isolated outlier keeps this fixture's integer column raw, so the
+    ;; native fused kernel remains covered even when compression is enabled.
+    (io/write-text! facts-path (apply str (map encoded (concat rows [[14105 1 4611686018427387904]]))))
     (let [n (columns/import! facts-path schema-path target)
           db (columns/open-db target)]
       (try
+        (assert (not (codec/encoded? (get-in db [:columns :node/score]))))
         (doseq [c cases] (verify! db c))
         (verify! db ['[[?e :node/name ?name] [?e :node/score ?score]] '[]])
         (finally (columns/close-db db)))
@@ -105,7 +109,9 @@ inline char *address(int64_t value) { return reinterpret_cast<char *>(uintptr_t(
                 check (fn []
                         (store/with-query-fields @conn attrs
                           (fn [reason] (throw (ex-info "Unexpected typed fallback" {:reason reason})))
-                          (fn [view] (doseq [c cases] (verify! view c)))))]
+                          (fn [view]
+                            (assert (not (codec/encoded? (get-in view [:columns :node/score]))))
+                            (doseq [c cases] (verify! view c)))))]
             (check)
             ;; Leave two disjoint ranges sharing each physical base. A
             ;; clipped range must use the original bitmap origin and must
@@ -116,6 +122,44 @@ inline char *address(int64_t value) { return reinterpret_cast<char *>(uintptr_t(
             (check)
             (d/transact! conn [[:db/add 4 :node/links 2] [:db/retract 2 :node/next 3]
                                [:db/add 3 :node/name "blue"]])
-            (check)))))
+            (check))))
+      ;; Without the outlier the integer column compresses. The same fused
+      ;; kernel must read the encoded piece and return the reference rows.
+      (let [encoded-facts (str dir "/encoded-facts")
+            encoded-target (str dir "/encoded-columns")]
+        (io/write-text! encoded-facts (apply str (map encoded rows)))
+        (let [n (columns/import! encoded-facts schema-path encoded-target)
+              schema {:node/name {:db/valueType :db.type/string}
+                      :node/score {:db/valueType :db.type/long}
+                      :node/next {:db/valueType :db.type/ref}
+                      :node/links {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
+              patterns '[[?e :node/name ?name] [?e :node/score ?score]]
+              predicates '[[(>= ?score 3)]]
+              scores (into {} (for [[e a v] rows :when (= a 1)] [e v]))
+              expected (for [[e a name] rows :when (= a 0)
+                             :let [score (get scores e)] :when (and score (>= score 3))]
+                         {'?e e '?name name '?score score})]
+          (d/with-conn [conn (d/create-conn (str dir "/encoded-db") schema)]
+            (d/fill-transactional-columns! conn encoded-target n)
+            (store/with-query-fields @conn #{:node/name :node/score}
+              (fn [reason] (throw (ex-info "Unexpected typed fallback" {:reason reason})))
+              (fn [db]
+                (assert (codec/encoded? (get-in db [:columns :node/score])))
+                (let [p (source/plan db patterns predicates) actual (atom [])]
+                  (assert p)
+                  (assert (some? (fused/plan db p)))
+                  (source/produce! db p #(swap! actual conj %))
+                  (assert (= (set (map (fn [row] (mapv row (:variables p))) expected))
+                             (set @actual)))
+                  (verify! db [patterns predicates]))))
+            ;; An edited physical page clips the encoded base into shared
+            ;; intervals. Exercise both under the same borrowed read lease.
+            (binding [overlay/*block-size* 1024]
+              (d/transact! conn [[:db/add 5000 :node/score -99]]))
+            (store/with-query-fields @conn #{:node/name :node/score}
+              (fn [reason] (throw (ex-info "Unexpected typed fallback" {:reason reason})))
+              (fn [db]
+                (assert (codec/encoded? (get-in db [:columns :node/score])))
+                (verify! db [patterns predicates])))))))
     (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string dir))))))
 (println :jank-fused-rows-passed)

@@ -1,0 +1,455 @@
+(ns javelin.query.parallel-scan
+  "Bounded native reductions over immutable single-alias column intervals."
+  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept" "array" "atomic" "thread" "exception" "type_traits" "unistd.h" "sys/types.h")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
+            [javelin.columns.stats :as stats]
+            [javelin.int64 :as int64]
+            [javelin.query.scan-access :as access]
+            [javelin.query.measurement :as measurement]))
+
+(def ^:private native-source "
+#ifndef JAVELIN_PARALLEL_SCAN_NATIVE
+#define JAVELIN_PARALLEL_SCAN_NATIVE
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+// Pure native reductions over immutable borrowed input. The caller retains
+// the read lease until reduce() returns. No runtime or database API is called
+// from a worker.
+namespace javelin_parallel {
+constexpr size_t max_workers = 8;
+constexpr size_t max_tasks = 64;
+
+struct budget {
+  const size_t capacity;
+  std::atomic<size_t> used{0};
+  static size_t limit(size_t n) {
+    size_t hardware=std::thread::hardware_concurrency();
+    return std::min({n, max_workers-1, hardware ? hardware-1 : size_t(0)});
+  }
+  explicit budget(size_t n) : capacity(limit(n)) {}
+  size_t acquire(size_t wanted) {
+    size_t prior = used.load(std::memory_order_relaxed);
+    for (;;) {
+      size_t take = std::min(wanted, capacity-prior);
+      if (!take) return 0;
+      if (used.compare_exchange_weak(prior, prior+take, std::memory_order_acq_rel,
+                                     std::memory_order_relaxed)) return take;
+    }
+  }
+  void release(size_t n) { used.fetch_sub(n, std::memory_order_release); }
+};
+inline budget *make_budget() { return new budget(7); }
+// Unknown platforms use a conservative fixed allowance.
+inline uint64_t host_page_size() {
+  long n=sysconf(_SC_PAGESIZE);
+  return n>0 ? uint64_t(n) : uint64_t(16384);
+}
+inline uint64_t host_memory() {
+  uint64_t total=0;
+#if defined(__APPLE__)
+  size_t size=sizeof(total);
+  if (sysctlbyname(\"hw.memsize\",&total,&size,nullptr,0)!=0) total=0;
+#elif defined(__linux__)
+  long pages=sysconf(_SC_PHYS_PAGES), page_size=sysconf(_SC_PAGESIZE);
+  if (pages>0 && page_size>0 && uint64_t(pages)<=UINT64_MAX/uint64_t(page_size))
+    total=uint64_t(pages)*uint64_t(page_size);
+#endif
+  return total ? std::min(total,uint64_t(INT64_MAX)) : uint64_t(1073741824);
+}
+
+struct lease {
+  budget &pool;
+  size_t count;
+  lease(budget &p, size_t n) : pool(p), count(p.acquire(n)) {}
+  ~lease() { pool.release(count); }
+  lease(const lease&) = delete;
+  lease& operator=(const lease&) = delete;
+};
+
+struct report { size_t tasks=0, workers=0, reserved=0; };
+
+template<class T, class Scan, class Merge>
+T reduce(budget &pool, size_t rows, size_t grain, T identity, Scan scan, Merge merge,
+         size_t worker_limit=max_workers, report *observed=nullptr) {
+  static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 4096);
+  if (!rows) return identity;
+  grain = std::max(size_t(1), grain);
+  size_t tasks = std::min(max_tasks, 1+(rows-1)/grain);
+  size_t desired = std::min({tasks-1, max_workers-1,
+                             worker_limit ? worker_limit-1 : size_t(0)});
+  lease permit(pool, desired);
+  std::array<T,max_tasks> partial;
+  std::atomic<size_t> next{0};
+  std::atomic<size_t> active{0};
+  std::atomic<bool> cancelled{false};
+  std::array<std::thread,max_workers-1> threads;
+  std::array<std::exception_ptr,max_workers> errors{};
+  size_t quotient=rows/tasks, remainder=rows%tasks;
+  auto worker = [&](size_t worker_id) {
+    bool worked=false;
+    try {
+      while (!cancelled.load(std::memory_order_relaxed)) {
+        size_t task=next.fetch_add(1, std::memory_order_relaxed);
+        if (task >= tasks) break;
+        if (!worked) { active.fetch_add(1, std::memory_order_relaxed); worked=true; }
+        size_t begin=task*quotient+std::min(task,remainder);
+        size_t end=begin+quotient+(task<remainder);
+        partial[task]=scan(begin,end);
+      }
+    } catch (...) {
+      errors[worker_id]=std::current_exception();
+      cancelled.store(true, std::memory_order_relaxed);
+    }
+  };
+  size_t started=0;
+  try {
+    for (; started<permit.count; ++started) threads[started]=std::thread(worker,started+1);
+  } catch (...) {
+    // Remaining work is consumed by the caller and any started workers.
+  }
+  worker(0);
+  for (size_t i=0;i<started;++i) threads[i].join();
+  if (observed) *observed={tasks,active.load(std::memory_order_relaxed),started};
+  for (auto &error:errors) if (error) std::rethrow_exception(error);
+  T result=identity;
+  for (size_t i=0;i<tasks;++i) result=merge(result,partial[i]);
+  return result;
+}
+} // namespace javelin_parallel
+
+// Include after the integer codec declarations.
+namespace javelin_parallel_scan {
+constexpr size_t max_columns=64, max_predicates=64, max_outputs=8;
+struct column {
+  javelin_integer_codec::view values{};
+  const uint8_t *bitmap=nullptr;
+  size_t first=0;
+  bool dense=false;
+  bool present(size_t row) const {
+    size_t at=first+row;
+    return dense || (bitmap[at/8] & (1u<<(at%8)));
+  }
+  int64_t get(size_t row) const { return javelin_integer_codec::get(values,first+row); }
+};
+struct predicate { unsigned col, op; int64_t value; };
+struct engine {
+  std::array<column,max_columns> cols{};
+  std::array<predicate,max_predicates> predicates{};
+  std::array<unsigned,max_outputs> outputs{};
+  std::array<unsigned,max_columns> sparse{};
+  size_t ncols=0, nsparse=0, npredicates=0, noutputs=0;
+};
+struct result {
+  uint64_t count=0;
+  std::array<int64_t,max_outputs> minima{};
+};
+inline bool add_column(engine *e, const char *values, const char *bitmap, unsigned width,
+                       bool encoded, size_t first, bool dense) {
+  if (e->ncols==max_columns || !values || (!dense && !bitmap)) return false;
+  if (!dense) e->sparse[e->nsparse++]=unsigned(e->ncols);
+  e->cols[e->ncols++]={javelin_integer_codec::open(values,width,encoded),
+                        reinterpret_cast<const uint8_t *>(bitmap),first,dense};
+  return true;
+}
+inline bool add_predicate(engine *e,unsigned col,unsigned op,int64_t value) {
+  if (col>=e->ncols || op>5 || e->npredicates==max_predicates) return false;
+  e->predicates[e->npredicates++]={col,op,value}; return true;
+}
+inline bool add_output(engine *e,unsigned col) {
+  if (col>=e->ncols || e->noutputs==max_outputs) return false;
+  e->outputs[e->noutputs++]=col; return true;
+}
+inline bool matches(int64_t a,unsigned op,int64_t b) {
+  switch (op) {
+    case 0: return a==b;
+    case 1: return a!=b;
+    case 2: return a<b;
+    case 3: return a<=b;
+    case 4: return a>b;
+    case 5: return a>=b;
+  }
+  return false;
+}
+inline result scan(const engine &e,size_t lo,size_t hi) {
+  result r;
+  r.minima.fill(std::numeric_limits<int64_t>::max());
+  for (size_t i=lo;i<hi;++i) {
+    bool keep=true;
+    for (size_t c=0;c<e.nsparse;++c) if (!e.cols[e.sparse[c]].present(i)) { keep=false; break; }
+    if (!keep) continue;
+    for (size_t p=0;p<e.npredicates;++p) {
+      const auto &f=e.predicates[p];
+      if (!matches(e.cols[f.col].get(i),f.op,f.value)) { keep=false; break; }
+    }
+    if (!keep) continue;
+    ++r.count;
+    for (size_t o=0;o<e.noutputs;++o)
+      r.minima[o]=std::min(r.minima[o],e.cols[e.outputs[o]].get(i));
+  }
+  return r;
+}
+inline result merge(result a,const result &b) {
+  a.count+=b.count;
+  for (size_t i=0;i<max_outputs;++i) a.minima[i]=std::min(a.minima[i],b.minima[i]);
+  return a;
+}
+inline result run(javelin_parallel::budget &pool,const engine &e,size_t rows,size_t grain,
+                  size_t workers,javelin_parallel::report *report) {
+  result identity;
+  identity.minima.fill(std::numeric_limits<int64_t>::max());
+  return javelin_parallel::reduce(pool,rows,grain,identity,
+    [&e](size_t lo,size_t hi){ return scan(e,lo,hi); },merge,workers,report);
+}
+inline uint64_t count(const result &r) { return r.count; }
+inline int64_t minimum(const result &r,size_t at) { return r.minima[at]; }
+inline result execute(javelin_parallel::budget *pool,const engine *e,size_t rows,size_t grain,
+                      size_t workers,javelin_parallel::report *report) {
+  return run(*pool,*e,rows,grain,workers,report);
+}
+inline size_t workers(const javelin_parallel::report *r) { return r->workers; }
+inline size_t tasks(const javelin_parallel::report *r) { return r->tasks; }
+inline size_t reserved(const javelin_parallel::report *r) { return r->reserved; }
+}
+#endif
+")
+
+(defmacro native!
+  "Emit the native parallel reducer into a consuming compilation unit."
+  [] `(cpp/raw ~native-source))
+
+(codec/native!)
+(native!)
+
+(def ^:dynamic ^:no-doc *worker-limit* 8)
+(def ^:dynamic ^:no-doc *grain* 262144)
+(def ^:dynamic ^:no-doc *minimum-rows* 1048576)
+(def ^:dynamic ^:no-doc *read-budget* nil)
+(defonce ^:private host-read-budget
+  (delay [(quot (long (cpp/javelin_parallel.host_memory)) 2)
+          (long (cpp/javelin_parallel.host_page_size))]))
+(declare read-allowed?)
+(defonce ^:private pool (cpp/box (cpp/javelin_parallel.make_budget)))
+
+(def ^:private reverse-op '{= = not= not= < > <= >= > < >= <=})
+(def ^:private op-code '{= 0 not= 1 < 2 <= 3 > 4 >= 5})
+
+(defn- predicate [cols [op a b :as form]]
+  (let [attr (if (keyword? a) a b)
+        value (if (keyword? a) b a)
+        op (if (keyword? a) op (get reverse-op op))]
+    (when (and (= 3 (count form)) (contains? op-code op) (keyword? attr)
+               (= "l" (get-in cols [attr :type])) (int64/fits? value))
+      {:attr attr :op op :value value})))
+
+(defn plan
+  "Select only scalar, single-alias scans with native integer predicates and
+   required integer minima. Other shapes retain their existing plans."
+  [{:keys [nodes columns]} minima]
+  (when (= 1 (count nodes))
+    (let [[alias {:keys [lo hi attrs filters synthetic?]}] (first nodes)]
+      (when (and (not synthetic?) (<= 1 lo hi) (seq attrs) (<= (count attrs) 64)
+                 (<= (count filters) 64) (<= (count minima) 8)
+                 (every? #(let [c (get columns %)]
+                            (and c (not (:many? c)) (pos? (:count c))
+                                 (>= (*' 4 (:count c)) (*' 3 (inc' (-' (:hi c) (:lo c))))))) attrs)
+                 (every? (fn [[owner attr optional]]
+                           (and (= owner alias) (not optional) (contains? attrs attr)
+                                (= "l" (get-in columns [attr :type])))) minima)
+                 (>= (inc' (-' (reduce min hi (map #(get-in columns [% :hi]) attrs))
+                                (reduce max lo (map #(get-in columns [% :lo]) attrs)))) *minimum-rows*)
+                 (>= (reduce min (map #(get-in columns [% :count]) attrs)) *minimum-rows*)
+                 (or (seq minima) (> (count attrs) 1) (seq filters)))
+        (let [preds (mapv #(predicate columns %) filters)]
+          (when (and (every? some? preds) (every? #(contains? attrs (:attr %)) preds)
+                     ;; Equality can be highly selective. Leave it to the
+                     ;; existing index and pruning paths.
+                     (not-any? #(= '= (:op %)) preds)
+                     (read-allowed? columns lo hi attrs preds (mapv second minima)))
+            {:alias alias :attrs (vec (sort-by #(get-in columns [% :count]) attrs))
+             :predicates preds :outputs (mapv second minima)}))))))
+
+(defn describe [{:keys [attrs predicates outputs]}]
+  {:method :parallel-column-scan :columns (count attrs) :predicates (count predicates)
+   :outputs (count outputs) :grain-rows *grain* :worker-limit *worker-limit*})
+
+(defn- bounds [{:keys [op value]}]
+  (case op
+    = [value value false]
+    not= [value value true]
+    < (if (= value int64/minimum) [1 0 false] [int64/minimum (dec value) false])
+    <= [int64/minimum value false]
+    > (if (= value int64/maximum) [1 0 false] [(inc value) int64/maximum false])
+    >= [value int64/maximum false]))
+
+(defn- impossible? [physical predicates]
+  (some (fn [{:keys [attr] :as p}]
+          (let [[lo hi invert?] (bounds p)]
+            (= :none (stats/integer-selection (:stats (get physical attr)) lo hi invert?))))
+        predicates))
+
+(defn- cannot-improve? [physical outputs best]
+  ;; A minima query only needs another interval when at least one output
+  ;; can improve. Unknown bounds always retain the interval.
+  (and (seq outputs) (some? best)
+       (every? true?
+         (map (fn [attr value]
+                (let [{:keys [kind min]} (:stats (get physical attr))]
+                  (and (= :integer kind) (some? min) (>= min value))))
+              outputs best))))
+
+(defn- configure! [engine {:keys [attrs predicates outputs]} physical lo]
+  (let [engine (cpp/unbox (:* javelin_parallel_scan.engine) engine)
+        indices (zipmap attrs (range))]
+    (doseq [attr attrs]
+      (let [{:keys [values bitmap width encoding] :as col} (get physical attr)
+            dense? (= (:count col) (inc' (-' (:hi col) (:lo col))))]
+        (when-not (cpp/javelin_parallel_scan.add_column engine
+                    (cpp/unbox (:* char) (:ptr values))
+                    (if (:ptr bitmap) (cpp/unbox (:* char) (:ptr bitmap))
+                        (cpp/cast (:* char) cpp/nullptr))
+                    (cpp/uint32_t width) (cpp/bool (boolean encoding))
+                    (cpp/size_t (-' lo (:lo col))) (cpp/bool dense?))
+          (throw (ex-info "Invalid native scan column" {:attribute attr})))))
+    (doseq [{:keys [attr op value]} predicates]
+      (when-not (cpp/javelin_parallel_scan.add_predicate engine (cpp/uint32_t (indices attr))
+                  (cpp/uint32_t (op-code op)) (cpp/int64_t value))
+        (throw (ex-info "Invalid native scan predicate" {:attribute attr}))))
+    (doseq [attr outputs]
+      (when-not (cpp/javelin_parallel_scan.add_output engine (cpp/uint32_t (indices attr)))
+        (throw (ex-info "Invalid native scan output" {:attribute attr}))))))
+
+
+(defn- scan! [plan physical lo hi]
+  (let [engine (cpp/new javelin_parallel_scan.engine)]
+    (try
+      (configure! (cpp/box engine) plan physical lo)
+      (let [report (cpp/javelin_parallel.report)
+            result (cpp/javelin_parallel_scan.execute (cpp/unbox (:* javelin_parallel.budget) pool) engine
+                     (cpp/size_t (inc' (-' hi lo))) (cpp/size_t (max 1 *grain*))
+                     (cpp/size_t (min 8 (max 1 *worker-limit*))) (cpp/& report))
+            hits (long (cpp/javelin_parallel_scan.count result))]
+        {:count hits
+         :minima (when (pos? hits)
+                   (mapv #(long (cpp/javelin_parallel_scan.minimum result (cpp/size_t %)))
+                         (range (count (:outputs plan)))))
+         :workers (long (cpp/javelin_parallel_scan.workers (cpp/& report)))
+         :tasks (long (cpp/javelin_parallel_scan.tasks (cpp/& report)))
+         :reserved (long (cpp/javelin_parallel_scan.reserved (cpp/& report)))})
+      (finally (cpp/delete engine)))))
+
+(defn- pieces!
+  ([columns attrs lo hi visit] (pieces! columns attrs lo hi nil visit))
+  ([columns attrs lo hi stop? visit]
+   (letfn [(walk [remaining from through physical]
+             (when-not (and stop? (stop?))
+               (if-let [attr (first remaining)]
+                 (loop [pieces (seq (columns/pieces-between (get columns attr) from through))]
+                   (when (and pieces (not (and stop? (stop?))))
+                     (let [[a b col] (first pieces) start (max from a) end (min through b)]
+                       (when (<= start end)
+                         (walk (next remaining) start end (assoc physical attr col)))
+                       (recur (next pieces)))))
+                 (visit physical from through))))]
+     (walk attrs lo hi {}))))
+
+(defn- piece-count [col]
+  (cond
+    (:segments col) (count (:segments col))
+    (:pages col) (+' (count (:pages col)) (piece-count (:base col)))
+    col 1
+    :else 0))
+
+(defn- piece-bytes [col start end values? page]
+  (let [rows (inc' (-' end start))
+        dense? (= (:count col) (inc' (-' (:hi col) (:lo col))))
+        span (inc' (-' (:hi col) (:lo col)))
+        bitmap (if dense? 0 (quot (+' rows 14) 8))
+        ;; Encoded payloads have a fixed bit width. Estimate the clipped
+        ;; range from its owned size and logical span, without touching the
+        ;; borrowed mapping. Include the largest possible dictionary header.
+        values (cond
+                 (not values?) 0
+                 (:encoding col)
+                 (let [size (get-in col [:values :size])]
+                   (min size (+' 2081 (quot (+' (*' size rows) (dec span)) span))))
+                 :else (*' (:width col) rows))]
+    (+' (if (pos? bitmap) (+' bitmap (*' 2 (dec page))) 0)
+        (if (pos? values) (+' values (*' 2 (dec page))) 0))))
+
+(defn- read-allowed? [columns lo hi attrs predicates outputs]
+  (let [[default-budget page] @host-read-budget
+        budget (or *read-budget* default-budget)
+        value-attrs (into (set outputs) (map :attr predicates))
+        first-row (reduce max lo (map #(get-in columns [% :lo]) attrs))
+        last-row (reduce min hi (map #(get-in columns [% :hi]) attrs))
+        rows (max 0 (inc' (-' last-row first-row)))
+        ;; The cheap bound avoids walking physical pieces on resident scans.
+        quick (+' (*' rows 8 (count value-attrs))
+                  (*' (quot (+' rows 7) 8) (count attrs))
+                  (*' (+' (*' 2 (dec page)) 2081) 2
+                      (reduce +' 0 (map #(piece-count (get columns %)) attrs))))]
+    (if (<= quick budget)
+      true
+      (let [used (volatile! 0)]
+        (when (<= first-row last-row)
+          (pieces! columns (sort-by #(get-in columns [% :count]) attrs) first-row last-row
+            #(> @used budget)
+            (fn [physical from through]
+              (when-not (impossible? physical predicates)
+                (doseq [attr attrs]
+                  (vswap! used +' (piece-bytes (get physical attr) from through
+                                               (contains? value-attrs attr) page)))))))
+        (<= @used budget)))))
+
+(defn run
+  "Reduce synchronously while the caller holds the column read lease."
+  [{:keys [nodes columns]} {:keys [alias attrs predicates outputs] :as plan}]
+  (let [{:keys [lo hi]} (get nodes alias)
+        total (volatile! {:count 0 :minima nil :workers 0 :tasks 0 :reserved 0 :filter-none 0 :minimum-output-bound 0})
+        observed? (measurement/active?)
+        started (when observed? (measurement/nanos))]
+    (pieces! columns attrs lo hi
+      (fn [physical start end]
+        (cond
+          (impossible? physical predicates)
+          (vswap! total update :filter-none inc)
+
+          (cannot-improve? physical outputs (:minima @total))
+          (vswap! total update :minimum-output-bound inc)
+
+          :else
+          (let [rows (or (access/physical-window-rows (vals physical)) 4096)]
+            (loop [at start]
+              (when (<= at end)
+                (let [through (min end (+' at (dec rows)))]
+                  ;; Hints are limited to dense physical values. Predicate
+                  ;; bounds still govern selective filters.
+                  (doseq [{:keys [attr] :as p} (take 1 predicates)]
+                    (let [col (get physical attr) [low high invert?] (bounds p)]
+                      (when (and (= (:count col) (inc' (-' (:hi col) (:lo col))))
+                                 (access/numeric-hint? col low high invert?))
+                        (access/hint! col at through))))
+                  (let [part (scan! plan physical at through)]
+                    (vswap! total
+                      (fn [prior]
+                        {:count (+' (:count prior) (:count part))
+                         :minima (cond (nil? (:minima prior)) (:minima part)
+                                       (nil? (:minima part)) (:minima prior)
+                                       :else (mapv min (:minima prior) (:minima part)))
+                         :workers (max (:workers prior) (:workers part))
+                         :tasks (+' (:tasks prior) (:tasks part))
+                         :filter-none (:filter-none prior)
+                         :minimum-output-bound (:minimum-output-bound prior)
+                         :reserved (max (:reserved prior) (:reserved part))})))
+                  (when (< through end) (recur (inc' through))))))))))
+    (when observed?
+      (measurement/route! :parallel-column-scan)
+      (measurement/record! (assoc (describe plan) :operation :column-scan :route :parallel-column-scan
+                              :parallel-workers (:workers @total) :parallel-tasks (:tasks @total)
+                              :parallel-reserved (:reserved @total)
+                              :filter-none (:filter-none @total)
+                              :minimum-output-bound (:minimum-output-bound @total)
+                              :elapsed-ns (-' (measurement/nanos) started))))
+    @total))

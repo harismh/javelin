@@ -2,6 +2,7 @@
   "Compile incoming count leaves by physical reference width. The cache
    owns code only. Columns, bounds and cutoffs always come from the call."
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.int64 :as int64]
             [javelin.query.block-counts :as blocks]
             [javelin.query.branch :as branch]
@@ -13,6 +14,7 @@
         presence (disj attrs ref attr)
         required (or (first presence) ref)]
     (when (and (<= (count presence) 1) (contains? attrs ref)
+               (not (and attr (codec/encoded? (get cols attr))))
                (or (empty? filters)
                    (and (= 1 (count filters)) (= 3 (count predicate))
                         (= '<= op) (keyword? attr) (contains? attrs attr)

@@ -1,0 +1,120 @@
+(ns integer-codec-checks
+  (:require [javelin.columns.integer-codec :as codec]
+            [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.int64 :as int64]
+            [javelin.query.masks :as masks]
+            [javelin.core :as d]))
+
+(def root (first *command-line-args*))
+(def minimum int64/minimum)
+(def maximum int64/maximum)
+
+(defn check [expected actual]
+  (assert (= expected actual) {:expected expected :actual actual}))
+
+(defn exercise [name expected-kind value]
+  (let [n 1025
+        values (io/write-map (str root "/" name ".v") (* n 8))
+        bitmap (io/write-map (str root "/" name ".b") (quot (+ n 7) 8))]
+    (try
+      (doseq [i (range n)]
+        (when-not (zero? (mod i 7))
+          (io/write-value! (:ptr values) (* i 8) 8 (value i))
+          (let [at (quot i 8) bit (bit-shift-left 1 (mod i 8))]
+            (io/write-byte! (:ptr bitmap) at (bit-or (io/u8 (:ptr bitmap) at) bit)))))
+      (codec/with-encoded values bitmap n
+        (fn [packed]
+          (let [col {:width 8 :values (or packed values) :encoding (when packed :integer-v1)}]
+            (check expected-kind (codec/kind col))
+            (when packed
+              (assert (codec/valid? packed n))
+              (assert (not (codec/valid? (update packed :size dec) n)))
+              (assert (not (codec/valid? packed (inc n))))
+              (let [p (:ptr packed) magic (io/u8 p 0) kind (io/u8 p 28) bits (io/u8 p 29)]
+                (try
+                  (io/write-byte! p 0 0)
+                  (assert (not (codec/valid? packed n)))
+                  (io/write-byte! p 0 magic)
+                  (io/write-byte! p 28 255)
+                  (assert (not (codec/valid? packed n)))
+                  (io/write-byte! p 28 kind)
+                  (io/write-byte! p 29 255)
+                  (assert (not (codec/valid? packed n)))
+                  (finally (io/write-byte! p 0 magic) (io/write-byte! p 28 kind)
+                           (io/write-byte! p 29 bits))))
+              (doseq [i (range n) :when (not (zero? (mod i 7)))]
+                (check (value i) (codec/value-at col i)))))))
+      (finally (io/unmap! bitmap) (io/unmap! values)))))
+
+(exercise "constant" :frame (constantly -17))
+(exercise "frame" :frame #(- (* % 37) 19000))
+(exercise "dictionary" :dictionary #(nth [minimum maximum -1 0 7] (mod % 5)))
+(exercise "raw" :raw #(let [delta (* (quot % 2) (quot maximum 512))]
+                         (if (even? %) (+ minimum delta) (- maximum delta))))
+
+;; Exercise all useful bit widths with unaligned row boundaries and signed
+;; offsets. Small alphabets may select the dictionary representation.
+(doseq [bits (range 9 62)]
+  (let [step (bit-shift-left 1 (- bits 9))]
+    (exercise (str "bits-" bits) (if (< bits 57) :frame :raw) #(- (*' % step) 1))))
+(exercise "bits-63" :raw #(if (= % 1024) maximum (* % (quot maximum 1024))))
+
+(def schema {:a {:db/valueType :db.type/long}
+             :b {:db/valueType :db.type/long}
+             :c {:db/valueType :db.type/long}
+             :r {:db/valueType :db.type/ref}})
+(def rows
+  (mapv (fn [i]
+          {:db/id (inc i)
+           :a (nth [minimum maximum -1 0 7] (mod i 5))
+           :b (- (* i 37) 19000)
+           :c (let [delta (* (quot i 2) (quot maximum 256))]
+                (if (even? i) (+ minimum delta) (- maximum delta)))
+           :r (inc (mod (* i 17) 512))})
+        (range 512)))
+(def queries
+  ['[:find (count ?e) . :where [?e :a ?v] [(<= ?v 0)]]
+   '[:find (min ?a) :where [?e :a ?a] [(<= ?a 0)]]
+   '[:find (min ?b) :where [?e :a ?a] [?e :b ?b] [(<= ?a 0)]]
+   '[:find (min ?a) :where [?e :a ?a] [?e :b ?b] [(>= ?b -18000)]]
+   '[:find (min ?a) (min ?b) :where [?e :a ?a] [?e :b ?b] [(>= ?b -18000)]]
+   '[:find (count ?e) . :with ?t :where [?e :r ?t] [?t :a ?v] [?e :b ?b] [(<= ?v 0)]]
+   '[:find (sum ?x) . :with ?e :where [?e :b ?a] [?e :b ?b] [(+ ?a ?b) ?x]]])
+(def path (str root "/db"))
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source rows)
+  (d/with-conn [conn (d/create-conn path schema)]
+    (let [dir (str root "/input")]
+      (d/fill-transactional-columns! conn dir (d/export-columns! @source dir)))
+    (let [original @source
+          verify (fn [expected check-kinds?]
+                   (d/with-transactional-columns path
+                     (fn [view]
+                       (when check-kinds?
+                         (let [kinds (set (map (fn [[_ _ col]] (codec/kind col))
+                                               (mapcat #(columns/pieces (get-in view [:columns %])) [:a :b :c])))]
+                           (check #{:raw :frame :dictionary} kinds)))
+                       (when check-kinds?
+                         (let [q (second queries)
+                               kernel (get-in (d/explain {} q view)
+                                              [:selected-plan-alternative :kernel])]
+                           (check true (:encoded? kernel))
+                           (check :typed-fused (:encoded-implementation kernel))
+                           (with-redefs [masks/allocate (fn [& _] (throw (ex-info "Unexpected row mask" {})))]
+                             (check (d/q q expected) (d/q q view)))))
+                       (doseq [q queries] (check (d/q q expected) (d/q q view)))
+                       (doseq [eid [1 2 3 17 256 512]]
+                         (check (d/entity expected eid) (d/entity view eid))))))]
+      (verify original true)
+      (d/with-transactional-columns path
+        (fn [old]
+          (d/transact! conn [[:db/add 2 :a 123456] [:db/add 3 :b -999999]])
+          (d/transact! source [[:db/add 2 :a 123456] [:db/add 3 :b -999999]])
+          (verify @source false)
+          (d/compact-transactional-columns! conn)
+          (check (d/entity original 2) (d/entity old 2))
+          (check (d/entity original 3) (d/entity old 3))
+          (doseq [q queries] (check (d/q q original) (d/q q old)))))
+      (verify @source true))))
+(println "integer codec checks passed")

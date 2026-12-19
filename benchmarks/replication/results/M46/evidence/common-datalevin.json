@@ -1,0 +1,626 @@
+{
+  "datalevin_commit": "cf77b26ea5c80812fe46612b1606043a3749dd71",
+  "datalevin_production_diff": "",
+  "trials": {
+    "javelin": {
+      "rows": 16384,
+      "offered_writes": 15360,
+      "offered_rate": 512,
+      "query_answers_verified": 360,
+      "queries_overlapping_write": 276,
+      "ack_latency": {
+        "count": 15360,
+        "p50_ms": 0.537,
+        "p99_ms": 15.999,
+        "max_ms": 4112.894
+      },
+      "offered_response": {
+        "count": 15360,
+        "p50_ms": 40.087,
+        "p99_ms": 7088.013375,
+        "max_ms": 7243.831125
+      },
+      "query_latencies": {
+        "point": {
+          "count": 90,
+          "p50_ms": 0.011,
+          "p99_ms": 0.042,
+          "max_ms": 0.042
+        },
+        "sum": {
+          "count": 90,
+          "p50_ms": 322.118,
+          "p99_ms": 408.311,
+          "max_ms": 408.311
+        },
+        "amber": {
+          "count": 90,
+          "p50_ms": 0.125,
+          "p99_ms": 0.199,
+          "max_ms": 0.199
+        },
+        "violet": {
+          "count": 90,
+          "p50_ms": 0.062,
+          "p99_ms": 0.18,
+          "max_ms": 0.18
+        }
+      },
+      "peak_pending": 3709,
+      "pending_at_offer_end": 93,
+      "drain_seconds": 0.233236,
+      "peak_footprint_bytes": 182075992,
+      "peak_resident_bytes": 204439552,
+      "max_ack_detail": {
+        "ordinal": 5965,
+        "deadline_seconds": 11.6484375,
+        "start_seconds": 14.776918,
+        "end_seconds": 18.889812,
+        "transaction_ms": 4112.894,
+        "offered_response_ms": 7241.3745,
+        "pending_at_start": 1602,
+        "pending_after_ack": 3707
+      },
+      "max_response_detail": {
+        "ordinal": 5976,
+        "deadline_seconds": 11.669921875,
+        "start_seconds": 18.899384,
+        "end_seconds": 18.913753,
+        "transaction_ms": 14.369,
+        "offered_response_ms": 7243.831125,
+        "pending_at_start": 3702,
+        "pending_after_ack": 3708
+      },
+      "reads_overlapping_max_ack": [
+        {
+          "query": "sum",
+          "start_seconds": 14.505434,
+          "end_seconds": 14.828694,
+          "latency_ms": 323.26,
+          "lower": 5939,
+          "upper": 5965,
+          "answer": 17638830
+        },
+        {
+          "query": "amber",
+          "start_seconds": 14.828697,
+          "end_seconds": 14.828827,
+          "latency_ms": 0.13,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 14.82883,
+          "end_seconds": 14.828894,
+          "latency_ms": 0.064,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 14.843912,
+          "end_seconds": 14.84395,
+          "latency_ms": 0.038,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 14.843952,
+          "end_seconds": 15.159799,
+          "latency_ms": 315.847,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 15.159803,
+          "end_seconds": 15.159931,
+          "latency_ms": 0.128,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 15.159932,
+          "end_seconds": 15.159993,
+          "latency_ms": 0.061,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 15.175022,
+          "end_seconds": 15.175043,
+          "latency_ms": 0.021,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 15.175046,
+          "end_seconds": 15.485903,
+          "latency_ms": 310.857,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 15.485908,
+          "end_seconds": 15.486067,
+          "latency_ms": 0.159,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 15.486068,
+          "end_seconds": 15.48614,
+          "latency_ms": 0.072,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 15.501153,
+          "end_seconds": 15.501167,
+          "latency_ms": 0.014,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 15.501168,
+          "end_seconds": 15.800962,
+          "latency_ms": 299.794,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 15.800966,
+          "end_seconds": 15.801102,
+          "latency_ms": 0.136,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 15.801103,
+          "end_seconds": 15.801165,
+          "latency_ms": 0.062,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 15.816186,
+          "end_seconds": 15.816211,
+          "latency_ms": 0.025,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 15.816217,
+          "end_seconds": 16.12999,
+          "latency_ms": 313.773,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 16.129995,
+          "end_seconds": 16.13012,
+          "latency_ms": 0.125,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 16.13012,
+          "end_seconds": 16.130184,
+          "latency_ms": 0.064,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 16.145212,
+          "end_seconds": 16.145253,
+          "latency_ms": 0.041,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 16.145257,
+          "end_seconds": 16.452542,
+          "latency_ms": 307.285,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 16.452546,
+          "end_seconds": 16.452672,
+          "latency_ms": 0.126,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 16.452677,
+          "end_seconds": 16.452754,
+          "latency_ms": 0.077,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 16.467772,
+          "end_seconds": 16.467798,
+          "latency_ms": 0.026,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 16.467802,
+          "end_seconds": 16.779131,
+          "latency_ms": 311.329,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 16.779133,
+          "end_seconds": 16.779256,
+          "latency_ms": 0.123,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 16.779257,
+          "end_seconds": 16.779314,
+          "latency_ms": 0.057,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 16.794339,
+          "end_seconds": 16.794358,
+          "latency_ms": 0.019,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 16.79436,
+          "end_seconds": 17.090506,
+          "latency_ms": 296.146,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 17.090511,
+          "end_seconds": 17.090636,
+          "latency_ms": 0.125,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 17.090637,
+          "end_seconds": 17.090697,
+          "latency_ms": 0.06,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 17.105719,
+          "end_seconds": 17.105732,
+          "latency_ms": 0.013,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 17.105733,
+          "end_seconds": 17.402642,
+          "latency_ms": 296.909,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 17.402646,
+          "end_seconds": 17.402773,
+          "latency_ms": 0.127,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 17.402774,
+          "end_seconds": 17.402834,
+          "latency_ms": 0.06,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 17.417875,
+          "end_seconds": 17.417901,
+          "latency_ms": 0.026,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 17.417904,
+          "end_seconds": 17.72273,
+          "latency_ms": 304.826,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 17.722736,
+          "end_seconds": 17.722905,
+          "latency_ms": 0.169,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 17.722906,
+          "end_seconds": 17.722987,
+          "latency_ms": 0.081,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 17.738008,
+          "end_seconds": 17.738027,
+          "latency_ms": 0.019,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 17.738029,
+          "end_seconds": 18.037371,
+          "latency_ms": 299.342,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 18.037375,
+          "end_seconds": 18.037496,
+          "latency_ms": 0.121,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 18.037498,
+          "end_seconds": 18.037565,
+          "latency_ms": 0.067,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 18.052587,
+          "end_seconds": 18.052602,
+          "latency_ms": 0.015,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 18.052605,
+          "end_seconds": 18.35695,
+          "latency_ms": 304.345,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 18.356954,
+          "end_seconds": 18.357066,
+          "latency_ms": 0.112,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 18.357067,
+          "end_seconds": 18.357126,
+          "latency_ms": 0.059,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 18.372143,
+          "end_seconds": 18.372155,
+          "latency_ms": 0.012,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 18.372157,
+          "end_seconds": 18.677887,
+          "latency_ms": 305.73,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 17787630
+        },
+        {
+          "query": "amber",
+          "start_seconds": 18.677891,
+          "end_seconds": 18.678,
+          "latency_ms": 0.109,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 0
+        },
+        {
+          "query": "violet",
+          "start_seconds": 18.678001,
+          "end_seconds": 18.67806,
+          "latency_ms": 0.059,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "point",
+          "start_seconds": 18.693113,
+          "end_seconds": 18.693155,
+          "latency_ms": 0.042,
+          "lower": 5964,
+          "upper": 5965,
+          "answer": 1
+        },
+        {
+          "query": "sum",
+          "start_seconds": 18.693161,
+          "end_seconds": 19.02707,
+          "latency_ms": 333.909,
+          "lower": 5964,
+          "upper": 6098,
+          "answer": 17787630
+        }
+      ]
+    },
+    "datalevin": {
+      "rows": 16384,
+      "offered_writes": 15360,
+      "offered_rate": 512,
+      "query_answers_verified": 6188,
+      "queries_overlapping_write": 2798,
+      "ack_latency": {
+        "count": 15360,
+        "p50_ms": 0.13675,
+        "p99_ms": 0.546208,
+        "max_ms": 6.226791
+      },
+      "offered_response": {
+        "count": 15360,
+        "p50_ms": 0.503042,
+        "p99_ms": 1.430042,
+        "max_ms": 8.441959
+      },
+      "query_latencies": {
+        "point": {
+          "count": 1547,
+          "p50_ms": 0.056208,
+          "p99_ms": 0.129292,
+          "max_ms": 0.437209
+        },
+        "sum": {
+          "count": 1547,
+          "p50_ms": 4.557292,
+          "p99_ms": 7.026542,
+          "max_ms": 27.598958
+        },
+        "amber": {
+          "count": 1547,
+          "p50_ms": 0.464292,
+          "p99_ms": 1.00925,
+          "max_ms": 3.168916
+        },
+        "violet": {
+          "count": 1547,
+          "p50_ms": 0.238209,
+          "p99_ms": 0.587417,
+          "max_ms": 3.322041
+        }
+      },
+      "peak_pending": 5,
+      "pending_at_offer_end": 0,
+      "drain_seconds": 0.0,
+      "peak_footprint_bytes": 818579112,
+      "peak_resident_bytes": 873824256,
+      "max_ack_detail": {
+        "ordinal": 5793,
+        "deadline_seconds": 11.3125,
+        "start_seconds": 11.312873459,
+        "end_seconds": 11.31910025,
+        "transaction_ms": 6.226791,
+        "offered_response_ms": 6.60025,
+        "pending_at_start": 1,
+        "pending_after_ack": 3
+      },
+      "max_response_detail": {
+        "ordinal": 3239,
+        "deadline_seconds": 6.32421875,
+        "start_seconds": 6.331555459,
+        "end_seconds": 6.332660709,
+        "transaction_ms": 1.10525,
+        "offered_response_ms": 8.441959,
+        "pending_at_start": 4,
+        "pending_after_ack": 4
+      },
+      "reads_overlapping_max_ack": []
+    }
+  }
+}

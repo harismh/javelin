@@ -78,22 +78,14 @@
     (assert (= (d/q q expected) (d/q q actual)))))
 
 (defn check-pruning! [view]
-  (let [decisions (atom #{})
-        select stats/integer-selection
-        possible stats/possible-string?]
-    (with-redefs [stats/summarize! (fn [& _] (throw (ex-info "Query scanned statistics" {})))
-                  stats/integer-selection
-                  (fn [& args] (let [result (apply select args)] (swap! decisions conj result) result))
-                  stats/possible-string?
-                  (fn [& args] (let [result (apply possible args)]
-                                 (when-not result (swap! decisions conj :string-rejected)) result))]
-      (check-masks! view))
-    (assert (every? @decisions [:all :none :string-rejected]))
-    (let [counts (volatile! {})]
-      (binding [stats/*pruning-counts* counts] (check-masks! view))
-      (assert (every? #(pos? (get @counts % 0))
-                      [:numeric-none :numeric-all :numeric-read
-                       :string-none :string-all :string-read])))))
+  ;; Count the actual pruning branches. Compiled direct calls can bypass
+  ;; redefinitions of the selection helpers.
+  (let [counts (volatile! {})]
+    (with-redefs [stats/summarize! (fn [& _] (throw (ex-info "Query scanned statistics" {})))]
+      (binding [stats/*pruning-counts* counts] (check-masks! view)))
+    (assert (every? #(pos? (get @counts % 0))
+                    [:numeric-none :numeric-all :numeric-read
+                     :string-none :string-all :string-read]) {:counts @counts})))
 
 (let [directory (str root "/columns")
       db (str root "/store")

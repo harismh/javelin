@@ -1,0 +1,272 @@
+[
+  {
+    "shape": "source-fused-min",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 0.24637799999999999,
+    "median_cpu_seconds": 0.25335949999999996,
+    "observations": [
+      {
+        "shape": "source-fused-min",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": [
+          [
+            -152000000
+          ]
+        ],
+        "wall_seconds": 0.24897,
+        "cpu_seconds": 0.264225,
+        "cpu_to_wall": 1.0612724424629474,
+        "disk_read_bytes": 638976,
+        "peak_physical_footprint_bytes": 72354360,
+        "peak_resident_bytes": 2391851008,
+        "samples": 5,
+        "plan_and_result": "{:shape \"source-fused-min\", :requested-workers :default, :revision 15, :elapsed-ns 248970000, :cpu-ns 264225000, :result [[-152000000]], :plan {:method :semijoin-minima, :kernel {:encoded? false, :block-rows 4194304, :op :filtered-minimum, :high 900, :filter-attr :source/p0, :raw-jank nil, :low 128, :jank :see-compressed-raw, :encoded-implementation nil, :shape :paged, :output-attr :source/value, :implementation :generated}}}"
+      },
+      {
+        "shape": "source-fused-min",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": [
+          [
+            -152000000
+          ]
+        ],
+        "wall_seconds": 0.243786,
+        "cpu_seconds": 0.242494,
+        "cpu_to_wall": 0.9947002699088544,
+        "disk_read_bytes": 0,
+        "peak_physical_footprint_bytes": 72387200,
+        "peak_resident_bytes": 2435923968,
+        "samples": 5,
+        "plan_and_result": "{:shape \"source-fused-min\", :requested-workers :default, :revision 15, :elapsed-ns 243786000, :cpu-ns 242494000, :result [[-152000000]], :plan {:method :semijoin-minima, :kernel {:encoded? false, :block-rows 4194304, :op :filtered-minimum, :high 900, :filter-attr :source/p0, :raw-jank nil, :low 128, :jank :see-compressed-raw, :encoded-implementation nil, :shape :paged, :output-attr :source/value, :implementation :generated}}}"
+      }
+    ]
+  },
+  {
+    "shape": "source-fused-min",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 2.41169,
+    "median_cpu_seconds": 0.5329445,
+    "observations": [
+      {
+        "shape": "source-fused-min",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": [
+          [
+            -152000000
+          ]
+        ],
+        "wall_seconds": 4.564248,
+        "cpu_seconds": 0.808884,
+        "cpu_to_wall": 0.17722174605762,
+        "disk_read_bytes": 2340061184,
+        "peak_physical_footprint_bytes": 72354456,
+        "peak_resident_bytes": 2382397440,
+        "samples": 46,
+        "plan_and_result": "{:shape \"source-fused-min\", :requested-workers :predecessor, :revision 15, :elapsed-ns 4564248000, :cpu-ns 808884000, :result [[-152000000]], :plan {:method :semijoin-minima, :kernel {:encoded? false, :block-rows 4194304, :op :filtered-minimum, :high 900, :filter-attr :source/p0, :raw-jank nil, :low 128, :jank :see-compressed-raw, :encoded-implementation nil, :shape :paged, :output-attr :source/value, :implementation :generated}}}"
+      },
+      {
+        "shape": "source-fused-min",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": [
+          [
+            -152000000
+          ]
+        ],
+        "wall_seconds": 0.259132,
+        "cpu_seconds": 0.257005,
+        "cpu_to_wall": 0.9917918281030518,
+        "disk_read_bytes": 1163264,
+        "peak_physical_footprint_bytes": 72337928,
+        "peak_resident_bytes": 2351267840,
+        "samples": 5,
+        "plan_and_result": "{:shape \"source-fused-min\", :requested-workers :predecessor, :revision 15, :elapsed-ns 259132000, :cpu-ns 257005000, :result [[-152000000]], :plan {:method :semijoin-minima, :kernel {:encoded? false, :block-rows 4194304, :op :filtered-minimum, :high 900, :filter-attr :source/p0, :raw-jank nil, :low 128, :jank :see-compressed-raw, :encoded-implementation nil, :shape :paged, :output-attr :source/value, :implementation :generated}}}"
+      }
+    ]
+  },
+  {
+    "shape": "source-fused-min",
+    "arm": "one",
+    "mode": "plain",
+    "median_wall_seconds": 0.317799,
+    "median_cpu_seconds": 0.2517355,
+    "observations": [
+      {
+        "shape": "source-fused-min",
+        "arm": "one",
+        "requested_workers": "1",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": [
+          [
+            -152000000
+          ]
+        ],
+        "wall_seconds": 0.385415,
+        "cpu_seconds": 0.257308,
+        "cpu_to_wall": 0.6676128329203586,
+        "disk_read_bytes": 128868352,
+        "peak_physical_footprint_bytes": 72321400,
+        "peak_resident_bytes": 2115682304,
+        "samples": 6,
+        "plan_and_result": "{:shape \"source-fused-min\", :requested-workers 1, :revision 15, :elapsed-ns 385415000, :cpu-ns 257308000, :result [[-152000000]], :plan {:method :semijoin-minima, :kernel {:encoded? false, :block-rows 4194304, :op :filtered-minimum, :high 900, :filter-attr :source/p0, :raw-jank nil, :low 128, :jank :see-compressed-raw, :encoded-implementation nil, :shape :paged, :output-attr :source/value, :implementation :generated}}}"
+      },
+      {
+        "shape": "source-fused-min",
+        "arm": "one",
+        "requested_workers": "1",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": [
+          [
+            -152000000
+          ]
+        ],
+        "wall_seconds": 0.250183,
+        "cpu_seconds": 0.246163,
+        "cpu_to_wall": 0.9839317619502524,
+        "disk_read_bytes": 491520,
+        "peak_physical_footprint_bytes": 72501888,
+        "peak_resident_bytes": 2472722432,
+        "samples": 5,
+        "plan_and_result": "{:shape \"source-fused-min\", :requested-workers 1, :revision 15, :elapsed-ns 250183000, :cpu-ns 246163000, :result [[-152000000]], :plan {:method :semijoin-minima, :kernel {:encoded? false, :block-rows 4194304, :op :filtered-minimum, :high 900, :filter-attr :source/p0, :raw-jank nil, :low 128, :jank :see-compressed-raw, :encoded-implementation nil, :shape :paged, :output-attr :source/value, :implementation :generated}}}"
+      }
+    ]
+  },
+  {
+    "shape": "target-prefix32",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 0.19445400000000002,
+    "median_cpu_seconds": 1.350986,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 0.191371,
+        "cpu_seconds": 1.333648,
+        "cpu_to_wall": 6.968913785265269,
+        "disk_read_bytes": 0,
+        "peak_physical_footprint_bytes": 73453312,
+        "peak_resident_bytes": 3266478080,
+        "samples": 4,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :default, :revision 15, :elapsed-ns 191371000, :cpu-ns 1333648000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      },
+      {
+        "shape": "target-prefix32",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": 18406378,
+        "wall_seconds": 0.197537,
+        "cpu_seconds": 1.368324,
+        "cpu_to_wall": 6.926925082389629,
+        "disk_read_bytes": 0,
+        "peak_physical_footprint_bytes": 74011160,
+        "peak_resident_bytes": 4128030720,
+        "samples": 4,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :default, :revision 15, :elapsed-ns 197537000, :cpu-ns 1368324000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      }
+    ]
+  },
+  {
+    "shape": "target-prefix32",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 3.0972525,
+    "median_cpu_seconds": 1.0874735,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 5.356954,
+        "cpu_seconds": 1.338207,
+        "cpu_to_wall": 0.2498074465451822,
+        "disk_read_bytes": 4940419072,
+        "peak_physical_footprint_bytes": 110433176,
+        "peak_resident_bytes": 4965203968,
+        "samples": 54,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :predecessor, :revision 15, :elapsed-ns 5356954000, :cpu-ns 1338207000, :result 18406378, :plan {:method :windowed-weighted-tree, :window-rows 4063232}}"
+      },
+      {
+        "shape": "target-prefix32",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": 18406378,
+        "wall_seconds": 0.837551,
+        "cpu_seconds": 0.83674,
+        "cpu_to_wall": 0.999031700756133,
+        "disk_read_bytes": 212992,
+        "peak_physical_footprint_bytes": 110761000,
+        "peak_resident_bytes": 5047238656,
+        "samples": 10,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :predecessor, :revision 15, :elapsed-ns 837551000, :cpu-ns 836740000, :result 18406378, :plan {:method :windowed-weighted-tree, :window-rows 4063232}}"
+      }
+    ]
+  },
+  {
+    "shape": "target-prefix32",
+    "arm": "one",
+    "mode": "plain",
+    "median_wall_seconds": 1.239623,
+    "median_cpu_seconds": 1.1238489999999999,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "one",
+        "requested_workers": "1",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 1.37274,
+        "cpu_seconds": 1.142549,
+        "cpu_to_wall": 0.8323127467692353,
+        "disk_read_bytes": 142626816,
+        "peak_physical_footprint_bytes": 74076984,
+        "peak_resident_bytes": 4731043840,
+        "samples": 16,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers 1, :revision 15, :elapsed-ns 1372740000, :cpu-ns 1142549000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 1, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      },
+      {
+        "shape": "target-prefix32",
+        "arm": "one",
+        "requested_workers": "1",
+        "mode": "plain",
+        "trial": "score-1",
+        "answer": 18406378,
+        "wall_seconds": 1.106506,
+        "cpu_seconds": 1.105149,
+        "cpu_to_wall": 0.9987736171335717,
+        "disk_read_bytes": 0,
+        "peak_physical_footprint_bytes": 74224656,
+        "peak_resident_bytes": 5024235520,
+        "samples": 13,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers 1, :revision 15, :elapsed-ns 1106506000, :cpu-ns 1105149000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 1, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}"
+      }
+    ]
+  }
+]

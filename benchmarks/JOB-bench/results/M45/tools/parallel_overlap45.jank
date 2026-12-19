@@ -1,0 +1,50 @@
+(ns parallel-overlap45
+  "A parallel read retains immutable encoded values while another thread commits."
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [scale41 :as s]))
+
+(defn -main [database n-text expected-text]
+  (let [n (parse-long n-text)
+        expected (parse-long expected-text)
+        form (s/query "payload-source-broad" n)
+        point '[:find ?v . :where [6 :source/p0 ?v]]
+        worker-var (resolve 'javelin.query.parallel-scan/*worker-limit*)
+        writer (d/open-column-writer database)
+        release (promise)]
+    (try
+      (s/check true (boolean worker-var))
+      (with-bindings {worker-var 8}
+        (d/with-transactional-columns database
+          (fn [before]
+            (s/verify-plan before form)
+            (let [job (future
+                        (s/await! release)
+                        (cpp/usleep 10000)
+                        (let [start (s/nanos)
+                              receipt (d/transact-columns! writer [[:db/add 6 :source/p0 0]])
+                              end (s/nanos)]
+                          (s/check 1 (:changed receipt))
+                          {:start start :end end :revision (:revision receipt)}))
+                  read-start (s/nanos)]
+              (deliver release true)
+              (let [measured (d/explain {:run? true} form before)
+                    read-end (s/nanos)
+                    count (s/check expected (get-in measured [:execution :result]))
+                    {:keys [start end revision]} (s/await! job)]
+                (s/check 5 (d/q point before))
+                (s/check true (<= read-start start end read-end))
+                (s/check true (boolean (some #(> (:parallel-workers % 0) 1)
+                                             (get-in measured [:execution :events]))))
+                (s/emit {:stage :overlap :read-start read-start :read-end read-end
+                         :write-start start :write-end end :old-count count
+                         :old-revision (:revision before) :new-revision revision
+                         :old-point 5 :trace (select-keys (:execution measured) [:route :events])})
+                (d/with-transactional-columns database
+                  (fn [after]
+                    (s/check revision (:revision after))
+                    (s/emit {:stage :new-view :revision revision
+                             :count (s/check (dec' expected) (d/q form after))
+                             :point (s/check 0 (d/q point after))}))))))))
+      (finally (d/close-column-writer! writer))))
+  (s/emit {:stage :done :mode "parallel-overlap45"}))

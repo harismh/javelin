@@ -1,0 +1,58 @@
+(ns parallel45
+  "Measure the same query with bounded worker budgets and process CPU clocks."
+  (:include "time.h")
+  (:require [javelin.columns.stats :as stats]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.scan-access :as access]
+            [scale41 :as scale]
+            [wide42 :as wide]))
+
+(defn- cpu-nanos []
+  (let [ts (cpp/timespec)]
+    (scale/check true (cpp/== 0 (cpp/clock_gettime cpp/CLOCK_PROCESS_CPUTIME_ID (cpp/& ts))))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn- form [shape n file]
+  (cond
+    (= shape "wide-prefix-join") (wide/form n)
+    (= file "-") (scale/query shape n)
+    :else (edn/read-string (slurp file))))
+
+(defn- query! [database mode query expected shape budget]
+  (d/with-transactional-columns database
+    (fn [db]
+      (let [plan (scale/verify-plan db query)
+            pruning (volatile! {})
+            io-counts (volatile! {})
+            start (scale/nanos)
+            cpu-start (cpu-nanos)
+            traced (when (= mode "trace")
+                     (binding [stats/*pruning-counts* pruning access/*io-counts* io-counts]
+                       (d/explain {:run? true} query db)))
+            raw (if traced (get-in traced [:execution :result]) (d/q query db))
+            cpu (-' (cpu-nanos) cpu-start)
+            elapsed (-' (scale/nanos) start)
+            actual (scale/check expected (scale/result expected raw))]
+        (scale/emit {:shape shape :requested-workers budget :revision (:revision db)
+                     :elapsed-ns elapsed :cpu-ns cpu :result actual
+                     :plan (select-keys plan [:method :window-rows :block-rows :kernel
+                                              :worker-limit :grain-rows :columns :predicates :outputs
+                                              :parallel-workers :parallel-tasks :parallel-reserved])})
+        (when traced
+          (scale/emit {:stage :trace :execution (select-keys (:execution traced) [:route :events])
+                       :pruning @pruning :scan-access @io-counts}))))))
+
+(defn -main [mode database shape n-text file expected-text worker-text]
+  (let [budget (case worker-text "default" :default "predecessor" :predecessor (parse-long worker-text))
+        query (form shape (parse-long n-text) file)
+        expected (edn/read-string expected-text)]
+    (if (= budget :predecessor)
+      (query! database mode query expected shape budget)
+      (let [worker-var (resolve 'javelin.query.parallel-scan/*worker-limit*)]
+        (scale/check true (boolean worker-var))
+        (if (= budget :default)
+          (query! database mode query expected shape budget)
+          (with-bindings {worker-var budget}
+            (query! database mode query expected shape budget))))))
+  (scale/emit {:stage :done :mode mode}))

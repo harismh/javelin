@@ -43,6 +43,27 @@
 (check 0 (access/fit-rows 1048576 268427266 2 268435456))
 (check 4096 (access/fit-rows 1048576 268427264 2 268435456))
 
+;; Byte limits apply at every width, including unseen mixtures and edited
+;; views. Selective predicates and sparse columns retain the prior policy.
+(doseq [n [1 3 17 129 513]]
+  (let [attrs (mapv #(keyword (str "w" %)) (range n))
+        widths (mapv #(if (zero? (mod % 3)) 8 4) (range n))
+        cols (into {} (map (fn [a w] [a {:lo 1 :hi 10000000 :count 10000000 :width w}]) attrs widths))
+        node {:attrs (set attrs) :filters []}
+        rows (access/scan-window-rows node cols)]
+    (assert (and (pos? rows) (zero? (mod rows 4096))))
+    (assert (<= (* rows (apply max widths)) 33554432))
+    (assert (<= (* rows (reduce + widths)) 1073741824))
+    (check nil (access/scan-window-rows (assoc node :filters [(list '= (first attrs) 1)]) cols))
+    (check nil (access/scan-window-rows node (assoc-in cols [(first attrs) :count] 1)))))
+(let [node {:attrs #{:x} :filters []}
+      col {:lo 1 :hi 10000000 :count 10000000 :width 4}]
+  (check 8388608 (access/scan-window-rows node {:x col}))
+  (check 4194304 (access/scan-window-rows node {:x (assoc col :pages [])}))
+  (check 4194304 (access/scan-window-rows node {:x (assoc col :segments [[1 5 col] [6 10 {:width 8}]])}))
+  (check 4194304 (access/scan-window-rows node {:x (assoc col :width 0)}))
+  (check nil (access/scan-window-rows {:attrs #{} :filters []} {})))
+
 (let [root (first *command-line-args*)
       n 131072
       mapping (io/write-map (str root "/values.bin") (* n 8))

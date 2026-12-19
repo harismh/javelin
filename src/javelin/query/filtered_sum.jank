@@ -1,7 +1,8 @@
 (ns javelin.query.filtered-sum
   "Compiled integer arithmetic sums on a single typed entity alias."
-  (:include "cstdint" "cstring")
+  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.columns.io :as io]
             [javelin.int64 :as int64]
             [javelin.query :as query]
@@ -68,6 +69,8 @@
                                 (assoc filters a [(max lo old-lo) (min hi old-hi)])))
                             {} intervals)})))))
 
+(codec/native!)
+
 (cpp/raw "
 namespace javelin_sum {
 inline int64_t load(const char *data, size_t row) {
@@ -88,17 +91,19 @@ inline bool small_overflow(int64_t a, int64_t b, int64_t result) {
   `(fn [mask# left# right#]
      (let [start# (:lo mask#)
            active# (cpp/unbox (:* char) (:ptr mask#))
-           x# (cpp/+ (cpp/unbox (:* char) (get-in left# [:values :ptr]))
-                     (cpp/int64_t (*' 8 (-' start# (:lo left#)))))
-           y# (cpp/+ (cpp/unbox (:* char) (get-in right# [:values :ptr]))
-                     (cpp/int64_t (*' 8 (-' start# (:lo right#)))))
+           x# (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in left# [:values :ptr]))
+                (cpp/uint32_t 8) (cpp/bool (boolean (:encoding left#))))
+           y# (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in right# [:values :ptr]))
+                (cpp/uint32_t 8) (cpp/bool (boolean (:encoding right#))))
+           xi# (cpp/size_t (-' start# (:lo left#)))
+           yi# (cpp/size_t (-' start# (:lo right#)))
            total# (cpp/int64_t 0)
            seen# (cpp/bool false)
            arithmetic-overflow# (cpp/bool false)
            sum-overflow# (cpp/bool false)]
        (masks/active-rows [i# (masks/size mask#)] active#
-         (let [a# (cpp/javelin_sum.load x# i#)
-               b# (cpp/javelin_sum.load y# i#)
+         (let [a# (cpp/javelin_integer_codec.get x# (cpp/+ xi# i#))
+               b# (cpp/javelin_integer_codec.get y# (cpp/+ yi# i#))
                value# (cpp/int64_t 0)
                overflow# (~operation a# b# (cpp/& value#))]
            (cpp/= seen# true)

@@ -1,0 +1,139 @@
+(ns parallel-scan-checks
+  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept" "atomic" "thread" "chrono" "array" "type_traits" "unistd.h")
+  (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
+            [javelin.core :as d]
+            [javelin.query.count-tree :as count-tree]
+            [javelin.query.parallel-scan :as parallel]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.semijoin :as semijoin]))
+
+(codec/native!)
+(parallel/native!)
+
+(cpp/raw "
+namespace javelin_parallel_checks {
+struct result { uint64_t count, minimum; };
+inline result merge(result a,result b) {
+  return {a.count+b.count,std::min(a.minimum,b.minimum)};
+}
+inline bool check() {
+  javelin_parallel::budget pool(7);
+  auto scan=[](size_t lo,size_t hi) {
+    result r{0,UINT64_MAX};
+    for (size_t i=lo;i<hi;++i) if (i%7) { ++r.count; r.minimum=std::min(r.minimum,uint64_t(i)); }
+    return r;
+  };
+  for (size_t n: {size_t(0),size_t(1),size_t(63),size_t(4097),size_t(1000003)}) {
+    auto expected=scan(0,n);
+    for (size_t workers: {1,2,4,8}) {
+      javelin_parallel::report report;
+      auto actual=javelin_parallel::reduce(pool,n,4096,result{0,UINT64_MAX},scan,merge,workers,&report);
+      if (actual.count!=expected.count || actual.minimum!=expected.minimum ||
+          report.workers>workers || pool.used.load()!=0) return false;
+    }
+  }
+  {
+    javelin_parallel::lease all(pool,pool.capacity);
+    javelin_parallel::report report;
+    auto actual=javelin_parallel::reduce(pool,100000,100,result{0,UINT64_MAX},scan,merge,8,&report);
+    if (actual.count!=scan(0,100000).count || report.workers!=1 || report.reserved!=0) return false;
+  }
+  bool failed=false;
+  try {
+    javelin_parallel::reduce(pool,100000,1024,result{0,UINT64_MAX},
+      [](size_t lo,size_t hi)->result {
+        if (lo>0) throw std::runtime_error(\"injected failure\");
+        return {hi-lo,lo};
+      },merge,8);
+  } catch (const std::runtime_error &) { failed=true; }
+  if (!failed || pool.used.load()!=0) return false;
+  std::atomic<size_t> peak{0};
+  std::atomic<bool> good{true};
+  std::vector<std::thread> readers;
+  for (size_t i=0;i<12;++i) readers.emplace_back([&] {
+    auto slow=[&](size_t lo,size_t hi) {
+      size_t used=pool.used.load(), old=peak.load();
+      while (used>old && !peak.compare_exchange_weak(old,used)) {}
+      std::this_thread::sleep_for(std::chrono::microseconds(10));
+      return scan(lo,hi);
+    };
+    for (int j=0;j<5;++j) {
+      auto actual=javelin_parallel::reduce(pool,100000,4096,result{0,UINT64_MAX},slow,merge,8);
+      if (actual.count!=scan(0,100000).count) good=false;
+    }
+  });
+  for (auto &reader:readers) reader.join();
+  return good && peak.load()<=pool.capacity && pool.used.load()==0;
+}
+}
+")
+(assert (cpp/javelin_parallel_checks.check))
+
+(defn synthetic-shape [prune? encoded?]
+  (let [span 1000000
+        page (fn [i attr]
+               (let [lo (inc (* i 100000)) hi (* (inc i) 100000)]
+                 (cond-> {:type "l" :width 8 :lo lo :hi hi :count 100000
+                          :stats {:kind :integer :min 0
+                                  :max (if (and prune? (= attr :a) (< i 9)) 0 1)}}
+                   (and encoded? (= attr :a))
+                   (assoc :encoding :integer-v1 :values {:size 125032}))))
+        column (fn [attr]
+                 {:type "l" :lo 1 :hi span :count span
+                  :segments (mapv (fn [i] (let [p (page i attr)] [(:lo p) (:hi p) p]))
+                                  (range 10))})]
+    {:nodes {'?e {:lo 1 :hi span :attrs #{:a :b} :filters '[(>= :a 1)]}}
+     :columns {:a (column :a) :b (column :b)}}))
+
+;; The read budget counts only intervals surviving physical predicate bounds.
+;; An encoded column uses its physical size, without reading borrowed bytes.
+(binding [parallel/*minimum-rows* 1 parallel/*read-budget* 4194304]
+  (assert (some? (parallel/plan (synthetic-shape true false) nil)))
+  (assert (nil? (parallel/plan (synthetic-shape false false) nil))))
+(binding [parallel/*minimum-rows* 1 parallel/*read-budget* 4194304]
+  (assert (some? (parallel/plan (synthetic-shape false true) nil)))
+  (assert (nil? (parallel/plan (synthetic-shape false false) nil))))
+
+(def root (first *command-line-args*))
+(def schema {:a {:db/valueType :db.type/long} :b {:db/valueType :db.type/long}})
+(def basis '[:find ?e :where [?e :a ?a] [?e :b ?b] [(>= ?a 0)]])
+(def minima '[:find (min ?a) (min ?b) :where [?e :a ?a] [?e :b ?b] [(>= ?a 0)]])
+(defn check [expected actual] (assert (= expected actual) {:expected expected :actual actual}))
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source (mapv (fn [i] (cond-> {:db/id i :a (- (mod (* i 17) 101) 50)}
+                                    (not (zero? (mod i 5))) (assoc :b (- i))))
+                             (range 1 4097)))
+  (d/with-conn [conn (d/create-conn (str root "/db") schema)]
+    (let [input (str root "/input")]
+      (d/fill-transactional-columns! conn input
+        (binding [columns/*segment-domain* 128]
+          (d/export-columns! @source input))))
+    (let [expected-count (count (d/q basis @source)) expected-min (d/q minima @source)]
+      (d/with-transactional-columns (str root "/db")
+        (fn [view]
+          ;; A small budget declines the parallel route without changing the
+          ;; result. The ordinary planner and execution must agree.
+          (binding [parallel/*minimum-rows* 32 parallel/*grain* 64 parallel/*read-budget* 0]
+            (let [shape (tree/bounded-tree view (semijoin/count-plan basis view))]
+              (assert (nil? (parallel/plan shape nil)))
+              (assert (not= :parallel-column-scan
+                            (get-in (count-tree/explain basis view) [:preferred-access-plan :method])))
+              (check expected-count (count-tree/run basis view))))
+          (doseq [workers [1 2 4 8]]
+            (binding [parallel/*worker-limit* workers parallel/*minimum-rows* 32 parallel/*grain* 64]
+              (let [count-shape (tree/bounded-tree view (semijoin/count-plan basis view))
+                    min-shape (tree/bounded-tree view (semijoin/plan minima view))
+                    cp (parallel/plan count-shape nil)
+                    mp (parallel/plan min-shape (:minima (semijoin/plan minima view)))]
+                (assert (and cp mp))
+                (check :parallel-column-scan (get-in (count-tree/explain basis view) [:preferred-access-plan :method]))
+                (check :parallel-column-scan (get-in (tree/explain minima view) [:preferred-access-plan :method]))
+                (let [result (parallel/run count-shape cp)]
+                  (assert (> (:tasks result) 1))
+                  (assert (<= 1 (:workers result) workers))
+                  (check expected-count (:count result)))
+                (check (first expected-min) (:minima (parallel/run min-shape mp)))
+                (check expected-count (count-tree/run basis view))
+                (check expected-min (tree/run minima view))))))))))
+(println "parallel scan checks passed")

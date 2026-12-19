@@ -2,6 +2,7 @@
   "Present current entity replacements over borrowed typed columns."
   (:include "cstdint" "cstring" "string" "sys/mman.h")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.columns.io :as io]
             [javelin.int64 :as int64]))
 
@@ -287,7 +288,7 @@ inline int64_t population(char const *bits, size_t n) {
   (let [width (:width physical)
         narrow? (= 4 width)
         apply! (:apply! changes)]
-    (when (and (pos? (:count physical 0))
+    (when (and (or (not (:encoding physical)) (= "l" type)) (pos? (:count physical 0))
                (or (and (= width 8) (#{"l" "r" "d"} type))
                    (and narrow? (= type "r")
                         (if apply! (:fits-u32? changes)
@@ -303,7 +304,9 @@ inline int64_t population(char const *bits, size_t n) {
                 cells (allocate! allocations (*' width span))
                 bitmap (allocate! allocations (quot (+' span 7) 8))
                 bits (:ptr bitmap)]
-            (copy-slice! cells (:values physical) (*' width offset))
+            (if (:encoding physical)
+              (codec/decode-into! physical cells offset span)
+              (copy-slice! cells (:values physical) (*' width offset)))
             (copy-slice! bitmap (:bitmap physical) (quot offset 8))
             (if apply!
               (apply! lo hi cells bitmap width)
@@ -333,7 +336,9 @@ inline int64_t population(char const *bits, size_t n) {
   (if many?
     (encode-many! allocations physical attr type at size changes)
     (or (copy-fixed! allocations physical attr type at size changes)
-        (encode-page! allocations physical attr type at size changes))))
+        (do
+          (io/check (not (:apply! changes)) "Cannot apply fixed column delta to this page" {:attribute attr :page at})
+          (encode-page! allocations physical attr type at size changes)))))
 
 (defn with-page
   "Build one private page over a physical source borrowed by the caller."

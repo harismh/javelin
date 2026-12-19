@@ -3,7 +3,9 @@
   (:include "filesystem")
   (:require [clojure.string :as str]
             [javelin.columns.io :as io]
-            [javelin.columns.stats :as stats]))
+            [javelin.columns.integer-codec :as codec]
+            [javelin.columns.stats :as stats]
+            [javelin.edn :as edn]))
 
 (def catalog-magic "JAVELIN-COLUMNS-LE-V1")
 (def segmented-magic "JAVELIN-COLUMNS-SEGMENTS-V1")
@@ -480,8 +482,11 @@
                   "Invalid packed owner or offset" {:attribute attr :owner-slot i})
         (recur (inc i) eid end)))))
 
-(defn- read-column [load-blob {:keys [id name many?] :as col}]
+(defn- read-column [load-blob encoded-ids {:keys [id name many? type lo hi] :as col}]
   (let [values (load-blob (str id ".v"))]
+    (when (contains? encoded-ids id)
+      (io/check (and (= "l" type) (not many?) (codec/valid? values (inc' (-' hi lo))))
+                "Invalid encoded integer segment" {:attribute name :id id}))
     (if many?
       (let [owners (load-blob (str id ".e"))
             offsets (load-blob (str id ".o"))
@@ -490,14 +495,17 @@
         col)
       (let [[vals-size bits-size] (column-sizes col)
             bitmap (load-blob (str id ".b"))]
-        (io/check (and (= vals-size (:size values)) (= bits-size (:size bitmap)))
+        (io/check (and (or (contains? encoded-ids id) (= vals-size (:size values))) (= bits-size (:size bitmap)))
                   "Invalid bulk column size" {:attribute name})
-        (assoc col :values values :bitmap bitmap)))))
+        (cond-> (assoc col :values values :bitmap bitmap)
+          (contains? encoded-ids id) (assoc :encoding :integer-v1))))))
 
-(defn- open-blobs [load-blob mappings]
+(defn- open-blobs [load-blob mappings encoded-ids]
   (io/check (io/little-endian?) "Bulk layout requires a little-endian host" {})
   (let [catalog (load-blob "catalog.tsv")
         [facts cols segmented?] (read-catalog catalog)
+        _ (io/check (every? (set (map :id cols)) encoded-ids)
+                    "Unknown integer codec segment" {:ids encoded-ids})
         pool (when-not segmented? (load-blob "strings.bin"))
         columns (if segmented?
                   (let [bounded (fn [name]
@@ -506,10 +514,10 @@
                                               "Oversized or missing column segment" {:file name})
                                     blob))]
                     (mapv (fn [col]
-                            (assoc (read-column bounded col) :segment? true
+                            (assoc (read-column bounded encoded-ids col) :segment? true
                                    :pool (bounded (str (:id col) ".pool"))))
                           cols))
-                  (mapv (partial read-column load-blob) cols))
+                  (mapv (partial read-column load-blob encoded-ids) cols))
         grouped (when segmented? (partition-by :attr columns))
         _ (when segmented?
             (io/check (= (count grouped) (count (set (map :attr columns))))
@@ -553,7 +561,7 @@
         opened? (volatile! false)]
     (try
       (let [load-blob (fn [name] (track-map! mappings (io/read-map (path directory name))))
-            db (assoc (open-blobs load-blob mappings) :directory directory)]
+            db (assoc (open-blobs load-blob mappings #{}) :directory directory)]
         (vreset! opened? true)
         db)
       (finally
@@ -579,7 +587,12 @@
                     (let [mapping (borrow name)]
                       (io/check (some? mapping) "Missing transactional column blob" {:file name})
                       mapping))
-        db (open-blobs load-blob (atom []))
+        encoded-ids (if-let [{:keys [ptr size]} (borrow "integer-codecs.edn")]
+                      (let [_ (io/check (and ptr (<= 3 size 16777216)) "Invalid integer codec catalog size" {})
+                            ids (edn/read-string (io/slice-string ptr 0 size))]
+                        (io/check (and (set? ids) (every? nat-int? ids)) "Invalid integer codec catalog" {})
+                        ids) #{})
+        db (open-blobs load-blob (atom []) encoded-ids)
         physical (if (:segmented? db)
                    (mapcat #(map (fn [[_ _ col]] col) (:segments %)) (vals (:columns db)))
                    (vals (:columns db)))
@@ -625,8 +638,8 @@
   [db mapping]
   (track-map! (:mappings db) mapping))
 
-(defn read-cell [{:keys [ptr size]} {:keys [type width values]} i]
-  (let [raw (io/little-value (:ptr values) (*' i width) width)]
+(defn read-cell [{:keys [ptr size]} {:keys [type width values encoding] :as col} i]
+  (let [raw (if encoding (codec/value-at col i) (io/little-value (:ptr values) (*' i width) width))]
     (case type
       "s" (do
             (require-bytes size raw 4 "Invalid string offset")

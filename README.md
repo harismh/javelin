@@ -415,9 +415,11 @@ with **71,529,411** matches. A new reader saw **71,529,410**.
 
 A borrowed column view can delay reuse of native pages. Holding one
 across 60 replica compactions [pinned 390.4 MiB](benchmarks/replication/retention.md).
-An ordinary snapshot at the same revision pinned none. Check
-[`d/storage-stats`](examples/jank/README.md#storage-diagnostics)
-when a long read overlaps a writer.
+An ordinary snapshot at the same revision pinned none. In a
+[one-minute test on the primary](benchmarks/replication/results/M46/README.md#retained-mapping-and-physical-memory),
+the data file reached 3.00 GB while a reader held the initial revision
+through 30,720 updates. Check [`d/storage-stats`](examples/jank/README.md#storage-diagnostics)
+for the oldest reader and remaining map capacity.
 
 ### Typed column importer
 
@@ -428,11 +430,19 @@ from zero. Strings use offsets into a pool. References can use 32 or
 64 bits. On dense columns, [SIMD instructions](src/javelin/query/masks.jank)
 can check 16 candidate rows at once against the presence bits.
 
+When importing into DLMDB, Javelin can [compress integer values](doc/adr/0056-column-encoding.md)
+one segment at a time. A column of Pokémon levels might need only seven
+bits per value. A few widely separated values can share a dictionary.
+Other segments keep their original integers. A lookup can read one
+level without unpacking the rest of the column.
+
 For a query on Pokémon above level 50, the planner can skip any
-segment whose highest level is 50 or lower. During a
-[wide scan](doc/adr/0054-scan-io.md), the executor can request pages
-ahead of time when many rows still qualify. The planner sizes packed
-join blocks to keep selections and masks within a 256 MiB working budget.
+segment whose highest level is 50 or lower. For a [dense scan](doc/adr/0055-adaptive-scans.md),
+the planner uses column widths to choose how many rows to read at a
+time. Large counts and minima over one entity variable can [split the
+work](doc/adr/0057-parallel-scans.md) across CPU cores. Each worker
+reads the same revision and returns a partial answer. Packed joins
+keep a separate 256 MiB working budget for selections and masks.
 
 ### Reading columns after a transaction
 

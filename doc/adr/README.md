@@ -71,6 +71,10 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M40 | [0052 · Traverse segmented columns during query execution](0052-segment-traversal.md) | 0005, 0008, 0051 |
 | M41 | [0053 · Skip irrelevant segments and reuse join selections](0053-query-locality.md) | 0005, 0008, 0051, 0052 |
 | M42 | [0054 · Read large columns efficiently](0054-scan-io.md) | 0005, 0051, 0052, 0053 |
+| M43 | [0055 · Size dense scan windows in bytes](0055-adaptive-scans.md) | 0051–0054 |
+| M44 | [0056 · Choose an integer encoding per segment](0056-column-encoding.md) | 0005, 0051, 0052, 0055 |
+| M45 | [0057 · Split a reduction within one read transaction](0057-parallel-scans.md) | 0005, 0055, 0056 |
+| M46 | [0058 · Check reader and writer progress at the same time](0058-mixed-workloads.md) | 0005, 0020, 0056, 0057 |
 
 ## Reviewing a proposal
 

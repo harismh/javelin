@@ -1,12 +1,16 @@
 (ns javelin.query.fused-rows
   "Borrowed typed row batches for compiled aggregate consumers."
-  (:include "array" "cstdint" "cstring" "functional" "memory" "new" "string_view" "vector")
+  (:include "array" "cstdint" "cstddef" "cstring" "functional" "memory" "new" "string_view" "vector"
+            "unordered_map" "limits" "algorithm" "bit" "stdexcept")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.int64 :as int64]
             [javelin.native-string :as bytes]
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
             [javelin.query.spill :as spill]))
+
+(codec/native!)
 
 ;; These descriptors borrow mappings only for the duration of produce!.
 ;; Native reads use memcpy so mapped offsets need not be aligned.
@@ -15,9 +19,10 @@ namespace javelin_fused_rows {
 struct piece {
   int64_t lo{}, hi{}, base{}, owners_count{};
   int width{};
-  bool many{}, text{};
+  bool many{}, text{}, encoded{};
   const char *values{}, *bitmap{}, *owners{}, *offsets{}, *pool{};
-  size_t values_size{}, bitmap_size{}, owners_size{}, offsets_size{}, pool_size{};
+  size_t rows{}, values_size{}, bitmap_size{}, owners_size{}, offsets_size{}, pool_size{};
+  javelin_integer_codec::view integers{};
 };
 struct column { std::vector<piece> pieces; };
 struct cursor { piece const *p{}; int64_t at{}, end{}; };
@@ -70,8 +75,8 @@ inline uint32_t be_length(char const *p) {
 }
 inline int value(piece const *p, int64_t at, int64_t &out) {
   if (!p || at < 0 || (p->width != 4 && p->width != 8) ||
-      size_t(at) >= p->values_size / p->width) return -1;
-  out = number(p->values, size_t(at), p->width);
+      size_t(at) >= (p->encoded ? p->rows : p->values_size / p->width)) return -1;
+  out = p->encoded ? javelin_integer_codec::get(p->integers,size_t(at)) : number(p->values, size_t(at), p->width);
   if (p->text) {
     if (out < 0 || size_t(out) > p->pool_size || p->pool_size-size_t(out)<4) return -1;
     auto ptr = p->pool + out;
@@ -110,7 +115,8 @@ inline int open(cursor &f, column const &c, int64_t id) {
     if (!(static_cast<unsigned char>(p->bitmap[at/8]) & (1u<<(at%8)))) return 0;
     f={p,at,at+1};
   }
-  if (f.at<0 || f.end<f.at || !p->width || size_t(f.end)>p->values_size/p->width) return -1;
+  if (f.at<0 || f.end<f.at || !p->width ||
+      size_t(f.end)>(p->encoded ? p->rows : p->values_size/p->width)) return -1;
   return f.at<f.end ? 1 : 0;
 }
 inline int compare(int64_t a, int64_t b, bool text) {
@@ -262,14 +268,18 @@ inline bool matches(engine const &e, test const &t) {
 inline void *create(int c,int s,int r,int n) { return new engine(c,s,r,n); }
 inline void destroy(void *p) { delete static_cast<engine *>(p); }
 inline void pieces(void *p,int c,int n) { static_cast<engine *>(p)->cols[c].pieces.resize(n); }
-inline void piece_init(void *p,int c,int i,int64_t lo,int64_t hi,int64_t base,int64_t owners,int width,bool many,bool text) {
+inline void piece_init(void *p,int c,int i,int64_t lo,int64_t hi,int64_t base,int64_t owners,
+                       size_t rows,int width,bool many,bool text,bool encoded) {
   auto &v=static_cast<engine *>(p)->cols[c].pieces[i];
-  v.lo=lo; v.hi=hi; v.base=base; v.owners_count=owners; v.width=width; v.many=many; v.text=text;
+  v.lo=lo; v.hi=hi; v.base=base; v.owners_count=owners; v.rows=rows;
+  v.width=width; v.many=many; v.text=text; v.encoded=encoded;
 }
 inline void data(void *p,int c,int i,int kind,char const *ptr,size_t n) {
   auto &v=static_cast<engine *>(p)->cols[c].pieces[i];
   switch(kind) {
-    case 0:v.values=ptr;v.values_size=n;break;
+    case 0:v.values=ptr;v.values_size=n;
+           if (v.encoded) v.integers=javelin_integer_codec::open(ptr,unsigned(v.width),true);
+           break;
     case 1:v.bitmap=ptr;v.bitmap_size=n;break;
     case 2:v.owners=ptr;v.owners_size=n;break;
     case 3:v.offsets=ptr;v.offsets_size=n;break;
@@ -491,10 +501,16 @@ inline int64_t *registers_data(void *p) {
         pieces (columns/pieces col)]
     (cpp/javelin_fused_rows.pieces (cpp/unbox (:* void) engine) (cpp/int ci) (cpp/int (count pieces)))
     (doseq [[pi [lo hi physical]] (map-indexed vector pieces)]
+      (when (:encoding physical)
+        (when-not (and (= :integer-v1 (:encoding physical)) (= "l" (:type physical))
+                       (not (:many? physical))
+                       (codec/valid? (:values physical) (inc' (-' (:hi physical) (:lo physical)))))
+          (retry!)))
       (cpp/javelin_fused_rows.piece_init (cpp/unbox (:* void) engine) (cpp/int ci) (cpp/int pi)
         (cpp/int64_t lo) (cpp/int64_t hi) (cpp/int64_t (:lo physical)) (cpp/int64_t (or (:owner-count physical) 0))
+        (cpp/size_t (inc' (-' (:hi physical) (:lo physical))))
         (cpp/int (:width physical)) (cpp/bool (boolean (:many? physical)))
-        (cpp/bool (= "s" (:type physical))))
+        (cpp/bool (= "s" (:type physical))) (cpp/bool (boolean (:encoding physical))))
       (add-buffer! engine ci pi 0 (:values physical))
       (add-buffer! engine ci pi 1 (:bitmap physical))
       (add-buffer! engine ci pi 2 (:owners physical))

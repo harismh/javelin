@@ -1,10 +1,13 @@
 (ns javelin.query.local-join
   "Bounded packed target selections for large cardinality-one reference joins."
-  (:include "cstdint" "cstdlib" "cstring" "vector")
+  (:include "cstdint" "cstdlib" "cstring" "vector" "cstddef" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.query.masks :as masks]
             [javelin.query.scan-access :as access]
             [javelin.query.measurement :as measurement]))
+
+(codec/native!)
 
 (cpp/raw "
 namespace javelin_local_join {

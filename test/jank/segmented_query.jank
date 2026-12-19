@@ -3,7 +3,9 @@
   (:require [javelin.columns :as columns]
             [javelin.core :as d]
             [javelin.query.count-tree :as count-tree]
-            [javelin.query.masks :as masks]))
+            [javelin.query.masks :as masks]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.scan-access :as access]))
 
 (cpp/raw "
 namespace m39_offsets {
@@ -55,6 +57,25 @@ void *const failed = MAP_FAILED;
   '[:find (min ?name) :where [?c :child/root ?r] [?r :root/name ?name]
            [?c :child/score ?s] [(< ?s 0)]])
 
+(def single-count
+  '[:find ?e :where [?e :root/rank ?rank] [(not= ?rank 0)]])
+(def single-min
+  '[:find (min ?name) (min ?rank) :where [?e :root/name ?name] [?e :root/rank ?rank]])
+
+(declare check)
+
+(defn check-single [db]
+  ;; Force small windows to exercise disjoint physical intervals and edits.
+  (let [count-result (count (d/q single-count db))
+        min-result (d/q single-min db)]
+    (assert (pos? count-result))
+    (assert (seq min-result))
+    (with-redefs [access/scan-window-rows (fn [_ _] 4)]
+      (check count-result (count-tree/run single-count db))
+      (check min-result (tree/run single-min db))
+      (check 4 (get-in (count-tree/explain single-count db) [:preferred-access-plan :window-rows]))
+      (check 4 (get-in (tree/explain single-min db) [:preferred-access-plan :window-rows])))))
+
 (defn method [db form]
   (get-in (d/explain {} form db) [:preferred-access-plan :method]))
 
@@ -62,6 +83,7 @@ void *const failed = MAP_FAILED;
   (assert (= expected actual) {:expected expected :actual actual}))
 
 (defn check-queries [db edited?]
+  (check-single db)
   (check (if edited? 2 3) (d/q joined db))
   (check :windowed-weighted-tree (method db joined))
   (check [["alpha" 0 "a"]] (vec (d/q minima db)))

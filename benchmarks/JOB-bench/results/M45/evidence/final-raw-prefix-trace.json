@@ -1,0 +1,35 @@
+[
+  {
+    "shape": "target-prefix32",
+    "arm": "final",
+    "mode": "trace",
+    "median_wall_seconds": 6.388521,
+    "median_cpu_seconds": 4.193996,
+    "observations": [
+      {
+        "shape": "target-prefix32",
+        "arm": "final",
+        "requested_workers": "default",
+        "mode": "trace",
+        "trial": "score-0",
+        "answer": 18406378,
+        "wall_seconds": 6.388521,
+        "cpu_seconds": 4.193996,
+        "cpu_to_wall": 0.6564893501954522,
+        "disk_read_bytes": 5023948800,
+        "peak_physical_footprint_bytes": 74241136,
+        "peak_resident_bytes": 4912988160,
+        "samples": 66,
+        "plan_and_result": "{:shape \"target-prefix32\", :requested-workers :default, :revision 15, :elapsed-ns 6388521000, :cpu-ns 4193996000, :result 18406378, :plan {:method :parallel-column-scan, :worker-limit 8, :grain-rows 262144, :columns 33, :predicates 33, :outputs 0}}",
+        "execution_trace": "{:stage :trace, :execution {:route :parallel-column-scan, :events [{:operation :planner, :route :columns} {:operation :planner, :route :parallel-column-scan} {:filter-none 207, :operation :column-scan, :route :parallel-column-scan, :minimum-output-bound 0, :elapsed-ns 6383045000, :parallel-workers 8, :outputs 0, :predicates 33, :parallel-reserved 7, :parallel-tasks 130, :method :parallel-column-scan, :columns 33, :worker-limit 8, :grain-rows 262144}]}, :pruning {}, :scan-access {:hints 6, :hint-bytes 191999496}}",
+        "observed_parallel": {
+          "parallel-workers": 8,
+          "parallel-tasks": 130,
+          "parallel-reserved": 7,
+          "filter-none": 207,
+          "minimum-output-bound": 0
+        }
+      }
+    ]
+  }
+]

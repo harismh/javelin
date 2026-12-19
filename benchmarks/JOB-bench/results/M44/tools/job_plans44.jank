@@ -1,0 +1,27 @@
+(ns job-plans44
+  "Inspect the selected JOB plan for the two largest representative regressions."
+  (:require [javelin.columns :as columns]
+            [javelin.core :as d]
+            [javelin.edn :as edn]))
+
+(defn -main [database queries]
+  (let [forms (into {} (edn/read-string (slurp queries)))]
+    (d/with-transactional-columns database
+      (fn [db]
+        (doseq [id ['q-1b 'q-22c]]
+          (let [result (d/explain {} (get forms id) db)
+                plan (:preferred-access-plan result)]
+            (println (pr-str {:query id
+                              :revision (:revision db)
+                              :access-path-selected? (:access-path-selected? result)
+                              :typed-fallback-reason (:typed-fallback-reason result)
+                              :method (:method plan)
+                              :outputs (mapv (fn [[alias attr optional?]]
+                                               {:alias alias :attribute attr :optional? optional?
+                                                :encodings (frequencies
+                                                             (map #(or (get-in % [2 :encoding]) :raw)
+                                                                  (columns/pieces (get (:columns db) attr))))})
+                                             (:minima plan))
+                              :kernel (when-let [kernel (:kernel plan)]
+                                        (select-keys kernel
+                                                     [:op :shape :implementation :encoded? :encoded-implementation]))}))))))))

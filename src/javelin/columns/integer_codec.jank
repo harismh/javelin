@@ -1,0 +1,213 @@
+(ns javelin.columns.integer-codec
+  "Lossless bounded encodings for immutable signed integer column values."
+  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
+  (:require [javelin.columns.io :as io]))
+
+(def ^:private native-source "
+#ifndef JAVELIN_INTEGER_CODEC_NATIVE
+#define JAVELIN_INTEGER_CODEC_NATIVE
+namespace javelin_integer_codec {
+// Header fields are written individually to avoid native struct padding.
+constexpr uint64_t magic = 0x31434e494c41564aULL;
+constexpr size_t header = 32;
+inline uint64_t u64(const char *p) { uint64_t v; memcpy(&v,p,8); return v; }
+inline int64_t signed_bits(uint64_t v) { int64_t s; memcpy(&s,&v,8); return s; }
+inline void put64(char *p, uint64_t v) { memcpy(p,&v,8); }
+inline void put32(char *p, uint32_t v) { memcpy(p,&v,4); }
+inline uint32_t u32(const char *p) { uint32_t v; memcpy(&v,p,4); return v; }
+inline bool payload(size_t n, unsigned bits, size_t extra, size_t *out) {
+  if (bits > 64 || extra > SIZE_MAX - header) return false;
+  if (bits && n > (SIZE_MAX - 7) / bits) return false;
+  size_t bytes = (n * bits + 7) / 8;
+  if (bytes > SIZE_MAX - header - extra) return false;
+  *out = header + extra + bytes; return true;
+}
+inline bool valid(const char *p, size_t size, size_t rows) {
+  if (!p || size < header || u64(p) != magic || u64(p+8) != rows) return false;
+  unsigned kind = (uint8_t)p[28], bits = (uint8_t)p[29];
+  uint32_t entries = u32(p+24);
+  if ((kind != 1 && kind != 2) || (kind == 1 && entries != 0) ||
+      (kind == 2 && (entries == 0 || entries > 256 || bits != std::bit_width(entries-1)))) return false;
+  size_t need;
+  return payload(rows, bits, size_t(entries)*8, &need) && need == size;
+}
+// The payload size is validated once when the physical segment opens.
+// The common path loads a fixed eight bytes. Only the final bytes need a
+// bounded short copy. Callers pass a row within the validated row count.
+inline uint64_t read_bits(const char *p, size_t row, unsigned bits, size_t bytes) {
+  if (!bits) return 0;
+  if (bits == 8) return uint8_t(p[row]);
+  if (bits == 16) { uint16_t x; memcpy(&x,p+row*2,2); return x; }
+  if (bits == 32) { uint32_t x; memcpy(&x,p+row*4,4); return x; }
+  if (bits == 64) { uint64_t x; memcpy(&x,p+row*8,8); return x; }
+  size_t bit = row * bits, byte = bit / 8;
+  unsigned shift = bit % 8;
+  uint64_t x = 0;
+  if (byte >= bytes) throw std::runtime_error(\"Invalid integer frame row\");
+  size_t remaining = bytes - byte;
+  if (remaining >= 8) {
+    memcpy(&x,p+byte,8);
+    x >>= shift;
+    if (bits > 64u-shift) {
+      if (remaining < 9) throw std::runtime_error(\"Invalid integer frame tail\");
+      x |= uint64_t(uint8_t(p[byte+8])) << (64u-shift);
+    }
+  } else {
+    if (shift+bits > remaining*8) throw std::runtime_error(\"Invalid integer frame tail\");
+    memcpy(&x,p+byte,remaining);
+    x >>= shift;
+  }
+  if (bits < 64) x &= (uint64_t(1) << bits)-1;
+  return x;
+}
+struct view { const char *data; const char *dict; uint64_t base; unsigned bits, kind, width, entries; size_t payload_bytes; };
+inline view open(const char *p, unsigned width, bool encoded) {
+  if (!encoded) return {p,nullptr,0,0,0,width,0,0};
+  unsigned entries = u32(p+24);
+  unsigned bits = uint8_t(p[29]);
+  size_t length;
+  if (!payload(size_t(u64(p+8)),bits,0,&length)) throw std::runtime_error(\"Invalid integer frame size\");
+  return {p+header+entries*8,p+header,u64(p+16),bits,(uint8_t)p[28],width,entries,length-header};
+}
+inline unsigned kind(const char *p) { return uint8_t(p[28]); }
+inline unsigned bits(const char *p) { return uint8_t(p[29]); }
+inline unsigned entries(const char *p) { return u32(p+24); }
+inline int64_t get(view v, size_t row) {
+  if (!v.kind) {
+    if (v.width == 4) return u32(v.data+row*4);
+    return signed_bits(u64(v.data+row*8));
+  }
+  if (!v.bits) return signed_bits(v.kind == 2 ? u64(v.dict) : v.base);
+  uint64_t code = read_bits(v.data,row,v.bits,v.payload_bytes);
+  if (v.kind == 2) {
+    if (code >= v.entries) throw std::runtime_error(\"Invalid integer dictionary code\");
+    return signed_bits(u64(v.dict+code*8));
+  }
+  if (code > uint64_t(INT64_MAX) - v.base) throw std::runtime_error(\"Invalid integer frame offset\");
+  return signed_bits(v.base + code);
+}
+inline void decode(view v, char *out, size_t first, size_t rows) {
+  for (size_t i=0;i<rows;++i) put64(out+i*8,uint64_t(get(v,first+i)));
+}
+inline void write_bits(char *p, size_t row, unsigned bits, uint64_t v) {
+  if (!bits) return;
+  size_t bit = row * bits, byte = bit/8;
+  unsigned shift = bit%8, remaining = bits;
+  while (remaining) {
+    unsigned take = std::min(8u-shift,remaining);
+    p[byte++] |= char((v & ((1u<<take)-1)) << shift);
+    v >>= take; remaining -= take; shift = 0;
+  }
+}
+struct result { std::vector<char> bytes; };
+// Null means raw is smaller or the input is unsuitable. At most one
+// physical segment is buffered at a time. Missing cells encode as zero.
+inline result *encode(const char *values, const char *bitmap, size_t rows) {
+  if (!values || !bitmap || rows < 16 || rows > SIZE_MAX/8) return nullptr;
+  bool found=false, dictionary=true;
+  int64_t lo=0, hi=0;
+  std::vector<uint64_t> dict;
+  std::unordered_map<uint64_t,unsigned> codes;
+  for (size_t i=0;i<rows;++i) {
+    if (!(uint8_t(bitmap[i/8]) & (1u<<(i%8)))) continue;
+    uint64_t raw=u64(values+i*8); int64_t v=signed_bits(raw);
+    if (!found) { lo=hi=v; found=true; } else { lo=std::min(lo,v); hi=std::max(hi,v); }
+    if (dictionary && codes.find(raw)==codes.end()) {
+      if (dict.size()==256) { dictionary=false; codes.clear(); }
+      else { codes.emplace(raw,unsigned(dict.size())); dict.push_back(raw); }
+    }
+  }
+  if (!found) return nullptr;
+  unsigned bits=std::bit_width(uint64_t(hi)-uint64_t(lo));
+  size_t length=0, dictlen=SIZE_MAX;
+  if (!payload(rows,bits,0,&length)) return nullptr;
+  unsigned dbits=0;
+  if (dictionary && !dict.empty()) {
+    dbits=std::bit_width(unsigned(dict.size()-1));
+    if (!payload(rows,dbits,dict.size()*8,&dictlen)) dictlen=SIZE_MAX;
+  }
+  bool use_dict=dictlen<length;
+  if (use_dict) { length=dictlen; bits=dbits; }
+  if (length >= rows*8 - (rows*8)/10) return nullptr;
+  result *r=new result;
+  try {
+    r->bytes.assign(length,0);
+    char *p=r->bytes.data();
+    put64(p,magic); put64(p+8,rows); put64(p+16,uint64_t(lo));
+    put32(p+24,use_dict ? unsigned(dict.size()) : 0);
+    p[28]=use_dict ? 2 : 1; p[29]=char(bits);
+    if (use_dict) for (size_t i=0;i<dict.size();++i) put64(p+header+i*8,dict[i]);
+    char *data=p+header+(use_dict ? dict.size()*8 : 0);
+    for (size_t i=0;i<rows;++i) {
+      if (!(uint8_t(bitmap[i/8]) & (1u<<(i%8)))) continue;
+      uint64_t raw=u64(values+i*8);
+      uint64_t code=use_dict ? codes.at(raw) : raw-uint64_t(lo);
+      write_bits(data,i,bits,code);
+    }
+  } catch (...) { delete r; throw; }
+  return r;
+}
+inline char *data(result *r) { return r->bytes.data(); }
+inline size_t size(result *r) { return r->bytes.size(); }
+inline void free_result(result *r) { delete r; }
+}
+#endif
+")
+
+(defmacro native!
+  "Emit the native codec declarations into the current compilation unit."
+  [] `(cpp/raw ~native-source))
+
+(native!)
+
+(defn valid? [mapping rows]
+  (and (:ptr mapping)
+       (cpp/javelin_integer_codec.valid (cpp/unbox (:* char) (:ptr mapping))
+         (cpp/size_t (:size mapping)) (cpp/size_t rows))))
+
+(defn with-encoded
+  "Call f with a temporary encoded mapping, or nil when raw is preferable."
+  [values bitmap rows f]
+  (if (and (<= 16 rows 8388608) (:ptr values) (:ptr bitmap))
+    (let [r (cpp/javelin_integer_codec.encode (cpp/unbox (:* char) (:ptr values))
+              (cpp/unbox (:* char) (:ptr bitmap)) (cpp/size_t rows))]
+      (if (cpp/== r cpp/nullptr)
+        (f nil)
+        (try
+          (f {:ptr (cpp/box (cpp/javelin_integer_codec.data r))
+              :size (long (cpp/javelin_integer_codec.size r))})
+          (finally (cpp/javelin_integer_codec.free_result r)))))
+    (f nil)))
+
+(defn value-at [col row]
+  (let [p (cpp/unbox (:* char) (get-in col [:values :ptr]))
+        view (cpp/javelin_integer_codec.open p (cpp/uint32_t (:width col)) (cpp/bool true))]
+    (long (cpp/javelin_integer_codec.get view (cpp/size_t row)))))
+
+(defn decode-into!
+  "Decode a bounded physical interval into a private raw integer buffer."
+  [col dest first rows]
+  (io/check (and (:encoding col) (<= 0 first) (<= 0 rows)
+                 (<= rows (-' (inc' (-' (:hi col) (:lo col))) first))
+                 (<= (*' rows 8) (:size dest))) "Invalid integer decode slice" {})
+  (let [p (cpp/unbox (:* char) (get-in col [:values :ptr]))
+        view (cpp/javelin_integer_codec.open p (cpp/uint32_t 8) (cpp/bool true))]
+    (cpp/javelin_integer_codec.decode view (cpp/unbox (:* char) (:ptr dest))
+                                      (cpp/size_t first) (cpp/size_t rows)))
+  nil)
+
+(defn kind [col]
+  (if (= :integer-v1 (:encoding col))
+    (case (int (cpp/javelin_integer_codec.kind
+                 (cpp/unbox (:* char) (get-in col [:values :ptr])))) 1 :frame 2 :dictionary)
+    :raw))
+
+(defn payload-info [col]
+  (let [p (cpp/unbox (:* char) (get-in col [:values :ptr]))]
+    [(int (cpp/javelin_integer_codec.bits p)) (int (cpp/javelin_integer_codec.entries p))]))
+
+(defn encoded? [col]
+  (or (boolean (:encoding col))
+      (and (:segments col) (boolean (some (fn [[_ _ page]] (encoded? page)) (:segments col))))
+      (and (:base col) (encoded? (:base col)))
+      (and (:pages col) (boolean (some (comp encoded? val) (:pages col))))))

@@ -1,13 +1,16 @@
 (ns javelin.query.group-exists
   "Grouped distinct roots qualified by an incoming row and a column comparison."
-  (:include "cstdint" "cstring")
+  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.int64 :as int64]
             [javelin.query.block-counts :as blocks]
             [javelin.query.expression :as expr]
             [javelin.query.grouped :as grouped]
             [javelin.query.masks :as masks]
             [javelin.query.reduce-tree :as tree]))
+
+(codec/native!)
 
 (cpp/raw "
 namespace javelin_group_exists {
@@ -167,16 +170,18 @@ inline bool matches(int op, int64_t a, int64_t b) {
         (try
           (doseq [col (concat [a b ref] required)] (masks/presence! mask col false))
           (let [active (cpp/unbox (:* char) (:ptr mask))
-                av (cpp/unbox (:* char) (get-in a [:values :ptr]))
-                bv (cpp/unbox (:* char) (get-in b [:values :ptr]))
+                av (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in a [:values :ptr]))
+                     (cpp/uint32_t (:width a)) (cpp/bool (boolean (:encoding a))))
+                bv (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in b [:values :ptr]))
+                     (cpp/uint32_t (:width b)) (cpp/bool (boolean (:encoding b))))
                 ai (cpp/long (- start (:lo a)))
                 bi (cpp/long (- start (:lo b)))
                 code (cpp/int op)]
             (masks/active-rows [i (masks/size mask)] active
               (cpp/= (cpp/aget active i)
                      (cpp/javelin_group_exists.matches code
-                       (cpp/javelin_group_exists.read_long av (cpp/+ ai i))
-                       (cpp/javelin_group_exists.read_long bv (cpp/+ bi i))))
+                       (cpp/javelin_integer_codec.get av (cpp/size_t (cpp/+ ai i)))
+                       (cpp/javelin_integer_codec.get bv (cpp/size_t (cpp/+ bi i)))))
               nil)
             (visit! mask ref))
           (finally (masks/release! mask)))

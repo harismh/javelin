@@ -1,0 +1,129 @@
+(ns mixed-compaction-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.query.parallel-scan :as parallel]))
+
+(def root (first *command-line-args*))
+(def path (str root "/db"))
+(def schema {:rank {:db/valueType :db.type/long}
+             :body {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}})
+(def n 128)
+(def count-query '[:find (count ?e) . :where [?e :rank ?r] [(>= ?r 0)]])
+(def min-query '[:find (min ?r) :where [?e :rank ?r]])
+(def search-query '[:find ?e :in $ ?word :where [(fulltext $ :body ?word {:top 1000}) [[?e _ _]]]])
+(defn await! [p]
+  (loop [left 12000]
+    (cond (realized? p) @p
+          (zero? left) (throw (ex-info "Timed out waiting for mixed workload" {}))
+          :else (do (cpp/usleep 10000) (recur (dec left))))))
+(defn drain! [jobs]
+  ;; Always join every reader before propagating any reader failure.
+  (let [results (mapv (fn [job]
+                        (try [:ok (await! job)]
+                             (catch cpp/jank.runtime.object_ref e [:error e]))) jobs)]
+    (when-let [failure (first (filter #(= :error (first %)) results))]
+      (throw (second failure)))
+    (mapv second results)))
+(defn check [expected actual] (assert (= expected actual) {:expected expected :actual actual}))
+(defn rejected? [f] (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+(defn search-ids [db word] (set (map first (d/q search-query db word))))
+(defn analytics [db]
+  (binding [parallel/*minimum-rows* 32 parallel/*grain* 8]
+    [(d/q count-query db) (vec (d/q min-query db))]))
+(d/with-conn [source (d/create-conn nil schema)]
+  (d/transact! source (mapv (fn [i] {:db/id i :rank i :body (if (even? i) "amber" "blue")})
+                           (range 1 (inc n))))
+  (d/with-conn [conn (d/create-conn path schema {:wal? true})]
+    (try
+    (let [input (str root "/input")]
+      (d/fill-transactional-columns! conn input (d/export-columns! @source input)))
+    (let [before @conn
+          before-search (search-ids before "amber")
+          entered (promise) resume (promise) joined (volatile! nil)
+          reader (future
+                   (d/with-transactional-columns path
+                     (fn [view]
+                       (let [result (analytics view)]
+                         (binding [parallel/*minimum-rows* 32 parallel/*grain* 8]
+                           (check :parallel-column-scan
+                                  (get-in (d/explain {} count-query view)
+                                          [:selected-plan-alternative :method])))
+                         (deliver entered true)
+                         (await! resume)
+                         (check result (analytics view))
+                         (check 1 (:rank (d/entity view 1)))
+                         result))))]
+      (try
+        (await! entered)
+        (d/transact! conn [[:db/add 1 :rank -10] [:db/add 1 :body "amber"]])
+        (d/compact-transactional-columns! conn)
+        (check before-search (search-ids before "amber"))
+        (check (conj before-search 1) (search-ids @conn "amber"))
+        (d/with-transactional-columns path
+          (fn [view] (check [(dec n) [[-10]]] [(d/q count-query view) (vec (d/q min-query view))])))
+        (finally
+          (deliver resume true)
+          (vreset! joined (drain! [reader]))))
+      (check [[n [[1]]]] @joined))
+    (let [escaped (d/with-transactional-columns path identity)]
+      (assert (rejected? #(d/q count-query escaped))))
+    ;; Each thread opens and closes its own transaction. Hold all readers
+    ;; across a commit and compaction, then verify both generations.
+    (let [ready (mapv (fn [_] (promise)) (range 4))
+          resume (promise) joined (volatile! nil)
+          prior-search (search-ids @conn "amber")
+          readers (mapv (fn [signal]
+                          (future
+                            (d/with-transactional-columns path
+                              (fn [view]
+                                (let [prior (analytics view) rank (:rank (d/entity view 2))]
+                                  (deliver signal true)
+                                  (await! resume)
+                                  (check prior (analytics view))
+                                  (check rank (:rank (d/entity view 2)))
+                                  prior)))))
+                        ready)]
+      (try
+        (doseq [p ready] (await! p))
+        (d/transact! conn [[:db/add 2 :rank -20] [:db/add 2 :body "blue"]])
+        (d/compact-transactional-columns! conn)
+        (check (disj prior-search 2) (search-ids @conn "amber"))
+        (finally
+          (deliver resume true)
+          (vreset! joined (drain! readers))))
+      (doseq [result @joined] (check [(dec n) [[-10]]] result)))
+    (d/with-transactional-columns path
+      (fn [view] (check [-20] (first (d/q min-query view)))))
+    ;; Exercise live scans and search while writes and compactions repeat.
+    (let [stop? (atom false) ready (mapv (fn [_] (promise)) (range 3)) joined (volatile! nil)
+          readers (mapv (fn [signal]
+                          (future
+                            (loop [passes 0]
+                              (if @stop? passes
+                                (do
+                                  (d/with-transactional-columns path
+                                    (fn [view]
+                                      (let [a (:rank (d/entity view 1)) b (:rank (d/entity view 2))]
+                                        (check [(- n (count (filter neg? [a b]))) [[(min a b 3)]]]
+                                               (analytics view)))))
+                                  (let [db @conn
+                                        expected (into (set (range 4 (inc n) 2))
+                                                       (filter #(= "amber" (:body (d/entity db %))) [1 2]))]
+                                    (check expected (search-ids db "amber")))
+                                  (when (zero? passes) (deliver signal true))
+                                  (recur (inc passes))))))) ready)]
+      (try
+        (doseq [signal ready] (await! signal))
+        (doseq [i (range 6)]
+          (d/transact! conn [[:db/add 1 :rank (if (even? i) -30 1)]
+                             [:db/add 1 :body (if (even? i) "blue" "amber")]])
+          (d/compact-transactional-columns! conn))
+        (finally
+          (reset! stop? true)
+          (vreset! joined (drain! readers))))
+      (doseq [passes @joined] (assert (pos? passes))))
+    (d/persist-search-indexes! conn)
+    (catch cpp/jank.runtime.object_ref e
+      (prn "mixed workload failure" e)
+      (throw e)))))
+(println "mixed compaction checks passed")

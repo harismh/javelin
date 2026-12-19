@@ -1,6 +1,7 @@
 (ns javelin.columns.compact
   "Publish changed column pages inside the caller's DLMDB write transaction."
   (:require [javelin.columns.delta :as delta]
+            [javelin.columns.integer-codec :as codec]
             [javelin.columns.io :as io]
             [javelin.columns.overlay :as overlay]
             [javelin.columns.transactional :as transactional]
@@ -13,13 +14,20 @@
 
 (defn- persist-page! [txn prefix prior page]
   ;; Only the new private mappings are read after the first LMDB write.
-  (doseq [[suffix field] (page-blobs page)]
-    (lmdb/store-mapping! txn (str prefix suffix) (get page field)))
-  (when-let [old (:prefix prior)]
-    ;; Readers of the previous generation retain its pages via MVCC.
-    (doseq [[suffix _] (page-blobs prior)]
-      (lmdb/store! txn (str old suffix) nil)))
-  (assoc (select-keys page [:attr :type :width :count :lo :hi :many? :owner-count]) :prefix prefix))
+  (let [persist (fn [packed]
+                  (doseq [[suffix field] (page-blobs page)]
+                    (lmdb/store-mapping! txn (str prefix suffix)
+                      (if (and packed (= field :values)) packed (get page field))))
+                  (cond-> (assoc (select-keys page [:attr :type :width :count :lo :hi :many? :owner-count]) :prefix prefix)
+                    packed (assoc :encoding :integer-v1)))
+        result (if (and (= "l" (:type page)) (not (:many? page)) (pos? (:count page)))
+                 (codec/with-encoded (:values page) (:bitmap page) (inc' (-' (:hi page) (:lo page))) persist)
+                 (persist nil))]
+    (when-let [old (:prefix prior)]
+      ;; Readers of the previous generation retain its pages via MVCC.
+      (doseq [[suffix _] (page-blobs prior)]
+        (lmdb/store! txn (str old suffix) nil)))
+    result))
 
 (defn- page-manifest [before patched attributes]
   (reduce (fn [manifest attr]

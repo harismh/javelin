@@ -1,0 +1,23 @@
+{
+  "immutable_source_sha256": "87c107f1b1faaf07c3b709a1911ec0f50f82704bac58529844d5f876cf9912d9",
+  "clone_file_bytes": 23368695808,
+  "actual_workers": 8,
+  "native": [
+    "{:write-end 6991659073451000, :old-revision 15, :stage :overlap, :trace {:route :parallel-column-scan, :events [{:operation :planner, :route :columns} {:operation :planner, :route :parallel-column-scan} {:filter-none 0, :operation :column-scan, :route :parallel-column-scan, :minimum-output-bound 0, :elapsed-ns 7915794000, :parallel-workers 8, :outputs 0, :predicates 32, :parallel-reserved 7, :parallel-tasks 814, :method :parallel-column-scan, :columns 32, :worker-limit 8, :grain-rows 262144}]}, :old-point 5, :read-end 6991666874412000, :read-start 6991658958096000, :write-start 6991658973108000, :old-count 147250014, :new-revision 16}",
+    "{:stage :new-view, :revision 16, :count 147250013, :point 0}",
+    "{:stage :done, :mode \"parallel-overlap45\"}"
+  ],
+  "memory": {
+    "elapsed_seconds": 11.197022750042379,
+    "sample_interval_seconds": 0.1,
+    "samples": 105,
+    "peak_resident_bytes": 6246481920,
+    "peak_physical_footprint_bytes": 145042136,
+    "last_sample_pageins": 373707,
+    "last_sample_disk_read_bytes": 6134128640,
+    "exit_code": 0
+  },
+  "commit_during_read": true,
+  "old_count": 147250014,
+  "new_count": 147250013
+}

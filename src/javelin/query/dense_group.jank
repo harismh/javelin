@@ -1,11 +1,14 @@
 (ns javelin.query.dense-group
   "Reduce a search-selected root and one incoming reference in typed blocks."
-  (:include "cstdint" "cstdlib")
+  (:include "cstdint" "cstdlib" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.query.block-counts :as blocks]
             [javelin.query.grouped :as grouped]
             [javelin.query.masks :as masks]
             [javelin.query.selection :as selection]))
+
+(codec/native!)
 
 (defn shape
   "Use the grouped planner's already-proven count basis."

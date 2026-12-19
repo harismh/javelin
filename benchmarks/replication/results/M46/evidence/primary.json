@@ -1,0 +1,364 @@
+[
+  {
+    "engine": "m42",
+    "trial": 0,
+    "sample_origin_ns": 6992940155843000,
+    "initial_revision": 258,
+    "final_revision": 31008,
+    "rows": 16384,
+    "offered_writes": 30720,
+    "offered_rate": 512,
+    "compactions": 30,
+    "observations": 2560,
+    "distinct_revisions": 2560,
+    "reads_overlapping_write": 2538,
+    "reads_overlapping_compaction": 33,
+    "ack_latency": {
+      "count": 30720,
+      "p50_ms": 0.284,
+      "p99_ms": 6.499,
+      "max_ms": 20.346
+    },
+    "offered_response": {
+      "count": 30720,
+      "p50_ms": 0.85475,
+      "p99_ms": 10.085,
+      "max_ms": 47.705
+    },
+    "reader_total": {
+      "count": 2560,
+      "p50_ms": 10.154,
+      "p99_ms": 26.71,
+      "max_ms": 50.689
+    },
+    "query_latencies": {
+      "current_point": {
+        "count": 2560,
+        "p50_ms": 0.005,
+        "p99_ms": 0.037,
+        "max_ms": 5.686
+      },
+      "current_sum": {
+        "count": 2560,
+        "p50_ms": 9.456,
+        "p99_ms": 26.202,
+        "max_ms": 50.259
+      },
+      "current_hit": {
+        "count": 2560,
+        "p50_ms": 0.115,
+        "p99_ms": 0.219,
+        "max_ms": 7.58
+      },
+      "current_miss": {
+        "count": 2560,
+        "p50_ms": 0.072,
+        "p99_ms": 0.156,
+        "max_ms": 7.902
+      },
+      "retained_point": {
+        "count": 2560,
+        "p50_ms": 0.005,
+        "p99_ms": 0.011,
+        "max_ms": 6.137
+      },
+      "retained_sum": {
+        "count": 2560,
+        "p50_ms": 0.116,
+        "p99_ms": 0.212,
+        "max_ms": 6.942
+      },
+      "retained_hit": {
+        "count": 2560,
+        "p50_ms": 0.077,
+        "p99_ms": 0.173,
+        "max_ms": 6.92
+      },
+      "retained_miss": {
+        "count": 2560,
+        "p50_ms": 0.067,
+        "p99_ms": 0.148,
+        "max_ms": 8.55
+      }
+    },
+    "compaction_latency": {
+      "count": 30,
+      "p50_ms": 21.713,
+      "p99_ms": 38.863,
+      "max_ms": 38.863
+    },
+    "peak_pending": 25,
+    "pending_at_offer_end": 0,
+    "drain_seconds": 0.02723,
+    "peak_physical_footprint_bytes": 205540064,
+    "peak_resident_bytes": 3211968512,
+    "retained_peak_footprint_bytes": 205540064,
+    "retained_peak_resident_bytes": 3211968512,
+    "retained_final_footprint_bytes": 205507296,
+    "retained_final_resident_bytes": 3211968512,
+    "retained_read_bytes": 737280,
+    "plans": {
+      "pinned": "{:revision 258, :user-writes 0, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}",
+      "fresh-initial": "{:revision 258, :user-writes 0, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}",
+      "fresh-edited": "{:revision 274, :user-writes 16, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}"
+    },
+    "storage_layouts": {
+      "retained-base": "{:revision 258, :attributes {:row/key {:segments 1, :encoded 0}, :row/note {:segments 1, :encoded 0}, :row/parent {:segments 1, :encoded 0}, :row/score {:segments 1, :encoded 0}, :row/unit {:segments 1, :encoded 0}}}",
+      "compacted-final": "{:revision 31008, :attributes {:row/key {:segments 1, :encoded 0}, :row/note {:segments 1, :encoded 0}, :row/parent {:segments 1, :encoded 0}, :row/score {:segments 1, :encoded 0}, :row/unit {:segments 1, :encoded 0}}}"
+    },
+    "map_capacity": {
+      "seed-unpinned": {
+        "page-size": 16384,
+        "remaining-pages": 1048535,
+        "high-water-pages": 40,
+        "active-column-readers": 0,
+        "remaining-bytes": 17179197440,
+        "high-water-bytes": 655360,
+        "borrowed-readers": 0,
+        "map-bytes": 17179869184,
+        "last-txn": 260
+      },
+      "retained-start": {
+        "oldest-column-revision": 258,
+        "page-size": 16384,
+        "remaining-pages": 1048535,
+        "oldest-column-txn": 260,
+        "oldest-column-age-ms": 9,
+        "high-water-pages": 40,
+        "active-column-readers": 1,
+        "remaining-bytes": 17179197440,
+        "high-water-bytes": 655360,
+        "borrowed-readers": 1,
+        "map-bytes": 17179869184,
+        "last-txn": 260
+      },
+      "retained-end": {
+        "oldest-column-revision": 258,
+        "page-size": 16384,
+        "remaining-pages": 865390,
+        "oldest-column-txn": 260,
+        "oldest-column-age-ms": 60097,
+        "high-water-pages": 183185,
+        "active-column-readers": 1,
+        "remaining-bytes": 14178549760,
+        "high-water-bytes": 3001303040,
+        "borrowed-readers": 1,
+        "map-bytes": 17179869184,
+        "last-txn": 31010
+      },
+      "released": {
+        "page-size": 16384,
+        "remaining-pages": 865390,
+        "high-water-pages": 183185,
+        "active-column-readers": 0,
+        "remaining-bytes": 14178549760,
+        "high-water-bytes": 3001303040,
+        "borrowed-readers": 0,
+        "map-bytes": 17179869184,
+        "last-txn": 31010
+      },
+      "reopened": {
+        "page-size": 16384,
+        "remaining-pages": 865390,
+        "high-water-pages": 183185,
+        "active-column-readers": 0,
+        "remaining-bytes": 14178549760,
+        "high-water-bytes": 3001303040,
+        "borrowed-readers": 0,
+        "map-bytes": 17179869184,
+        "last-txn": 31010
+      }
+    },
+    "map_capacity_native": {
+      "seed-unpinned": "{:oldest-column-revision nil, :page-size 16384, :remaining-pages 1048535, :oldest-column-txn nil, :oldest-column-age-ms nil, :high-water-pages 40, :active-column-readers 0, :remaining-bytes 17179197440, :high-water-bytes 655360, :borrowed-readers 0, :map-bytes 17179869184, :last-txn 260}",
+      "retained-start": "{:oldest-column-revision 258, :page-size 16384, :remaining-pages 1048535, :oldest-column-txn 260, :oldest-column-age-ms 9, :high-water-pages 40, :active-column-readers 1, :remaining-bytes 17179197440, :high-water-bytes 655360, :borrowed-readers 1, :map-bytes 17179869184, :last-txn 260}",
+      "retained-end": "{:oldest-column-revision 258, :page-size 16384, :remaining-pages 865390, :oldest-column-txn 260, :oldest-column-age-ms 60097, :high-water-pages 183185, :active-column-readers 1, :remaining-bytes 14178549760, :high-water-bytes 3001303040, :borrowed-readers 1, :map-bytes 17179869184, :last-txn 31010}",
+      "released": "{:oldest-column-revision nil, :page-size 16384, :remaining-pages 865390, :oldest-column-txn nil, :oldest-column-age-ms nil, :high-water-pages 183185, :active-column-readers 0, :remaining-bytes 14178549760, :high-water-bytes 3001303040, :borrowed-readers 0, :map-bytes 17179869184, :last-txn 31010}",
+      "reopened": "{:oldest-column-revision nil, :page-size 16384, :remaining-pages 865390, :oldest-column-txn nil, :oldest-column-age-ms nil, :high-water-pages 183185, :active-column-readers 0, :remaining-bytes 14178549760, :high-water-bytes 3001303040, :borrowed-readers 0, :map-bytes 17179869184, :last-txn 31010}"
+    },
+    "all_points_and_answers_verified": true,
+    "final_data_file_bytes": 3001303040,
+    "final_data_allocated_bytes": 3003170816
+  },
+  {
+    "engine": "final",
+    "trial": 0,
+    "sample_origin_ns": 6993002020394000,
+    "initial_revision": 258,
+    "final_revision": 31008,
+    "rows": 16384,
+    "offered_writes": 30720,
+    "offered_rate": 512,
+    "compactions": 30,
+    "observations": 2530,
+    "distinct_revisions": 2530,
+    "reads_overlapping_write": 2515,
+    "reads_overlapping_compaction": 34,
+    "ack_latency": {
+      "count": 30720,
+      "p50_ms": 0.288,
+      "p99_ms": 6.7,
+      "max_ms": 22.185
+    },
+    "offered_response": {
+      "count": 30720,
+      "p50_ms": 0.859625,
+      "p99_ms": 9.05525,
+      "max_ms": 42.16
+    },
+    "reader_total": {
+      "count": 2530,
+      "p50_ms": 11.031,
+      "p99_ms": 26.742,
+      "max_ms": 45.685
+    },
+    "query_latencies": {
+      "current_point": {
+        "count": 2530,
+        "p50_ms": 0.005,
+        "p99_ms": 0.516,
+        "max_ms": 8.085
+      },
+      "current_sum": {
+        "count": 2530,
+        "p50_ms": 10.319,
+        "p99_ms": 26.129,
+        "max_ms": 38.634
+      },
+      "current_hit": {
+        "count": 2530,
+        "p50_ms": 0.114,
+        "p99_ms": 0.228,
+        "max_ms": 7.257
+      },
+      "current_miss": {
+        "count": 2530,
+        "p50_ms": 0.072,
+        "p99_ms": 0.169,
+        "max_ms": 7.53
+      },
+      "retained_point": {
+        "count": 2530,
+        "p50_ms": 0.005,
+        "p99_ms": 0.011,
+        "max_ms": 6.196
+      },
+      "retained_sum": {
+        "count": 2530,
+        "p50_ms": 0.153,
+        "p99_ms": 0.257,
+        "max_ms": 6.848
+      },
+      "retained_hit": {
+        "count": 2530,
+        "p50_ms": 0.078,
+        "p99_ms": 0.178,
+        "max_ms": 7.501
+      },
+      "retained_miss": {
+        "count": 2530,
+        "p50_ms": 0.068,
+        "p99_ms": 0.171,
+        "max_ms": 7.426
+      }
+    },
+    "compaction_latency": {
+      "count": 30,
+      "p50_ms": 24.292,
+      "p99_ms": 42.7,
+      "max_ms": 42.7
+    },
+    "peak_pending": 22,
+    "pending_at_offer_end": 1,
+    "drain_seconds": 0.04425,
+    "peak_physical_footprint_bytes": 207178464,
+    "peak_resident_bytes": 3203842048,
+    "retained_peak_footprint_bytes": 207178464,
+    "retained_peak_resident_bytes": 3203842048,
+    "retained_final_footprint_bytes": 207129312,
+    "retained_final_resident_bytes": 3203842048,
+    "retained_read_bytes": 385024,
+    "plans": {
+      "pinned": "{:revision 258, :user-writes 0, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}",
+      "fresh-initial": "{:revision 258, :user-writes 0, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}",
+      "fresh-edited": "{:revision 271, :user-writes 13, :preferred {:method :filtered-sum}, :access-path-selected? true, :typed-fallback-reason nil, :route :filtered-sum, :parallel-events []}"
+    },
+    "storage_layouts": {
+      "retained-base": "{:revision 258, :attributes {:row/key {:segments 1, :encoded 1}, :row/note {:segments 1, :encoded 0}, :row/parent {:segments 1, :encoded 0}, :row/score {:segments 1, :encoded 1}, :row/unit {:segments 1, :encoded 1}}}",
+      "compacted-final": "{:revision 31008, :attributes {:row/key {:segments 1, :encoded 1}, :row/note {:segments 1, :encoded 0}, :row/parent {:segments 1, :encoded 0}, :row/score {:segments 1, :encoded 1}, :row/unit {:segments 1, :encoded 1}}}"
+    },
+    "map_capacity": {
+      "seed-unpinned": {
+        "page-size": 16384,
+        "remaining-pages": 1048560,
+        "high-water-pages": 15,
+        "active-column-readers": 0,
+        "remaining-bytes": 17179607040,
+        "high-water-bytes": 245760,
+        "borrowed-readers": 0,
+        "map-bytes": 17179869184,
+        "last-txn": 260
+      },
+      "retained-start": {
+        "oldest-column-revision": 258,
+        "page-size": 16384,
+        "remaining-pages": 1048560,
+        "oldest-column-txn": 260,
+        "oldest-column-age-ms": 5,
+        "high-water-pages": 15,
+        "active-column-readers": 1,
+        "remaining-bytes": 17179607040,
+        "high-water-bytes": 245760,
+        "borrowed-readers": 1,
+        "map-bytes": 17179869184,
+        "last-txn": 260
+      },
+      "retained-end": {
+        "oldest-column-revision": 258,
+        "page-size": 16384,
+        "remaining-pages": 865637,
+        "oldest-column-txn": 260,
+        "oldest-column-age-ms": 60113,
+        "high-water-pages": 182938,
+        "active-column-readers": 1,
+        "remaining-bytes": 14182596608,
+        "high-water-bytes": 2997256192,
+        "borrowed-readers": 1,
+        "map-bytes": 17179869184,
+        "last-txn": 31010
+      },
+      "released": {
+        "page-size": 16384,
+        "remaining-pages": 865637,
+        "high-water-pages": 182938,
+        "active-column-readers": 0,
+        "remaining-bytes": 14182596608,
+        "high-water-bytes": 2997256192,
+        "borrowed-readers": 0,
+        "map-bytes": 17179869184,
+        "last-txn": 31010
+      },
+      "reopened": {
+        "page-size": 16384,
+        "remaining-pages": 865637,
+        "high-water-pages": 182938,
+        "active-column-readers": 0,
+        "remaining-bytes": 14182596608,
+        "high-water-bytes": 2997256192,
+        "borrowed-readers": 0,
+        "map-bytes": 17179869184,
+        "last-txn": 31010
+      }
+    },
+    "map_capacity_native": {
+      "seed-unpinned": "{:oldest-column-revision nil, :page-size 16384, :remaining-pages 1048560, :oldest-column-txn nil, :oldest-column-age-ms nil, :high-water-pages 15, :active-column-readers 0, :remaining-bytes 17179607040, :high-water-bytes 245760, :borrowed-readers 0, :map-bytes 17179869184, :last-txn 260}",
+      "retained-start": "{:oldest-column-revision 258, :page-size 16384, :remaining-pages 1048560, :oldest-column-txn 260, :oldest-column-age-ms 5, :high-water-pages 15, :active-column-readers 1, :remaining-bytes 17179607040, :high-water-bytes 245760, :borrowed-readers 1, :map-bytes 17179869184, :last-txn 260}",
+      "retained-end": "{:oldest-column-revision 258, :page-size 16384, :remaining-pages 865637, :oldest-column-txn 260, :oldest-column-age-ms 60113, :high-water-pages 182938, :active-column-readers 1, :remaining-bytes 14182596608, :high-water-bytes 2997256192, :borrowed-readers 1, :map-bytes 17179869184, :last-txn 31010}",
+      "released": "{:oldest-column-revision nil, :page-size 16384, :remaining-pages 865637, :oldest-column-txn nil, :oldest-column-age-ms nil, :high-water-pages 182938, :active-column-readers 0, :remaining-bytes 14182596608, :high-water-bytes 2997256192, :borrowed-readers 0, :map-bytes 17179869184, :last-txn 31010}",
+      "reopened": "{:oldest-column-revision nil, :page-size 16384, :remaining-pages 865637, :oldest-column-txn nil, :oldest-column-age-ms nil, :high-water-pages 182938, :active-column-readers 0, :remaining-bytes 14182596608, :high-water-bytes 2997256192, :borrowed-readers 0, :map-bytes 17179869184, :last-txn 31010}"
+    },
+    "all_points_and_answers_verified": true,
+    "final_data_file_bytes": 2997256192,
+    "final_data_allocated_bytes": 3003154432
+  }
+]

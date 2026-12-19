@@ -1,0 +1,252 @@
+[
+  {
+    "shape": "numeric-selective",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 0.057276,
+    "median_cpu_seconds": 0.072406,
+    "observations": [
+      {
+        "shape": "numeric-selective",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 1001,
+        "wall_seconds": 0.057276,
+        "cpu_seconds": 0.072406,
+        "cpu_to_wall": 1.2641595083455548,
+        "disk_read_bytes": 901120,
+        "peak_physical_footprint_bytes": 149891296,
+        "peak_resident_bytes": 174686208,
+        "samples": 3,
+        "plan_and_result": "{:shape \"numeric-selective\", :requested-workers :default, :revision 15, :elapsed-ns 57276000, :cpu-ns 72406000, :result 1001, :plan {:method :windowed-weighted-tree, :window-rows 16777216}}"
+      }
+    ]
+  },
+  {
+    "shape": "numeric-selective",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 0.118581,
+    "median_cpu_seconds": 0.061929,
+    "observations": [
+      {
+        "shape": "numeric-selective",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 1001,
+        "wall_seconds": 0.118581,
+        "cpu_seconds": 0.061929,
+        "cpu_to_wall": 0.5222506135046929,
+        "disk_read_bytes": 23265280,
+        "peak_physical_footprint_bytes": 149711096,
+        "peak_resident_bytes": 197296128,
+        "samples": 4,
+        "plan_and_result": "{:shape \"numeric-selective\", :requested-workers :predecessor, :revision 15, :elapsed-ns 118581000, :cpu-ns 61929000, :result 1001, :plan {:method :windowed-weighted-tree, :window-rows 16777216}}"
+      }
+    ]
+  },
+  {
+    "shape": "shuffle-selective-count",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 0.463431,
+    "median_cpu_seconds": 0.478618,
+    "observations": [
+      {
+        "shape": "shuffle-selective-count",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 941180,
+        "wall_seconds": 0.463431,
+        "cpu_seconds": 0.478618,
+        "cpu_to_wall": 1.032770790042099,
+        "disk_read_bytes": 131072,
+        "peak_physical_footprint_bytes": 98150984,
+        "peak_resident_bytes": 735756288,
+        "samples": 7,
+        "plan_and_result": "{:shape \"shuffle-selective-count\", :requested-workers :default, :revision 15, :elapsed-ns 463431000, :cpu-ns 478618000, :result 941180, :plan {:method :packed-reference-join, :block-rows 1048576}}"
+      }
+    ]
+  },
+  {
+    "shape": "shuffle-selective-count",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 0.900898,
+    "median_cpu_seconds": 0.528638,
+    "observations": [
+      {
+        "shape": "shuffle-selective-count",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 941180,
+        "wall_seconds": 0.900898,
+        "cpu_seconds": 0.528638,
+        "cpu_to_wall": 0.5867900694640238,
+        "disk_read_bytes": 614776832,
+        "peak_physical_footprint_bytes": 98118312,
+        "peak_resident_bytes": 755908608,
+        "samples": 11,
+        "plan_and_result": "{:shape \"shuffle-selective-count\", :requested-workers :predecessor, :revision 15, :elapsed-ns 900898000, :cpu-ns 528638000, :result 941180, :plan {:method :packed-reference-join, :block-rows 1048576}}"
+      }
+    ]
+  },
+  {
+    "shape": "source-mixed9",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 4.167237,
+    "median_cpu_seconds": 4.091513,
+    "observations": [
+      {
+        "shape": "source-mixed9",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 150812502,
+        "wall_seconds": 4.167237,
+        "cpu_seconds": 4.091513,
+        "cpu_to_wall": 0.9818287272838093,
+        "disk_read_bytes": 28852224,
+        "peak_physical_footprint_bytes": 115763592,
+        "peak_resident_bytes": 1798242304,
+        "samples": 42,
+        "plan_and_result": "{:shape \"source-mixed9\", :requested-workers :default, :revision 15, :elapsed-ns 4167237000, :cpu-ns 4091513000, :result 150812502, :plan {:method :windowed-weighted-tree, :window-rows 4194304}}"
+      }
+    ]
+  },
+  {
+    "shape": "source-mixed9",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 4.432855,
+    "median_cpu_seconds": 4.041339,
+    "observations": [
+      {
+        "shape": "source-mixed9",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 150812502,
+        "wall_seconds": 4.432855,
+        "cpu_seconds": 4.041339,
+        "cpu_to_wall": 0.9116785908855579,
+        "disk_read_bytes": 192315392,
+        "peak_physical_footprint_bytes": 115747208,
+        "peak_resident_bytes": 1785970688,
+        "samples": 44,
+        "plan_and_result": "{:shape \"source-mixed9\", :requested-workers :predecessor, :revision 15, :elapsed-ns 4432855000, :cpu-ns 4041339000, :result 150812502, :plan {:method :windowed-weighted-tree, :window-rows 4194304}}"
+      }
+    ]
+  },
+  {
+    "shape": "source-sparse7",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 0.632452,
+    "median_cpu_seconds": 0.588405,
+    "observations": [
+      {
+        "shape": "source-sparse7",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 148438,
+        "wall_seconds": 0.632452,
+        "cpu_seconds": 0.588405,
+        "cpu_to_wall": 0.9303551890103912,
+        "disk_read_bytes": 7553024,
+        "peak_physical_footprint_bytes": 149891344,
+        "peak_resident_bytes": 1297694720,
+        "samples": 8,
+        "plan_and_result": "{:shape \"source-sparse7\", :requested-workers :default, :revision 15, :elapsed-ns 632452000, :cpu-ns 588405000, :result 148438, :plan {:method :windowed-weighted-tree, :window-rows 16777216}}"
+      }
+    ]
+  },
+  {
+    "shape": "source-sparse7",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 2.447406,
+    "median_cpu_seconds": 0.81511,
+    "observations": [
+      {
+        "shape": "source-sparse7",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 148438,
+        "wall_seconds": 2.447406,
+        "cpu_seconds": 0.81511,
+        "cpu_to_wall": 0.3330505849867166,
+        "disk_read_bytes": 582418432,
+        "peak_physical_footprint_bytes": 149776632,
+        "peak_resident_bytes": 1420460032,
+        "samples": 25,
+        "plan_and_result": "{:shape \"source-sparse7\", :requested-workers :predecessor, :revision 15, :elapsed-ns 2447406000, :cpu-ns 815110000, :result 148438, :plan {:method :windowed-weighted-tree, :window-rows 16777216}}"
+      }
+    ]
+  },
+  {
+    "shape": "wide-prefix-join",
+    "arm": "default",
+    "mode": "plain",
+    "median_wall_seconds": 4.357854,
+    "median_cpu_seconds": 4.355398,
+    "observations": [
+      {
+        "shape": "wide-prefix-join",
+        "arm": "default",
+        "requested_workers": "default",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18109386,
+        "wall_seconds": 4.357854,
+        "cpu_seconds": 4.355398,
+        "cpu_to_wall": 0.9994364198525238,
+        "disk_read_bytes": 278528,
+        "peak_physical_footprint_bytes": 86141200,
+        "peak_resident_bytes": 1936637952,
+        "samples": 43,
+        "plan_and_result": "{:shape \"wide-prefix-join\", :requested-workers :default, :revision 15, :elapsed-ns 4357854000, :cpu-ns 4355398000, :result 18109386, :plan {:method :packed-reference-join, :block-rows 4063232}}"
+      }
+    ]
+  },
+  {
+    "shape": "wide-prefix-join",
+    "arm": "m44",
+    "mode": "plain",
+    "median_wall_seconds": 5.312155,
+    "median_cpu_seconds": 4.402243,
+    "observations": [
+      {
+        "shape": "wide-prefix-join",
+        "arm": "m44",
+        "requested_workers": "predecessor",
+        "mode": "plain",
+        "trial": "score-0",
+        "answer": 18109386,
+        "wall_seconds": 5.312155,
+        "cpu_seconds": 4.402243,
+        "cpu_to_wall": 0.8287113233706472,
+        "disk_read_bytes": 982237184,
+        "peak_physical_footprint_bytes": 86092048,
+        "peak_resident_bytes": 1941848064,
+        "samples": 52,
+        "plan_and_result": "{:shape \"wide-prefix-join\", :requested-workers :predecessor, :revision 15, :elapsed-ns 5312155000, :cpu-ns 4402243000, :result 18109386, :plan {:method :packed-reference-join, :block-rows 4063232}}"
+      }
+    ]
+  }
+]

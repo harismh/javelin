@@ -1,0 +1,81 @@
+(ns compression44
+  "Admit and inspect the held-out physical integer distributions."
+  (:include "cstdint" "cstring")
+  (:require [javelin.columns :as columns]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [scale41 :as s]))
+
+(def groups ["constant" "signed" "offset" "dictionary" "ascending" "random" "sparse" "drift"])
+(def schema (into {} (map (fn [group] [(keyword "heldout" group) {:db/valueType :db.type/long}]) groups)))
+
+(defn facts [n group]
+  (if (= group "sparse") (quot n 17) n))
+
+(defn physical-encoding [piece lo hi]
+  (if (= :integer-v1 (:encoding piece))
+    (let [mapping (:values piece)
+          ptr (cpp/unbox (:* char) (:ptr mapping))
+          magic (cpp/uint64_t 0)
+          rows (cpp/uint64_t 0)
+          entries (cpp/uint32_t 0)]
+      ;; Read the persistent header independently of the query decoder.
+      (s/check true (>= (:size mapping) 32))
+      (cpp/memcpy (cpp/& magic) ptr 8)
+      (cpp/memcpy (cpp/& rows) (cpp/+ ptr 8) 8)
+      (cpp/memcpy (cpp/& entries) (cpp/+ ptr 24) 4)
+      (s/check true (cpp/== magic (cpp/uint64_t 3549767008017012298)))
+      (s/check (inc' (-' hi lo)) (long rows))
+      {:kind (case (long (cpp/cast cpp/uint8_t (cpp/aget ptr 28))) 1 :frame 2 :dictionary)
+       :bits (long (cpp/cast cpp/uint8_t (cpp/aget ptr 29)))
+       :entries (long entries)})
+    {:kind :raw :bits (* 8 (:width piece))}))
+
+(defn -main [mode database input n-text group]
+  (let [n (parse-long n-text)]
+    (case mode
+      "admit" (let [expected (facts n group)
+                    start (s/nanos)
+                    receipt (d/fill-columns-lazy! database schema (str input "/" group) expected)
+                    elapsed (-' (s/nanos) start)]
+                (s/check expected (:facts receipt))
+                (s/emit {:stage :admit :group group :elapsed-ns elapsed
+                         :facts (:facts receipt) :revision (:revision receipt)}))
+      "layout" (d/with-transactional-columns database
+                 (fn [db]
+                   (s/check (count groups) (:revision db))
+                   (s/check (reduce +' 0 (map #(facts n %) groups)) (:count db))
+                   (doseq [[attr col] (sort-by first (:columns db))]
+                     (s/emit {:stage :layout :attribute attr :facts (:count col)
+                              :pieces (mapv (fn [[lo hi piece]]
+                                              {:lo lo :hi hi :bytes (get-in piece [:values :size])
+                                               :bitmap-bytes (get-in piece [:bitmap :size])
+                                               :encoding (physical-encoding piece lo hi)})
+                                            (columns/pieces col))}))))
+      "points" (d/with-transactional-columns database
+                 (fn [db]
+                   (let [samples (mapv (fn [[eid expected]]
+                                         (let [start (s/nanos)
+                                               actual (d/entity db eid)
+                                               elapsed (-' (s/nanos) start)]
+                                           (s/check expected actual)
+                                           elapsed))
+                                       (edn/read-string (slurp input)))]
+                     (s/emit {:stage :points :revision (:revision db) :count (count samples)
+                              :elapsed-ns samples}))))
+      "encoding-summary" (d/with-transactional-columns database
+                            (fn [db]
+                              (doseq [[attr col] (sort-by first (:columns db))]
+                                (let [pieces (columns/pieces col)
+                                      encodings (mapv (fn [[lo hi piece]] (physical-encoding piece lo hi)) pieces)]
+                                  (s/emit {:attribute attr :revision (:revision db) :facts (:count col)
+                                           :segments (count pieces)
+                                           :logical-values-bytes (reduce +' 0 (map (fn [[lo hi piece]]
+                                                                                    (*' (inc' (-' hi lo)) (:width piece))) pieces))
+                                           :physical-values-bytes (reduce +' 0 (map #(get-in % [2 :values :size]) pieces))
+                                           :bitmap-bytes (reduce +' 0 (map #(get-in % [2 :bitmap :size]) pieces))
+                                           :pool-bytes (reduce +' 0 (map #(get-in % [2 :pool :size] 0) pieces))
+                                           :codec-counts (frequencies (map :kind encodings))
+                                           :bits (vec (sort (distinct (map :bits encodings))))})))))
+      (throw (ex-info "Unknown compression44 mode" {:mode mode}))))
+  (s/emit {:stage :done :mode mode}))

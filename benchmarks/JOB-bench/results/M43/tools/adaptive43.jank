@@ -1,0 +1,41 @@
+(ns adaptive43
+  "Run arbitrary checked scalar/minimum queries on the scale fixture via d/q."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.scan-access :as access]
+            [scale41 :as s]))
+
+(defn -main [mode database shape form-file expected-text]
+  (let [form (edn/read-string (slurp form-file))
+        expected (edn/read-string expected-text)
+        windows (volatile! 0)
+        max-window (volatile! 0)
+        counts (volatile! {})
+        visit tree/visit-windows!
+        query! (fn [db]
+                 (let [plan (s/verify-plan db form)
+                       start (s/nanos)
+                       raw (d/q form db)
+                       elapsed (-' (s/nanos) start)
+                       actual (s/check expected (s/result expected raw))]
+                   (s/emit {:stage :query :shape shape :revision (:revision db)
+                            :elapsed-ns elapsed :result actual
+                            :plan (cond-> (select-keys plan [:method :block-rows :source-rows :target-rows
+                                                             :intermediate-bytes :intermediate-limit :window-rows])
+                                    (:kernel plan) (assoc :kernel (select-keys (:kernel plan) [:block-rows :operation])))})))]
+    (case mode
+      "plain" (d/with-transactional-columns database query!)
+      "diagnostic" (with-redefs [tree/visit-windows!
+                                  (fn [context budget consume]
+                                    (visit context budget
+                                      (fn [window]
+                                        (vswap! windows inc)
+                                        (vswap! max-window max (tree/domain-rows (:nodes window)))
+                                        (consume window))))]
+                     (binding [access/*io-counts* counts]
+                       (d/with-transactional-columns database query!)))
+      (throw (ex-info "Unknown benchmark mode" {:mode mode})))
+    (when (= mode "diagnostic")
+      (s/emit {:stage :diagnostic :windows @windows :max-window-rows @max-window :scan-counts @counts}))
+    (s/emit {:stage :done :mode mode})))

@@ -1,0 +1,240 @@
+--- a/src/javelin/query/count_tree.jank
++++ b/src/javelin/query/count_tree.jank
+@@ -250,8 +250,10 @@
+                              (:edges shape))))
+             (let [{:keys [nodes graph] :as context} (tree/bounded-tree db shape)
+                   rows (tree/domain-rows nodes)
+-                  windowed? (and (> rows max-domain-rows)
+-                                 (tree/windowable? context max-domain-rows))
++                  scan-rows (tree/scan-window context)
++                  windowed? (or (some? scan-rows)
++                                (and (> rows max-domain-rows)
++                                     (tree/windowable? context max-domain-rows)))
+                   locality (when windowed? (local/plan context max-domain-rows nil))]
+               (cond
+                 (some empty-node? (vals nodes)) (f {:empty? true})
+@@ -262,7 +264,8 @@
+                                                        (masks/size (get nodes node)) (str node)])
+                                            (keys nodes)))
+                       rooted (assoc context :root root :windowed? windowed? :locality locality)]
+-                  (f (assoc rooted :leaves (when-not locality (leaf-branches rooted)))))))))))))
++                  (f (assoc rooted :scan-window-rows scan-rows
++                                   :leaves (when-not locality (leaf-branches rooted)))))))))))))
+
+ (defn- count-context [db {:keys [root] :as context}]
+   (try
+@@ -281,7 +284,7 @@
+         empty? 0
+         locality (local/run context locality (partial tree/select-window! columns) nil)
+         windowed? (let [total (volatile! 0)]
+-                    (tree/visit-windows! context max-domain-rows
++                    (tree/visit-windows! context (or (:scan-window-rows context) max-domain-rows)
+                       (fn [window] (vswap! total +' (count-context db window))))
+                     @total)
+         :else (count-context db context)))))
+@@ -290,7 +293,7 @@
+   "Inspect the selected count plan without compiling a function or executing the join."
+   [form db]
+   (with-plan form db
+-    (fn [{:keys [root empty? leaves graph windowed? locality]}]
++    (fn [{:keys [root empty? leaves graph windowed? locality scan-window-rows]}]
+       (let [describe (fn [[alias {:keys [shape] :as leaf}]]
+                        (assoc leaf :leaf alias :implementation (:kind *compiler*)
+                               :cached? (boolean (branch/cached? (:cache *compiler*) shape))
+@@ -298,7 +301,7 @@
+             report (cond-> {:method :weighted-tree :root root :empty? (boolean empty?)
+                              :joins graph :branches (mapv describe (sort-by first leaves))}
+                      (and windowed? (not locality))
+-                     (assoc :method :windowed-weighted-tree :window-rows max-domain-rows)
++                     (assoc :method :windowed-weighted-tree :window-rows (or scan-window-rows max-domain-rows))
+                      locality (merge (local/describe locality)))]
+         {:access-path-selected? true
+          :preferred-access-plan report
+--- a/src/javelin/query/minimum.jank
++++ b/src/javelin/query/minimum.jank
+@@ -5,7 +5,8 @@
+             [javelin.columns.stats :as stats]
+             [javelin.int64 :as int64]
+             [javelin.native-string :as native-string]
+-            [javelin.query.masks :as masks]))
++            [javelin.query.masks :as masks]
++            [javelin.query.scan-access :as access]))
+
+ ;; A borrowed column can begin at an unaligned address. Check the entire
+ ;; slice before entering the native loop and load values with memcpy.
+@@ -79,6 +80,27 @@
+   (when (<= low high)
+     ((get kernels shape) domain (get columns filter-attr) (get columns output-attr) low high)))
+
++(defn- filtered-piece [start end in-col out-col shape low high best]
++  (let [rows (or (access/physical-window-rows [in-col out-col]) 4096)]
++    (loop [start start best best]
++      (if (<= start end)
++        (let [through (min end (+' start (dec rows)))
++              value (cond
++                      (= :none (stats/integer-selection (:stats in-col) low high false))
++                      (stats/note! :minimum-filter-none)
++                      (and (some? best) (= :integer (get-in out-col [:stats :kind]))
++                           (>= (get-in out-col [:stats :min]) best))
++                      (stats/note! :minimum-output-bound)
++                      :else
++                      (do
++                        (stats/note! :minimum-read)
++                        (when (and (>= (*' 4 (:count in-col)) (*' 3 (masks/size in-col)))
++                                   (access/numeric-hint? in-col low high false))
++                          (access/hint! in-col start through))
++                        ((get kernels shape) {:lo start :hi through} in-col out-col low high)))]
++          (recur (inc' through) (if (and (some? value) (or (nil? best) (< value best))) value best)))
++        best))))
++
+ (defn filtered-blocks
+   "Reduce matching physical intervals without allocating a full-domain mask."
+   [{:keys [lo hi]} cols {:keys [filter-attr output-attr low high]}]
+@@ -99,19 +121,11 @@
+                 shape (if shared?
+                         (if dense? :dense-self :sparse-self)
+                         (if dense? :dense-pair :sparse-pair))
+-                value (when (<= start end)
+-                        (cond
+-                          (= :none (stats/integer-selection (:stats in-col) low high false))
+-                          (stats/note! :minimum-filter-none)
+-                          (and (some? best) (= :integer (get-in out-col [:stats :kind]))
+-                               (>= (get-in out-col [:stats :min]) best))
+-                          (stats/note! :minimum-output-bound)
+-                          :else
+-                          (do (stats/note! :minimum-read)
+-                              ((get kernels shape) {:lo start :hi end} in-col out-col low high))))]
++                best (if (<= start end)
++                       (filtered-piece start end in-col out-col shape low high best) best)]
+             (recur (if (<= in-hi out-hi) (next inputs) inputs)
+                    (if (<= out-hi in-hi) (next outputs) outputs)
+-                   (if (and (some? value) (or (nil? best) (< value best))) value best)))
++                   best))
+           best)))))
+
+ (defmacro ^:private byte-at [p i]
+--- a/src/javelin/query/reduce_tree.jank
++++ b/src/javelin/query/reduce_tree.jank
+@@ -6,6 +6,7 @@
+             [javelin.query.minimum :as minimum]
+             [javelin.query.local-join :as local]
+             [javelin.query.masks :as masks]
++            [javelin.query.scan-access :as access]
+             [javelin.query.semijoin :as semijoin]
+             [javelin.query.text-scan :as text]))
+
+@@ -58,6 +59,7 @@
+                       (if dense? (if shared? :dense-self :dense-pair)
+                           (if shared? :sparse-self :sparse-pair)))
+            :filter-attr input :output-attr output
++           :block-rows (when paged? (access/physical-window-rows [(get columns input) (get columns output)]))
+            :low (reduce max (map first bounds)) :high (reduce min (map second bounds))})))))
+
+ (declare restrict!)
+@@ -288,6 +290,20 @@
+                       (or (not synthetic?) (<= (masks/size node) budget))))
+                (vals nodes))))
+
++(defn scan-window
++  "Return the actual adaptive window for a large single-alias scan, if useful.
++   Joins keep their own locality and memory policies."
++  [{:keys [nodes columns] :as context}]
++  (when (and (= 1 (count nodes))
++             (let [node (first (vals nodes))]
++               (and (not (:synthetic? node)) (<= 1 (:lo node) (:hi node))
++                    (> (masks/size node) 4096)
++                    (or (windowable? context window-rows)
++                        (some #(get-in columns [% :pages]) (:attrs node))))))
++    (let [node (first (vals nodes))
++          rows (access/scan-window-rows node columns)]
++      (when (and rows (pos? rows) (> (masks/size node) rows)) rows))))
++
+ (defn- visit-node-windows! [node cols limit visit]
+   (if (<= (masks/size node) limit)
+     (visit node)
+@@ -328,7 +344,7 @@
+
+ (defn- partitioned-minima [db context]
+   (let [best (volatile! nil)]
+-    (visit-windows! context window-rows
++    (visit-windows! context (or (:scan-window-rows context) window-rows)
+       (fn [{:keys [nodes graph columns minima]}]
+         (when-let [row (first (execute db nodes graph columns minima))]
+           (vswap! best combine-minima row))))
+@@ -357,14 +373,17 @@
+           (let [{:keys [nodes columns] :as context} (bounded-tree db {:nodes nodes :edges edges})
+                 kernel (filtered-minimum nodes columns minima)]
+             (let [rows (domain-rows nodes)
+-                  windowed? (and (not kernel) (> rows window-rows)
+-                                 (windowable? context window-rows))
++                  scan-rows (when-not kernel (scan-window context))
++                  windowed? (or (some? scan-rows)
++                                (and (not kernel) (> rows window-rows)
++                                     (windowable? context window-rows)))
+                   locality (when windowed? (local/plan context window-rows minima))]
+               (cond
+                 (some (fn [[_ node]] (> (:lo node) (:hi node))) nodes) (f {:empty? true :minima minima})
+                 (or kernel windowed?
+                     (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes)) (<= rows 536870912)))
+-                (f (assoc context :minima minima :kernel kernel :windowed? windowed? :locality locality))))))))))
++                (f (assoc context :minima minima :kernel kernel :windowed? windowed? :locality locality
++                                  :scan-window-rows scan-rows))))))))))
+
+ (defn run
+   "Return nil to defer to the general evaluator. A successful empty query returns ()."
+@@ -384,11 +403,11 @@
+   "Describe the same minima reduction that run would use."
+   [form db]
+   (with-plan form db
+-    (fn [{:keys [empty? graph minima kernel windowed? locality]}]
++    (fn [{:keys [empty? graph minima kernel windowed? locality scan-window-rows]}]
+       (let [report (cond-> {:method :semijoin-minima :empty? (boolean empty?)
+                             :joins graph :minima minima}
+                      (and windowed? (not locality))
+-                     (assoc :method :windowed-semijoin-minima :window-rows window-rows)
++                     (assoc :method :windowed-semijoin-minima :window-rows (or scan-window-rows window-rows))
+                      locality (merge (local/describe locality))
+                      kernel (assoc :kernel (assoc kernel :op :filtered-minimum
+                                                         :implementation :generated
+--- a/src/javelin/query/scan_access.jank
++++ b/src/javelin/query/scan_access.jank
+@@ -72,6 +72,39 @@
+         (if (< rows 4096) rows (* (quot rows 4096) 4096)))
+       base-rows)))
+
++(defn- scan-width [col]
++  ;; Segments can have different widths. Overlay pages can widen independently
++  ;; of the base, so use the largest supported width for an edited view.
++  (let [valid-width (fn [physical] (if (= 4 (:width physical)) 4 8))]
++    (cond
++      (:pages col) 8
++      (:segments col) (reduce max 4 (map (fn [[_ _ physical]] (valid-width physical)) (:segments col)))
++      :else (valid-width col))))
++
++(defn scan-window-rows
++  "Size a broad single-alias scan by logical value bytes. A nil result keeps
++   the existing window policy. Physical pruning and mask checks still decide
++   which ranges receive advice. This policy never partitions a join."
++  [{:keys [attrs filters]} cols]
++  (when (and (seq attrs)
++             (every? #(scan-filter? cols %) filters)
++             (every? (fn [attr]
++                       (let [{:keys [lo hi count]} (get cols attr)]
++                         (and (some? count) (pos? count) (<= lo hi)
++                              (>= (*' count 4) (*' (inc' (-' hi lo)) 3))))) attrs))
++    (let [widths (map #(scan-width (get cols %)) attrs)
++          rows (min max-rows (quot column-read-bytes (reduce max 1 widths))
++                    (quot window-read-bytes (reduce +' 0 widths)))]
++      (when (>= rows 4096) (* (quot rows 4096) 4096)))))
++
++(defn physical-window-rows
++  "Bound a fused scan over physical columns by the same logical byte limits."
++  [cols]
++  (let [widths (map scan-width cols)
++        rows (min max-rows (quot column-read-bytes (reduce max 1 widths))
++                  (quot window-read-bytes (reduce +' 0 widths)))]
++    (when (>= rows 4096) (* (quot rows 4096) 4096))))
++
+ (defn numeric-hint?
+   "Only advise positive ranges when their overlap covers a substantial part
+    of the physical value bounds. Unknown bounds cannot justify read-ahead."

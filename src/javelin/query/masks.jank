@@ -1,13 +1,16 @@
 (ns javelin.query.masks
   "Dense sets of candidate entity IDs. All raw pointers are query-local."
-  (:include "array" "bit" "cstdint" "cstdlib" "cstring")
+  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept" "array" "cstdlib")
   (:require [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.columns.io :as io]
             [javelin.columns.stats :as stats]
             [javelin.query.scan-access :as access]))
 
 ;; Bridge Clang vector operators which the jank analyzer cannot express.
 ;; The row iteration, packed bitmap reads, and edge handling are in jank.
+(codec/native!)
+
 (cpp/raw "
 namespace javelin_mask_simd {
 using bytes = uint8_t __attribute__((vector_size(16)));
@@ -327,9 +330,16 @@ inline bytes select(bytes occupancy, bytes candidates, bytes invert) {
                     (let [x# (~type)]
                       (cpp/memcpy (cpp/& x#) (cpp/+ data# (cpp/* ~i ~width)) ~width)
                       (let [~v (cpp/long x#)] ~@body nil)))))]
-    `(if (= 4 (:width ~col))
-       ~(emit 4 'cpp/uint32_t)
-       ~(emit 8 'cpp/int64_t))))
+    `(if (:encoding ~col)
+       (let [view# (cpp/javelin_integer_codec.open
+                     (cpp/unbox (:* char) (get-in ~col [:values :ptr])) (cpp/uint32_t 8) (cpp/bool true))
+             offset# (cpp/size_t (-' ~start (:lo ~col)))]
+         (active-rows [~i ~length] ~active
+           (let [~v (cpp/javelin_integer_codec.get view# (cpp/+ offset# ~i))]
+             ~@body nil)))
+       (if (= 4 (:width ~col))
+         ~(emit 4 'cpp/uint32_t)
+         ~(emit 8 'cpp/int64_t)))))
 
 (defmacro values [binding col mask & body]
   `(let [active# (cpp/unbox (:* char) (:ptr ~mask))]

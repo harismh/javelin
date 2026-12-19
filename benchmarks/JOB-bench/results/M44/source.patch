@@ -1,0 +1,904 @@
+--- a/src/javelin/columns/compact.jank
++++ b/src/javelin/columns/compact.jank
+@@ -1,6 +1,7 @@
+ (ns javelin.columns.compact
+   "Publish changed column pages inside the caller's DLMDB write transaction."
+   (:require [javelin.columns.delta :as delta]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.columns.io :as io]
+             [javelin.columns.overlay :as overlay]
+             [javelin.columns.transactional :as transactional]
+@@ -13,13 +14,20 @@
+
+ (defn- persist-page! [txn prefix prior page]
+   ;; Only the new private mappings are read after the first LMDB write.
+-  (doseq [[suffix field] (page-blobs page)]
+-    (lmdb/store-mapping! txn (str prefix suffix) (get page field)))
+-  (when-let [old (:prefix prior)]
+-    ;; Readers of the previous generation retain its pages via MVCC.
+-    (doseq [[suffix _] (page-blobs prior)]
+-      (lmdb/store! txn (str old suffix) nil)))
+-  (assoc (select-keys page [:attr :type :width :count :lo :hi :many? :owner-count]) :prefix prefix))
++  (let [persist (fn [packed]
++                  (doseq [[suffix field] (page-blobs page)]
++                    (lmdb/store-mapping! txn (str prefix suffix)
++                      (if (and packed (= field :values)) packed (get page field))))
++                  (cond-> (assoc (select-keys page [:attr :type :width :count :lo :hi :many? :owner-count]) :prefix prefix)
++                    packed (assoc :encoding :integer-v1)))
++        result (if (and (= "l" (:type page)) (not (:many? page)) (pos? (:count page)))
++                 (codec/with-encoded (:values page) (:bitmap page) (inc' (-' (:hi page) (:lo page))) persist)
++                 (persist nil))]
++    (when-let [old (:prefix prior)]
++      ;; Readers of the previous generation retain its pages via MVCC.
++      (doseq [[suffix _] (page-blobs prior)]
++        (lmdb/store! txn (str old suffix) nil)))
++    result))
+
+ (defn- page-manifest [before patched attributes]
+   (reduce (fn [manifest attr]
+--- /dev/null
++++ b/src/javelin/columns/integer_codec.jank
+@@ -0,0 +1,193 @@
++(ns javelin.columns.integer-codec
++  "Lossless bounded encodings for immutable signed integer column values."
++  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
++  (:require [javelin.columns.io :as io]))
++
++(def ^:private native-source "
++#ifndef JAVELIN_INTEGER_CODEC_NATIVE
++#define JAVELIN_INTEGER_CODEC_NATIVE
++namespace javelin_integer_codec {
++// Header fields are written individually to avoid native struct padding.
++constexpr uint64_t magic = 0x31434e494c41564aULL;
++constexpr size_t header = 32;
++inline uint64_t u64(const char *p) { uint64_t v; memcpy(&v,p,8); return v; }
++inline int64_t signed_bits(uint64_t v) { int64_t s; memcpy(&s,&v,8); return s; }
++inline void put64(char *p, uint64_t v) { memcpy(p,&v,8); }
++inline void put32(char *p, uint32_t v) { memcpy(p,&v,4); }
++inline uint32_t u32(const char *p) { uint32_t v; memcpy(&v,p,4); return v; }
++inline bool payload(size_t n, unsigned bits, size_t extra, size_t *out) {
++  if (bits > 64 || extra > SIZE_MAX - header) return false;
++  if (bits && n > (SIZE_MAX - 7) / bits) return false;
++  size_t bytes = (n * bits + 7) / 8;
++  if (bytes > SIZE_MAX - header - extra) return false;
++  *out = header + extra + bytes; return true;
++}
++inline bool valid(const char *p, size_t size, size_t rows) {
++  if (!p || size < header || u64(p) != magic || u64(p+8) != rows) return false;
++  unsigned kind = (uint8_t)p[28], bits = (uint8_t)p[29];
++  uint32_t entries = u32(p+24);
++  if ((kind != 1 && kind != 2) || (kind == 1 && entries != 0) ||
++      (kind == 2 && (entries == 0 || entries > 256 || bits != std::bit_width(entries-1)))) return false;
++  size_t need;
++  return payload(rows, bits, size_t(entries)*8, &need) && need == size;
++}
++inline uint64_t read_bits(const char *p, size_t row, unsigned bits) {
++  if (!bits) return 0;
++  size_t bit = row * bits, byte = bit / 8;
++  unsigned shift = bit % 8;
++  uint64_t x = 0;
++  unsigned take = std::min(64u-shift, bits);
++  unsigned bytes = (shift + take + 7) / 8;
++  memcpy(&x,p+byte,bytes);
++  x >>= shift;
++  if (take < bits) x |= uint64_t(uint8_t(p[byte+8])) << take;
++  if (bits < 64) x &= (uint64_t(1) << bits)-1;
++  return x;
++}
++struct view { const char *data; const char *dict; uint64_t base; unsigned bits, kind, width, entries; };
++inline view open(const char *p, unsigned width, bool encoded) {
++  if (!encoded) return {p,nullptr,0,0,0,width,0};
++  unsigned entries = u32(p+24);
++  return {p+header+entries*8,p+header,u64(p+16),(uint8_t)p[29],(uint8_t)p[28],width,entries};
++}
++inline unsigned kind(const char *p) { return uint8_t(p[28]); }
++inline unsigned bits(const char *p) { return uint8_t(p[29]); }
++inline unsigned entries(const char *p) { return u32(p+24); }
++inline int64_t get(view v, size_t row) {
++  if (!v.kind) {
++    if (v.width == 4) return u32(v.data+row*4);
++    return signed_bits(u64(v.data+row*8));
++  }
++  uint64_t code = read_bits(v.data,row,v.bits);
++  if (v.kind == 2) {
++    if (code >= v.entries) throw std::runtime_error(\"Invalid integer dictionary code\");
++    return signed_bits(u64(v.dict+code*8));
++  }
++  if (code > uint64_t(INT64_MAX) - v.base) throw std::runtime_error(\"Invalid integer frame offset\");
++  return signed_bits(v.base + code);
++}
++inline void decode(view v, char *out, size_t first, size_t rows) {
++  for (size_t i=0;i<rows;++i) put64(out+i*8,uint64_t(get(v,first+i)));
++}
++inline void write_bits(char *p, size_t row, unsigned bits, uint64_t v) {
++  if (!bits) return;
++  size_t bit = row * bits, byte = bit/8;
++  unsigned shift = bit%8, remaining = bits;
++  while (remaining) {
++    unsigned take = std::min(8u-shift,remaining);
++    p[byte++] |= char((v & ((1u<<take)-1)) << shift);
++    v >>= take; remaining -= take; shift = 0;
++  }
++}
++struct result { std::vector<char> bytes; };
++// Null means raw is smaller or the input is unsuitable. At most one
++// physical segment is buffered at a time. Missing cells encode as zero.
++inline result *encode(const char *values, const char *bitmap, size_t rows) {
++  if (!values || !bitmap || rows < 16 || rows > SIZE_MAX/8) return nullptr;
++  bool found=false, dictionary=true;
++  int64_t lo=0, hi=0;
++  std::vector<uint64_t> dict;
++  std::unordered_map<uint64_t,unsigned> codes;
++  for (size_t i=0;i<rows;++i) {
++    if (!(uint8_t(bitmap[i/8]) & (1u<<(i%8)))) continue;
++    uint64_t raw=u64(values+i*8); int64_t v=signed_bits(raw);
++    if (!found) { lo=hi=v; found=true; } else { lo=std::min(lo,v); hi=std::max(hi,v); }
++    if (dictionary && codes.find(raw)==codes.end()) {
++      if (dict.size()==256) { dictionary=false; codes.clear(); }
++      else { codes.emplace(raw,unsigned(dict.size())); dict.push_back(raw); }
++    }
++  }
++  if (!found) return nullptr;
++  unsigned bits=std::bit_width(uint64_t(hi)-uint64_t(lo));
++  size_t length=0, dictlen=SIZE_MAX;
++  if (!payload(rows,bits,0,&length)) return nullptr;
++  unsigned dbits=0;
++  if (dictionary && !dict.empty()) {
++    dbits=std::bit_width(unsigned(dict.size()-1));
++    if (!payload(rows,dbits,dict.size()*8,&dictlen)) dictlen=SIZE_MAX;
++  }
++  bool use_dict=dictlen<length;
++  if (use_dict) { length=dictlen; bits=dbits; }
++  if (length >= rows*8 - (rows*8)/10) return nullptr;
++  result *r=new result;
++  try {
++    r->bytes.assign(length,0);
++    char *p=r->bytes.data();
++    put64(p,magic); put64(p+8,rows); put64(p+16,uint64_t(lo));
++    put32(p+24,use_dict ? unsigned(dict.size()) : 0);
++    p[28]=use_dict ? 2 : 1; p[29]=char(bits);
++    if (use_dict) for (size_t i=0;i<dict.size();++i) put64(p+header+i*8,dict[i]);
++    char *data=p+header+(use_dict ? dict.size()*8 : 0);
++    for (size_t i=0;i<rows;++i) {
++      if (!(uint8_t(bitmap[i/8]) & (1u<<(i%8)))) continue;
++      uint64_t raw=u64(values+i*8);
++      uint64_t code=use_dict ? codes.at(raw) : raw-uint64_t(lo);
++      write_bits(data,i,bits,code);
++    }
++  } catch (...) { delete r; throw; }
++  return r;
++}
++inline char *data(result *r) { return r->bytes.data(); }
++inline size_t size(result *r) { return r->bytes.size(); }
++inline void free_result(result *r) { delete r; }
++}
++#endif
++")
++
++(defmacro native!
++  "Emit the native codec declarations into the current compilation unit."
++  [] `(cpp/raw ~native-source))
++
++(native!)
++
++(defn valid? [mapping rows]
++  (and (:ptr mapping)
++       (cpp/javelin_integer_codec.valid (cpp/unbox (:* char) (:ptr mapping))
++         (cpp/size_t (:size mapping)) (cpp/size_t rows))))
++
++(defn with-encoded
++  "Call f with a temporary encoded mapping, or nil when raw is preferable."
++  [values bitmap rows f]
++  (if (and (<= 16 rows 8388608) (:ptr values) (:ptr bitmap))
++    (let [r (cpp/javelin_integer_codec.encode (cpp/unbox (:* char) (:ptr values))
++              (cpp/unbox (:* char) (:ptr bitmap)) (cpp/size_t rows))]
++      (if (cpp/== r cpp/nullptr)
++        (f nil)
++        (try
++          (f {:ptr (cpp/box (cpp/javelin_integer_codec.data r))
++              :size (long (cpp/javelin_integer_codec.size r))})
++          (finally (cpp/javelin_integer_codec.free_result r)))))
++    (f nil)))
++
++(defn value-at [col row]
++  (let [p (cpp/unbox (:* char) (get-in col [:values :ptr]))
++        view (cpp/javelin_integer_codec.open p (cpp/uint32_t (:width col)) (cpp/bool true))]
++    (long (cpp/javelin_integer_codec.get view (cpp/size_t row)))))
++
++(defn decode-into!
++  "Decode a bounded physical interval into a private raw integer buffer."
++  [col dest first rows]
++  (io/check (and (:encoding col) (<= 0 first) (<= 0 rows)
++                 (<= rows (-' (inc' (-' (:hi col) (:lo col))) first))
++                 (<= (*' rows 8) (:size dest))) "Invalid integer decode slice" {})
++  (let [p (cpp/unbox (:* char) (get-in col [:values :ptr]))
++        view (cpp/javelin_integer_codec.open p (cpp/uint32_t 8) (cpp/bool true))]
++    (cpp/javelin_integer_codec.decode view (cpp/unbox (:* char) (:ptr dest))
++                                      (cpp/size_t first) (cpp/size_t rows)))
++  nil)
++
++(defn kind [col]
++  (if (= :integer-v1 (:encoding col))
++    (case (int (cpp/javelin_integer_codec.kind
++                 (cpp/unbox (:* char) (get-in col [:values :ptr])))) 1 :frame 2 :dictionary)
++    :raw))
++
++(defn payload-info [col]
++  (let [p (cpp/unbox (:* char) (get-in col [:values :ptr]))]
++    [(int (cpp/javelin_integer_codec.bits p)) (int (cpp/javelin_integer_codec.entries p))]))
++
++(defn encoded? [col]
++  (or (boolean (:encoding col))
++      (and (:segments col) (boolean (some (fn [[_ _ page]] (encoded? page)) (:segments col))))
++      (and (:base col) (encoded? (:base col)))
++      (and (:pages col) (boolean (some (comp encoded? val) (:pages col))))))
+--- a/src/javelin/columns/overlay.jank
++++ b/src/javelin/columns/overlay.jank
+@@ -2,6 +2,7 @@
+   "Present current entity replacements over borrowed typed columns."
+   (:include "cstdint" "cstring" "string" "sys/mman.h")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.columns.io :as io]
+             [javelin.int64 :as int64]))
+
+@@ -287,7 +288,7 @@
+   (let [width (:width physical)
+         narrow? (= 4 width)
+         apply! (:apply! changes)]
+-    (when (and (pos? (:count physical 0))
++    (when (and (or (not (:encoding physical)) (= "l" type)) (pos? (:count physical 0))
+                (or (and (= width 8) (#{"l" "r" "d"} type))
+                    (and narrow? (= type "r")
+                         (if apply! (:fits-u32? changes)
+@@ -303,7 +304,9 @@
+                 cells (allocate! allocations (*' width span))
+                 bitmap (allocate! allocations (quot (+' span 7) 8))
+                 bits (:ptr bitmap)]
+-            (copy-slice! cells (:values physical) (*' width offset))
++            (if (:encoding physical)
++              (codec/decode-into! physical cells offset span)
++              (copy-slice! cells (:values physical) (*' width offset)))
+             (copy-slice! bitmap (:bitmap physical) (quot offset 8))
+             (if apply!
+               (apply! lo hi cells bitmap width)
+@@ -333,7 +336,9 @@
+   (if many?
+     (encode-many! allocations physical attr type at size changes)
+     (or (copy-fixed! allocations physical attr type at size changes)
+-        (encode-page! allocations physical attr type at size changes))))
++        (do
++          (io/check (not (:apply! changes)) "Cannot apply fixed column delta to this page" {:attribute attr :page at})
++          (encode-page! allocations physical attr type at size changes)))))
+
+ (defn with-page
+   "Build one private page over a physical source borrowed by the caller."
+--- a/src/javelin/columns/transactional.jank
++++ b/src/javelin/columns/transactional.jank
+@@ -2,6 +2,7 @@
+   "Publish and borrow column groups within the caller's DLMDB transaction."
+   (:include "dlmdb.h")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.columns.delta :as delta]
+             [javelin.columns.io :as io]
+             [javelin.columns.overlay :as overlay]
+@@ -58,8 +59,9 @@
+       :attribute-order (vec (sort (keys cols)))
+       :count (reduce +' 0 (map :count (vals cols))))))
+
+-(defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi many? owner-count] :as page}]
++(defn- load-page [txn attr type block-size at {:keys [prefix width count lo hi many? owner-count encoding] :as page}]
+   (io/check (and (string? prefix) (re-matches #"column-page/[0-9]+/[0-9]+" prefix)
++                 (or (nil? encoding) (and (= :integer-v1 encoding) (= "l" type) (not many?)))
+                  (= type (:type page))
+                  (if (= "r" type) (contains? #{4 8} width)
+                    (= width (get {"l" 8 "s" 4 "t" 4 "d" 8} type)))
+@@ -83,8 +85,11 @@
+                          :owners (borrow ".e" nil) :offsets (borrow ".o" nil))]
+           (columns/validate-many! page)
+           page)
+-        (assoc page :values (borrow ".v" (*' width span))
+-                    :bitmap (borrow ".b" (quot (+' span 7) 8)))))))
++        (let [values (borrow ".v" (when-not encoding (*' width span)))]
++          (when encoding
++            (io/check (and (= encoding :integer-v1) (= type "l") (codec/valid? values span))
++                      "Invalid encoded integer page" {:attribute attr :page at}))
++          (assoc page :values values :bitmap (borrow ".b" (quot (+' span 7) 8))))))))
+
+ (defn- with-base [txn generation f]
+   (let [generation (if (vector? generation) {:groups generation} generation)]
+@@ -213,6 +218,10 @@
+                              (lmdb/borrowed txn (str group-prefix "strings.bin"))))]
+       (io/check (and values (or pool (not pooled?)))
+                 "Missing physical column page during compaction" {:attribute (:attr col)})
++      (when (:encoding col)
++        (io/check (and (= :integer-v1 (:encoding col)) (= "l" type) (not (:many? col))
++                       (codec/valid? values (if (pos? (:count col)) (inc' (-' (:hi col) (:lo col))) 0)))
++                  "Invalid rebound integer column" {:attribute (:attr col)}))
+       (let [col (assoc col :values values :pool pool)]
+         (if (:many? col)
+           (let [col (assoc col :owners (borrow ".e") :offsets (borrow ".o"))]
+@@ -417,8 +426,18 @@
+         (doseq [[name _] files]
+           (io/check (nil? (lmdb/borrowed txn (str key-prefix name)))
+                     "Transactional column blob already exists" {:group group :file name}))
+-        (doseq [[name mapping] files]
+-          (lmdb/store-mapping! txn (str key-prefix name) mapping cpp/MDB_NOOVERWRITE))
++        (let [physical (into {} (map (fn [col] [(str (:id col) ".v") col])) (columns/physical-columns db))
++              encoded (volatile! #{})]
++          (doseq [[name mapping] files]
++            (let [col (get physical name)
++                  store (fn [packed]
++                          (when packed (vswap! encoded conj (:id col)))
++                          (lmdb/store-mapping! txn (str key-prefix name) (or packed mapping) cpp/MDB_NOOVERWRITE))]
++              (if (and col (= "l" (:type col)) (not (:many? col)) (pos? (:count col)))
++                (codec/with-encoded mapping (:bitmap col) (inc' (-' (:hi col) (:lo col))) store)
++                (store nil))))
++          (when (seq @encoded)
++            (lmdb/store! txn (str key-prefix "integer-codecs.edn") (pr-str @encoded))))
+         (when bounds (lmdb/store! txn (str key-prefix "stats.edn") bounds))
+         receipt)
+       (finally (columns/close-db db)))))
+--- a/src/javelin/columns.jank
++++ b/src/javelin/columns.jank
+@@ -3,7 +3,9 @@
+   (:include "filesystem")
+   (:require [clojure.string :as str]
+             [javelin.columns.io :as io]
+-            [javelin.columns.stats :as stats]))
++            [javelin.columns.integer-codec :as codec]
++            [javelin.columns.stats :as stats]
++            [javelin.edn :as edn]))
+
+ (def catalog-magic "JAVELIN-COLUMNS-LE-V1")
+ (def segmented-magic "JAVELIN-COLUMNS-SEGMENTS-V1")
+@@ -480,8 +482,11 @@
+                   "Invalid packed owner or offset" {:attribute attr :owner-slot i})
+         (recur (inc i) eid end)))))
+
+-(defn- read-column [load-blob {:keys [id name many?] :as col}]
++(defn- read-column [load-blob encoded-ids {:keys [id name many? type lo hi] :as col}]
+   (let [values (load-blob (str id ".v"))]
++    (when (contains? encoded-ids id)
++      (io/check (and (= "l" type) (not many?) (codec/valid? values (inc' (-' hi lo))))
++                "Invalid encoded integer segment" {:attribute name :id id}))
+     (if many?
+       (let [owners (load-blob (str id ".e"))
+             offsets (load-blob (str id ".o"))
+@@ -490,14 +495,17 @@
+         col)
+       (let [[vals-size bits-size] (column-sizes col)
+             bitmap (load-blob (str id ".b"))]
+-        (io/check (and (= vals-size (:size values)) (= bits-size (:size bitmap)))
++        (io/check (and (or (contains? encoded-ids id) (= vals-size (:size values))) (= bits-size (:size bitmap)))
+                   "Invalid bulk column size" {:attribute name})
+-        (assoc col :values values :bitmap bitmap)))))
+-
+-(defn- open-blobs [load-blob mappings]
++        (cond-> (assoc col :values values :bitmap bitmap)
++          (contains? encoded-ids id) (assoc :encoding :integer-v1))))))
++
++(defn- open-blobs [load-blob mappings encoded-ids]
+   (io/check (io/little-endian?) "Bulk layout requires a little-endian host" {})
+   (let [catalog (load-blob "catalog.tsv")
+         [facts cols segmented?] (read-catalog catalog)
++        _ (io/check (every? (set (map :id cols)) encoded-ids)
++                    "Unknown integer codec segment" {:ids encoded-ids})
+         pool (when-not segmented? (load-blob "strings.bin"))
+         columns (if segmented?
+                   (let [bounded (fn [name]
+@@ -506,10 +514,10 @@
+                                               "Oversized or missing column segment" {:file name})
+                                     blob))]
+                     (mapv (fn [col]
+-                            (assoc (read-column bounded col) :segment? true
++                            (assoc (read-column bounded encoded-ids col) :segment? true
+                                    :pool (bounded (str (:id col) ".pool"))))
+                           cols))
+-                  (mapv (partial read-column load-blob) cols))
++                  (mapv (partial read-column load-blob encoded-ids) cols))
+         grouped (when segmented? (partition-by :attr columns))
+         _ (when segmented?
+             (io/check (= (count grouped) (count (set (map :attr columns))))
+@@ -553,7 +561,7 @@
+         opened? (volatile! false)]
+     (try
+       (let [load-blob (fn [name] (track-map! mappings (io/read-map (path directory name))))
+-            db (assoc (open-blobs load-blob mappings) :directory directory)]
++            db (assoc (open-blobs load-blob mappings #{}) :directory directory)]
+         (vreset! opened? true)
+         db)
+       (finally
+@@ -579,7 +587,12 @@
+                     (let [mapping (borrow name)]
+                       (io/check (some? mapping) "Missing transactional column blob" {:file name})
+                       mapping))
+-        db (open-blobs load-blob (atom []))
++        encoded-ids (if-let [{:keys [ptr size]} (borrow "integer-codecs.edn")]
++                      (let [_ (io/check (and ptr (<= 3 size 16777216)) "Invalid integer codec catalog size" {})
++                            ids (edn/read-string (io/slice-string ptr 0 size))]
++                        (io/check (and (set? ids) (every? nat-int? ids)) "Invalid integer codec catalog" {})
++                        ids) #{})
++        db (open-blobs load-blob (atom []) encoded-ids)
+         physical (if (:segmented? db)
+                    (mapcat #(map (fn [[_ _ col]] col) (:segments %)) (vals (:columns db)))
+                    (vals (:columns db)))
+@@ -625,8 +638,8 @@
+   [db mapping]
+   (track-map! (:mappings db) mapping))
+
+-(defn read-cell [{:keys [ptr size]} {:keys [type width values]} i]
+-  (let [raw (io/little-value (:ptr values) (*' i width) width)]
++(defn read-cell [{:keys [ptr size]} {:keys [type width values encoding] :as col} i]
++  (let [raw (if encoding (codec/value-at col i) (io/little-value (:ptr values) (*' i width) width))]
+     (case type
+       "s" (do
+             (require-bytes size raw 4 "Invalid string offset")
+--- a/src/javelin/query/block_branch.jank
++++ b/src/javelin/query/block_branch.jank
+@@ -2,6 +2,7 @@
+   "Compile incoming count leaves by physical reference width. The cache
+    owns code only. Columns, bounds and cutoffs always come from the call."
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.int64 :as int64]
+             [javelin.query.block-counts :as blocks]
+             [javelin.query.branch :as branch]
+@@ -13,6 +14,7 @@
+         presence (disj attrs ref attr)
+         required (or (first presence) ref)]
+     (when (and (<= (count presence) 1) (contains? attrs ref)
++               (not (and attr (codec/encoded? (get cols attr))))
+                (or (empty? filters)
+                    (and (= 1 (count filters)) (= 3 (count predicate))
+                         (= '<= op) (keyword? attr) (contains? attrs attr)
+--- a/src/javelin/query/count_tree.jank
++++ b/src/javelin/query/count_tree.jank
+@@ -2,6 +2,7 @@
+   "Cardinality-one join counts using sum/product messages on an alias tree."
+   (:include "cstdint" "cstdlib" "cstring")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.query.branch :as branch]
+             [javelin.query.count-kernel :as kernel]
+             [javelin.query.masks :as masks]
+@@ -149,7 +150,8 @@
+               ;; A paged reference may change width between physical pieces.
+               ;; Paged presence and filter columns can share the same kernel
+               ;; by intersecting their physical intervals at execution time.
+-              (if (and leaf (not (masks/sectioned? (get columns attr))))
++              (if (and leaf (not (masks/sectioned? (get columns attr)))
++                       (not (codec/encoded? (last (map columns (:columns leaf))))))
+                 (assoc out alias (assoc leaf :parent other))
+                 out))
+             out)))
+--- a/src/javelin/query/dense_group.jank
++++ b/src/javelin/query/dense_group.jank
+@@ -1,11 +1,14 @@
+ (ns javelin.query.dense-group
+   "Reduce a search-selected root and one incoming reference in typed blocks."
+-  (:include "cstdint" "cstdlib")
++  (:include "cstdint" "cstdlib" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.query.block-counts :as blocks]
+             [javelin.query.grouped :as grouped]
+             [javelin.query.masks :as masks]
+             [javelin.query.selection :as selection]))
++
++(codec/native!)
+
+ (defn shape
+   "Use the grouped planner's already-proven count basis."
+--- a/src/javelin/query/filtered_sum.jank
++++ b/src/javelin/query/filtered_sum.jank
+@@ -1,7 +1,8 @@
+ (ns javelin.query.filtered-sum
+   "Compiled integer arithmetic sums on a single typed entity alias."
+-  (:include "cstdint" "cstring")
++  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.columns.io :as io]
+             [javelin.int64 :as int64]
+             [javelin.query :as query]
+@@ -68,6 +69,8 @@
+                                 (assoc filters a [(max lo old-lo) (min hi old-hi)])))
+                             {} intervals)})))))
+
++(codec/native!)
++
+ (cpp/raw "
+ namespace javelin_sum {
+ inline int64_t load(const char *data, size_t row) {
+@@ -88,17 +91,19 @@
+   `(fn [mask# left# right#]
+      (let [start# (:lo mask#)
+            active# (cpp/unbox (:* char) (:ptr mask#))
+-           x# (cpp/+ (cpp/unbox (:* char) (get-in left# [:values :ptr]))
+-                     (cpp/int64_t (*' 8 (-' start# (:lo left#)))))
+-           y# (cpp/+ (cpp/unbox (:* char) (get-in right# [:values :ptr]))
+-                     (cpp/int64_t (*' 8 (-' start# (:lo right#)))))
++           x# (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in left# [:values :ptr]))
++                (cpp/uint32_t 8) (cpp/bool (boolean (:encoding left#))))
++           y# (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in right# [:values :ptr]))
++                (cpp/uint32_t 8) (cpp/bool (boolean (:encoding right#))))
++           xi# (cpp/size_t (-' start# (:lo left#)))
++           yi# (cpp/size_t (-' start# (:lo right#)))
+            total# (cpp/int64_t 0)
+            seen# (cpp/bool false)
+            arithmetic-overflow# (cpp/bool false)
+            sum-overflow# (cpp/bool false)]
+        (masks/active-rows [i# (masks/size mask#)] active#
+-         (let [a# (cpp/javelin_sum.load x# i#)
+-               b# (cpp/javelin_sum.load y# i#)
++         (let [a# (cpp/javelin_integer_codec.get x# (cpp/+ xi# i#))
++               b# (cpp/javelin_integer_codec.get y# (cpp/+ yi# i#))
+                value# (cpp/int64_t 0)
+                overflow# (~operation a# b# (cpp/& value#))]
+            (cpp/= seen# true)
+--- a/src/javelin/query/fused_rows.jank
++++ b/src/javelin/query/fused_rows.jank
+@@ -2,6 +2,7 @@
+   "Borrowed typed row batches for compiled aggregate consumers."
+   (:include "array" "cstdint" "cstring" "functional" "memory" "new" "string_view" "vector")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.int64 :as int64]
+             [javelin.native-string :as bytes]
+             [javelin.query.block-counts :as blocks]
+@@ -458,6 +459,7 @@
+   "Compile a row-source plan using only metadata. No mappings are retained."
+   [db {:keys [variables types root anchor steps schema anti] :as source}]
+   (when (and (seq variables) (= root (first variables)) (seq steps)
++             (not-any? #(codec/encoded? (get-in db [:columns %])) (keys schema))
+              (every? #(contains? #{"l" "r" "s"} %) (vals types)))
+     (let [instructions
+           (mapv (fn [[step checks match?]]
+--- a/src/javelin/query/group_exists.jank
++++ b/src/javelin/query/group_exists.jank
+@@ -1,13 +1,16 @@
+ (ns javelin.query.group-exists
+   "Grouped distinct roots qualified by an incoming row and a column comparison."
+-  (:include "cstdint" "cstring")
++  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.int64 :as int64]
+             [javelin.query.block-counts :as blocks]
+             [javelin.query.expression :as expr]
+             [javelin.query.grouped :as grouped]
+             [javelin.query.masks :as masks]
+             [javelin.query.reduce-tree :as tree]))
++
++(codec/native!)
+
+ (cpp/raw "
+ namespace javelin_group_exists {
+@@ -167,16 +170,18 @@
+         (try
+           (doseq [col (concat [a b ref] required)] (masks/presence! mask col false))
+           (let [active (cpp/unbox (:* char) (:ptr mask))
+-                av (cpp/unbox (:* char) (get-in a [:values :ptr]))
+-                bv (cpp/unbox (:* char) (get-in b [:values :ptr]))
++                av (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in a [:values :ptr]))
++                     (cpp/uint32_t (:width a)) (cpp/bool (boolean (:encoding a))))
++                bv (cpp/javelin_integer_codec.open (cpp/unbox (:* char) (get-in b [:values :ptr]))
++                     (cpp/uint32_t (:width b)) (cpp/bool (boolean (:encoding b))))
+                 ai (cpp/long (- start (:lo a)))
+                 bi (cpp/long (- start (:lo b)))
+                 code (cpp/int op)]
+             (masks/active-rows [i (masks/size mask)] active
+               (cpp/= (cpp/aget active i)
+                      (cpp/javelin_group_exists.matches code
+-                       (cpp/javelin_group_exists.read_long av (cpp/+ ai i))
+-                       (cpp/javelin_group_exists.read_long bv (cpp/+ bi i))))
++                       (cpp/javelin_integer_codec.get av (cpp/size_t (cpp/+ ai i)))
++                       (cpp/javelin_integer_codec.get bv (cpp/size_t (cpp/+ bi i)))))
+               nil)
+             (visit! mask ref))
+           (finally (masks/release! mask)))
+--- a/src/javelin/query/local_join.jank
++++ b/src/javelin/query/local_join.jank
+@@ -1,10 +1,13 @@
+ (ns javelin.query.local-join
+   "Bounded packed target selections for large cardinality-one reference joins."
+-  (:include "cstdint" "cstdlib" "cstring" "vector")
++  (:include "cstdint" "cstdlib" "cstring" "vector" "cstddef" "unordered_map" "limits" "algorithm" "bit" "stdexcept")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.query.masks :as masks]
+             [javelin.query.scan-access :as access]
+             [javelin.query.measurement :as measurement]))
++
++(codec/native!)
+
+ (cpp/raw "
+ namespace javelin_local_join {
+--- a/src/javelin/query/masks.jank
++++ b/src/javelin/query/masks.jank
+@@ -1,13 +1,16 @@
+ (ns javelin.query.masks
+   "Dense sets of candidate entity IDs. All raw pointers are query-local."
+-  (:include "array" "bit" "cstdint" "cstdlib" "cstring")
++  (:include "cstdint" "cstddef" "cstring" "vector" "unordered_map" "limits" "algorithm" "bit" "stdexcept" "array" "cstdlib")
+   (:require [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.columns.io :as io]
+             [javelin.columns.stats :as stats]
+             [javelin.query.scan-access :as access]))
+
+ ;; Bridge Clang vector operators which the jank analyzer cannot express.
+ ;; The row iteration, packed bitmap reads, and edge handling are in jank.
++(codec/native!)
++
+ (cpp/raw "
+ namespace javelin_mask_simd {
+ using bytes = uint8_t __attribute__((vector_size(16)));
+@@ -327,9 +330,16 @@
+                     (let [x# (~type)]
+                       (cpp/memcpy (cpp/& x#) (cpp/+ data# (cpp/* ~i ~width)) ~width)
+                       (let [~v (cpp/long x#)] ~@body nil)))))]
+-    `(if (= 4 (:width ~col))
+-       ~(emit 4 'cpp/uint32_t)
+-       ~(emit 8 'cpp/int64_t))))
++    `(if (:encoding ~col)
++       (let [view# (cpp/javelin_integer_codec.open
++                     (cpp/unbox (:* char) (get-in ~col [:values :ptr])) (cpp/uint32_t 8) (cpp/bool true))
++             offset# (cpp/size_t (-' ~start (:lo ~col)))]
++         (active-rows [~i ~length] ~active
++           (let [~v (cpp/javelin_integer_codec.get view# (cpp/+ offset# ~i))]
++             ~@body nil)))
++       (if (= 4 (:width ~col))
++         ~(emit 4 'cpp/uint32_t)
++         ~(emit 8 'cpp/int64_t)))))
+
+ (defmacro values [binding col mask & body]
+   `(let [active# (cpp/unbox (:* char) (:ptr ~mask))]
+--- a/src/javelin/query/minimum.jank
++++ b/src/javelin/query/minimum.jank
+@@ -1,21 +1,26 @@
+ (ns javelin.query.minimum
+   "Minima over typed columns and their active row masks."
+-  (:include "bit" "cstdint" "cstring" "string")
++  (:include "bit" "cstdint" "cstring" "string" "cstddef" "vector" "unordered_map" "limits" "algorithm" "stdexcept")
+   (:require [javelin.columns :as columns]
+             [javelin.columns.stats :as stats]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.int64 :as int64]
+             [javelin.native-string :as native-string]
+             [javelin.query.masks :as masks]
+             [javelin.query.scan-access :as access]))
+
++(codec/native!)
++
+ ;; A borrowed column can begin at an unaligned address. Check the entire
+ ;; slice before entering the native loop and load values with memcpy.
+-(defn- start-bit [{:keys [lo hi width type bitmap values]} first last]
++(defn- start-bit [{:keys [lo hi width type bitmap values encoding]} first last]
+   (let [end (- last lo)]
+     (when-not (and (= type "l") (= 8 width) (<= lo first last hi)
+                    (:ptr bitmap) (:ptr values)
+                    (< (quot end 8) (:size bitmap))
+-                   (< end (quot (:size values) 8)))
++                   (if encoding
++                     (codec/valid? values (inc' (-' hi lo)))
++                     (< end (quot (:size values) 8))))
+       (throw (ex-info "Invalid signed minimum column slice" {:first first :last last})))
+     (- first lo)))
+
+@@ -24,33 +29,48 @@
+      (cpp/memcpy (cpp/& value#) (cpp/+ ~data (cpp/* ~row 8)) 8)
+      value#))
+
+-(defn- emit-minimum [shared? dense?]
++(defn- emit-minimum [shared? dense? encoded?]
+   ;; Generate just the loads this shape needs. The function receives both
+   ;; bounds and both column descriptors on each invocation, never as code.
+   (let [row (gensym "row") tested (gensym "tested")
+         bits (gensym "bits") offset (gensym "offset")
+         other-bits (gensym "other_bits") other-offset (gensym "other_offset")
+-        projection (gensym "projection")
++        input (gensym "input") projection (gensym "projection")
++        filter-col (gensym "filter_col") output-col (gensym "output_col")
++        input-view (gensym "input_view") output-view (gensym "output_view")
++        load-input (if encoded?
++                     `(cpp/javelin_integer_codec.get ~input-view (cpp/+ ~offset ~row))
++                     `(load-long ~input ~row))
++        load-output (if encoded?
++                      `(cpp/javelin_integer_codec.get ~output-view (cpp/+ ~other-offset ~row))
++                      `(load-long ~projection ~row))
+         bitmaps (if shared? [bits offset] [bits offset other-bits other-offset])]
+-    `(fn [domain# filter# output# low# high#]
++    `(fn [domain# ~filter-col ~output-col low# high#]
+        (let [first# (:lo domain#) last# (:hi domain#)
+-             ~offset (cpp/int64_t (start-bit filter# first# last#))
+-             ~other-offset (cpp/int64_t (start-bit output# first# last#))
+-             ~bits (cpp/unbox (:* char) (get-in filter# [:bitmap :ptr]))
+-             ~other-bits (cpp/unbox (:* char) (get-in output# [:bitmap :ptr]))
+-             input# (cpp/+ (cpp/unbox (:* char) (get-in filter# [:values :ptr]))
+-                           (cpp/* ~offset 8))
+-             ~projection (cpp/+ (cpp/unbox (:* char) (get-in output# [:values :ptr]))
+-                                 (cpp/* ~other-offset 8))
++             ~offset (cpp/int64_t (start-bit ~filter-col first# last#))
++             ~other-offset (cpp/int64_t (start-bit ~output-col first# last#))
++             ~bits (cpp/unbox (:* char) (get-in ~filter-col [:bitmap :ptr]))
++             ~other-bits (cpp/unbox (:* char) (get-in ~output-col [:bitmap :ptr]))
++             ~@(if encoded?
++                 `[~input-view (cpp/javelin_integer_codec.open
++                                  (cpp/unbox (:* char) (get-in ~filter-col [:values :ptr]))
++                                  (cpp/uint32_t 8) (cpp/bool (boolean (:encoding ~filter-col))))
++                    ~output-view (cpp/javelin_integer_codec.open
++                                   (cpp/unbox (:* char) (get-in ~output-col [:values :ptr]))
++                                   (cpp/uint32_t 8) (cpp/bool (boolean (:encoding ~output-col))))]
++                 `[~input (cpp/+ (cpp/unbox (:* char) (get-in ~filter-col [:values :ptr]))
++                                 (cpp/* ~offset 8))
++                    ~projection (cpp/+ (cpp/unbox (:* char) (get-in ~output-col [:values :ptr]))
++                                      (cpp/* ~other-offset 8))])
+              n# (cpp/int64_t (masks/size domain#))
+              lo# (cpp/int64_t low#) hi# (cpp/int64_t high#)
+              best# (cpp/int64_t 9223372036854775807)
+              found# (cpp/bool false)]
+          (~(if dense? `masks/rows `masks/present-rows) [~row n#]
+            ~@(when-not dense? [bitmaps])
+-           (let [~tested (load-long input# ~row)]
++           (let [~tested ~load-input]
+              (when (cpp/!= 0 (cpp/& (cpp/>= ~tested lo#) (cpp/<= ~tested hi#)))
+-               (let [value# ~(if shared? tested `(load-long ~projection ~row))]
++               (let [value# ~(if shared? tested load-output)]
+                  (when (cpp/< value# best#) (cpp/= best# value#) nil)
+                  (cpp/= found# (cpp/bool true))
+                  nil))))
+@@ -58,13 +78,14 @@
+
+ (defn generated-form
+   "Return the jank emitted for a signed minimum, independent of the query data."
+-  [shape]
+-  (case shape
+-    :dense-self (emit-minimum true true)
+-    :dense-pair (emit-minimum false true)
+-    :sparse-self (emit-minimum true false)
+-    :sparse-pair (emit-minimum false false)
+-    nil))
++  ([shape] (generated-form shape false))
++  ([shape encoded?]
++   (case shape
++     :dense-self (emit-minimum true true encoded?)
++     :dense-pair (emit-minimum false true encoded?)
++     :sparse-self (emit-minimum true false encoded?)
++     :sparse-pair (emit-minimum false false encoded?)
++     nil)))
+
+ (defmacro ^:private emit [shape] (generated-form shape))
+
+@@ -74,11 +95,20 @@
+   {:dense-self (emit :dense-self) :dense-pair (emit :dense-pair)
+    :sparse-self (emit :sparse-self) :sparse-pair (emit :sparse-pair)})
+
++(defmacro ^:private emit-encoded [shape] (generated-form shape true))
++(def ^:private encoded-kernels
++  {:dense-self (emit-encoded :dense-self) :dense-pair (emit-encoded :dense-pair)
++   :sparse-self (emit-encoded :sparse-self) :sparse-pair (emit-encoded :sparse-pair)})
++
++(defn- reduce-piece [domain in-col out-col shape low high]
++  ((get (if (or (:encoding in-col) (:encoding out-col)) encoded-kernels kernels) shape)
++   domain in-col out-col low high))
++
+ (defn filtered [domain columns {:keys [shape filter-attr output-attr low high]}]
+   (when-not (and (int64/fits? low) (int64/fits? high))
+     (throw (ex-info "Invalid signed minimum bounds" {})))
+   (when (<= low high)
+-    ((get kernels shape) domain (get columns filter-attr) (get columns output-attr) low high)))
++    (reduce-piece domain (get columns filter-attr) (get columns output-attr) shape low high)))
+
+ (defn- filtered-piece [start end in-col out-col shape low high best]
+   (let [rows (or (access/physical-window-rows [in-col out-col]) 4096)]
+@@ -97,7 +127,7 @@
+                         (when (and (>= (*' 4 (:count in-col)) (*' 3 (masks/size in-col)))
+                                    (access/numeric-hint? in-col low high false))
+                           (access/hint! in-col start through))
+-                        ((get kernels shape) {:lo start :hi through} in-col out-col low high)))]
++                        (reduce-piece {:lo start :hi through} in-col out-col shape low high)))]
+           (recur (inc' through) (if (and (some? value) (or (nil? best) (< value best))) value best)))
+         best))))
+
+--- a/src/javelin/query/reduce_tree.jank
++++ b/src/javelin/query/reduce_tree.jank
+@@ -2,6 +2,7 @@
+   "Full semijoin reduction for acyclic, cardinality-one minimum queries."
+   (:require [javelin.int64 :as int64]
+             [javelin.columns :as columns]
++            [javelin.columns.integer-codec :as codec]
+             [javelin.query.expression :as expr]
+             [javelin.query.minimum :as minimum]
+             [javelin.query.local-join :as local]
+@@ -59,6 +60,7 @@
+                       (if dense? (if shared? :dense-self :dense-pair)
+                           (if shared? :sparse-self :sparse-pair)))
+            :filter-attr input :output-attr output
++           :encoded? (boolean (some #(codec/encoded? (get columns %)) attrs))
+            :block-rows (when paged? (access/physical-window-rows [(get columns input) (get columns output)]))
+            :low (reduce max (map first bounds)) :high (reduce min (map second bounds))})))))
+
+@@ -410,11 +412,15 @@
+                      (assoc :method :windowed-semijoin-minima :window-rows (or scan-window-rows window-rows))
+                      locality (merge (local/describe locality))
+                      kernel (assoc :kernel (assoc kernel :op :filtered-minimum
+-                                                        :implementation :generated
++                                                        :implementation (if (:encoded? kernel) :mixed :generated)
++                                                        :encoded-implementation (when (:encoded? kernel) :typed-fused)
++                                                        :raw-jank (when (and (:encoded? kernel) (= :paged (:shape kernel)))
++                                                                    (mapv minimum/generated-form
++                                                                          [:dense-self :dense-pair :sparse-self :sparse-pair]))
+                                                         :jank (if (= :paged (:shape kernel))
+-                                                                (mapv minimum/generated-form
++                                                                (mapv #(minimum/generated-form % (:encoded? kernel))
+                                                                       [:dense-self :dense-pair :sparse-self :sparse-pair])
+-                                                                (minimum/generated-form (:shape kernel))))))]
++                                                                (minimum/generated-form (:shape kernel) (:encoded? kernel))))))]
+         {:access-path-selected? true
+          :preferred-access-plan report
+          :selected-plan-alternative report}))))
+--- a/src/javelin/query/scan_access.jank
++++ b/src/javelin/query/scan_access.jank
+@@ -1,6 +1,7 @@
+ (ns javelin.query.scan-access
+   "Bounded, best-effort access policy for dense borrowed column scans."
+-  (:include "algorithm" "cstdint" "cstddef" "sys/mman.h" "unistd.h"))
++  (:include "algorithm" "cstdint" "cstddef" "sys/mman.h" "unistd.h")
++  (:require [javelin.columns.integer-codec :as codec]))
+
+ (cpp/raw "
+ namespace javelin_scan_access {
+@@ -81,6 +82,14 @@
+       (:segments col) (reduce max 4 (map (fn [[_ _ physical]] (valid-width physical)) (:segments col)))
+       :else (valid-width col))))
+
++(defn physical-window-rows
++  "Bound a fused scan over physical columns by the same logical byte limits."
++  [cols]
++  (let [widths (map scan-width cols)
++        rows (min max-rows (quot column-read-bytes (reduce max 1 widths))
++                  (quot window-read-bytes (reduce +' 0 widths)))]
++    (when (>= rows 4096) (* (quot rows 4096) 4096))))
++
+ (defn scan-window-rows
+   "Size a broad single-alias scan by logical value bytes. A nil result keeps
+    the existing window policy. Physical pruning and mask checks still decide
+@@ -92,18 +101,7 @@
+                        (let [{:keys [lo hi count]} (get cols attr)]
+                          (and (some? count) (pos? count) (<= lo hi)
+                               (>= (*' count 4) (*' (inc' (-' hi lo)) 3))))) attrs))
+-    (let [widths (map #(scan-width (get cols %)) attrs)
+-          rows (min max-rows (quot column-read-bytes (reduce max 1 widths))
+-                    (quot window-read-bytes (reduce +' 0 widths)))]
+-      (when (>= rows 4096) (* (quot rows 4096) 4096)))))
+-
+-(defn physical-window-rows
+-  "Bound a fused scan over physical columns by the same logical byte limits."
+-  [cols]
+-  (let [widths (map scan-width cols)
+-        rows (min max-rows (quot column-read-bytes (reduce max 1 widths))
+-                  (quot window-read-bytes (reduce +' 0 widths)))]
+-    (when (>= rows 4096) (* (quot rows 4096) 4096))))
++    (physical-window-rows (map cols attrs))))
+
+ (defn numeric-hint?
+   "Only advise positive ranges when their overlap covers a substantial part
+@@ -139,9 +137,12 @@
+   [col start end]
+   (when (and (:group col) (<= (:lo col) start end (:hi col))
+              (contains? #{4 8} (:width col)) (get-in col [:values :ptr]))
+-    (let [width (:width col)
+-          offset (*' width (-' start (:lo col)))
+-          bytes (*' width (inc' (-' end start)))
++    (let [[bits entries] (if (:encoding col) (codec/payload-info col) [(* 8 (:width col)) nil])
++          first-bit (*' bits (-' start (:lo col)))
++          last-bit (*' bits (inc' (-' end (:lo col))))
++          prefix (if (:encoding col) (+' 32 (*' 8 entries)) 0)
++          offset (+' prefix (quot first-bit 8))
++          bytes (-' (quot (+' last-bit 7) 8) (quot first-bit 8))
+           length (min bytes column-read-bytes)
+           size (get-in col [:values :size])]
+       (when (and (>= length min-hint-bytes) (<= 0 offset size) (<= length (-' size offset)))

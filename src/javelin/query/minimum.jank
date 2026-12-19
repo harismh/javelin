@@ -1,20 +1,26 @@
 (ns javelin.query.minimum
   "Minima over typed columns and their active row masks."
-  (:include "bit" "cstdint" "cstring" "string")
+  (:include "bit" "cstdint" "cstring" "string" "cstddef" "vector" "unordered_map" "limits" "algorithm" "stdexcept")
   (:require [javelin.columns :as columns]
             [javelin.columns.stats :as stats]
+            [javelin.columns.integer-codec :as codec]
             [javelin.int64 :as int64]
             [javelin.native-string :as native-string]
-            [javelin.query.masks :as masks]))
+            [javelin.query.masks :as masks]
+            [javelin.query.scan-access :as access]))
+
+(codec/native!)
 
 ;; A borrowed column can begin at an unaligned address. Check the entire
 ;; slice before entering the native loop and load values with memcpy.
-(defn- start-bit [{:keys [lo hi width type bitmap values]} first last]
+(defn- start-bit [{:keys [lo hi width type bitmap values encoding]} first last]
   (let [end (- last lo)]
     (when-not (and (= type "l") (= 8 width) (<= lo first last hi)
                    (:ptr bitmap) (:ptr values)
                    (< (quot end 8) (:size bitmap))
-                   (< end (quot (:size values) 8)))
+                   (if encoding
+                     (codec/valid? values (inc' (-' hi lo)))
+                     (< end (quot (:size values) 8))))
       (throw (ex-info "Invalid signed minimum column slice" {:first first :last last})))
     (- first lo)))
 
@@ -23,33 +29,48 @@
      (cpp/memcpy (cpp/& value#) (cpp/+ ~data (cpp/* ~row 8)) 8)
      value#))
 
-(defn- emit-minimum [shared? dense?]
+(defn- emit-minimum [shared? dense? encoded?]
   ;; Generate just the loads this shape needs. The function receives both
   ;; bounds and both column descriptors on each invocation, never as code.
   (let [row (gensym "row") tested (gensym "tested")
         bits (gensym "bits") offset (gensym "offset")
         other-bits (gensym "other_bits") other-offset (gensym "other_offset")
-        projection (gensym "projection")
+        input (gensym "input") projection (gensym "projection")
+        filter-col (gensym "filter_col") output-col (gensym "output_col")
+        input-view (gensym "input_view") output-view (gensym "output_view")
+        load-input (if encoded?
+                     `(cpp/javelin_integer_codec.get ~input-view (cpp/+ ~offset ~row))
+                     `(load-long ~input ~row))
+        load-output (if encoded?
+                      `(cpp/javelin_integer_codec.get ~output-view (cpp/+ ~other-offset ~row))
+                      `(load-long ~projection ~row))
         bitmaps (if shared? [bits offset] [bits offset other-bits other-offset])]
-    `(fn [domain# filter# output# low# high#]
+    `(fn [domain# ~filter-col ~output-col low# high#]
        (let [first# (:lo domain#) last# (:hi domain#)
-             ~offset (cpp/int64_t (start-bit filter# first# last#))
-             ~other-offset (cpp/int64_t (start-bit output# first# last#))
-             ~bits (cpp/unbox (:* char) (get-in filter# [:bitmap :ptr]))
-             ~other-bits (cpp/unbox (:* char) (get-in output# [:bitmap :ptr]))
-             input# (cpp/+ (cpp/unbox (:* char) (get-in filter# [:values :ptr]))
-                           (cpp/* ~offset 8))
-             ~projection (cpp/+ (cpp/unbox (:* char) (get-in output# [:values :ptr]))
-                                 (cpp/* ~other-offset 8))
+             ~offset (cpp/int64_t (start-bit ~filter-col first# last#))
+             ~other-offset (cpp/int64_t (start-bit ~output-col first# last#))
+             ~bits (cpp/unbox (:* char) (get-in ~filter-col [:bitmap :ptr]))
+             ~other-bits (cpp/unbox (:* char) (get-in ~output-col [:bitmap :ptr]))
+             ~@(if encoded?
+                 `[~input-view (cpp/javelin_integer_codec.open
+                                  (cpp/unbox (:* char) (get-in ~filter-col [:values :ptr]))
+                                  (cpp/uint32_t 8) (cpp/bool (boolean (:encoding ~filter-col))))
+                    ~output-view (cpp/javelin_integer_codec.open
+                                   (cpp/unbox (:* char) (get-in ~output-col [:values :ptr]))
+                                   (cpp/uint32_t 8) (cpp/bool (boolean (:encoding ~output-col))))]
+                 `[~input (cpp/+ (cpp/unbox (:* char) (get-in ~filter-col [:values :ptr]))
+                                 (cpp/* ~offset 8))
+                    ~projection (cpp/+ (cpp/unbox (:* char) (get-in ~output-col [:values :ptr]))
+                                      (cpp/* ~other-offset 8))])
              n# (cpp/int64_t (masks/size domain#))
              lo# (cpp/int64_t low#) hi# (cpp/int64_t high#)
              best# (cpp/int64_t 9223372036854775807)
              found# (cpp/bool false)]
          (~(if dense? `masks/rows `masks/present-rows) [~row n#]
            ~@(when-not dense? [bitmaps])
-           (let [~tested (load-long input# ~row)]
+           (let [~tested ~load-input]
              (when (cpp/!= 0 (cpp/& (cpp/>= ~tested lo#) (cpp/<= ~tested hi#)))
-               (let [value# ~(if shared? tested `(load-long ~projection ~row))]
+               (let [value# ~(if shared? tested load-output)]
                  (when (cpp/< value# best#) (cpp/= best# value#) nil)
                  (cpp/= found# (cpp/bool true))
                  nil))))
@@ -57,13 +78,14 @@
 
 (defn generated-form
   "Return the jank emitted for a signed minimum, independent of the query data."
-  [shape]
-  (case shape
-    :dense-self (emit-minimum true true)
-    :dense-pair (emit-minimum false true)
-    :sparse-self (emit-minimum true false)
-    :sparse-pair (emit-minimum false false)
-    nil))
+  ([shape] (generated-form shape false))
+  ([shape encoded?]
+   (case shape
+     :dense-self (emit-minimum true true encoded?)
+     :dense-pair (emit-minimum false true encoded?)
+     :sparse-self (emit-minimum true false encoded?)
+     :sparse-pair (emit-minimum false false encoded?)
+     nil)))
 
 (defmacro ^:private emit [shape] (generated-form shape))
 
@@ -73,11 +95,41 @@
   {:dense-self (emit :dense-self) :dense-pair (emit :dense-pair)
    :sparse-self (emit :sparse-self) :sparse-pair (emit :sparse-pair)})
 
+(defmacro ^:private emit-encoded [shape] (generated-form shape true))
+(def ^:private encoded-kernels
+  {:dense-self (emit-encoded :dense-self) :dense-pair (emit-encoded :dense-pair)
+   :sparse-self (emit-encoded :sparse-self) :sparse-pair (emit-encoded :sparse-pair)})
+
+(defn- reduce-piece [domain in-col out-col shape low high]
+  ((get (if (or (:encoding in-col) (:encoding out-col)) encoded-kernels kernels) shape)
+   domain in-col out-col low high))
+
 (defn filtered [domain columns {:keys [shape filter-attr output-attr low high]}]
   (when-not (and (int64/fits? low) (int64/fits? high))
     (throw (ex-info "Invalid signed minimum bounds" {})))
   (when (<= low high)
-    ((get kernels shape) domain (get columns filter-attr) (get columns output-attr) low high)))
+    (reduce-piece domain (get columns filter-attr) (get columns output-attr) shape low high)))
+
+(defn- filtered-piece [start end in-col out-col shape low high best]
+  (let [rows (or (access/physical-window-rows [in-col out-col]) 4096)]
+    (loop [start start best best]
+      (if (<= start end)
+        (let [through (min end (+' start (dec rows)))
+              value (cond
+                      (= :none (stats/integer-selection (:stats in-col) low high false))
+                      (stats/note! :minimum-filter-none)
+                      (and (some? best) (= :integer (get-in out-col [:stats :kind]))
+                           (>= (get-in out-col [:stats :min]) best))
+                      (stats/note! :minimum-output-bound)
+                      :else
+                      (do
+                        (stats/note! :minimum-read)
+                        (when (and (>= (*' 4 (:count in-col)) (*' 3 (masks/size in-col)))
+                                   (access/numeric-hint? in-col low high false))
+                          (access/hint! in-col start through))
+                        (reduce-piece {:lo start :hi through} in-col out-col shape low high)))]
+          (recur (inc' through) (if (and (some? value) (or (nil? best) (< value best))) value best)))
+        best))))
 
 (defn filtered-blocks
   "Reduce matching physical intervals without allocating a full-domain mask."
@@ -99,19 +151,11 @@
                 shape (if shared?
                         (if dense? :dense-self :sparse-self)
                         (if dense? :dense-pair :sparse-pair))
-                value (when (<= start end)
-                        (cond
-                          (= :none (stats/integer-selection (:stats in-col) low high false))
-                          (stats/note! :minimum-filter-none)
-                          (and (some? best) (= :integer (get-in out-col [:stats :kind]))
-                               (>= (get-in out-col [:stats :min]) best))
-                          (stats/note! :minimum-output-bound)
-                          :else
-                          (do (stats/note! :minimum-read)
-                              ((get kernels shape) {:lo start :hi end} in-col out-col low high))))]
+                best (if (<= start end)
+                       (filtered-piece start end in-col out-col shape low high best) best)]
             (recur (if (<= in-hi out-hi) (next inputs) inputs)
                    (if (<= out-hi in-hi) (next outputs) outputs)
-                   (if (and (some? value) (or (nil? best) (< value best))) value best)))
+                   best))
           best)))))
 
 (defmacro ^:private byte-at [p i]

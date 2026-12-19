@@ -2,10 +2,13 @@
   "Full semijoin reduction for acyclic, cardinality-one minimum queries."
   (:require [javelin.int64 :as int64]
             [javelin.columns :as columns]
+            [javelin.columns.integer-codec :as codec]
             [javelin.query.expression :as expr]
             [javelin.query.minimum :as minimum]
             [javelin.query.local-join :as local]
             [javelin.query.masks :as masks]
+            [javelin.query.parallel-scan :as parallel]
+            [javelin.query.scan-access :as access]
             [javelin.query.semijoin :as semijoin]
             [javelin.query.text-scan :as text]))
 
@@ -58,6 +61,8 @@
                       (if dense? (if shared? :dense-self :dense-pair)
                           (if shared? :sparse-self :sparse-pair)))
            :filter-attr input :output-attr output
+           :encoded? (boolean (some #(codec/encoded? (get columns %)) attrs))
+           :block-rows (when paged? (access/physical-window-rows [(get columns input) (get columns output)]))
            :low (reduce max (map first bounds)) :high (reduce min (map second bounds))})))))
 
 (declare restrict!)
@@ -288,6 +293,20 @@
                       (or (not synthetic?) (<= (masks/size node) budget))))
                (vals nodes))))
 
+(defn scan-window
+  "Return the actual adaptive window for a large single-alias scan, if useful.
+   Joins keep their own locality and memory policies."
+  [{:keys [nodes columns] :as context}]
+  (when (and (= 1 (count nodes))
+             (let [node (first (vals nodes))]
+               (and (not (:synthetic? node)) (<= 1 (:lo node) (:hi node))
+                    (> (masks/size node) 4096)
+                    (or (windowable? context window-rows)
+                        (some #(get-in columns [% :pages]) (:attrs node))))))
+    (let [node (first (vals nodes))
+          rows (access/scan-window-rows node columns)]
+      (when (and rows (pos? rows) (> (masks/size node) rows)) rows))))
+
 (defn- visit-node-windows! [node cols limit visit]
   (if (<= (masks/size node) limit)
     (visit node)
@@ -328,7 +347,7 @@
 
 (defn- partitioned-minima [db context]
   (let [best (volatile! nil)]
-    (visit-windows! context window-rows
+    (visit-windows! context (or (:scan-window-rows context) window-rows)
       (fn [{:keys [nodes graph columns minima]}]
         (when-let [row (first (execute db nodes graph columns minima))]
           (vswap! best combine-minima row))))
@@ -355,24 +374,30 @@
         (if (some empty-node? nodes)
           (f {:empty? true :minima minima})
           (let [{:keys [nodes columns] :as context} (bounded-tree db {:nodes nodes :edges edges})
-                kernel (filtered-minimum nodes columns minima)]
+                parallel-plan (parallel/plan context minima)
+                kernel (when-not parallel-plan (filtered-minimum nodes columns minima))]
             (let [rows (domain-rows nodes)
-                  windowed? (and (not kernel) (> rows window-rows)
-                                 (windowable? context window-rows))
+                  scan-rows (when-not (or kernel parallel-plan) (scan-window context))
+                  windowed? (and (not parallel-plan) (or (some? scan-rows)
+                                (and (not kernel) (> rows window-rows)
+                                     (windowable? context window-rows))))
                   locality (when windowed? (local/plan context window-rows minima))]
               (cond
                 (some (fn [[_ node]] (> (:lo node) (:hi node))) nodes) (f {:empty? true :minima minima})
-                (or kernel windowed?
+                (or parallel-plan kernel windowed?
                     (and (every? #(<= 1 (:lo %) (:hi %)) (vals nodes)) (<= rows 536870912)))
-                (f (assoc context :minima minima :kernel kernel :windowed? windowed? :locality locality))))))))))
+                (f (assoc context :minima minima :kernel kernel :windowed? windowed? :locality locality
+                                  :parallel parallel-plan :scan-window-rows scan-rows))))))))))
 
 (defn run
   "Return nil to defer to the general evaluator. A successful empty query returns ()."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? nodes graph columns minima kernel windowed? locality] :as context}]
+    (fn [{:keys [empty? nodes graph columns minima kernel windowed? locality parallel] :as context}]
       (cond
         empty? (list)
+        parallel (let [{:keys [count minima]} (parallel/run context parallel)]
+                   (if (pos? count) (list minima) (list)))
         kernel (if-some [value ((if (= :paged (:shape kernel)) minimum/filtered-blocks minimum/filtered)
                                  (first (vals nodes)) columns kernel)]
                  (list [value]) (list))
@@ -384,18 +409,23 @@
   "Describe the same minima reduction that run would use."
   [form db]
   (with-plan form db
-    (fn [{:keys [empty? graph minima kernel windowed? locality]}]
+    (fn [{:keys [empty? graph minima kernel windowed? locality scan-window-rows parallel]}]
       (let [report (cond-> {:method :semijoin-minima :empty? (boolean empty?)
                             :joins graph :minima minima}
                      (and windowed? (not locality))
-                     (assoc :method :windowed-semijoin-minima :window-rows window-rows)
+                     (assoc :method :windowed-semijoin-minima :window-rows (or scan-window-rows window-rows))
                      locality (merge (local/describe locality))
+                     parallel (merge (parallel/describe parallel))
                      kernel (assoc :kernel (assoc kernel :op :filtered-minimum
-                                                        :implementation :generated
+                                                        :implementation (if (:encoded? kernel) :mixed :generated)
+                                                        :encoded-implementation (when (:encoded? kernel) :typed-fused)
+                                                        :raw-jank (when (and (:encoded? kernel) (= :paged (:shape kernel)))
+                                                                    (mapv minimum/generated-form
+                                                                          [:dense-self :dense-pair :sparse-self :sparse-pair]))
                                                         :jank (if (= :paged (:shape kernel))
-                                                                (mapv minimum/generated-form
+                                                                (mapv #(minimum/generated-form % (:encoded? kernel))
                                                                       [:dense-self :dense-pair :sparse-self :sparse-pair])
-                                                                (minimum/generated-form (:shape kernel))))))]
+                                                                (minimum/generated-form (:shape kernel) (:encoded? kernel))))))]
         {:access-path-selected? true
          :preferred-access-plan report
          :selected-plan-alternative report}))))

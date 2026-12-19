@@ -104,6 +104,10 @@ M39 [splits large attributes into immutable segments](#m39-segmented-column-stor
 M40 [reduces the cost of crossing segment boundaries](#m40-segment-traversal).
 M41 [prunes scans and limits repeated reads in large joins](#m41-scale-aware-query-planning-and-data-locality).
 M42 [improves scans of data larger than RAM](#m42-scans-of-data-larger-than-ram).
+M43 [sizes scan windows in bytes](#m43-adaptive-scan-planning).
+M44 [compresses immutable columns](#m44-adaptive-column-compression).
+M45 [divides a query among workers](#m45-parallel-query-execution).
+M46 [checks mixed workloads during compaction](#m46-mixed-transactional-and-analytical-workloads).
 
 ## M0 Measure contention
 
@@ -1032,6 +1036,91 @@ between the two passes.
 
 See [ADR-0054](doc/adr/0054-scan-io.md) and the
 [M42 study](benchmarks/JOB-bench/results/M42/README.md).
+
+## M43 Adaptive scan planning
+
+For a dense scan over one entity variable, Javelin sizes the window
+from the widths of its columns and the bytes it can request ahead of
+time. The query stays the same. Inspect the window in `d/explain`.
+
+The [M42 diagnostic](benchmarks/JOB-bench/results/M42/README.md#single-table-slice-size-diagnostic)
+cut one source scan from 75.35 s to 34.92 s. In a fresh comparison on
+the same 85.10 GiB database, the source scan took **100.53 s on M42
+and 31.25 s on M43**. Reversing the order on the target yielded
+191.02 s and 31.00 s respectively. Each scan read about 36.3 GiB
+and returned 147,250,014 matches. Each build ran once per side.
+
+The 64-column join kept its packed plan and took 62.67 s and 63.13 s.
+The benefit depends on how a plan reads its input.
+
+See [ADR-0055](doc/adr/0055-adaptive-scans.md) and the
+[M43 study](benchmarks/JOB-bench/results/M43/README.md).
+
+## M44 Adaptive column compression
+
+When publishing a signed integer segment in DLMDB, Javelin compares
+packed offsets, a small dictionary and raw values. Readers can look
+up one value or scan a bounded range without expanding the column.
+Compaction can choose a different encoding for an edited page.
+
+The 10,783,058,824-fact store fell from **85.10 GiB to 21.76 GiB**.
+The 64 synthetic payload columns repeat every 1,024 rows and fit in
+10 bits per value. The space savings depend on the distribution of
+the values in each segment.
+
+In one pair the large join went from 56.50 s to 39.15 s. On a fresh
+IMDb import the file shrank by 8.0% and the median time for 113
+queries increased by 12.7%. Decoding costs matter when the data
+already fits in memory.
+
+The [search follow-up](benchmarks/JOB-bench/results/M45/gather-repair.md)
+restored direct access to encoded values in the fused row reader.
+The query planner can again gather ratings and studio names for a set
+of document matches in one pass.
+
+See [ADR-0056](doc/adr/0056-column-encoding.md) and the
+[M44 study](benchmarks/JOB-bench/results/M44/README.md).
+
+## M45 Parallel query execution
+
+Javelin divides eligible counts and integer minima over one entity
+variable into disjoint ranges of a snapshot. The caller keeps the
+read transaction open, participates in the scan and combines private
+partial answers in range order. Concurrent queries share a bounded
+allowance of helper threads.
+
+With 13 integer filters on 152 million entities, median elapsed time
+fell from **4.95 s on one worker to 0.685 s on eight** over two runs
+per setting. Process CPU time stayed between 4.95 s and 5.07 s.
+This measures the latency of one query.
+
+The first parallel loop took 49.69 s on a raw scan larger than RAM.
+The planner now estimates the physical input after segment pruning.
+For that scan it retained the column loop, taking 27.67 s against
+27.26 s for the preceding build.
+
+See [ADR-0057](doc/adr/0057-parallel-scans.md) and the
+[M45 study](benchmarks/JOB-bench/results/M45/README.md).
+
+## M46 Mixed transactional and analytical workloads
+
+The mixed workload checks point lookups, sums and full-text results
+against both the current revision and a retained snapshot. A writer
+updates 16,384 entities in turn and compacts every 1,024 writes.
+
+At 512 scheduled writes per second, M42 and the new build both
+completed **30,720 writes and 30 compactions**. The new build had one
+write pending at 60 seconds and finished the last write and compaction
+44 ms later. The retained reader kept old pages live. The data file
+grew to 3.00 GB during the run.
+
+A separate test exercised the ordinary row store on both Javelin and
+Datalevin. The p99 write acknowledgment took 16.00 ms on Javelin and
+0.55 ms on Datalevin. A 4.11 s stall in Javelin left thousands of
+writes waiting. Its cause remains open.
+
+See [ADR-0058](doc/adr/0058-mixed-workloads.md) and the
+[M46 study](benchmarks/replication/results/M46/README.md).
 
 ## How to evaluate a change
 

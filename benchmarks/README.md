@@ -81,6 +81,33 @@ DuckDB’s default bit packing worked particularly well because payload
 values repeat every 1,024 rows. Its tables occupied 21.67 GiB with
 compression and 89.12 GiB without it.
 
+The [M43 scan study](JOB-bench/results/M43/README.md) isolates each
+side of that join. Changing the window size cut the source count from
+100.53 s to 31.25 s at nearly identical disk traffic. A 13-column
+variation took 34.18 s and 12.60 s respectively, measured as the
+median of two passes. The packed join kept its own block size.
+
+The [M44 encoding study](JOB-bench/results/M44/README.md) compares
+fresh imports of the same facts. The 85.10 GiB synthetic store shrank
+to 21.76 GiB. Its 64-column join took 56.50 s on raw values and
+39.15 s on encoded values in a new pair. The IMDb file shrank by
+8.0%. Its 113 queries took 3.85 s and 4.34 s respectively once the
+data was in memory. The distribution of values and the cost of
+decoding both matter.
+
+The [M45 worker comparison](JOB-bench/results/M45/README.md#final-four-budget-worker-sweep)
+times one query over 13 encoded columns. With the data in memory,
+the median fell from 4.95 s on one worker to 0.685 s on eight.
+Each pass counted 150,070,318 matches. For the larger raw scan,
+the [planner](../doc/adr/0057-parallel-scans.md) kept the windowed
+column loop because the input was still large after pruning.
+
+The [final build](JOB-bench/results/M45/README.md#final-relational-regression-check)
+matched all 113 JOB answers in 4.26 s and all 146 STATS-CEB answers
+in 0.506 s at the median. The encoded JOB run still took about 10.6%
+longer than the earlier M43 raw run. Those two measurements came
+from separate sessions.
+
 ## Record access and writes
 
 The [YCSB suite](ycsb/README.md) covers both Datalog records
@@ -105,6 +132,14 @@ and [write traces](ycsb/io-stalls.md) separate reader
 costs from journal and data-file stalls.
 
 ![Prepared ten-field reads at four, eight and fourteen workers](figures/point-reads.svg)
+
+The [mixed workload](replication/results/M46/README.md) schedules 512
+writes per second while a reader checks point lookups, sums and text
+searches. With typed columns, Javelin completed 30,720 writes and 30
+compactions in 60 seconds plus 44 ms to drain. A separate 30-second
+test used the ordinary row store on each engine. Write acknowledgment
+at p99 took 16.00 ms on Javelin and 0.55 ms on Datalevin. The report
+also measures waiting time from each write's scheduled arrival.
 
 ## Analytics and graphs
 
@@ -159,6 +194,12 @@ neighbors.
 
 The [document suite](idoc/README.md) and [search joins](analytics/M34-M37.md)
 cover nested fields, wildcards and grouped results after edits.
+In the [encoded search follow-up](JOB-bench/results/M45/gather-repair.md),
+the fused reader combined document hits with ratings and studio names
+on 5,000 films. Avoiding individual lookups cut the median from 15.28 ms
+to 3.68 ms before edits and from 211.96 ms to 4.11 ms after edits.
+These are six-call medians from separate warmed JIT processes.
+
 [Saving indexes](search/README.md) cut the median reopen
 time for 1,024 vectors from 1.61 s to 16.49 ms and increased storage
 by 51%. Datalevin reopened in 89.90 ms. The [graph maintenance study](search/vector-replay.md)
