@@ -245,6 +245,7 @@
                     signature (:signature resolved)
                     key [(:revision database) (:schema database) (:policies database)
                          (if signature [:scope signature] [:principal principal-eid])]
+                    scope-key (nth key 3)
                     cache (:policy-cache state)
                     build (fn []
                             (let [ids (when prior (store/changed-rows database (:source-revision prior)))
@@ -252,10 +253,11 @@
                                   grants (policy/refresh database principal-eid
                                            (when prior (assoc (:grants prior) :source-schema (:source-schema prior)))
                                            ids attrs resolved)
-                                  entry (if (and prior (contains? grants :changed))
+                                  entry (if (and prior (= scope-key (:scope-key prior))
+                                                 (contains? grants :changed))
                                           (auth-projection/selected-advance database (:rows grants) prior (:changed grants))
                                           (auth-projection/selected database (:rows grants)))
-                                  entry (assoc entry :grants grants :reuse :local)]
+                                  entry (assoc entry :grants grants :scope-key scope-key :reuse :local)]
                               entry))
                     [entry shared?] (if coalesce?
                                       (policy-cache/get-or-build! cache key build)

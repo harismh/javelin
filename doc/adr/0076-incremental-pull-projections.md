@@ -69,6 +69,10 @@ outside the plan use ordinary query execution.
 
 ## Retained state and work
 
+[M69](0082-nested-pull-sharing.md) extends this design inside a single
+root. A change to one field can reuse the other children of the same
+parent in an eligible scalar pull.
+
 [The store](../../src/javelin/store.jank) already records a bounded
 [summary](0063-committed-changes.md) of the entities and attributes
 changed in each commit. A reader checks the source, schema and revision

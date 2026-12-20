@@ -1,0 +1,177 @@
+(ns m69-bench
+  "Nested scalar pull identity, write/refresh and retained-answer probe."
+  (:include "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m64-bench :as m64]
+            [m67-bench :as m67]))
+
+(def schema {:root/name {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :child/parent {:db/valueType :db.type/ref}
+             :child/detail {:db/valueType :db.type/ref}
+             :child/name {:db/valueType :db.type/long}
+             :detail/value {:db/valueType :db.type/long}
+             :detail/marker {:db/valueType :db.type/long}})
+(def form '[:find (pull ?r [:db/id :root/name {:child/_parent [:db/id :child/name {:child/detail [:db/id :detail/value]}]}]) .
+            :in $ ?name :where [?r :root/name ?name]])
+(def root-id 1)
+(def child-start 10000)
+(def detail-start 100000)
+(defn child-id [i] (+ child-start i))
+(defn detail-id [i] (+ detail-start i))
+(defn initial-model [n]
+  (reduce (fn [m i]
+            (assoc m (child-id i) (cond-> {:child/parent root-id :child/name i}
+                                    (not (zero? (mod i 11))) (assoc :child/detail (detail-id i)))
+                     (detail-id i) (cond-> {:detail/marker i}
+                                     (not (zero? (mod i 13))) (assoc :detail/value i))))
+          {root-id {:root/name "watched"} 2 {:root/name "other"}} (range n)))
+
+(defn child-map [model id]
+  (let [child (get model id) detail (:child/detail child)]
+    (cond-> {:db/id id :child/name (:child/name child)}
+      detail (assoc :child/detail (cond-> {:db/id detail}
+                                    (contains? (get model detail) :detail/value)
+                                    (assoc :detail/value (get-in model [detail :detail/value])))))))
+
+(defn expected [model n]
+  {:db/id root-id :root/name "watched"
+   :child/_parent (into [] (keep (fn [i]
+                                  (let [id (child-id i)]
+                                    (when (= root-id (get-in model [id :child/parent]))
+                                      (child-map model id))))) (range n))})
+
+(defn eligible [i n] (if (zero? (mod i 11)) (if (zero? i) 1 (dec i)) i))
+(defn change-leaf [model idx]
+  [:db/add (detail-id idx) :detail/value (inc (get-in model [(detail-id idx) :detail/value] 0))])
+(defn step [model n i]
+  (let [cycle (quot i 5)
+        last-child (eligible (- n 1 (mod cycle (min n 7))) n)
+        middle (eligible (mod (+ (quot n 2) cycle) n) n)]
+    (case (mod i 5)
+      0 [:leaf-last [(change-leaf model last-child)]]
+      1 [:leaf-middle [(change-leaf model middle)]]
+      2 [:move-away [[:db/add (child-id middle) :child/parent 2]]]
+      3 [:move-back [[:db/add (child-id middle) :child/parent root-id]]]
+      4 [:dense (mapv #(change-leaf model %) (range n))])))
+
+(defn reuse [before after]
+  (let [prior (into {} (map #(vector (:db/id %) %)) (:child/_parent before))]
+    (reduce (fn [counts next]
+              (let [old (get prior (:db/id next))
+                    old-detail (:child/detail old) next-detail (:child/detail next)]
+                (cond-> counts
+                  (= old next) (update :equal-children inc)
+                  (identical? old next) (update :shared-children inc)
+                  (and old-detail (= old-detail next-detail)) (update :equal-details inc)
+                  (and old-detail (identical? old-detail next-detail)) (update :shared-details inc))))
+            {:equal-children 0 :shared-children 0 :equal-details 0 :shared-details 0}
+            (:child/_parent after))))
+
+(defn start! [ctx model]
+  (let [{:keys [conn mode n]} ctx
+        oracle (expected model n)
+        [op setup bytes] (m64/allocated #(d/subscribe form conn "watched"))
+        events (atom [])
+        [registered registration] (if (= mode :push) (base/timed #(d/listen! op (fn [report] (m67/capture! events report)))) [op 0])
+        actual @op]
+    (base/check! true (identical? op registered) :listen-return)
+    (base/check! oracle actual :initial)
+    (base/check! oracle (d/q form (d/db conn) "watched") :fresh-initial)
+    (base/emit! {:stage :startup :setup-ns setup :setup-bytes bytes :listen-ns registration :children (count (:child/_parent actual))})
+    {:op op :events events :result actual :model model :revision (:revision (d/db conn))}))
+
+(defn run-edit! [ctx state i phase tx scored?]
+  (let [{:keys [conn mode n]} ctx {:keys [op events result model revision]} state
+        plan (m67/prepare-write conn model tx)
+        oracle (expected (:after plan) n)
+        _ (base/check! result @op [:stale i])
+        _ (base/check! (expected model n) result [:prior i])
+        before-bytes (long (cpp/GC_get_total_bytes))
+        committed (m67/commit! plan)
+        [report refresh-ns refresh-bytes delivery-ns]
+        (if (= mode :push)
+          (do
+            (m67/await! #(seq @events) [:push i])
+            (base/check! 1 (count @events) [:callbacks i])
+            (let [{:keys [report at]} (first @events)]
+              (reset! events [])
+              [report 0 0 (- at (:start committed))]))
+          (let [[report elapsed bytes] (m64/allocated #(d/refresh! op))]
+            [report elapsed bytes 0]))
+        interaction-bytes (- (long (cpp/GC_get_total_bytes)) before-bytes)
+        to (:to committed) actual (:result report)
+        want {:from revision :to to :changed? (not= result oracle) :result oracle}
+        _ (base/check! true (:changed? want) [:visible i])
+        _ (base/check! want report [:report i])
+        _ (base/check! oracle @op [:cache i])
+        _ (base/check! (expected model n) result [:prior-retained i])
+        [fresh fresh-ns fresh-bytes] (m64/allocated #(d/q form (d/db conn) "watched"))
+        status (sub/status op) identity (reuse result actual)
+        write-ns (- (:finish committed) (:start committed))]
+    (base/check! oracle fresh [:fresh i])
+    (m67/check-write! plan committed i phase)
+    (base/emit! (merge identity {:stage :poll :step i :phase phase :scored? scored? :from revision :to to
+                                :refresh-ns refresh-ns :refresh-bytes refresh-bytes :delivery-ns delivery-ns
+                                :interaction-bytes interaction-bytes :write-ns write-ns
+                                :service-ns (if (= mode :push) (max write-ns delivery-ns) (+ write-ns refresh-ns))
+                                :fresh-ns fresh-ns :fresh-bytes fresh-bytes :children (count (:child/_parent actual))
+                                :mode (:mode status) :reason (:reason status) :revisited (:revisited status)}))
+    (assoc state :result actual :model (:after plan) :revision to)))
+
+(defn close! [ctx state]
+  (let [op (:op state)]
+    (d/close op)
+    (base/check! true (d/closed? op) :closed)
+    (base/check! nil @op :cleared)
+    (let [s (m62/history! (:conn ctx) :closed (dec (:revision (d/db (:conn ctx)))))]
+      (base/check! 0 (:bytes s) :released-history)
+      (base/check! false (:exact? s) :released-exact))))
+
+(defn timed-study! [ctx initial warmup cycles]
+  (let [state (start! ctx initial) n (:n ctx)]
+    (let [final (loop [i 0 state state]
+                  (if (= i (* 5 (+ warmup cycles))) state
+                    (let [[phase tx] (step (:model state) n i)
+                          next-state (run-edit! ctx state i phase tx (>= i (* 5 warmup)))]
+                      (recur (inc i) next-state))))]
+      (close! ctx final))))
+
+(defn retention! [ctx state count-edits]
+  (let [n (:n ctx)
+        [final retained] (loop [i 0 state state retained []]
+                           (if (= i count-edits) [state retained]
+                             (let [idx (eligible (mod (- n 1 i) n) n)
+                                   next-state (run-edit! ctx state i :retain-leaf [(change-leaf (:model state) idx)] true)]
+                               (recur (inc i) next-state (conj retained [(:result state) (:model state)])))))]
+    ;; Keep every old answer alive over collection and then check each version.
+    (m62/checkpoint! :memory :retained :retained-gc)
+    (doseq [[answer model] retained] (base/check! (expected model n) answer :retained-answer))
+    (base/emit! {:stage :retained :answers (count retained)})
+    final))
+
+(defn retain-window! [ctx initial count-edits]
+  (let [state (start! ctx initial)]
+    (m62/checkpoint! :memory :active :active-gc)
+    (retention! ctx state count-edits)))
+
+(defn memory-study! [ctx initial count-edits]
+  (let [final (retain-window! ctx initial count-edits)]
+    (m62/checkpoint! :memory :active-only :active-only-gc)
+    (close! ctx final)
+    (m62/checkpoint! :memory :closed :closed-gc)))
+
+(defn -main [mode n warmup cycles protocol]
+  (let [mode (keyword mode) n (parse-long n) warmup (parse-long warmup) cycles (parse-long cycles)
+        protocol (keyword protocol) initial (initial-model n)]
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (doseq [tx (partition-all 512 (base/initial-tx initial))] (d/transact! conn (vec tx)))
+      (m62/checkpoint! protocol :loaded :loaded-gc)
+      (let [initial-revision (:revision (d/db conn)) ctx {:conn conn :mode mode :n n}]
+        (if (= protocol :memory) (memory-study! ctx initial cycles) (timed-study! ctx initial warmup cycles))
+        (m62/checkpoint! protocol :released :released-gc)
+        (base/emit! {:stage :done :mode mode :posts n :warmup warmup :cycles cycles :protocol protocol
+                     :steps (if (= protocol :memory) cycles (* 5 (+ warmup cycles)))
+                     :initial-revision initial-revision :final-revision (:revision (d/db conn))})))))

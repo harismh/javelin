@@ -57,6 +57,27 @@
       (d/close sub)
       (assert (zero? (:bytes (store/change-status (d/db writer) start)))))))
 
+;; The pool belongs to the store. Closing the connection that enrolled
+;; first must leave its sibling registered with the current generation.
+(d/with-conn [c (d/create-conn path schema)]
+  (set-total! c 70)
+  (let [survivor (d/subscribe totals c) seen (atom [])]
+    (d/with-conn [first-conn (d/create-conn path schema)]
+      (let [first-reader (d/subscribe totals first-conn) first-seen (atom [])]
+        (d/listen! first-reader #(swap! first-seen conj %))
+        (d/listen! survivor #(swap! seen conj %))
+        (set-total! first-conn 71)
+        (await! #(and (seq @first-seen) (seq @seen)))
+        (d/close first-conn)
+        (assert (d/closed? first-reader))
+        (assert (some? (store/listen-signal c)))
+        (set-total! c 72)
+        (await! #(= #{[1 72]} (:result (last @seen))))
+        (assert (= [#{[1 71]}] (mapv :result @first-seen)))
+        (assert (= [#{[1 71]} #{[1 72]}] (mapv :result @seen)))))
+    (d/close survivor)
+    (assert (nil? (store/listen-signal c)))))
+
 ;; Hold one callback across more commits than fit in the change window.
 ;; The writer and its peer advance independently. The slow reader must
 ;; see the net difference from its own endpoint, even on a cache hit.

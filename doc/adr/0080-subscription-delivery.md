@@ -35,6 +35,9 @@ difference from the reader's previous one.
 
 ## Waking the worker
 
+This section describes the original M67 worker. [M71](0084-listener-scheduling.md)
+keeps the store signal and shares workers across listeners.
+
 The first listener installs one promise on the [local store](../../src/javelin/store.jank).
 After publishing a new revision to its connections the writer replaces
 that promise and wakes the waiters on the old one. The signal carries
@@ -115,12 +118,13 @@ read.
 
 ## Limits and evidence
 
-This design bounds pending work. Each listener still retains query
-state, a result and one jank worker thread. A store publication wakes
-all its listening readers, including those whose results will stay
-unchanged. An expensive query or a large number of idle listeners can
-make manual refresh preferable. There is no durable cursor or replay
-of every intermediate change.
+M67 bounded pending work but kept one jank worker thread per listener.
+[Sharing workers](0084-listener-scheduling.md) bounds the active pool.
+Each listener still retains query state and a result. A store publication
+can prompt a refresh even when the answer will stay unchanged. For
+expensive queries that readers check infrequently, manual refresh can
+be cheaper. There is no durable cursor or replay of every intermediate
+change.
 
 The [delivery tests](../../test/jank/subscription_delivery.jank) hold
 one callback across 40 commits, exercise sibling connections and let

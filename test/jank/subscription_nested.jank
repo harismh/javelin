@@ -1,0 +1,101 @@
+(ns subscription-nested-checks
+  "Compare composed screen values at successive revisions with ordinary queries."
+  (:require [javelin.core :as d]
+            [javelin.subscription :as subscription]))
+
+(def schema
+  {:board/title {:db/valueType :db.type/string}
+   :board/featured {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :card/board {:db/valueType :db.type/ref}
+   :card/text {:db/valueType :db.type/string}
+   :card/assignee {:db/valueType :db.type/ref}
+   :person/name {:db/valueType :db.type/string}
+   :person/color {:db/valueType :db.type/string}})
+
+;; The same card appears via an incoming ref and an explicit list. The
+;; two components request different fields from the same person.
+(def cards [:card/text {:card/assignee [:person/name]}])
+(def featured [:db/id :card/text {:card/assignee [:person/color]}])
+(def screen [:board/title {:card/_board cards} {:board/featured featured}])
+(def form {:find [(list 'pull '?b screen) '.]
+           :in '[$ ?title] :where '[[?b :board/title ?title]]})
+(def data
+  (into [{:db/id 1 :board/title "Open" :board/featured [101 103 124]}
+         {:db/id 2 :board/title "Done"}
+         {:db/id 10 :person/name "Jo" :person/color "red"}
+         {:db/id 11 :person/name "Kai" :person/color "blue"}]
+        (for [n (range 101 125)]
+          {:db/id n :card/board 1 :card/text (str "Card " n)
+           :card/assignee (if (or (= n 101) (= n 103)) 10 11)})))
+
+(defn- check! [c sub batches]
+  (let [prior @sub from (:revision (d/db c))]
+    (doseq [tx batches] (d/transact! c tx))
+    (let [db (d/db c) expected (d/q form db "Open")
+          _ (assert (identical? prior @sub))
+          report (d/refresh! sub)]
+      (assert (= {:from from :to (:revision db) :changed? (not= prior expected)
+                  :result expected} report) (str "Mismatch at revision " (:revision db)))
+      (assert (= expected @sub))
+      @sub)))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c data)
+  (let [before (d/db c) sub (d/subscribe form c "Open")
+        peer (d/subscribe form c "Open") original @sub]
+    (assert (= original (d/q form before "Open")))
+    (let [updated (check! c sub [[[:db/add 124 :card/text "Late edit"]]])]
+      (assert (not (identical? original updated)))
+      (doseq [i (range 23)]
+        (assert (identical? (nth (:card/_board original) i)
+                            (nth (:card/_board updated) i))))
+      (assert (identical? (first (:board/featured original))
+                          (first (:board/featured updated))))
+      (assert (identical? original @peer))
+      (assert (identical? updated (:result (d/refresh! peer))))
+      (let [renamed (check! c sub [[[:db/add 10 :person/name "Joan"]]])]
+        (assert (identical? (:board/featured updated) (:board/featured renamed)))
+        (assert (identical? (second (:card/_board updated)) (second (:card/_board renamed))))
+        (assert (identical? renamed (check! c sub [[[:db/add 101 :card/text "Draft"]]
+                                                   [[:db/add 101 :card/text "Card 101"]]])))))
+    ;; Change membership and the destination in one batch, then change
+    ;; the old destination before refreshing again.
+    (check! c sub [[[:db/add 103 :card/board 2] [:db/add 103 :card/assignee 11]
+                    [:db/retract 1 :board/featured 101] [:db/add 1 :board/featured 102]]
+                   [[:db/add 10 :person/name "J"] [:db/add 11 :person/color "green"]]])
+    (check! c sub [[[:db/add 103 :card/board 1] [:db/retractEntity 124]]])
+    ;; The incoming card has no projected fields. Removing the last one
+    ;; must remove the map, and restoring a field inserts it in ID order.
+    (check! c sub [[[:db/retract 102 :card/text "Card 102"] [:db/retract 102 :card/assignee 11]]])
+    (check! c sub [[[:db/add 102 :card/text "Back"]]])
+    ;; Pull can be empty, or be attached to a different entity after a gap.
+    (check! c sub [[[:db/add 1 :board/title "Archived"]]])
+    (check! c sub [[[:db/add 2 :board/title "Open"]]])
+    (let [restored (check! c sub [[[:db/add 2 :board/title "Done"] [:db/add 1 :board/title "Open"]]])
+          edited (check! c sub [[[:db/add 103 :card/text "Edited after re-entry"]]])]
+      (assert (identical? (first (:card/_board restored)) (first (:card/_board edited)))))
+    (check! c sub [(mapv (fn [n] [:db/add n :card/text "Same"]) (range 101 124))])
+    (check! c sub (mapv (fn [i] [[:db/add 103 :card/text (str "Edit " i)]]) (range 33)))
+    (assert (= :coverage (:reason (subscription/status sub))))
+    (check! c sub [[[:db/add 103 :card/text "After coverage gap"]]])
+    (assert (= @sub (:result (d/refresh! peer))))
+    (d/close sub)
+    (d/close peer)
+    (assert (= original (d/q form before "Open")))))
+
+;; Two different siblings can project to equal values. Changing ownership
+;; updates dependencies even when the displayed values are identical.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :board/title "Open"}
+                  {:db/id 2 :board/title "Done"}
+                  {:db/id 3 :card/board 1 :card/text "Same"}
+                  {:db/id 4 :card/board 2 :card/text "Same"}])
+  (let [sub (d/subscribe form c "Open") initial @sub]
+    (check! c sub [[[:db/add 3 :card/board 2] [:db/add 4 :card/board 1]]])
+    (check! c sub [[[:db/add 3 :card/text "Invisible"]]])
+    (assert (= initial @sub))
+    (check! c sub [[[:db/add 4 :card/text "Visible"]]])
+    (assert (= [{:card/text "Visible"}] (:card/_board @sub)))
+    (d/close sub)))
+
+(println :subscription-nested-passed)

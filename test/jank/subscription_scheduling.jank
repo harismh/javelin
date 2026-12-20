@@ -1,0 +1,130 @@
+(ns subscription-scheduling-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
+
+(def schema {:order/total {:db/valueType :db.type/long}})
+(def totals '[:find ?order ?amount :where [?order :order/total ?amount]])
+(defn- write! [c value] (d/transact! c [[:db/add 1 :order/total value]]))
+(defn- await! [ready?]
+  (loop [tries 6000]
+    (when-not (ready?)
+      (assert (pos? tries) "Timed out waiting for the listener pool")
+      (cpp/usleep 10000)
+      (recur (dec tries)))))
+
+;; Registration, cancellation and writes overlap a blocked callback.
+;; A serialized queue would strand the other readers until release.
+(d/with-conn [c (d/create-conn nil schema)]
+  (write! c 0)
+  (let [slow (d/subscribe totals c) held (atom []) resume (promise)
+        busy? (atom false) reentered? (atom false)
+        reads (mapv (fn [_] [(d/subscribe totals c) (atom [])]) (range 64))
+        listen (fn [[sub reports]] (d/listen! sub #(swap! reports conj %)))
+        caught? (fn [pairs v] (every? (fn [[_ seen]] (= #{[1 v]} (:result (last @seen)))) pairs))]
+    (d/listen! slow (fn [report]
+                      (when-not (compare-and-set! busy? false true)
+                        (reset! reentered? true))
+                      (try (swap! held conj report)
+                           (await! #(realized? resume))
+                           (finally (reset! busy? false)))))
+    (try
+      (write! c 1)
+      (await! #(seq @held))
+      (doseq [pair reads] (listen pair))
+      (await! #(caught? reads 1))
+      (doseq [[sub _] (take 32 reads)] (d/close sub))
+      (dotimes [i 40] (write! c (+ 2 i)))
+      (await! #(caught? (drop 32 reads) 41))
+      (assert (every? (fn [[s seen]] (and (nil? @s) (= 1 (count @seen)))) (take 32 reads)))
+      (assert (= 1 (count @held)))
+      (finally (deliver resume true)))
+    (await! #(= #{[1 41]} (:result (last @held))))
+    (assert (not @reentered?))
+    (assert (= 2 (count @held)))
+    (assert (= #{[1 1]} (:removed (last @held))))
+    (doseq [[sub seen] (drop 32 reads)]
+      (assert (= @sub (d/q totals (d/db c))))
+      (doseq [[a b] (partition 2 1 @seen)]
+        (assert (and (= (:to a) (:from b)) (< (:from b) (:to b))
+                     (= (:result a) (:removed b)) (= (:result b) (:added b)))))
+      (d/close sub))
+    (d/close slow)
+    (assert (nil? (store/listen-signal c))))
+  ;; Retire the last listener and immediately attach a new one. A late
+  ;; wake-up from the previous pool must never claim the new cursor.
+  (dotimes [i 6]
+    (let [sub (d/subscribe totals c) seen (atom [])]
+      (d/listen! sub #(swap! seen conj %))
+      (write! c (+ 50 i))
+      (await! #(or (seq @seen) (d/closed? sub)))
+      (assert (= [#{[1 (+ 50 i)]}] (mapv :result @seen)) (subscription/status sub))
+      (d/close sub)
+      (assert (nil? (store/listen-signal c))))))
+
+;; Occupy all slots before enrolling more listeners. Cancel the first,
+;; middle and last queued tasks, then append another and publish again.
+;; A broken link can lose a surviving task or deliver a retired one.
+(d/with-conn [c (d/create-conn nil schema)]
+  (write! c 0)
+  (let [blockers (mapv (fn [_] (d/subscribe totals c)) (range 4))
+        pending (mapv (fn [_] [(d/subscribe totals c) (atom [])]) (range 6))
+        register! (fn [[s seen]] (d/listen! s #(swap! seen conj (:result %))))
+        blocked (atom 0) gate (promise)]
+    (try
+      (doseq [s blockers]
+        (d/listen! s (fn [_]
+                       (swap! blocked inc)
+                       (await! #(realized? gate)))))
+      (write! c 1)
+      (await! #(= 4 @blocked))
+      (doseq [pair (take 5 pending)] (register! pair))
+      (doseq [i [0 2 4]] (d/close (first (nth pending i))))
+      (register! (last pending))
+      (write! c 2)
+      (assert (every? (fn [[_ seen]] (empty? @seen)) pending))
+      (finally (deliver gate true)))
+    (doseq [i [1 3 5]]
+      (let [[s seen] (nth pending i)]
+        (await! #(seq @seen))
+        (assert (= [#{[1 2]}] @seen))
+        (d/close s)))
+    (doseq [i [0 2 4]]
+      (let [[s seen] (nth pending i)]
+        (assert (and (d/closed? s) (empty? @seen)))))
+    (doseq [s blockers] (d/close s))
+    (assert (nil? (store/listen-signal c)))))
+
+;; Close the last cursor while its old callback holds an answer. A fresh
+;; listener must progress before the callback of the old generation exits.
+(d/with-conn [c (d/create-conn nil schema)]
+  (write! c 0)
+  (let [old (d/subscribe totals c) entered (promise) resume (promise) exited (promise)
+        saved (atom [])]
+    (d/listen! old (fn [r]
+                     (swap! saved conj (:result r))
+                     (deliver entered true)
+                     (await! #(realized? resume))
+                     (deliver exited true)))
+    (try
+      (write! c 1)
+      (await! #(realized? entered))
+      (d/close old)
+      (assert (and (nil? @old) (nil? (store/listen-signal c))))
+      (let [new-sub (d/subscribe totals c) seen (atom [])]
+        (write! c 2)
+        (d/listen! new-sub #(swap! seen conj (:result %)))
+        (await! #(seq @seen))
+        (assert (= [#{[1 2]}] @seen))
+        (deliver resume true)
+        (await! #(realized? exited))
+        (write! c 3)
+        (await! #(= 2 (count @seen)))
+        (assert (= [#{[1 2]} #{[1 3]}] @seen))
+        (d/close new-sub))
+      (finally (deliver resume true)))
+    (assert (= [#{[1 1]}] @saved))
+    (assert (nil? (store/listen-signal c)))))
+
+(println :subscription-scheduling-passed)

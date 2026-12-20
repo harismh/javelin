@@ -57,6 +57,10 @@ again from that reader's last answer. Kai's next report contains West
 orders. Each reader keeps a private version counter, and only a change
 to the visible answer advances it.
 
+[M70](0083-detached-view-transitions.md) also lets a reader update a
+nested pull from changes to the shared view when the reader holds its
+immediate predecessor.
+
 ## Lifetime and limits
 
 The connection tracks up to 32 projections in progress alongside the

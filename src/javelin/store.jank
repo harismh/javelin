@@ -12,6 +12,7 @@
             [javelin.index :as index]
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]
+            [javelin.listener-scheduler :as scheduler]
             [javelin.row-index :as row-index]
             [javelin.search.generation :as search-generation]
             [javelin.search.snapshot :as search]
@@ -498,7 +499,7 @@
             _ (swap! published update :snapshot attach-changes state)
             _ (swap! state assoc :head-token (::change-token (meta (:snapshot @published))))
             store {:path path :handle active :members (atom []) :published published :storage storage
-                   :change-state state :notifications (atom nil)
+                   :change-state state :notifications (atom nil) :listener-pool (atom nil)
                    :store-id store-id
                    :scopes (atom 0) :writing (atom false) :vector-builder (atom nil)
                    :batch (when (and (not replica?) (get-in active [:journal :opts :wal?]))
@@ -739,6 +740,37 @@
                 (if (compare-and-set! notifications old next)
                   (deliver (:signal old) :close)
                   (recur))))))))))
+
+(defn- signal-reader [notifications]
+  (fn [] (some-> @notifications :signal)))
+
+(defn- start-enrolled! [pool release]
+  (try
+    (if (scheduler/start! pool) release (do (release) nil))
+    (catch cpp/jank.runtime.object_ref e (release) (throw e))
+    (catch :default e (release) (throw e))))
+
+(defn ^:no-doc enroll-listener!
+  "Enroll a listener in the store's bounded worker pool. Returns an
+   idempotent cancellation function."
+  [conn run]
+  (let [store (::store (meta conn))
+        slot (:listener-pool store)
+        notifications (:notifications store)]
+    (loop []
+      (when (closed? conn) (throw (ex-info "Connection is closed" {})))
+      (if-let [pool @slot]
+        (if-let [release (scheduler/enroll! pool run)]
+          (if-let [release (start-enrolled! pool release)] release
+            (do (compare-and-set! slot pool nil) (recur)))
+          (do (compare-and-set! slot pool nil) (recur)))
+        (let [release-signal (acquire-listener! conn)
+              pool (scheduler/create (signal-reader notifications) release-signal)
+              release (scheduler/enroll! pool run)]
+          (if (compare-and-set! slot nil pool)
+            (if-let [release (start-enrolled! pool release)] release
+              (do (compare-and-set! slot pool nil) (recur)))
+            (do (release) (recur))))))))
 
 (defn- publish! [store data id]
   ;; Writers and refreshes serialize here, but a committed-ID probe can

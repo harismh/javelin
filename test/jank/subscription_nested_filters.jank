@@ -1,0 +1,92 @@
+(ns subscription-nested-filter-checks
+  "Visible changes in a composed pull, including changes to unedited references."
+  (:require [javelin.core :as d]))
+
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/branch {:db/valueType :db.type/string}
+   :row/branch {:db/valueType :db.type/string}
+   :customer/name {:db/valueType :db.type/string}
+   :order/customer {:db/valueType :db.type/ref}
+   :order/total {:db/valueType :db.type/long}
+   :order/rep {:db/valueType :db.type/ref}
+   :rep/name {:db/valueType :db.type/string}
+   :db/policies
+   (into {} (for [a [:customer/name :order/customer :order/total :order/rep :rep/name]]
+              [a {:read ['?e a '_] :in '[$ ?viewer]
+                  :where '[[?viewer :user/branch ?g] [?e :row/branch ?g]]}]))})
+
+(def rows
+  [{:db/id 1 :user/id "Jo" :user/branch "East"}
+   {:db/id 2 :user/id "Kai" :user/branch "East"}
+   {:db/id 3 :user/id "Lee" :user/branch "West"}
+   {:db/id 10 :customer/name "Ada" :row/branch "East"}
+   {:db/id 11 :customer/name "Ada" :row/branch "West"}
+   {:db/id 21 :order/customer 10 :order/total 42 :order/rep 30 :row/branch "East"}
+   {:db/id 22 :order/customer 10 :order/total 75 :row/branch "East"}
+   {:db/id 23 :order/customer 11 :order/total 99 :row/branch "West"}
+   {:db/id 30 :rep/name "Rin" :row/branch "East"}])
+
+(def form
+  '[:find (pull ?c [:customer/name
+                    {:order/_customer [:order/total {:order/rep [:rep/name]}]}]) .
+    :in $ ?name :where [?c :customer/name ?name]])
+
+(defn- check! [sub handle version expected]
+  (let [previous @sub
+        report (d/refresh! sub)
+        changed? (not= previous expected)]
+    (assert (= {:from version :to (if changed? (inc version) version)
+                :changed? changed? :result expected} report))
+    (assert (= expected @sub (d/q form handle "Ada")))
+    (when-not changed? (assert (identical? previous @sub)))
+    @sub))
+
+(defn- east [rep total]
+  {:customer/name "Ada"
+   :order/_customer [(cond-> {:order/total 42} rep (assoc :order/rep {:rep/name rep}))
+                     {:order/total total}]})
+(defn- west [total] {:customer/name "Ada" :order/_customer [{:order/total total}]})
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c rows)
+  (let [handle #(d/filter c {:principal [:user/id %]})
+        jo (handle "Jo") kai (handle "Kai") lee (handle "Lee")
+        a (d/subscribe form jo "Ada") b (d/subscribe form kai "Ada")
+        w (d/subscribe form lee "Ada") saved @a]
+    (assert (= saved @b (east "Rin" 75)))
+    (assert (= (west 99) @w))
+    (d/transact! c [[:db/add 30 :rep/name "Ira"]])
+    (let [current (check! a jo 0 (east "Ira" 75))]
+      (assert (identical? (second (:order/_customer saved))
+                          (second (:order/_customer current)))))
+    ;; Reference pruning changes the card even though only its target moved.
+    (d/transact! c [[:db/add 30 :row/branch "West"]])
+    (check! a jo 1 (east nil 75))
+    (d/transact! c [[:db/add 30 :rep/name "Hidden"] [:db/add 23 :order/total 88]])
+    (check! a jo 2 (east nil 75))
+    (check! w lee 0 (west 88))
+    ;; Advance Kai directly from the initial result to Jo's current view.
+    (check! b kai 0 (east nil 75))
+    (d/transact! c [[:db/add 30 :row/branch "East"] [:db/add 30 :rep/name "Bo"]])
+    (check! a jo 2 (east "Bo" 75))
+    ;; Read through the same handle in between refreshes. A transition
+    ;; from this intermediate view cannot be applied to the older cursor.
+    (d/transact! c [[:db/add 22 :order/total 80]])
+    (assert (= (east "Bo" 80) (d/q form jo "Ada")))
+    (d/transact! c [[:db/add 30 :rep/name "Kim"]])
+    (check! a jo 3 (east "Kim" 80))
+    (d/transact! c [[:db/add 1 :user/branch "West"] [:db/add 22 :order/total 90]])
+    (check! a jo 4 (west 88))
+    (check! b kai 1 (east "Kim" 90))
+    (d/transact! c [[:db/retract 1 :user/branch "West"]])
+    (check! a jo 5 nil)
+    (d/transact! c [[:db/add 1 :user/branch "East"]])
+    (check! a jo 6 (east "Kim" 90))
+    (dotimes [i 33] (d/transact! c [[:db/add 22 :order/total (+ 100 i)]]))
+    (check! a jo 7 (east "Kim" 132))
+    (doseq [h [jo kai lee]] (d/close h))
+    (assert (every? d/closed? [a b w]))
+    (assert (= saved (east "Rin" 75)))))
+
+(println :subscription-nested-filters-passed)

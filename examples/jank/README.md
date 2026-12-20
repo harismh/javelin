@@ -195,23 +195,41 @@ definition gives the same `customer-card` as the example above.
   {:find [(list 'pull '?c card-fields) '.]
    :in '[$ ?name]
    :where '[[?c :customer/name ?name]]})
+
+(defn watch-card! [conn customer-name show!]
+  (let [card (d/subscribe customer-card conn customer-name)]
+    (show! @card)
+    (d/listen! card (fn [report] (show! (:result report))))))
 ```
 
-Bind `sub` to `(d/subscribe customer-card c "Jo")`. The screen reads a
-single immutable value. Render `@sub` first, then the `:result` of each
-[listener report](#listening-for-changes). A changed order can still
-require projecting the whole card, including its other orders. For
-large lists, a query with one root per item can reuse unchanged items.
+`(watch-card! c "Jo" show!)` sends the initial card to `show!` and
+returns a subscription. Each [listener report](#listening-for-changes)
+supplies the next complete card. Later calls run on a background worker,
+so `show!` can queue a redraw on the UI thread. Call `d/close` on the
+subscription when the screen closes. Include `:db/id` in `order-fields`
+if the renderer uses entity IDs as keys.
+
+On an eligible [nested pull](../../doc/adr/0082-nested-pull-sharing.md),
+a price edit replaces the changed order and the path to the card.
+The other orders keep their object identity. The subscription tracks
+IDs internally even when a component only requests prices. Moving
+an order can require rebuilding the list in its new order. A callback
+always receives the complete current card, including `nil` if the
+customer is no longer visible.
 
 [Incremental refresh](../../doc/adr/0076-incremental-pull-projections.md)
 works with literal pull patterns over supported positive queries. A
 result can have one row per root entity, including nested collections
 of related entities. If the query orders rows, it must order by that
 root ID alone to use this optimization. A scalar can have at most one
-matching root. Other queries continue to run through `d/q`. With a
-[live policy filter](#authorized-reads), the subscription evaluates
-the query on the authorized view and sends a replacement only when
-the visible result changes.
+matching root. Other queries continue to run through `d/q`.
+
+With a [live policy filter](#authorized-reads), the subscription can
+also reuse children when it can trace the change from the reader's
+[previous visible rows](../../doc/adr/0083-detached-view-transitions.md).
+If a grant changes or the reader skips a view, the subscription can
+rebuild from the current authorized data. The reader receives a
+replacement only when the visible result changes.
 
 #### Subscription lifetime and sharing
 
@@ -258,7 +276,10 @@ The listener owns the cursor until close. A second listener or a manual
 `d/refresh!` on that handle throws. Use a separate subscription for a
 second reader.
 
-Callbacks run one at a time on a background thread for each listener.
+Each local store shares [four background workers](../../doc/adr/0084-listener-scheduling.md)
+across its listeners. A listener runs one callback at a time. Keep
+callbacks short. If all four block, further deliveries wait for a slot.
+
 If the callback is busy while the total changes from 60 to 65 to 70,
 its next report can go straight from 60 to 70. A callback can transact
 or call `d/close`. Closing cancels pending work and clears `@orders`.
@@ -269,7 +290,7 @@ callback when your application needs to handle them and keep listening.
 Use this for live displays that can skip intermediate commits. Use
 manual refresh for occasional reads or when another process writes
 the database. The [delivery design](../../doc/adr/0080-subscription-delivery.md)
-describes local wakeups, thread costs and cancellation.
+describes local wakeups and cancellation.
 
 ### Authorized reads
 

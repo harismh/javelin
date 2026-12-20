@@ -754,6 +754,85 @@ over 50 writes. Some slow writes coincided with garbage collection.
 These measurements leave the short-run difference unresolved. M68
 keeps the writer unchanged.
 
+### One root with many children
+
+[M69](subscriptions/M69/README.md) follows one nested pull. One child
+near the end of the list changes, then another near the middle. The
+second child moves away and back. A bulk edit ends each cycle. Each
+result is checked against the expected value and a fresh `d/q`. The table gives **M68
+followed by M69**, in milliseconds. Setup and individual refreshes are
+medians. The last column includes writes and manual refreshes across
+four measured cycles per run at the two smaller sizes and three at
+10,000 children.
+
+| Children | Subscribe | Edit near end | Move out | Bulk edit | Mixed total |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.88 → 1.12 | 0.87 → 0.045 | 0.80 → 0.12 | 1.46 → 0.87 | 34.3 → 13.7 |
+| 1,000 | 9.58 → 12.92 | 12.36 → 0.071 | 11.58 → 3.32 | 22.12 → 15.66 | 357 → 159 |
+| 10,000 | 239 → 905 | 276 → 0.092 | 294 → 330 | 268 → 447 | 4,714 → 4,479 |
+
+At 10,000 children, the edit near the end reused 9,999 child maps.
+Median allocation during that refresh fell from 1.04 GiB to 82 KiB. The extra
+indexes cost memory at startup. In one paired memory run with 10,000
+children, the active heap grew from 114.6 to 132.0 MiB. Keeping eight
+earlier answers brought those totals to 137.9 and 132.2 MiB. Peak
+physical footprint was 245.3 and 260.2 MiB respectively.
+
+### Nested pulls through a policy filter
+
+[M70](subscriptions/M70/README.md) follows the same kind of screen
+through a live `d/filter`. The reader can see one group. A change in
+another group leaves the answer and its private version untouched.
+Transferring a child across the boundary changes which children appear.
+
+Each cell shows **M69 followed by M70**, in milliseconds. Individual
+columns measure median manual refresh time. The total includes writes
+and refreshes for three cycles of nine changes at 100 and 1,000 visible
+children and two cycles at 10,000. The largest case has two paired runs.
+
+| Visible children | Visible edit | Hidden edit | Transfer out | Restore access | Mixed total |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.93 → 0.17 | 0.93 → 0.11 | 0.92 → 0.24 | 3.47 → 3.85 | 47.9 → 38.4 |
+| 1,000 | 14.49 → 0.23 | 13.85 → 0.14 | 13.70 → 1.67 | 36.57 → 38.16 | 585 → 357 |
+| 10,000 | 805 → 0.31 | 721 → 0.16 | 744 → 397 | 862 → 1,004 | 13,839 → 8,140 |
+
+With automatic delivery at 1,000 children, median time from the start
+of a visible edit to the callback fell from 14.34 to 0.43 ms. Restoring
+access took longer, as did bulk edits. In the 10,000-child memory pair,
+peak physical footprint rose from 283 to 386 MiB. The processes also
+started with different heap sizes before subscribing, so this pair
+cannot isolate how much memory the extra indexes cost.
+
+### Delivering a change to many listeners
+
+[M71](subscriptions/M71/README.md) shares four workers and one waiter
+per active store. Each listener subscribes to the same eight-row query.
+The writer waits for every callback before starting the next write.
+The table shows median time in milliseconds from write start to the
+last callback, alongside the time for the write itself to return.
+
+| Listeners | Last callback, M70 | Last callback, M71 | Write, M70 | Write, M71 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.090 | 0.163 | 0.036 | 0.052 |
+| 4 | 0.163 | 0.203 | 0.043 | 0.043 |
+| 32 | 1.593 | 0.865 | 0.080 | 0.053 |
+| 64 | 3.441 | 2.061 | 0.121 | 0.078 |
+| 512 | — | 13.763 | — | 0.109 |
+| 2,048 | — | 57.358 | — | 0.116 |
+
+Two runs per version measured 23 writes each through 64 listeners.
+M70 used one thread per listener, so only M71 ran the two larger cases,
+with seven measured writes per run. At 2,048 listeners an earlier
+M71 queue took 447 ms to reach the last callback. The [final queue](../doc/adr/0084-listener-scheduling.md)
+keeps the first and last IDs and updates only neighboring links on removal.
+
+In separate bursts of 16 and 128 writes, one callback waited while all
+2,047 peers reached the final revision. That reader saw just two reports
+in each burst, including the one after release. With 2,048 idle listeners
+the process used 19 threads, returning to 14 on close. Peak physical
+footprint was 85.8 MiB in that single run. Each listener still needs its
+own cursor and a reference to its answer.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

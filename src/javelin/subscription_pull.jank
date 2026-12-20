@@ -1,0 +1,195 @@
+(ns javelin.subscription-pull
+  "Immutable, indexed pull trees for a single subscription root."
+  (:require [clojure.set :as set]
+            [javelin.pull :as pull]))
+
+(defn- decline! [] (throw (ex-info "Unsupported pull tree" {::decline true})))
+(defn- dense! [] (throw (ex-info "Pull tree discovery exceeds budget" {::dense true})))
+
+(defn- compile-node [schema pattern path routes]
+  (when-not (vector? pattern) (decline!))
+  (let [pairs (vec (mapcat (fn [selector]
+                             (cond
+                               (keyword? selector) [[selector nil]]
+                               (and (map? selector) (= 1 (count selector))) (seq selector)
+                               :else (decline!))) pattern))
+        attrs (mapv first pairs)]
+    (when-not (= (count attrs) (count (set attrs))) (decline!))
+    (reduce
+      (fn [[node routes] [attr nested]]
+        (when-not (keyword? attr) (decline!))
+        (if (= attr :db/id)
+          (do (when nested (decline!)) [(update node :flat conj attr) routes])
+          (let [reverse (pull/reverse-attr attr)
+                a (or reverse attr)
+                spec (get schema a)
+                ref? (= :db.type/ref (:db/valueType spec))
+                direction (if reverse :reverse :forward)]
+            (when-not (and spec (or (not (or reverse nested)) ref?)
+                           (not (and ref? (:db/noindex spec))))
+              (decline!))
+            (let [routes (update routes a (fnil conj []) [path attr direction])]
+              (if nested
+                (let [[child routes] (compile-node schema nested (conj path [attr a direction]) routes)]
+                  [(assoc-in node [:children attr]
+                     {:attr a :direction direction
+                      :many? (or (some? reverse) (= :db.cardinality/many (:db/cardinality spec)))
+                      :node child}) routes])
+                [(update node :flat conj attr) routes])))))
+      [{:flat [] :children {}} routes] pairs)))
+
+(defn- child-ids [db eid {:keys [attr direction]}]
+  (if (= direction :reverse)
+    (get-in db [:ave attr eid] #{})
+    (get-in db [:entities eid attr] #{})))
+
+(defn- edge-value [many? ids nodes]
+  (if many?
+    (let [[values positions]
+          (reduce (fn [[values positions] id]
+                    (if-let [v (:value (get nodes id))]
+                      [(conj values v) (assoc positions id (count values))]
+                      [values positions])) [[] {}] ids)]
+      {:value (when (seq values) values) :positions positions})
+    {:value (when-let [id (first ids)] (:value (get nodes id))) :positions {}}))
+
+(declare build-node)
+
+(defn- build-edge [db spec ids pull-fn prior]
+  (let [nodes (reduce (fn [out id]
+                        (assoc out id (or (get (:nodes prior) id)
+                                          (build-node db id (:node spec) pull-fn))))
+                      {} ids)]
+    (merge {:ids ids :nodes nodes} (edge-value (:many? spec) ids nodes))))
+
+(defn- put-value [value attr v]
+  (let [m (if (nil? v) (dissoc (or value {}) attr) (assoc (or value {}) attr v))]
+    (when (seq m) m)))
+
+(defn- build-node [db eid {:keys [flat children]} pull-fn]
+  (let [flat-value (when (seq flat) (pull-fn db flat eid))
+        [value edges]
+        (reduce-kv
+          (fn [[value edges] attr spec]
+            (let [ids (vec (sort (child-ids db eid spec)))
+                  edge (build-edge db spec ids pull-fn nil)]
+              [(put-value value attr (:value edge)) (assoc edges attr edge)]))
+          [flat-value {}] children)]
+    {:value value :edges edges}))
+
+(defn prepare
+  "Prepare only literal, indexed pull trees. Nodes retain projected values and
+   child positions, never a database or prior tree."
+  [db pattern eid pull-fn]
+  (try
+    (let [[node routes] (compile-node (:schema db) pattern [] {})]
+      {:plan node :routes routes :root eid :node (build-node db eid node pull-fn)})
+    (catch cpp/jank.runtime.object_ref e
+      (if (::decline (ex-data e)) nil (throw e)))))
+
+(defn- replace-child [node spec attr id child shape-changed]
+  (let [edge (get-in node [:edges attr])
+        old (get-in edge [:nodes id])]
+    (if (identical? old child) node
+      (let [nodes (assoc (:nodes edge) id child)
+            old-value (:value old)
+            new-value (:value child)
+            _ (when (not= (nil? old-value) (nil? new-value)) (vreset! shape-changed true))
+            next-edge
+            (cond
+              (and old-value new-value (:many? spec))
+              (assoc edge :nodes nodes :value
+                     (assoc (:value edge) (get (:positions edge) id) new-value))
+              (and (nil? old-value) (nil? new-value)) (assoc edge :nodes nodes)
+              :else (merge (assoc edge :nodes nodes)
+                           (edge-value (:many? spec) (:ids edge) nodes)))
+            value (if (identical? old-value new-value) (:value node)
+                    (put-value (:value node) attr (:value next-edge)))]
+        (assoc node :value value :edges (assoc (:edges node) attr next-edge))))))
+
+(defn- patch-node [node plan eid path attr db pull-fn shape-changed]
+  (if (seq path)
+    (let [[edge-attr child-id] (first path)
+          spec (get (:children plan) edge-attr)
+          child (get-in node [:edges edge-attr :nodes child-id])]
+      (if (and spec child)
+        (replace-child node spec edge-attr child-id
+          (patch-node child (:node spec) child-id (rest path) attr db pull-fn shape-changed)
+          shape-changed)
+        node))
+    (if-let [spec (get (:children plan) attr)]
+      (let [edge (get-in node [:edges attr])
+            ids (vec (sort (child-ids db eid spec)))]
+        (if (= ids (:ids edge)) node
+          (let [_ (vreset! shape-changed true)
+                next-edge (build-edge db spec ids pull-fn edge)
+                value (if (= (:value edge) (:value next-edge)) (:value node)
+                        (put-value (:value node) attr (:value next-edge)))]
+            (assoc node :value value
+                        :edges (assoc (:edges node) attr next-edge)))))
+      (let [v (get (pull-fn db [attr] eid) attr)
+            before (get (:value node) attr)]
+        (if (= before v) node
+          (assoc node :value (put-value (:value node) attr v)))))))
+
+(defn- spend! [budget]
+  (when (neg? (vswap! budget dec)) (dense!)))
+
+(defn- walk-paths [db root steps id suffix budget]
+  (spend! budget)
+  (if (empty? steps)
+    (when (= root id) [suffix])
+    (let [[attr a direction] (first steps)
+          parents (if (= direction :forward)
+                    (get-in db [:ave a id] #{})
+                    (get-in db [:entities id a] #{}))]
+      (reduce (fn [out parent]
+                (into out (walk-paths db root (rest steps) parent
+                                      (cons [attr id] suffix) budget)))
+              [] parents))))
+
+(defn- paths-to-root [db root path eid budget]
+  (walk-paths db root (reverse path) eid '() budget))
+
+(defn advance
+  "Patch a single root using complete committed summaries. Returns nil when
+   discovery is dense; callers then render from the new snapshot."
+  [tree before db entries pull-fn]
+  (try
+    (let [{:keys [plan routes root node]} tree
+          budget (volatile! 8192)
+          shape-changed (volatile! false)
+          events
+          (reduce
+            (fn [out {:keys [ids attributes]}]
+              (reduce
+                (fn [out a]
+                  (reduce
+                    (fn [out e]
+                      (reduce
+                        (fn [out [path attr direction]]
+                          (let [targets (if (= direction :reverse)
+                                          (set/union (get-in before [:entities e a] #{})
+                                                     (get-in db [:entities e a] #{}))
+                                          [e])]
+                            (reduce
+                              (fn [out target]
+                                (spend! budget)
+                                (reduce (fn [out p] (conj out [(vec p) attr target]))
+                                        out (paths-to-root db root path target budget)))
+                              out targets)))
+                        out (get routes a)))
+                    out ids))
+                out (filter #(contains? routes %) attributes)))
+            #{} entries)
+          next-node (reduce (fn [n [path attr target]]
+                              (patch-node n plan root path attr db pull-fn shape-changed))
+                            node (sort-by #(count (first %)) events))
+          old-value (:value node)
+          next-value (:value next-node)
+          changed? (and (not (identical? old-value next-value))
+                        (or (not @shape-changed) (not= old-value next-value)))
+          next-node (if changed? next-node (assoc next-node :value old-value))]
+      {:tree (assoc tree :node next-node) :changed? (boolean changed?)})
+    (catch cpp/jank.runtime.object_ref e
+      (if (::dense (ex-data e)) nil (throw e)))))

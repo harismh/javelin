@@ -1,0 +1,162 @@
+(ns javelin.listener-scheduler
+  "Bounded worker slots for a group of local subscription listeners.")
+
+(def ^:private worker-count 4)
+
+(defn create
+  "Create a pool over an internal generation signal and its release function.
+   The caller installs the pool in the store before starting it."
+  [signal-at release]
+  {:signal-at signal-at :initial-signal (atom (signal-at)) :release release
+   :startup (promise)
+   :state (atom {:listeners {} :ready {} :head nil :tail nil :running {}
+                 :generation 0 :wake (promise) :started? false :closed? false})})
+
+(defn closed? [pool] (:closed? @(:state pool)))
+
+(defn- enqueue [s id]
+  (if (or (contains? (:ready s) id) (contains? (:running s) id)) s
+    (let [tail (:tail s)]
+      (cond-> (-> s (assoc-in [:ready id] {:prev tail :next nil}) (assoc :tail id))
+        tail (assoc-in [:ready tail :next] id)
+        (nil? tail) (assoc :head id)))))
+
+(defn- dequeue [s id]
+  (if-let [{:keys [prev next]} (get-in s [:ready id])]
+    (cond-> (update s :ready dissoc id)
+      prev (assoc-in [:ready prev :next] next)
+      (nil? prev) (assoc :head next)
+      next (assoc-in [:ready next :prev] prev)
+      (nil? next) (assoc :tail prev))
+    s))
+
+(defn- wake [s] (assoc s :wake (promise)))
+
+(defn- dispatch! [pool]
+  (let [state (:state pool)]
+    (loop []
+      (let [old @state]
+        (when-not (:closed? old)
+          (let [next (-> (reduce enqueue old (keys (:listeners old)))
+                         (update :generation inc) wake)]
+            (if (compare-and-set! state old next)
+              (deliver (:wake old) true)
+              (recur))))))))
+
+(defn- dispatch-loop! [pool initial]
+  (loop [signal initial]
+    ;; Capture the next generation before dispatching. A commit during
+    ;; dispatch then wakes the next iteration rather than being lost.
+    (when (and signal (not (closed? pool)))
+      @signal
+      (when-not (closed? pool)
+        (let [next ((:signal-at pool))]
+          (dispatch! pool)
+          (recur next))))))
+
+(defn- claim! [pool]
+  (let [state (:state pool)]
+    (loop []
+      (let [old @state]
+        (cond
+          (:closed? old) nil
+          (nil? (:head old)) [:wait (:wake old)]
+          :else
+          (let [id (:head old)
+                run (get-in old [:listeners id])
+                next (assoc-in (dequeue old id) [:running id] (:generation old))]
+            (if (compare-and-set! state old next)
+              [:run id run]
+              (recur))))))))
+
+(defn- finish! [pool id]
+  (let [state (:state pool)]
+    (loop []
+      (let [old @state
+            generation (get-in old [:running id])
+            next (update old :running dissoc id)
+            retry? (and (not (:closed? old)) (contains? (:listeners old) id)
+                        (not= generation (:generation old)))
+            next (if retry? (wake (enqueue next id)) next)]
+        (if (compare-and-set! state old next)
+          (when retry? (deliver (:wake old) true))
+          (recur))))))
+
+(defn- work-loop! [pool]
+  (loop []
+    (when-let [[kind a b] (claim! pool)]
+      (if (= kind :wait)
+        @a
+        (do
+          (try
+            (b)
+            (catch cpp/jank.runtime.object_ref _ nil)
+            (catch :default _ nil))
+          (finish! pool a)))
+      (recur))))
+
+(defn- stop! [pool]
+  (let [state (:state pool)]
+    (loop []
+      (let [old @state]
+        (when-not (:closed? old)
+          (if (compare-and-set! state old
+                (assoc old :closed? true :listeners {} :ready {} :head nil :tail nil :running {}))
+            (do (deliver (:wake old) true) ((:release pool)))
+            (recur)))))))
+
+(defn start!
+  "Start a fixed number of workers and one generation waiter. Concurrent
+   registrations wait only for thread creation, never for listener work."
+  [pool]
+  (let [state (:state pool)]
+    (loop []
+      (let [old @state]
+        (cond
+          (:closed? old) false
+          (:started? old) @(:startup pool)
+          (compare-and-set! state old (assoc old :started? true))
+          (try
+            (let [initial @(:initial-signal pool)]
+              (reset! (:initial-signal pool) nil)
+              (future (dispatch-loop! pool initial))
+              (dotimes [_ worker-count] (future (work-loop! pool)))
+              (deliver (:startup pool) true)
+              true)
+            (catch cpp/jank.runtime.object_ref e
+              (stop! pool)
+              (deliver (:startup pool) false)
+              (throw e))
+            (catch :default e
+              (stop! pool)
+              (deliver (:startup pool) false)
+              (throw e)))
+          :else (recur))))))
+
+(defn- remove! [pool id]
+  (let [state (:state pool)]
+    (loop []
+      (let [old @state]
+        (when (contains? (:listeners old) id)
+          (let [next (dequeue (update old :listeners dissoc id) id)
+                last? (empty? (:listeners next))
+                next (if last? (assoc next :closed? true :ready {} :head nil :tail nil :running {}) next)]
+            (if (compare-and-set! state old next)
+              (when last?
+                (deliver (:wake old) true)
+                ((:release pool)))
+              (recur))))))))
+
+(defn enroll!
+  "Register one non-overlapping task. Returns an idempotent cancellation
+   function, or nil if this pool retired before registration."
+  [pool run]
+  (let [state (:state pool) id (gensym "listener")]
+    (loop []
+      (let [old @state]
+        (when-not (:closed? old)
+          (let [next (-> old (assoc-in [:listeners id] run) (enqueue id) wake)]
+            (if (compare-and-set! state old next)
+              (do (deliver (:wake old) true)
+                  (fn [] (remove! pool id)))
+              (recur))))))))

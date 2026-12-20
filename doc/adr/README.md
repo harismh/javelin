@@ -98,6 +98,9 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M66 | [0079 · Share immutable subscription results](0079-shared-subscriptions.md) | 0060, 0061, 0075, 0076, 0078 |
 | M67 | [0080 · Deliver changed subscription results](0080-subscription-delivery.md) | 0060, 0063, 0075, 0079 |
 | M68 | [0081 · Share policy projections during delivery](0081-shared-policy-projections.md) | 0061, 0063, 0079, 0080 |
+| M69 | [0082 · Reuse unchanged children in a nested pull](0082-nested-pull-sharing.md) | 0063, 0076, 0079 |
+| M70 | [0083 · Maintain pulls on authorized views](0083-detached-view-transitions.md) | 0060, 0061, 0076, 0081, 0082 |
+| M71 | [0084 · Share delivery workers across listeners](0084-listener-scheduling.md) | 0079, 0080, 0081 |
 
 ## Reviewing a proposal
 

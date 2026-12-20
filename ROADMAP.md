@@ -130,6 +130,9 @@ M65 [uses indexed joins during rebuilds](#m65-indexed-joins-for-subscription-reb
 M66 [shares immutable subscription results](#m66-share-immutable-subscription-results) across readers of the same authorized snapshot.
 M67 [delivers subscription changes](#m67-deliver-subscription-changes) to a listener as the store publishes new revisions.
 M68 [shares policy projections](#m68-share-policy-projections-during-delivery) when several listeners need the same authorized snapshot.
+M69 [updates a nested pull](#m69-reuse-unchanged-children-in-a-nested-pull) when a child of a single root changes.
+M70 [updates a pull through a live filter](#m70-maintain-pulls-on-authorized-views) using only changes visible to the reader.
+M71 [shares delivery workers](#m71-share-delivery-workers-across-listeners) across listeners on a local store.
 
 ## M0 Measure contention
 
@@ -1494,6 +1497,46 @@ revision being read. Let one worker build the visible rows and indexes
 for matching readers. Keep the [final revision check](doc/adr/0081-shared-policy-projections.md)
 and delivery cursor private to each reader. The [measurements](benchmarks/subscriptions/M68/README.md)
 also revisit the cost of large writes with no listeners attached.
+
+## M69 Reuse unchanged children in a nested pull
+
+An order can appear twice on a screen, once in a customer's order list
+and again in a list of featured orders. Each list can select different
+fields. Keep one [composed query](examples/jank/README.md#a-composed-pull-for-a-screen)
+and one immutable answer for the screen.
+
+For an eligible scalar pull, track which child occupies each position
+in a list. Follow changes through the [pull pattern](doc/adr/0082-nested-pull-sharing.md)
+and copy the affected paths. Check that moving a child updates future
+dependencies even when the displayed values happen to be equal. Measure
+[leaf edits and membership changes](benchmarks/subscriptions/M69/README.md)
+separately.
+
+## M70 Maintain pulls on authorized views
+
+An order can stay on the screen while the sales rep's name
+disappears. The rep moved to another branch, and the reader can
+no longer see the target of the reference.
+
+Carry a [summary of the visible changes](doc/adr/0083-detached-view-transitions.md)
+from one filtered view to the next. Apply it only to a subscription
+that holds its exact predecessor. Rebuild on an access change or a gap.
+Compare [visible edits, hidden writes and transfers](benchmarks/subscriptions/M70/README.md)
+and check each reader's private version against its own last answer.
+
+## M71 Share delivery workers across listeners
+
+A store with thousands of open screens needs to remember each screen's
+last answer. It can [share the threads](doc/adr/0084-listener-scheduling.md)
+that refresh those answers. Keep queries and callbacks off the writer.
+Let a slow reader catch up from its own last result without accumulating
+one task per commit.
+
+Check that other readers advance during a blocked callback and that
+closing a connection leaves listeners on sibling connections running.
+Measure [delivery, writer latency and idle cost](benchmarks/subscriptions/M71/README.md)
+as the listener count grows. Verify that the last close releases the
+workers and that a new listener can start immediately.
 
 ## How to evaluate a change
 

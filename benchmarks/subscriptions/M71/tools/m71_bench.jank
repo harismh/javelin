@@ -1,0 +1,195 @@
+(ns m71-bench
+  "Bounded listener delivery, blocked callback, thread release and restart."
+  (:include "unistd.h" "libproc.h" "sys/proc_info.h")
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m67-bench :as m67]))
+
+(cpp/raw "
+namespace m71_threads {
+inline int count() {
+  proc_taskinfo info{};
+  int size = proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &info, sizeof(info));
+  return size == sizeof(info) ? info.pti_threadnum : -1;
+}
+}")
+(def posts 8)
+(defn await! [predicate phase]
+  (let [deadline (+ (base/nanos) 120000000000)]
+    (loop []
+      (if (predicate) true
+        (do (when (> (base/nanos) deadline) (throw (ex-info "Delivery timeout" {:phase phase})))
+            (cpp/usleep 100) (recur))))))
+
+(defn answer [model]
+  (into #{} (map (fn [[e attrs]] [e (:post/value attrs)])) model))
+
+(defn start-reader! [conn reader want total hook]
+  (let [events (atom [])
+        [op setup] (base/timed #(d/subscribe m67/burst-form conn))
+        callback (fn [report]
+                   (m67/capture! events report)
+                   (swap! total inc)
+                   (hook reader report events))
+        [registered listen] (base/timed #(d/listen! op callback))]
+    (base/check! true (identical? registered op) [:registration reader])
+    (base/check! want @op [:initial reader])
+    {:reader reader :op op :events events :setup-ns setup :listen-ns listen}))
+
+(defn no-hook [_ _ _] nil)
+
+(defn start-readers! [conn count-readers model total hook]
+  (let [want (answer model) t0 (base/nanos)
+        readers (mapv #(start-reader! conn % want total hook) (range count-readers))]
+    (base/emit! {:stage :startup :readers count-readers :wall-ns (- (base/nanos) t0)
+                 :setup-ns (reduce + 0 (map :setup-ns readers)) :listen-ns (reduce + 0 (map :listen-ns readers))})
+    readers))
+
+(defn settle-threads! [baseline phase]
+  (let [deadline (+ (base/nanos) 5000000000)]
+    (loop []
+      (when (and (> (long (cpp/m71_threads.count)) baseline) (< (base/nanos) deadline))
+        (cpp/usleep 10000) (recur))))
+  (m67/threads! phase))
+
+(defn callbacks-stats [latencies]
+  (if (empty? latencies) {:first 0 :median 0 :p99 0 :last 0}
+    (let [xs (vec (sort latencies)) n (count xs) middle (quot n 2)]
+      {:first (first xs) :median (if (odd? n) (nth xs middle) (quot (+ (nth xs (dec middle)) (nth xs middle)) 2))
+       :p99 (nth xs (dec (quot (+ (* 99 n) 99) 100))) :last (peek xs)})))
+
+(defn aligned-write! [conn model readers total step]
+  (let [plan (m67/prepare-write conn model [[:db/add 10000 :post/value (+ 100000 (inc step))]])
+        old (answer model) want (answer (:after plan))
+        expected-count (* (inc step) (count readers))
+        commit (m67/commit! plan)
+        _ (await! #(>= @total expected-count) [:aligned step])
+        report (m62/answer-report :union old want (:from plan) (:to commit))
+        latencies (mapv (fn [r]
+                          (let [events @(:events r)]
+                            (base/check! 1 (count events) [:callback-count step (:reader r)])
+                            (base/check! report (:report (first events)) [:report step (:reader r)])
+                            (base/check! want @(:op r) [:answer step (:reader r)])
+                            (reset! (:events r) [])
+                            (- (:at (first events)) (:start commit)))) readers)
+        {:keys [first median p99 last]} (callbacks-stats latencies)
+        write-ns (- (:finish commit) (:start commit))]
+    (base/check! expected-count @total [:delivery-total step])
+    (m67/check-write! plan commit step :aligned)
+    (base/emit! {:stage :step :step step :scored? (pos? step) :callbacks (count readers) :write-ns write-ns
+                 :first-answer-ns first :median-answer-ns median :p99-answer-ns p99 :last-answer-ns last
+                 :service-ns (max write-ns last)})
+    (:after plan)))
+
+(defn close-readers! [conn model readers total baseline]
+  (let [before @total t0 (base/nanos)]
+    (doseq [r readers]
+      (d/close (:op r))
+      (base/check! true (d/closed? (:op r)) [:closed (:reader r)])
+      (base/check! nil @(:op r) [:cleared (:reader r)]))
+    (base/emit! {:stage :close :readers (count readers) :close-ns (- (base/nanos) t0)})
+    (settle-threads! baseline :closed)
+    (let [plan (m67/prepare-write conn model [[:db/add 10000 :post/value (inc (get-in model [10000 :post/value]))]])
+          commit (m67/commit! plan)]
+      (m67/check-write! plan commit -1 :after-close)
+      (base/check! before @total :no-callback-after-close)
+      (base/emit! {:stage :cancel-check :callbacks-before before :callbacks-after @total})
+      (let [s (m62/history! conn :closed (dec (:revision (d/db conn))))]
+        (base/check! 0 (:bytes s) :released-history)
+        (base/check! false (:exact? s) :released-exact))
+      (:after plan))))
+
+(defn aligned! [conn model count-readers steps baseline]
+  (let [total (atom 0) readers (start-readers! conn count-readers model total no-hook)]
+    (cpp/usleep 10000)
+    (m67/threads! :active)
+    (let [final (reduce (fn [model i] (aligned-write! conn model readers total i)) model (range steps))]
+      (close-readers! conn final readers total baseline))))
+
+(defn blocked! [conn model count-readers steps baseline]
+  (let [initial (answer model) revision (:revision (d/db conn)) target (+ revision steps)
+        entered (promise) gate (promise) total (atom 0) peer-final (atom 0)
+        hook (fn [reader report events]
+               (if (zero? reader)
+                 (when (= 1 (count @events))
+                   (deliver entered true)
+                   (await! #(realized? gate) :release-blocked))
+                 (when (= target (:to report)) (swap! peer-final inc))))
+        readers (start-readers! conn count-readers model total hook)]
+    (m67/threads! :active)
+    (try
+      (let [first-task (future (m67/burst-write! conn model 1))
+            _ (await! #(realized? first-task) :first-writer)
+            [after-first first-commit] @first-task
+            _ (await! #(realized? entered) :blocked-entered)
+            writing (future (m67/burst-writes! conn after-first steps))
+            _ (await! #(realized? writing) :writer-while-blocked)
+            {:keys [model last write-ns]} @writing
+            _ (await! #(>= @peer-final (dec count-readers)) :peer-progress)
+            peer-last (apply max (map #(get (peek @(:events %)) :at) (rest readers)))
+            before-release (count @(:events (first readers)))
+            _ (base/check! 1 before-release :blocked-count)
+            _ (base/check! (dec count-readers) @peer-final :peer-count)
+            _ (base/check! :delivering (:listener-phase (sub/status (:op (first readers)))) :blocked-phase)
+            released (base/nanos)
+            _ (deliver gate true)
+            _ (await! #(= target (get-in (peek @(:events (first readers))) [:report :to])) :blocked-final)
+            validated (mapv #(assoc % :operation (:op %)) readers)
+            final-ats (m67/check-burst-reports! validated initial revision target (:finish last) (:start first-commit))
+            last-at (apply max final-ats)]
+        (base/check! 2 (count @(:events (first readers))) :blocked-coalesced)
+        (base/emit! {:stage :burst :writes steps :from revision :to target :blocked-before before-release
+                     :blocked-callbacks (count @(:events (first readers))) :peer-final-before @peer-final
+                     :callback-total @total :write-total-ns (+ write-ns (- (:finish first-commit) (:start first-commit)))
+                     :burst-window-ns (- (:finish last) (:start first-commit))
+                     :first-write-to-last-ns (- last-at (:start first-commit))
+                     :peer-final-lag-ns (max 0 (- peer-last (:finish last)))
+                     :release-to-last-ns (max 0 (- last-at released))})
+        (close-readers! conn model readers total baseline))
+      (finally (deliver gate true)))))
+
+(defn idle! [conn model count-readers baseline protocol]
+  (let [counter (atom 0) readers (start-readers! conn count-readers model counter no-hook)]
+    (cpp/usleep 10000)
+    (base/check! 0 @counter :idle-callbacks)
+    (m67/threads! :active)
+    (m62/checkpoint! protocol :active :active-gc)
+    (let [after (close-readers! conn model readers counter baseline)]
+      (m62/checkpoint! protocol :closed :closed-gc)
+      after)))
+
+(defn restart! [conn model baseline]
+  (let [counter (atom 0) r (start-reader! conn 0 (answer model) counter no-hook)
+        _ (m67/threads! :restart-active)
+        plan (m67/prepare-write conn model [[:db/add 10000 :post/value (inc (get-in model [10000 :post/value]))]])
+        commit (m67/commit! plan)
+        _ (await! #(= 1 @counter) :restart-delivery)
+        event (first @(:events r))
+        want (answer (:after plan))]
+    (base/check! (m62/answer-report :union (answer model) want (:from plan) (:to commit)) (:report event) :restart-report)
+    (base/check! want @(:op r) :restart-answer)
+    (m67/check-write! plan commit -2 :restart)
+    (let [start (base/nanos)]
+      (d/close (:op r))
+      (base/check! true (d/closed? (:op r)) :restart-closed)
+      (base/emit! {:stage :restart :callbacks @counter :setup-ns (:setup-ns r) :listen-ns (:listen-ns r)
+                   :delivery-ns (- (:at event) (:start commit)) :close-ns (- (base/nanos) start)}))
+    (settle-threads! baseline :restart-closed)))
+
+(defn -main [workload readers steps protocol]
+  (let [workload (keyword workload) readers (parse-long readers) steps (parse-long steps) protocol (keyword protocol)
+        model (m67/burst-model posts)]
+    (d/with-conn [conn (d/create-conn nil m67/burst-schema)]
+      (d/transact! conn (base/initial-tx model))
+      (m62/checkpoint! protocol :loaded :loaded-gc)
+      (let [initial (:revision (d/db conn)) baseline (m67/threads! :loaded)]
+        (case workload
+          :aligned (aligned! conn model readers steps baseline)
+          :blocked (blocked! conn model readers steps baseline)
+          :idle (restart! conn (idle! conn model readers baseline protocol) baseline))
+        (m62/checkpoint! protocol :released :released-gc)
+        (m67/threads! :released)
+        (base/emit! {:stage :done :workload workload :readers readers :steps steps :protocol protocol
+                     :initial-revision initial :final-revision (:revision (d/db conn))})))))

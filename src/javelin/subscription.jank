@@ -169,7 +169,10 @@
             first-state (if shared (shared-state shared)
                           (relation-endpoint
                             (if filtered?
-                              {:result (execute db) :mode :query :reason :authorized :revisited 0}
+                              (if-let [p (projection/prepare db form inputs pull prepare-pull)]
+                                {:projection p :result (get-in p [:rows :result])
+                                 :mode (:mode p) :reason (:reason p) :revisited (:revisited p)}
+                                {:result (execute db) :mode :query :reason :authorized :revisited 0})
                               (initial db form inputs execute pull prepare-pull))
                             shape))
             _ (when (and (not shared) key (reusable? first-state filtered? positive?))
@@ -250,14 +253,23 @@
         key (:cache-key old)
         cache (:cache old)]
     (if filtered?
-      (let [value (if shared (:result shared) ((:execute old) db))
-            changed? (not (same-answer? (:shape old) (:result old) value))
-            next (assoc old :filtered-view db :source-revision (:source-revision source) :result (if changed? value (:result old))
+      (let [p (if shared (:projection shared)
+                (when-let [prior (:projection old)] (projection/advance prior db)))
+            value (cond shared (:result shared)
+                        p (get-in p [:rows :result])
+                        :else ((:execute old) db))
+            changed? (if (and p (not shared) (= :incremental (:mode p)))
+                       (get-in p [:rows :changed?])
+                       (not (same-answer? (:shape old) (:result old) value)))
+            next (assoc old :projection p :filtered-view db :source-revision (:source-revision source) :result (if changed? value (:result old))
                             :revision (if changed? (inc (:revision old)) (:revision old))
-                            :mode (if shared :shared :query) :reason (if shared :shared :authorized)
-                            :revisited 0 :shared? (boolean shared))]
+                            :mode (cond shared :shared p (:mode p) :else :query)
+                            :reason (cond shared :shared p (:reason p) :else :authorized)
+                            :revisited (if (and p (not shared)) (:revisited p) 0)
+                            :shared? (boolean shared))]
         (when (and eligible? (not shared))
-          (cache/remember! cache (:source-revision source) db key {:result value}))
+          (cache/remember! cache (:source-revision source) db key
+                           (cond-> {:result value} p (assoc :projection p))))
         next)
       (let [crossings (when shared (matching-crossings old shared))
             next (if shared
@@ -403,28 +415,21 @@
           (close! sub)
           (recur))))))
 
-(defn- listen-loop! [sub owner callback conn]
+(defn- listen-once! [sub owner callback]
   (let [phase (listener-phase sub)]
     (try
-      (loop []
-        (when (= :listening @phase)
-          ;; Read the generation before refreshing. A commit racing either
-          ;; the query or the callback delivers this exact signal.
-          (when-let [signal (store/listen-signal conn)]
-            (let [report (refresh-owned! sub owner)]
-              (when (and (:changed? report) (compare-and-set! phase :listening :delivering))
-                (try (callback report)
-                     (finally (compare-and-set! phase :delivering :listening)))))
-            (when (= :listening @phase)
-              @signal
-              (recur)))))
+      (when (= :listening @phase)
+        (let [report (refresh-owned! sub owner)]
+          (when (and (:changed? report) (compare-and-set! phase :listening :delivering))
+            (try (callback report)
+                 (finally (compare-and-set! phase :delivering :listening))))))
       (catch cpp/jank.runtime.object_ref _
         (fail-listener! sub phase))
       (catch :default _
         (fail-listener! sub phase)))))
 
 (defn listen!
-  "Give one background worker exclusive ownership of this subscription cursor."
+  "Give background delivery exclusive ownership of this subscription cursor."
   [sub callback]
   (when-not (ifn? callback)
     (throw (ex-info "Expected a listener callback" {:error :subscription/callback})))
@@ -439,13 +444,18 @@
           (throw (ex-info "Subscription cursor is busy" {:error :subscription/listening}))
           :else
           (let [conn (:conn old)
-                release (store/acquire-listener! conn)
+                registration (atom nil)
+                release (fn [] (when-let [unregister @registration] (unregister)))
                 next (assoc old :listener owner :listener-release release)]
             (if-not (compare-and-set! state old next)
-              (do (release) (recur))
+              (recur)
               (try
                 (when-not (compare-and-set! phase :idle :listening) (throw (closed-error)))
-                (future (listen-loop! sub owner callback conn))
+                (let [unregister (store/enroll-listener! conn #(listen-once! sub owner callback))]
+                  (reset! registration unregister)
+                  ;; A worker or close hook may retire the cursor before
+                  ;; enrollment returns its cancellation function.
+                  (when (contains? #{:closed :failed} @phase) (unregister)))
                 sub
                 (catch cpp/jank.runtime.object_ref e
                   (compare-and-set! phase :listening :failed)

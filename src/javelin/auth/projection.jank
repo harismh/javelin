@@ -1,6 +1,7 @@
 (ns javelin.auth.projection
   "Trusted application authorization for local, in-memory row snapshots."
   (:require [javelin.index :as index]
+            [javelin.detached-view :as detached]
             [javelin.search.snapshot :as search]
             [javelin.store :as store]
             [javelin.transaction :as tx]))
@@ -64,6 +65,14 @@
 (defn- facts [eid row added]
   (for [[a values] row v values] {:e eid :a a :v v :added added}))
 
+(defn- changed-attributes [changes]
+  (reduce-kv
+    (fn [attrs _ [before after]]
+      (reduce (fn [attrs a]
+                (if (= (get before a) (get after a)) attrs (conj attrs a)))
+              attrs (into (set (keys before)) (keys after))))
+    #{} changes))
+
 (defn- safe-schema [schema attrs]
   (into {} (for [a attrs]
              [a (select-keys (get schema a)
@@ -91,7 +100,7 @@
                       (assoc :vector-opts (select-keys (get-in db [:opts :vector-opts])
                                                        [:dimensions :metric-type])))}]
     {:source-id (store/source-id db) :source-revision (:revision db) :source-schema (:schema db) :visible visible
-     :view (search/build view) :mode :build :reprojected (count visible)}))
+     :view (detached/initial (search/build view)) :mode :build :reprojected (count visible)}))
 
 (defn- identity-change [schema identities {:keys [e a v added]}]
   (if (get-in schema [a :db/unique])
@@ -130,7 +139,10 @@
                           :vae-revision rev :revision rev :high-id high
                           :identity-index (reduce (partial identity-change schema) (:identity-index prior) updates)
                           :attribute-counts counts :count (reduce + 0 (vals counts)))
-        view (search/advance prior view updates)]
+        view (if (seq changes)
+               (detached/advance prior (search/advance prior view updates)
+                                 (set (keys changes)) (changed-attributes changes))
+               prior)]
     {:source-id (store/source-id db) :source-revision (:revision db) :source-schema (:schema db) :visible visible
      :view view :mode :incremental :reprojected (count affected)}))
 

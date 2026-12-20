@@ -183,6 +183,11 @@ When a Pokémon moves between trainers, both trainers’ cards can change.
 For eligible queries, Javelin follows the links in both snapshots and
 reuses the cards of trainers the move didn’t affect.
 
+You can also [compose a single screen](examples/jank/README.md#a-composed-pull-for-a-screen)
+from smaller pull patterns. If one Pokémon changes its name, an eligible
+scalar pull can reuse the other Pokémon on the same card. The listener
+receives the whole card as one immutable value.
+
 ## Query planner
 
 ```clojure

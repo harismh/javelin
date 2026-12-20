@@ -1,6 +1,7 @@
 (ns javelin.query.maintenance
   "Internal maintenance for positive, connected local queries."
   (:require [clojure.set :as set]
+            [javelin.detached-view :as detached]
             [javelin.query :as query]
             [javelin.query.expression :as expr]
             [javelin.store :as store]))
@@ -110,7 +111,9 @@
 (defn- result [plan support]
   (if (:count? plan) (count support) (set (keys support))))
 
-(defn- source-token [db] (:javelin.store/change-token (meta db)))
+(defn- source-token [db]
+  (or (:javelin.store/change-token (meta db))
+      (detached/token db)))
 
 (defn- group-roots [plan db form-key inputs]
   (reduce
@@ -297,8 +300,11 @@
    coverage and lineage checks. Discovery stops when the estimated full scan
    is cheaper than the bounded recheck."
   [{:keys [plan db by-root support result] :as state} target delta? summary]
-  (let [same-source? (and (some? (store/source-id db))
-                          (identical? (store/source-id db) (store/source-id target)))
+  (let [detached? (:detached? summary)
+        same-source? (if detached?
+                       (detached/adjacent? db target)
+                       (and (some? (store/source-id db))
+                            (identical? (store/source-id db) (store/source-id target))))
         same-schema? (= (:schema db) (:schema target))
         delta (when (and same-source? same-schema?)
                 (or summary (store/committed-changes target (:revision db))))
@@ -376,3 +382,10 @@
   [state target entries]
   (let [changes (for [{:keys [ids attributes]} entries e ids a attributes] {:e e :a a})]
     (advance* state target true {:entries entries :changes changes})))
+
+(defn advance-detached-with-deltas
+  "Advance only across a checked detached-view transition. The caller obtains
+   entries from detached-view/transition, never from the underlying store."
+  [state target entries]
+  (let [changes (for [{:keys [ids attributes]} entries e ids a attributes] {:e e :a a})]
+    (advance* state target true {:detached? true :entries entries :changes changes})))

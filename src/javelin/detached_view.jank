@@ -1,0 +1,22 @@
+(ns javelin.detached-view
+  "Internal lineage for immutable detached views. Tokens never retain views.")
+
+(defn initial [view]
+  (with-meta view (assoc (meta view) ::lineage (atom nil) ::token (atom nil))))
+
+(defn advance [before after ids attributes]
+  (with-meta after
+    (assoc (meta before) ::token (atom nil) ::parent (::token (meta before))
+           ::summary {:ids ids :attributes attributes})))
+
+(defn token [view] (::token (meta view)))
+
+(defn adjacent? [before after]
+  (let [a (meta before) b (meta after)]
+    (and (::lineage a) (identical? (::lineage a) (::lineage b))
+         (::token a) (identical? (::token a) (::parent b))
+         (= (:schema before) (:schema after)))))
+
+(defn transition [before after]
+  (when (adjacent? before after)
+    [(assoc (::summary (meta after)) :parent-token (token before))]))
