@@ -1,5 +1,5 @@
 (ns javelin.subscription
-  "Internal pull subscriptions over committed local connection snapshots."
+  "Internal subscriptions over committed local connection snapshots."
   (:require [clojure.set :as set]
             [javelin.query :as query]
             [javelin.query.expression :as expr]
@@ -28,7 +28,10 @@
 (defn- cleanup! [state]
   (when-let [unregister (:unregister state)] (unregister))
   (when-let [release (:release state)] (release))
+  (when-let [release (:listener-release state)] (release))
   (when-let [release (:cache-release state)] (release)))
+
+(defn- listener-phase [sub] (::listener-phase (meta sub)))
 
 (defn close! [sub]
   (let [state (control sub)]
@@ -39,6 +42,14 @@
             (do
               ;; Closing never waits for a query or takes a store lock.
               (reset! sub nil)
+              (let [phase (listener-phase sub)]
+                (loop []
+                  (let [old @phase]
+                    (when (and (not= old :failed) (not= old :closed)
+                               (not (compare-and-set! phase old :closed)))
+                      (recur)))))
+              (when-let [flight (:flight old)]
+                (cache/cancel! (:cache (:previous old)) @flight))
               (cleanup! (or (:previous old) old))
               (when-let [done (:done old)] (deliver done true)))
             (recur))))))
@@ -168,10 +179,12 @@
           (let [state (atom (merge first-state
                               {:phase :open :shared? (boolean shared) :revision (if filtered? 0 (:revision db))
                                :release release :cache-release cache-release :cache cache :cache-key key
+                               :source-revision (:source-revision source)
                                :positive? positive? :resolve-view resolve-view :filtered? filtered?
                                :filtered-view (when filtered? db)
                                :shape (if filtered? (assoc shape :delta? false) shape) :execute execute}))
-                sub (atom (:result first-state) :meta {::marker marker ::control state})]
+                sub (atom (:result first-state) :meta {::marker marker ::control state
+                                                      ::listener-phase (atom :idle)})]
             (try
               (let [unregister-conn (store/on-connection-close! conn #(close! sub))
                     unregister-policy (try (when register-policy-close (register-policy-close #(close! sub)))
@@ -231,7 +244,56 @@
     (= (frequencies a) (frequencies b))
     (= a b)))
 
-(defn- next-state [old]
+(defn- next-different [old source shared eligible?]
+  (let [filtered? (:filtered? old)
+        db (:db source)
+        key (:cache-key old)
+        cache (:cache old)]
+    (if filtered?
+      (let [value (if shared (:result shared) ((:execute old) db))
+            changed? (not (same-answer? (:shape old) (:result old) value))
+            next (assoc old :filtered-view db :source-revision (:source-revision source) :result (if changed? value (:result old))
+                            :revision (if changed? (inc (:revision old)) (:revision old))
+                            :mode (if shared :shared :query) :reason (if shared :shared :authorized)
+                            :revisited 0 :shared? (boolean shared))]
+        (when (and eligible? (not shared))
+          (cache/remember! cache (:source-revision source) db key {:result value}))
+        next)
+      (let [crossings (when shared (matching-crossings old shared))
+            next (if shared
+                   (cond-> (merge (dissoc old :maintenance :projection) (shared-state shared)
+                                  {:revision (:revision db) :shared-delta? (boolean crossings)})
+                     crossings (assoc :shared-crossings crossings))
+                   (assoc (relation-endpoint (next-local old db) (:shape old))
+                          :shared? false :shared-delta? false))]
+        (when (and eligible? (not shared) (reusable? next false false))
+          (let [change (transition old next)
+                value (cond-> (payload next) change (assoc :transition change))]
+            (cache/remember! cache (:source-revision source) db key value)))
+        next))))
+
+(defn- automatic-miss [old source state busy]
+  (let [cache (:cache old)
+        revision (:source-revision source)
+        db (:db source)
+        key (:cache-key old)
+        flight (cache/claim! cache revision db key)
+        [role signal] flight
+        ticket (:flight busy)]
+    (when (= :owner role) (reset! ticket signal))
+    (try
+      (when-not (identical? @state busy) (throw (closed-error)))
+      (when (= :wait role)
+        @signal
+        (when-not (identical? @state busy) (throw (closed-error))))
+      ;; A prior owner may have published before the claim, or may have
+      ;; failed or been retired. Recheck, then compute independently on a miss.
+      (next-different old source (cache/lookup cache revision db key) true)
+      (finally
+        (when (= :owner role) (cache/cancel! cache signal))
+        (when (= :owner role) (compare-and-set! ticket signal nil))))))
+
+(defn- next-state [old state busy]
   (let [filtered? (:filtered? old)
         source (if filtered? ((:resolve-view old))
                  (let [db (store/db (:conn old))] {:db db :source-revision (:revision db)}))
@@ -241,32 +303,13 @@
         same? (if filtered? (identical? db (:filtered-view old)) (= (:revision old) (:revision db)))]
     (if same?
       (assoc old :mode :same-revision :reason :same-revision :revisited 0
-                 :shared? false :shared-delta? false)
+                 :source-revision (:source-revision source) :shared? false :shared-delta? false)
       (let [eligible? (and key (if filtered? (:positive? old)
                                  (or (:maintenance old) (:projection old))))
             shared (when eligible? (cache/lookup cache (:source-revision source) db key))]
-        (if filtered?
-          (let [value (if shared (:result shared) ((:execute old) db))
-                changed? (not (same-answer? (:shape old) (:result old) value))
-                next (assoc old :filtered-view db :result (if changed? value (:result old))
-                                :revision (if changed? (inc (:revision old)) (:revision old))
-                                :mode (if shared :shared :query) :reason (if shared :shared :authorized)
-                                :revisited 0 :shared? (boolean shared))]
-            (when (and eligible? (not shared))
-              (cache/remember! cache (:source-revision source) db key {:result value}))
-            next)
-          (let [crossings (when shared (matching-crossings old shared))
-                next (if shared
-                       (cond-> (merge (dissoc old :maintenance :projection) (shared-state shared)
-                                      {:revision (:revision db) :shared-delta? (boolean crossings)})
-                         crossings (assoc :shared-crossings crossings))
-                       (assoc (relation-endpoint (next-local old db) (:shape old))
-                              :shared? false :shared-delta? false))]
-            (when (and eligible? (not shared) (reusable? next false false))
-              (let [change (transition old next)
-                    value (cond-> (payload next) change (assoc :transition change))]
-                (cache/remember! cache (:source-revision source) db key value)))
-            next))))))
+        (if (and eligible? (not shared) (:flight busy))
+          (automatic-miss old source state busy)
+          (next-different old source shared eligible?))))))
 
 (defn- set-crossings [before after]
   ;; Build only the differences instead of copying either complete result.
@@ -301,21 +344,37 @@
                     :removed (cond crossings (:removed crossings)
                                    (identical? a b) #{} :else (set/difference (set a) (set b)))))))
 
-(defn refresh! [sub]
+(defn- delivery-report [old state busy listener?]
+  (loop []
+    (when-not (identical? @state busy) (throw (closed-error)))
+    (let [new (next-state old state busy)
+          report (response old new)]
+      ;; Authorization was resolved against this source revision. Validate
+      ;; after constructing the report, immediately before publication.
+      (if (and listener? (:filtered? old)
+               (not= (:source-revision new) (:revision (store/db (:conn old)))))
+        (recur)
+        [new report]))))
+
+(defn- refresh-owned! [sub owner]
   (when (some #(identical? sub %) *refreshing*)
     (throw (ex-info "Recursive subscription refresh" {:error :subscription/recursive})))
   (let [state (control sub)]
     (loop []
       (let [old @state]
+        (when (and (not= :closed (:phase old))
+                   (not (identical? owner (:listener (or (:previous old) old)))))
+          (throw (ex-info "Subscription is owned by a listener" {:error :subscription/listening})))
         (case (:phase old)
           :closed (throw (closed-error))
           :busy (do @(:done old) (recur))
           :open
-          (let [done (promise) busy {:phase :busy :previous old :done done}]
+          (let [done (promise) busy (cond-> {:phase :busy :previous old :done done}
+                                    owner (assoc :flight (atom nil)))]
             (if-not (compare-and-set! state old busy) (recur)
               (try
-                (let [new (binding [*refreshing* (conj *refreshing* sub)] (next-state old))
-                      report (response old new)
+                (let [[new report] (binding [*refreshing* (conj *refreshing* sub)]
+                                     (delivery-report old state busy (some? owner)))
                       new (cond-> (dissoc new :shared-crossings)
                             (:maintenance new) (update :maintenance dissoc :result-delta))]
                   ;; A concurrent close may revoke this refresh at any point.
@@ -327,15 +386,80 @@
                     (do (close! sub) (throw (closed-error)))))
                 (catch cpp/jank.runtime.object_ref e
                   (if (and (:filtered? old) (= :auth/denied (:error (ex-data e))))
-                    (close! sub)
+                    (do (when owner (compare-and-set! (listener-phase sub) :listening :failed))
+                        (close! sub))
                     (compare-and-set! state busy old))
                   (throw e))
                 (finally (deliver done true)))))
           (throw (closed-error)))))))
+
+(defn refresh! [sub] (refresh-owned! sub nil))
+
+(defn- fail-listener! [sub phase]
+  (loop []
+    (let [old @phase]
+      (when (contains? #{:listening :delivering} old)
+        (if (compare-and-set! phase old :failed)
+          (close! sub)
+          (recur))))))
+
+(defn- listen-loop! [sub owner callback conn]
+  (let [phase (listener-phase sub)]
+    (try
+      (loop []
+        (when (= :listening @phase)
+          ;; Read the generation before refreshing. A commit racing either
+          ;; the query or the callback delivers this exact signal.
+          (when-let [signal (store/listen-signal conn)]
+            (let [report (refresh-owned! sub owner)]
+              (when (and (:changed? report) (compare-and-set! phase :listening :delivering))
+                (try (callback report)
+                     (finally (compare-and-set! phase :delivering :listening)))))
+            (when (= :listening @phase)
+              @signal
+              (recur)))))
+      (catch cpp/jank.runtime.object_ref _
+        (fail-listener! sub phase))
+      (catch :default _
+        (fail-listener! sub phase)))))
+
+(defn listen!
+  "Give one background worker exclusive ownership of this subscription cursor."
+  [sub callback]
+  (when-not (ifn? callback)
+    (throw (ex-info "Expected a listener callback" {:error :subscription/callback})))
+  (let [state (control sub)
+        phase (listener-phase sub)
+        owner (atom nil)]
+    (loop []
+      (let [old @state]
+        (cond
+          (= :closed (:phase old)) (throw (closed-error))
+          (or (:listener old) (= :busy (:phase old)))
+          (throw (ex-info "Subscription cursor is busy" {:error :subscription/listening}))
+          :else
+          (let [conn (:conn old)
+                release (store/acquire-listener! conn)
+                next (assoc old :listener owner :listener-release release)]
+            (if-not (compare-and-set! state old next)
+              (do (release) (recur))
+              (try
+                (when-not (compare-and-set! phase :idle :listening) (throw (closed-error)))
+                (future (listen-loop! sub owner callback conn))
+                sub
+                (catch cpp/jank.runtime.object_ref e
+                  (compare-and-set! phase :listening :failed)
+                  (close! sub)
+                  (throw e))
+                (catch :default _
+                  (compare-and-set! phase :listening :failed)
+                  (close! sub)
+                  (throw (ex-info "Unable to start listener" {:error :subscription/listener})))))))))))
 
 (defn status
   "Internal route diagnostics without exposing the retained snapshot."
   [sub]
   (let [s @(control sub)
         s (if (= :busy (:phase s)) (:previous s) s)]
-    (select-keys s [:phase :revision :mode :reason :revisited :shared? :shared-delta?])))
+    (assoc (select-keys s [:phase :revision :mode :reason :revisited :shared? :shared-delta?])
+           :listener-phase @(listener-phase sub))))

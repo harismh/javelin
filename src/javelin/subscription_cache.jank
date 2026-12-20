@@ -3,7 +3,15 @@
 
 (def ^:private capacity 32)
 
-(defn create [] (atom {:readers 0 :entries [] :revision nil :closed? false}))
+(defn create [] (atom {:readers 0 :entries [] :flights [] :revision nil :closed? false}))
+
+(defn close! [cache]
+  (loop []
+    (let [old @cache
+          next {:readers 0 :entries [] :flights [] :revision nil :closed? true}]
+      (if (compare-and-set! cache old next)
+        (doseq [flight (:flights old)] (deliver (:signal flight) true))
+        (recur)))))
 
 (defn acquire! [cache]
   (swap! cache (fn [s]
@@ -12,13 +20,50 @@
   (let [released (atom false)]
     (fn []
       (when (compare-and-set! released false true)
-        (swap! cache (fn [s]
-                       (let [n (max 0 (dec (:readers s)))]
-                         (if (pos? n) (assoc s :readers n)
-                           (assoc s :readers 0 :entries [] :revision nil)))))))))
+        (loop []
+          (let [old @cache
+                n (max 0 (dec (:readers old)))
+                next (if (pos? n) (assoc old :readers n)
+                       (assoc old :readers 0 :entries [] :flights [] :revision nil))]
+            (if (compare-and-set! cache old next)
+              (when (zero? n)
+                (doseq [flight (:flights old)] (deliver (:signal flight) true)))
+              (recur))))))))
 
-(defn close! [cache]
-  (reset! cache {:readers 0 :entries [] :revision nil :closed? true}))
+(defn claim!
+  "Claim an automatic refresh computation, or join a matching one. No work
+   runs inside the cache atom. A full table or obsolete revision bypasses it."
+  [cache revision view key]
+  (when key
+    (loop []
+      (let [old @cache
+            flight (some #(when (and (= revision (:revision %))
+                                     (= key (:key %))
+                                     (identical? view (:view %))) %)
+                         (:flights old))]
+        (cond
+          (or (:closed? old) (zero? (:readers old))
+              (and (:revision old) (> (:revision old) revision))) nil
+          flight [:wait (:signal flight)]
+          (>= (count (:flights old)) capacity) nil
+          :else
+          (let [signal (promise)
+                entry {:revision revision :view view :key key :signal signal}]
+            (if (compare-and-set! cache old (update old :flights conj entry))
+              [:owner signal]
+              (recur))))))))
+
+(defn cancel!
+  "Retire a claim and wake waiters, including when its owner failed or closed."
+  [cache signal]
+  (when signal
+    (loop []
+      (let [old @cache
+            flights (into [] (remove #(identical? signal (:signal %))) (:flights old))]
+        (when (and (not= (count flights) (count (:flights old)))
+                   (not (compare-and-set! cache old (assoc old :flights flights))))
+          (recur))))
+    (deliver signal true)))
 
 (defn- immutable-key [x depth budget]
   (when (and (< depth 32) (pos? @budget))

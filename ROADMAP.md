@@ -128,6 +128,7 @@ M63 [updates nested pull results](#m63-incremental-pull-projections) when a rela
 M64 [rebuilds subscription state in one pass](#m64-rebuild-subscription-state-in-one-pass) over the matches of each eligible branch.
 M65 [uses indexed joins during rebuilds](#m65-indexed-joins-for-subscription-rebuilds) and collects the rows that enter or leave a result.
 M66 [shares immutable subscription results](#m66-share-immutable-subscription-results) across readers of the same authorized snapshot.
+M67 [delivers subscription changes](#m67-deliver-subscription-changes) to a listener as the store publishes new revisions.
 
 ## M0 Measure contention
 
@@ -1467,6 +1468,19 @@ resolve the principal's access before looking for shared work. The
 [decision record](doc/adr/0079-shared-subscriptions.md) covers reader
 lifetimes and permission changes. The [benchmarks](benchmarks/subscriptions/M66/README.md)
 compare one reader with several readers following the same query.
+
+## M67 Deliver subscription changes
+
+A live screen needs a fresh answer after a write. If the screen is
+busy, the writer should still be able to commit and the next redraw
+should reflect the latest state.
+
+Let a [listener](examples/jank/README.md#listening-for-changes) take
+over the same refresh operation a reader can perform on demand. Keep
+one pending signal per store. Recheck access for a live filter and
+send only a changed answer. The [decision record](doc/adr/0080-subscription-delivery.md)
+defines when a callback can run. The [measurements](benchmarks/subscriptions/M67/README.md)
+separate the cost of committing a write from the wait for its result.
 
 ## How to evaluate a change
 

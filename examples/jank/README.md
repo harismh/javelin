@@ -204,6 +204,47 @@ Use ordinary queries for fixed snapshots, transactions and remote sources.
 The [design record](../../doc/adr/0075-pull-based-subscriptions.md)
 explains what the reader retains and when it recomputes an answer.
 
+### Listening for changes
+
+Read the initial answer from `@orders`. To receive subsequent changes,
+attach one callback to the same subscription. This example uses
+`orders-for` from [Query subscriptions](#query-subscriptions) and waits
+for one report before closing the connection.
+
+```clojure
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :customer/name "Jo"}
+                  {:db/id 2 :order/customer 1 :order/total 42}])
+  (let [orders (d/subscribe orders-for c "Jo")
+        changed (promise)]
+    (assert (= #{[2 42]} @orders))
+    (d/listen! orders (fn [report] (deliver changed report)))
+    (d/transact! c [[:db/add 2 :order/total 60]])
+    @changed))
+;; {:from 1 :to 2 :changed? true :result #{[2 60]}
+;;  :removed #{[2 42]} :added #{[2 60]}}
+```
+
+`d/listen!` returns the subscription. It checks for changes since the
+last read, including writes between `d/subscribe` and `d/listen!`. It
+skips the initial answer and any refresh that leaves the result unchanged.
+The listener owns the cursor until close. A second listener or a manual
+`d/refresh!` on that handle throws. Use a separate subscription for a
+second reader.
+
+Callbacks run one at a time on a background thread for each listener.
+If the callback is busy while the total changes from 60 to 65 to 70,
+its next report can go straight from 60 to 70. A callback can transact
+or call `d/close`. Closing cancels pending work and clears `@orders`.
+A callback already given its report can finish. If a query or callback
+throws, the listener closes its subscription. Catch errors inside the
+callback when your application needs to handle them and keep listening.
+
+Use this for live displays that can skip intermediate commits. Use
+manual refresh for occasional reads or when another process writes
+the database. The [delivery design](../../doc/adr/0080-subscription-delivery.md)
+describes local wakeups, thread costs and cancellation.
+
 ### Authorized reads
 
 `d/filter` takes its lifetime from the first argument.
@@ -288,6 +329,12 @@ Even a plain relation omits `:added` and `:removed` because a removed
 row could contain information the reader can no longer see. The report's
 `:from` and `:to` count changes to this subscription's answer, starting
 at zero. Writes that leave the answer unchanged leave that count alone.
+
+For a live display you can [attach a listener](#listening-for-changes)
+to the filtered subscription. If Jo moves branches during evaluation,
+the worker discards the stale result and checks her access again.
+Losing all grants can yield an empty answer. Losing the bound identity
+closes the subscription. Closing the live filter cancels pending work.
 
 Live reads use a single local database with in-memory row indexes.
 The data can live on disk. Keep a live handle across repeated reads

@@ -1,0 +1,169 @@
+(ns subscription-delivery-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.store :as store]
+            [javelin.subscription-cache :as cache]
+            [javelin.subscription :as subscription]))
+
+(def path (str (first *command-line-args*) "/orders"))
+(def schema {:order/total {:db/valueType :db.type/long}
+             :order/note {:db/valueType :db.type/string}})
+(def totals '[:find ?order ?amount :where [?order :order/total ?amount]])
+(defn- set-total! [c n] (d/transact! c [[:db/add 1 :order/total n]]))
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+(defn- await! [ready?]
+  ;; The first worker can be compiling query code while other JIT
+  ;; checks run. Bound a stalled test without asserting delivery speed.
+  (loop [tries 6000]
+    (when-not (ready?)
+      (assert (pos? tries) "Timed out waiting for subscription delivery")
+      (cpp/usleep 10000)
+      (recur (dec tries)))))
+
+;; Catch the gap between subscribe and listen. The listener owns the
+;; cursor, including while it is busy. A sibling connection can publish.
+(d/with-conn [writer (d/create-conn path schema)]
+  (set-total! writer 42)
+  (d/with-conn [reader (d/create-conn path schema)]
+    (let [sub (d/subscribe totals reader)
+          start (:revision (d/db reader))
+          reports (atom [])]
+      (assert (fails? #(d/listen! sub nil)))
+      (d/with-transaction [tx writer]
+        (set-total! tx 99)
+        (d/abort-transact tx))
+      (set-total! writer 50)
+      (let [listening (d/listen! sub #(swap! reports conj %))]
+        (assert (identical? sub listening)))
+      (await! #(or (seq @reports) (d/closed? sub)))
+      (assert (= [{:from start :to (inc start) :changed? true :result #{[1 50]}
+                   :removed #{[1 42]} :added #{[1 50]}}] @reports)
+              (subscription/status sub))
+      (assert (fails? #(d/listen! sub identity)))
+      (assert (fails? #(d/refresh! sub)))
+      (d/transact! writer [[:db/add 1 :order/note "Unrelated"]])
+      (let [rev (:revision (d/db writer))]
+        (await! #(= rev (:revision (subscription/status sub)))))
+      (let [job (d/transact-async writer [[:db/add 1 :order/total 60]])]
+        (await! #(realized? job))
+        @job)
+      (await! #(= #{[1 60]} (:result (last @reports))))
+      (assert (= [#{[1 50]} #{[1 60]}] (mapv :result @reports)))
+      (assert (= (d/q totals (d/db reader)) @sub))
+      (d/close reader)
+      (assert (and (d/closed? sub) (nil? @sub)))
+      (assert (fails? #(d/listen! sub identity)))
+      (d/close sub)
+      (assert (zero? (:bytes (store/change-status (d/db writer) start)))))))
+
+;; Hold one callback across more commits than fit in the change window.
+;; The writer and its peer advance independently. The slow reader must
+;; see the net difference from its own endpoint, even on a cache hit.
+(d/with-conn [c (d/create-conn nil schema)]
+  (set-total! c 0)
+  (let [slow (d/subscribe totals c) fast (d/subscribe totals c)
+        retired (d/subscribe totals c)
+        reports (atom []) latest (atom nil) resume (promise)
+        record! (fn [r]
+                  (swap! reports conj r)
+                  (when (= #{[1 1]} (:result r)) (await! #(realized? resume))))]
+    (d/listen! slow record!)
+    (d/listen! fast #(reset! latest %))
+    (d/listen! retired identity)
+    (try
+      (set-total! c 1)
+      (await! #(seq @reports))
+      (assert (fails? #(d/refresh! slow)))
+      ;; Closing a peer can wake a parked listener. The next commit
+      ;; still has to reach the busy one without a later write.
+      (d/close retired)
+      (dotimes [i 40] (set-total! c (+ i 2)))
+      (await! #(= #{[1 41]} (:result @latest)))
+      (assert (= [#{[1 1]}] (mapv :result @reports)))
+      (assert (= #{[1 1]} @slow))
+      (finally (deliver resume true)))
+    (await! #(= #{[1 41]} (:result (last @reports))))
+    (let [[first-report caught-up] @reports]
+      (assert (= 2 (count @reports)))
+      (assert (= (:to first-report) (:from caught-up)))
+      (assert (= (:revision (d/db c)) (:to caught-up)))
+      (assert (= #{[1 1]} (:removed caught-up)))
+      (assert (= #{[1 41]} (:added caught-up) @fast @slow)))
+    (d/close slow)
+    (d/close fast)
+    (assert (nil? (store/listen-signal c)))))
+
+;; A callback can transact and close itself. Another callback's error
+;; cannot stop this listener or roll back either write.
+(d/with-conn [c (d/create-conn nil schema)]
+  (set-total! c 0)
+  (let [broken (d/subscribe totals c) peer (d/subscribe totals c)
+        seen (atom [])]
+    (d/listen! broken (fn [_] (throw (ex-info "Callback failed" {}))))
+    (d/listen! peer (fn [r]
+                      (swap! seen conj (:result r))
+                      (if (= #{[1 1]} (:result r))
+                        (set-total! c 2)
+                        (d/close peer))))
+    (set-total! c 1)
+    (await! #(and (d/closed? broken) (d/closed? peer) (nil? (store/listen-signal c))))
+    (assert (= [#{[1 1]} #{[1 2]}] @seen))
+    (assert (= #{[1 2]} (d/q totals (d/db c))))
+    (assert (and (nil? @broken) (nil? @peer)))
+    (assert (= :failed (:listener-phase (subscription/status broken))))))
+
+;; Pause the first reader inside maintenance until the other reader
+;; has joined the computation for the same snapshot.
+(doseq [outcome [:success :failure :cancel]]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (set-total! c 42)
+    (let [owner (d/subscribe totals c) peer (d/subscribe totals c)
+          first-result (atom []) second-result (atom [])
+          started (promise) waiting (promise) resume (promise) done (promise)
+          advances (atom 0) advance maintenance/advance-with-deltas
+          claim cache/claim!
+          observe (fn [cache rev db key]
+                    (let [ticket (claim cache rev db key)]
+                      (when (= :wait (first ticket)) (deliver waiting true))
+                      ticket))
+          compute (fn [prior db]
+                    (if (= 1 (swap! advances inc))
+                      (try
+                        (deliver started true)
+                        (await! #(realized? resume))
+                        (when (= outcome :failure) (throw (ex-info "Interrupted refresh" {})))
+                        (advance prior db)
+                        (finally (deliver done true)))
+                      (advance prior db)))]
+      (set-total! c 50)
+      (with-redefs [cache/claim! observe maintenance/advance-with-deltas compute]
+        (try
+          (d/listen! owner #(swap! first-result conj %))
+          (await! #(realized? started))
+          (d/listen! peer #(swap! second-result conj %))
+          (await! #(realized? waiting))
+          (when (= outcome :cancel)
+            ;; The peer can recover before the old computation returns.
+            (d/close owner)
+            (await! #(seq @second-result)))
+          (finally (deliver resume true)))
+        (await! #(and (realized? done) (seq @second-result)
+                      (or (seq @first-result) (d/closed? owner)))))
+      (assert (= [{:from 1 :to 2 :changed? true :result #{[1 50]}
+                   :added #{[1 50]} :removed #{[1 42]}}] @second-result))
+      (if (= outcome :success)
+        (do
+          (assert (= 1 @advances))
+          (assert (= @first-result @second-result))
+          (assert (identical? @owner @peer))
+          (assert (:shared-delta? (subscription/status peer))))
+        (do
+          (assert (= 2 @advances))
+          (assert (empty? @first-result))
+          (assert (d/closed? owner))))
+      (assert (empty? (:flights @(store/subscription-cache c))))
+      (d/close peer)
+      (d/close owner))))
+
+(println :subscription-delivery-passed)

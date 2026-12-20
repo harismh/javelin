@@ -498,7 +498,7 @@
             _ (swap! published update :snapshot attach-changes state)
             _ (swap! state assoc :head-token (::change-token (meta (:snapshot @published))))
             store {:path path :handle active :members (atom []) :published published :storage storage
-                   :change-state state
+                   :change-state state :notifications (atom nil)
                    :store-id store-id
                    :scopes (atom 0) :writing (atom false) :vector-builder (atom nil)
                    :batch (when (and (not replica?) (get-in active [:journal :opts :wal?]))
@@ -708,6 +708,38 @@
         (throw (ex-info "Checkpoint requires an ordinary connection or column writer" {})))
       (:handle (writable (live conn))))))
 
+(defn- notify! [store reason]
+  (let [notifications (:notifications store)]
+    (loop []
+      (when-let [old @notifications]
+        (let [next (assoc old :signal (promise))]
+          (if (compare-and-set! notifications old next)
+            (deliver (:signal old) reason)
+            (recur)))))))
+
+(defn ^:no-doc listen-signal [conn]
+  (some-> @(-> (meta conn) ::store :notifications) :signal))
+
+(defn ^:no-doc acquire-listener! [conn]
+  (let [store (::store (meta conn))
+        notifications (:notifications store)]
+    (when (or (nil? notifications) @(::closed (meta conn)))
+      (throw (ex-info "Connection is closed" {})))
+    (loop []
+      (let [old @notifications
+            next (if old (update old :count inc) {:count 1 :signal (promise)})]
+        (when-not (compare-and-set! notifications old next) (recur))))
+    (let [released (atom false)]
+      (fn []
+        (when (compare-and-set! released false true)
+          (loop []
+            (let [old @notifications
+                  next (when (and old (> (:count old) 1)) (assoc old :count (dec (:count old)) :signal (promise)))]
+              (when old
+                (if (compare-and-set! notifications old next)
+                  (deliver (:signal old) :close)
+                  (recur))))))))))
+
 (defn- publish! [store data id]
   ;; Writers and refreshes serialize here, but a committed-ID probe can
   ;; run concurrently. Publish the immutable root last so a reader that
@@ -728,6 +760,7 @@
     ;; An empty write can leave its candidate ID unused. A nil ID forces
     ;; the next read to validate the header.
     (reset! (:published store) {:id id :snapshot data})
+    (when (not= (:revision prior) (:revision data)) (notify! store :commit))
     (when-let [old (:row-root prior)]
       (when-not (identical? (:base old) (:base (:row-root data)))
         (generation/retire! old (:row-root data))))))

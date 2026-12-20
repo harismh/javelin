@@ -1,0 +1,111 @@
+(ns subscription-delivery-filter-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]))
+
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/branch {:db/valueType :db.type/string}
+   :order/branch {:db/valueType :db.type/string}
+   :order/total {:db/valueType :db.type/long}
+   :db/policies
+   '{:totals {:read [?order :order/total _] :in [$ ?who]
+              :where [[?who :user/branch ?branch] [?order :order/branch ?branch]]}}})
+(def data [{:db/id 1 :user/id "Jo" :user/branch "East"}
+           {:db/id 2 :user/id "Kai" :user/branch "East"}
+           {:db/id 11 :order/branch "East" :order/total 42}
+           {:db/id 12 :order/branch "West" :order/total 75}])
+(def totals '[:find ?id ?amount :where [?id :order/total ?amount]])
+(def transform '[:find ?id ?value :in $ ?f
+                 :where [?id :order/total ?amount] [(?f ?amount) ?value]])
+(defn- reader [c name] (d/filter c {:principal [:user/id name]}))
+(defn- await! [ready?]
+  (loop [tries 6000]
+    (when-not (ready?)
+      (assert (pos? tries) "Timed out waiting for a policy subscription")
+      (cpp/usleep 10000)
+      (recur (dec tries)))))
+
+;; Pause after choosing East but before publishing its new total. A
+;; transfer plus a price change must replace that candidate entirely.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c data)
+  (let [jo (reader c "Jo") entered (promise) resume (promise)
+        pause (fn [amount]
+                (when (= 50 amount)
+                  (deliver entered true)
+                  (await! #(realized? resume)))
+                amount)
+        sub (d/subscribe transform jo pause)
+        reports (atom [])]
+    (d/listen! sub #(swap! reports conj %))
+    (try
+      (d/transact! c [[:db/add 12 :order/total 76]])
+      (d/transact! c [[:db/add 11 :order/total 50]])
+      (await! #(realized? entered))
+      (d/transact! c [[:db/add 1 :user/branch "West"] [:db/add 12 :order/total 80]])
+      (assert (= #{[11 42]} @sub))
+      (assert (empty? @reports))
+      (finally (deliver resume true)))
+    (await! #(seq @reports))
+    (assert (= [{:from 0 :to 1 :changed? true :result #{[12 80]}}] @reports))
+    (assert (= (d/q totals jo) @sub))
+    (d/transact! c [[:db/add 11 :order/total 51]])
+    (d/transact! c [[:db/retract 1 :user/branch "West"]])
+    (await! #(= 2 (count @reports)))
+    (assert (= {:from 1 :to 2 :changed? true :result #{}} (last @reports)))
+    (assert (= #{} @sub))
+    (d/close jo)
+    (assert (and (d/closed? sub) (nil? @sub)))))
+
+;; A callback already handed its value may finish. The next handoff
+;; must recheck the identity, even if a peer has warmed the same scope.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c data)
+  (let [jo (reader c "Jo") kai (reader c "Kai")
+        sub (d/subscribe totals jo) peer (d/subscribe totals kai)
+        reports (atom []) resume (promise)]
+    (assert (identical? @sub @peer))
+    (d/listen! sub (fn [report] (swap! reports conj report) (await! #(realized? resume))))
+    (try
+      (d/transact! c [[:db/add 11 :order/total 55]])
+      (await! #(seq @reports))
+      (d/transact! c [[:db/add 11 :order/total 60]])
+      (d/transact! c [[:db/retract 1 :user/id "Jo"] [:db/add 3 :user/id "Jo"]
+                      [:db/add 3 :user/branch "East"]])
+      (assert (= #{[11 60]} (:result (d/refresh! peer))))
+      (finally (deliver resume true)))
+    (await! #(and (d/closed? sub) (nil? @sub) (nil? (store/listen-signal c))))
+    (assert (= [{:from 0 :to 1 :changed? true :result #{[11 55]}}] @reports))
+    (assert (= (d/q totals kai) @peer))
+    (d/close jo)
+    (d/close kai)))
+
+;; Cancellation must not wait for user code, even when work has already
+;; started and another commit is pending.
+(doseq [target [:subscription :filter :connection]]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c data)
+    (let [jo (reader c "Jo") entered (promise) resume (promise) finished (promise)
+          pause (fn [x]
+                  (when (= x 50)
+                    (deliver entered true)
+                    (await! #(realized? resume))
+                    (deliver finished true))
+                  x)
+          sub (d/subscribe transform jo pause)
+          reports (atom [])]
+      (d/listen! sub #(swap! reports conj %))
+      (try
+        (d/transact! c [[:db/add 11 :order/total 50]])
+        (await! #(realized? entered))
+        (d/transact! c [[:db/add 11 :order/total 60]])
+        (d/close (case target :subscription sub :filter jo :connection c))
+        (assert (and (d/closed? sub) (nil? @sub)))
+        (assert (nil? (store/listen-signal c)))
+        (finally (deliver resume true)))
+      (await! #(realized? finished))
+      (assert (and (empty? @reports) (nil? @sub)))
+      (d/close jo))))
+
+(println :subscription-delivery-filters-passed)

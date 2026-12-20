@@ -96,6 +96,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M64 | [0077 · Rebuild subscription state in one pass](0077-subscription-rebuilds.md) | 0064, 0065, 0070, 0075, 0076 |
 | M65 | [0078 · Use indexed joins for subscription rebuilds](0078-subscription-probes.md) | 0064, 0075, 0076, 0077 |
 | M66 | [0079 · Share immutable subscription results](0079-shared-subscriptions.md) | 0060, 0061, 0075, 0076, 0078 |
+| M67 | [0080 · Deliver changed subscription results](0080-subscription-delivery.md) | 0060, 0063, 0075, 0079 |
 
 ## Reviewing a proposal
 

@@ -61,12 +61,14 @@ constructing a bounded key would require keeping a function or other
 opaque input. An ordinary primary query outside maintenance and pull
 projection continues to execute independently.
 
-Readers publish completed entries. Two concurrent misses can both do
-the work. A late completion from an older revision cannot evict a newer
-entry. Eviction leaves existing readers intact. Closing the last
-subscription or its primary connection empties the cache. A slow
-subscriber can still retain an older snapshot until it advances or
-closes. The entry limit leaves the size of each answer unbounded.
+Manual readers publish completed entries. Two concurrent misses can
+both do the work. [M67 listeners](0080-subscription-delivery.md#sharing-work-in-progress)
+can also join a refresh in progress. A late completion from an older
+revision cannot evict a newer entry. Eviction leaves existing readers
+intact. Closing the last subscription or its primary connection
+empties the cache. A slow subscriber can still retain an older snapshot
+until it advances or closes. The entry limit leaves the size of each
+answer unbounded.
 
 ## Following a live policy
 
@@ -111,17 +113,15 @@ could repeat information that is now outside the reader's permissions.
   Closing the primary closes every subscription on that connection.
 * A predicate on a fixed snapshot, a resolver supplied to `auth/bind`,
   a transaction and a remote connection remain outside this API.
-  There are no writer callbacks or background deliveries.
+  M66 leaves refresh timing to the reader.
 
-### If we add push delivery
+### Automatic delivery
 
-Several commits could wake a single pending refresh in the trusted
-application. Keep that signal internal. Even an empty notification
-sent to the user could reveal activity in another branch. Before
-delivery, refresh under the live handle and send only a changed,
-authorized result. A slow consumer should be able to skip intermediate
-commits. Closing a session must cancel pending delivery. Test these
-conditions and the effect on write latency separately.
+[M67](0080-subscription-delivery.md) lets several commits wake a single
+refresh in the trusted application. Even an empty notification sent to
+the user could reveal activity in another branch. The listener receives
+only a changed, authorized result. Closing a session cancels pending
+delivery.
 
 ## Verification
 

@@ -77,9 +77,10 @@ answer. Results already returned remain ordinary immutable values.
 
 M62 accepted one local, unfiltered primary connection.
 [M66](0079-shared-subscriptions.md) adds live policy filters and
-specifies how to refresh when a reader loses access. Transactions
-may abort and remain ineligible. Delivery callbacks, durable offsets
-and replay of every intermediate event are outside this API.
+specifies how to refresh when a reader loses access.
+[M67](0080-subscription-delivery.md) lets a listener take over refresh.
+Transactions may abort and remain ineligible. Durable offsets and
+replay of every intermediate event are outside this API.
 
 ## Evidence
 

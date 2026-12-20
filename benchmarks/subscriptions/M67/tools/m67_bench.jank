@@ -1,0 +1,293 @@
+(ns m67-bench
+  "Paired subscription writer, aligned delivery, policy and burst experiments."
+  (:include "unistd.h" "libproc.h" "sys/proc_info.h")
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [listen-adapter :as adapter]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m64-bench :as m64]
+            [m66-bench :as m66]))
+
+(def timeout-ns 30000000000)
+(cpp/raw "
+namespace m67_threads {
+inline int count() {
+  proc_taskinfo info{};
+  auto size = proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &info, sizeof(info));
+  return size == sizeof(info) ? info.pti_threadnum : -1;
+}
+}")
+
+(defn threads! [phase]
+  (let [n (long (cpp/m67_threads.count))]
+    (base/check! true (pos? n) [:thread-count phase])
+    (base/emit! {:stage :threads :phase phase :count n})
+    n))
+
+(defn await! [predicate phase]
+  (let [deadline (+ (base/nanos) timeout-ns)]
+    (loop []
+      (if (predicate)
+        true
+        (do
+          (when (> (base/nanos) deadline) (throw (ex-info "Timed out awaiting delivery" {:phase phase})))
+          (cpp/usleep 100)
+          (recur))))))
+
+(defn capture! [events report]
+  (let [at (base/nanos)] (swap! events conj {:at at :report report})))
+
+(defn create-reader! [mode conn form reader principal expected callback-fn]
+  (let [[handle bind-ns] (if principal (base/timed #(d/filter conn {:principal [:user/id (get m66/scope-names principal)]})) [conn 0])
+        [operation setup] (base/timed #(d/subscribe form handle))
+        [actual first-ns] (base/timed #(deref operation))
+        events (atom [])
+        [registered registration] (if (= mode :push)
+                                   (base/timed #(adapter/listen! operation (callback-fn events reader))) [operation 0])]
+    (base/check! expected actual [:initial reader])
+    (base/check! true (identical? registered operation) [:registration reader])
+    (base/emit! {:stage :startup :reader reader :principal principal :bind-ns bind-ns :setup-ns setup
+                 :first-ns first-ns :listen-ns registration :rows (count expected)})
+    {:reader reader :principal principal :handle handle :operation operation :form form :events events
+     :expected expected :revision (if principal 0 (:revision (d/db conn))) :seen 0}))
+
+(defn capture-callback [events _] (fn [report] (capture! events report)))
+
+(defn prepare-write [conn model tx]
+  (let [[after facts] (m64/receipt-step model tx)]
+    {:conn conn :after after :facts facts :tx tx :net-facts (count (m62/receipt-delta model after tx))
+     :from (:revision (d/db conn))}))
+
+(defn commit! [plan]
+  (let [start (base/nanos) receipt (d/transact! (:conn plan) (:tx plan)) finish (base/nanos)]
+    {:start start :finish finish :receipt receipt :to (:revision (:db-after receipt))}))
+
+(defn check-write! [plan commit step phase]
+  (let [{:keys [receipt start finish to]} commit
+        actual (into #{} (map (fn [f] [(:e f) (:a f) (:v f) (:added f)])) (:tx-data receipt))]
+    (base/check! (:facts plan) actual [:receipt step])
+    (base/check! (:from plan) (:revision (:db-before receipt)) [:before step])
+    (base/check! (inc (:from plan)) to [:after step])
+    (base/emit! {:stage :write :step step :phase phase :from (:from plan) :to to :write-ns (- finish start)
+                 :facts (count actual) :net-facts (:net-facts plan) :edits (count (:tx plan))})))
+
+(defn aligned-step [model n step]
+  (if (= 9 (mod step 10))
+    [:dense (mapv #(base/change-owner-kind model %) (range 1 (inc (base/person-count n))))]
+    [:category [(base/change-owner-kind model (inc (mod (* step 13) (base/person-count n))))]]))
+
+(defn filter-step [model n step]
+  (if (= 5 (mod step 6))
+    [:barrier (mapv (fn [i] [:db/add (+ 10000 i) :post/value (+ 9000000 (* step 10000) i)]) (range n))]
+    (let [[phase batches] (m66/filtered-step model n (+ (* 5 (quot step 6)) (mod step 6)))] [phase (first batches)])))
+
+(defn wanted [model r union]
+  (if-let [p (:principal r)] (m66/scope-reference model p) union))
+
+(defn report-for [r want to]
+  (if (:principal r)
+    (let [from (:revision r) changed? (not= (:expected r) want)]
+      {:from from :to (if changed? (inc from) from) :changed? changed? :result want})
+    (m62/answer-report :union (:expected r) want (:revision r) to)))
+
+(defn manual-refresh! [r]
+  (let [report (d/refresh! (:operation r))]
+    (when (:changed? report) (capture! (:events r) report))
+    report))
+
+(defn delivery! [r report expected step phase commit]
+  (base/check! expected report [:report step (:reader r)])
+  (let [event (when (:changed? expected) (nth @(:events r) (:seen r)))
+        {:keys [start finish]} commit]
+    (when event
+      (base/check! expected (:report event) [:callback step (:reader r)])
+      (base/emit! {:stage :delivery :reader (:reader r) :step step :phase phase :from (:from expected) :to (:to expected)
+                   :rows (count (:result expected)) :added-count (count (:added expected)) :removed-count (count (:removed expected))
+                   :from-write-start-ns (- (:at event) start) :from-write-end-ns (- (:at event) finish)}))
+    (base/check! (+ (:seen r) (if (:changed? expected) 1 0)) (count @(:events r)) [:callback-count step (:reader r)])
+    [(assoc r :expected (:result expected) :revision (:to expected) :seen (+ (:seen r) (if (:changed? expected) 1 0)))
+     (when event (:at event))]))
+
+(defn scored-step! [ctx model readers step]
+  (let [{:keys [conn n workload mode]} ctx
+        [phase tx] (if (= workload :filter) (filter-step model n step) (aligned-step model n step))
+        plan (prepare-write conn model tx) next-model (:after plan)
+        union (when (and (= workload :aligned) (seq readers)) (m62/reference next-model :union))
+        expected (mapv #(report-for % (wanted next-model % union) (inc (:from plan))) readers)
+        callbacks (count (filter :changed? expected))
+        _ (when (and (= workload :aligned) (seq readers)) (base/check! (count readers) callbacks [:visible step]))
+        committed (commit! plan)
+        reports (when (= mode :manual) (mapv manual-refresh! readers))
+        manual-finish (if (= mode :manual) (base/nanos) 0)
+        _ (when (= mode :push)
+            (await! #(every? (fn [[r want]] (>= (count @(:events r)) (+ (:seen r) (if (:changed? want) 1 0))))
+                            (map vector readers expected)) [:step step]))
+        [rs last-at] (reduce (fn [[out last-at] [r want report]]
+                               (let [[r at] (delivery! r (if (= mode :manual) report want) want step phase committed)]
+                                 [(conj out r) (max last-at (or at 0))]))
+                             [[] 0] (map vector readers expected (if (= mode :manual) reports (repeat nil))))]
+    (check-write! plan committed step phase)
+    (base/emit! {:stage :step :step step :phase phase :from (:from plan) :to (:to committed) :callbacks callbacks
+                 :write-ns (- (:finish committed) (:start committed))
+                 :last-answer-ns (if (pos? callbacks) (- last-at (:start committed)) 0)
+                 :service-ns (- (max last-at (:finish committed) manual-finish) (:start committed))})
+    [next-model rs]))
+
+(defn close-readers! [conn readers]
+  (let [start (base/nanos)]
+    (doseq [r readers]
+      (d/close (:operation r))
+      (base/check! true (d/closed? (:operation r)) [:closed (:reader r)])
+      (base/check! nil @(:operation r) [:cleared (:reader r)])
+      (when (:principal r) (d/close (:handle r))))
+    (base/emit! {:stage :close :readers (count readers) :close-ns (- (base/nanos) start)
+                 :listener-phases (mapv #(get (sub/status (:operation %)) :listener-phase) readers)})
+    (let [status (m62/history! conn :closed (dec (:revision (d/db conn))))]
+      (base/check! 0 (:bytes status) :released-history)
+      (base/check! false (:exact? status) :released-exact))))
+
+(defn aligned-active! [ctx model reader-count steps]
+  (let [{:keys [conn mode workload protocol]} ctx
+        principals (if (= workload :filter) m66/scope-principals (repeat reader-count nil))
+        union (when (= workload :aligned) (m62/reference model :union))
+        form (if (= workload :filter) m66/scope-form m66/union-form)
+        readers (mapv (fn [i p] (create-reader! mode conn form i p (wanted model {:principal p} union) capture-callback))
+                      (range reader-count) principals)]
+    (m62/checkpoint! protocol :active :active-gc)
+    (let [[model final] (loop [i 0 model model readers readers]
+                          (if (= i steps) [model readers]
+                            (let [[after next-readers] (scored-step! ctx model readers i)]
+                              (recur (inc i) after next-readers))))]
+      (doseq [r final]
+        (base/check! (:expected r) @(:operation r) [:final-cache (:reader r)])
+        (base/check! (:expected r) (d/q (:form r) (if (:principal r) (:handle r) (d/db conn))) [:final-query (:reader r)])
+        (base/check! (:seen r) (count @(:events r)) [:final-count (:reader r)]))
+      (m62/checkpoint! protocol :final :final-gc)
+      (close-readers! conn final)
+      (m62/checkpoint! protocol :closed :closed-gc)
+      model)))
+
+(def burst-schema {:post/value {:db/valueType :db.type/long}})
+(def burst-form '[:find ?e ?v :where [?e :post/value ?v]])
+(defn burst-model [n] (into {} (map (fn [i] [(+ 10000 i) {:post/value i}])) (range n)))
+(defn burst-answer [initial index]
+  (if (zero? index) initial (conj (disj initial [10000 0]) [10000 (+ 100000 index)])))
+
+(defn burst-write! [conn model index]
+  (let [plan (prepare-write conn model [[:db/add 10000 :post/value (+ 100000 index)]])
+        committed (commit! plan)]
+    (check-write! plan committed (dec index) :burst)
+    [(:after plan) committed]))
+
+(defn burst-writes! [conn model steps]
+  (loop [index 2 model model latest nil total 0]
+    (if (> index steps) {:model model :last latest :write-ns total}
+      (let [[after committed] (burst-write! conn model index)]
+        (recur (inc index) after committed (+ total (- (:finish committed) (:start committed))))))))
+
+(defn burst-callback [entered gate events reader]
+  (fn [report]
+    (capture! events report)
+    (when (and (zero? reader) (= 1 (count @events)))
+      (deliver entered true)
+      (await! #(realized? gate) :release-slow-callback))))
+
+(defn check-burst-reports! [readers initial start-revision last-revision last-finish first-start]
+  (mapv (fn [r]
+          (let [events @(:events r)
+                old (reduce (fn [previous event]
+                              (let [report (:report event) to (:to report)
+                                    want (m62/answer-report :union (burst-answer initial (- previous start-revision))
+                                                           (burst-answer initial (- to start-revision)) previous to)]
+                                (base/check! true (and (< previous to) (<= to last-revision)) [:burst-revision (:reader r)])
+                                (base/check! want report [:burst-report (:reader r) to])
+                                (base/emit! {:stage :delivery :reader (:reader r) :phase :burst :from previous :to to
+                                             :rows (count (:result want)) :added-count (count (:added want)) :removed-count (count (:removed want))
+                                             :from-write-start-ns (- (:at event) first-start) :from-last-write-end-ns (- (:at event) last-finish)})
+                                to)) start-revision events)]
+            (base/check! last-revision old [:final-revision (:reader r)])
+            (base/check! (burst-answer initial (- last-revision start-revision)) @(:operation r) [:final-answer (:reader r)])
+            (base/emit! {:stage :burst-reader :reader (:reader r) :callbacks (count events)
+                         :skipped (- (- last-revision start-revision) (count events))})
+            (:at (peek events)))) readers))
+
+(defn burst-active! [ctx initial-model reader-count steps]
+  (let [{:keys [conn mode protocol]} ctx
+        start-revision (:revision (d/db conn))
+        initial (into #{} (map (fn [[e attrs]] [e (:post/value attrs)])) initial-model)
+        entered (promise) gate (promise)
+        readers (mapv #(create-reader! mode conn burst-form % nil initial
+                                      (partial burst-callback entered gate)) (range reader-count))]
+    (m62/checkpoint! protocol :active :active-gc)
+    (try
+      (let [first-task (future (burst-write! conn initial-model 1))
+            _ (await! #(realized? first-task) :first-writer)
+            [model first-commit] @first-task
+            _ (if (= mode :push) (await! #(realized? entered) :slow-reader-entered) (doseq [r readers] (manual-refresh! r)))
+            writer-task (future (burst-writes! conn model steps))
+            _ (await! #(realized? writer-task) :burst-writer)
+            {:keys [last write-ns]} @writer-task
+            end-revision (:to last)
+            before-release (mapv #(count @(:events %)) readers)
+            listener-phases (mapv #(get (sub/status (:operation %)) :listener-phase) readers)
+            _ (base/check! 1 (first before-release) :blocked-reader-count)
+            _ (when (= mode :push) (base/check! :delivering (first listener-phases) :blocked-listener))
+            release-at (base/nanos)
+            _ (deliver gate true)
+            _ (if (= mode :push)
+                (await! #(every? (fn [r] (= end-revision (get-in (peek @(:events r)) [:report :to]))) readers) :burst-final)
+                (doseq [r readers] (manual-refresh! r)))
+            final-ats (check-burst-reports! readers initial start-revision end-revision (:finish last) (:start first-commit))
+            last-at (apply max final-ats)]
+        (base/check! 2 (count @(:events (first readers))) :slow-reader-coalesced)
+        (base/emit! {:stage :burst :writes steps :from start-revision :to end-revision :before-release before-release
+                     :listener-phases listener-phases
+                     :first-write-ns (- (:finish first-commit) (:start first-commit))
+                     :write-total-ns (+ write-ns (- (:finish first-commit) (:start first-commit)))
+                     :burst-window-ns (- (:finish last) (:start first-commit))
+                     :release-to-last-ns (max 0 (- last-at release-at))
+                     :last-write-to-last-ns (max 0 (- last-at (:finish last)))
+                     :first-write-to-last-ns (- last-at (:start first-commit))})
+        (m62/checkpoint! protocol :final :final-gc))
+      (finally
+        (deliver gate true)
+        (close-readers! conn readers)))
+    (m62/checkpoint! protocol :closed :closed-gc)))
+
+(defn idle-active! [ctx model reader-count]
+  (let [{:keys [conn mode protocol]} ctx
+        baseline (threads! :loaded)
+        expected (m62/reference model :union)
+        readers (mapv #(create-reader! mode conn m66/union-form % nil expected capture-callback) (range reader-count))]
+    (m62/checkpoint! protocol :active :active-gc)
+    (threads! :active)
+    (doseq [r readers]
+      (base/check! expected @(:operation r) [:idle-cache (:reader r)])
+      (base/check! 0 (count @(:events r)) [:idle-callback (:reader r)]))
+    (close-readers! conn readers)
+    (m62/checkpoint! protocol :closed :closed-gc)
+    (let [deadline (+ (base/nanos) 5000000000)]
+      (loop []
+        (when (and (> (long (cpp/m67_threads.count)) baseline) (< (base/nanos) deadline))
+          (cpp/usleep 10000)
+          (recur))))
+    (threads! :closed)))
+
+(defn -main [workload mode n readers steps protocol]
+  (let [workload (keyword workload) mode (keyword mode) protocol (keyword protocol)
+        n (parse-long n) readers (parse-long readers) steps (parse-long steps)
+        schema (case workload :filter m66/scope-schema :burst burst-schema base/schema)
+        model (case workload :filter (m66/scope-model n) :burst (burst-model n) (base/initial-model n))]
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+      (m62/checkpoint! protocol :loaded :loaded-gc)
+      (let [initial (:revision (d/db conn)) ctx {:workload workload :mode mode :conn conn :n n :protocol protocol}]
+        (case workload
+          :burst (burst-active! ctx model readers steps)
+          :idle (idle-active! ctx model readers)
+          (aligned-active! ctx model readers steps))
+        (m62/checkpoint! protocol :released :released-gc)
+        (when (= workload :idle) (threads! :released))
+        (base/emit! {:stage :done :workload workload :mode mode :posts n :readers readers :steps steps :protocol protocol
+                     :initial-revision initial :final-revision (:revision (d/db conn))})))))

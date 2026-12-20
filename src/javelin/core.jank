@@ -593,8 +593,8 @@
 
 (defn subscribe
   "Run a query on a local connection or policy handle and retain its immutable
-   result. Dereference returns the last delivered value. Call refresh! to
-   reauthorize and catch up before serving a new request."
+   result. Dereference returns the last delivered value. Use refresh! for
+   explicit catch-up or listen! for background delivery."
   [form conn & inputs]
   (let [filtered? (auth/handle? conn)
         _ (when filtered? (auth-inputs! form (cons conn inputs)))
@@ -608,8 +608,15 @@
           (fn [id] (project (entid db id)))))
       resolve-view (when filtered? (fn [cleanup] (auth/on-policy-close! conn cleanup))))))
 
+(defn listen!
+  "Deliver changed subscription reports on a background worker. The listener
+   owns the cursor until the subscription closes. Returns the subscription."
+  [sub callback]
+  (subscription/listen! sub callback))
+
 (defn refresh!
-  "Catch a subscription up to the latest committed snapshot."
+  "Catch a subscription up to the latest committed snapshot. A listener-owned
+   subscription rejects manual refresh."
   [sub]
   (subscription/refresh! sub))
 

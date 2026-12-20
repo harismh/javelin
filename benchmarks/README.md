@@ -14,7 +14,7 @@ cost separately.
 - [Authorized reads](#authorized-reads) compares access policies and the cost of maintaining visible facts.
 - [Query maintenance](#query-maintenance) compares updating a result with rerunning the query.
 - [Factorized provenance](#factorized-provenance) measures the cost of keeping the facts behind an answer.
-- [Query subscriptions](#query-subscriptions) compares polling a subscription with direct and prepared queries.
+- [Query subscriptions](#query-subscriptions) compares direct queries, prepared queries, manual refresh and automatic delivery.
 - [Analytics and graphs](#analytics-and-graphs) covers join counts, updates, graph traversals and disk spilling.
 - [Catalog search](#catalog-search) covers ingestion, text, documents, vector recall and reopening.
 - [Recovery and replication](#recovery-and-replication) covers backups, replay lag and compaction.
@@ -690,6 +690,43 @@ reads and replacement reports was 205 ms with M66 subscriptions,
 289 ms with fresh M66 queries and 283 ms with fresh M65 queries.
 M65 supported filtered queries but could only subscribe to a primary
 connection.
+
+### Automatic delivery
+
+[M67](subscriptions/M67/README.md) adds [`d/listen!`](../examples/jank/README.md#listening-for-changes).
+How long does a write and the resulting update take with four readers?
+These are median totals for two runs per case. The manual driver
+refreshes readers in sequence. The automatic driver waits for the
+last expected callback to receive its report before the next write.
+The clock excludes setup and work inside the callback.
+
+| Four readers | Writes per run | M66 manual | M67 manual | M67 automatic |
+| --- | ---: | ---: | ---: | ---: |
+| Same query, 1,024 posts | 40 | 81.6 ms | 87.7 ms | 94.4 ms |
+| Same query, 8,192 posts | 20 | 449.9 ms | 332.5 ms | 363.9 ms |
+| Live policy filters, 1,024 posts | 18 | 321.0 ms | 324.2 ms | 1,173.3 ms |
+
+Four listeners initially repeated the same work. [Sharing a refresh
+in progress](../doc/adr/0080-subscription-delivery.md#sharing-work-in-progress)
+reduced the first two automatic totals from 531 and 1,546 ms. They
+still took 7.6% and 9.5% longer than manual refresh on M67. With
+four live policy handles, automatic delivery took 3.6 times as long.
+Each run delivered exactly the 49 expected replacements. Changes
+hidden from an individual reader produced no report for that reader.
+
+In a separate burst, the writer finished all 128 commits while one
+reader was paused in its first callback. That reader received just
+one more report. All four caught up within 2.4 ms of release in both
+runs. Other readers processed intermediate answers, and write p99
+rose to 0.52–0.55 ms from 0.08–0.09 ms with two manual refreshes per
+reader. With 32 idle listeners, the process went from 14 to 46 native
+threads and back to 14 on close.
+
+With **no subscriptions**, the 1,024-post write totals were within
+1% of each other. At 8,192 posts, M67 took 54.0 ms against 24.9 ms
+on M66. Five more pairs yielded medians of 72.5 and 41.8 ms. M67
+took longer in three of those pairs. The two dense writes in each
+run account for most of the time. The cause remains open.
 
 ## Analytics and graphs
 

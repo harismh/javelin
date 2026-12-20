@@ -1,0 +1,17 @@
+(ns m67-route-probe
+  "Non-scored observations of each aligned reader's actual maintenance route."
+  (:require [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m67-bench :as bench]))
+
+(defn -main [mode n readers steps]
+  (let [deliver bench/delivery!]
+    (with-redefs [bench/delivery!
+                  (fn [r report expected step phase commit]
+                    (let [result (deliver r report expected step phase commit)
+                          status (sub/status (:operation r))]
+                      (base/emit! {:stage :route :reader (:reader r) :step step :phase phase
+                                   :mode (:mode status) :reason (:reason status) :revisited (:revisited status)
+                                   :shared? (:shared? status) :shared-delta? (:shared-delta? status)})
+                      result))]
+      (bench/-main "aligned" mode n readers steps "timing"))))

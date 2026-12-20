@@ -154,7 +154,7 @@ create a link to Misty.
 
 A team screen can keep its last answer until it’s ready to redraw.
 Pass the same query and inputs to `d/subscribe` with a live connection.
-Reading `@team` returns the cached answer. Only `d/refresh!` advances it.
+Reading `@team` returns the cached answer. By default, `d/refresh!` advances it.
 
 ```clojure
 (d/with-conn [c (d/create-conn nil schema)]
@@ -173,6 +173,10 @@ query and inputs can [share the answer](doc/adr/0079-shared-subscriptions.md)
 at a snapshot. Each sees changes since their own last refresh. Closing
 the connection closes its subscriptions. Use `(d/close team)` to stop
 following the team sooner.
+
+To redraw on changes, use [`(d/listen! team redraw!)`](examples/jank/README.md#listening-for-changes).
+The listener takes over refreshing and calls `redraw!` with each changed
+report. If the screen falls behind, it can skip intermediate rosters.
 
 The same API can follow a [nested `pull`](examples/jank/README.md#query-subscriptions).
 When a Pokémon moves between trainers, both trainers’ cards can change.
@@ -477,10 +481,11 @@ of those facts, so it can sum the visible totals before returning a
 single number. A trusted application authenticates Jo, [selects the
 tenant store](examples/jank/README.md#tenant-access) and controls writes.
 
-Use `(d/subscribe sales jo)` to follow the report. Refresh it before
-serving a new request. `d/refresh!` checks Jo's current access and
-returns a complete replacement. Dereferencing the subscription reads
-the [last delivered answer](examples/jank/README.md#authorized-reads).
+Use `(d/subscribe sales jo)` to follow the report. For a request, call
+`d/refresh!` to check Jo's current access. For a live display, attach
+`d/listen!` to receive a replacement when the visible total changes.
+Dereferencing the subscription reads the [last delivered answer](examples/jank/README.md#authorized-reads)
+without checking permissions.
 
 ### Typed column importer
 
