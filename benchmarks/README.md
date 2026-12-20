@@ -833,6 +833,54 @@ the process used 19 threads, returning to 14 on close. Peak physical
 footprint was 85.8 MiB in that single run. Each listener still needs its
 own cursor and a reference to its answer.
 
+### Moving a child in a large pull
+
+[M72](subscriptions/M72/README.md) compares the [ordered child lists](../doc/adr/0085-ordered-pull-membership.md)
+with a fresh build of M71 on the same workloads. Each card starts with
+10,000 visible children reached by an incoming reference. A move changes
+one child's parent. A transfer changes which group can see that child.
+
+The table gives **M71 followed by M72**, in milliseconds, across three
+alternating pairs. Individual edits show median manual refresh time.
+The mixed total covers writes and refreshes for two cycles of five
+changes on the plain card or nine on the filtered card.
+
+| Card | Move out | Move back | Transfer out | Bulk refresh | Mixed total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 159 → 0.325 | 172 → 0.330 | — | 348 → 521 | 1,846 → 1,705 |
+| Filtered | 176 → 0.494 | 170 → 0.534 | 176 → 0.520 | 782 → 696 | 4,715 → 3,160 |
+
+Moving one child out of the plain card reused all 9,999 unchanged maps.
+Allocation during that refresh fell from 791 MiB to 205 KiB. Initial
+subscription time rose from 265 to 1,022 ms. The whole plain run,
+including setup, warmup and fresh queries to verify the answers, took
+17.03 s, up from 9.54 s. The same clock for the filtered card fell
+from 17.84 to 15.65 s. Individual runs varied widely. The [report](subscriptions/M72/README.md)
+shows each pair and separates the verification cost.
+
+In a separate test that kept twelve earlier answers, a plain M72
+removal took 0.564 ms near the front, 0.305 ms near the middle and
+0.075 ms near the tail. Earlier positions leave more entries to shift.
+These measurements cover incoming references. On a forward reference
+with many targets, identifying which IDs changed can still require
+scanning both sets.
+
+**Memory depends on the workload.** Starting heaps varied even when
+the driver made no edits. The table gives median heap growth in MiB
+after collection. Each row compares checkpoints in the same process.
+
+| Change | Pairs | Plain, M71 → M72 | Filtered, M71 → M72 |
+| --- | ---: | ---: | ---: |
+| Open the subscription in the no-edit control | 2 | 27.39 → 19.72 | 72.04 → 71.07 |
+| Open the subscription in the field edit test | 3 | 20.19 → 24.89 | 73.69 → 71.28 |
+| Keep twelve earlier answers and reference models during moves | 2 | 1.13 → 0.69 | 1.93 → 0.59 |
+
+In the field edit test, median peak physical footprint went from 244 to
+191 MiB for the plain card and stayed near 386 MiB for the filtered card.
+After repeated moves on the plain card, the heap remaining above the
+initial measurement after release rose from 0.41 to 16.23 MiB. These
+small samples show no consistent reduction in process memory.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

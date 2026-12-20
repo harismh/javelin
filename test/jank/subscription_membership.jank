@@ -1,0 +1,129 @@
+(ns subscription-membership-checks
+  "Check sorted pull collections against an independent shelf model."
+  (:require [javelin.core :as d]))
+
+;; The same books appear on two paths. Saved books always yield a map.
+;; The reverse reference yields nothing for a book whose tag lacks a
+;; title, and two consecutive books can have the same displayed title.
+(def schema
+  {:shelf/name {:db/valueType :db.type/string}
+   :shelf/saved {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :book/shelf {:db/valueType :db.type/ref}
+   :book/tag {:db/valueType :db.type/ref}
+   :tag/title {:db/valueType :db.type/long}
+   :tag/code {:db/valueType :db.type/long}})
+(def form
+  '[:find (pull ?s [:shelf/name {:shelf/saved [:db/id]}
+                     {:book/_shelf [{:book/tag [:tag/title]}]}]) .
+    :where [?s :shelf/name "Read"]])
+
+(defn- book [i] (+ (if (< i 64) 100 4294967396) i))
+(defn- tag [i] (+ 1000 i))
+(defn- expected [inside labels]
+  (let [ordered (sort inside)
+        displayed (vec (keep (fn [i]
+                               (when-let [v (get labels i)]
+                                 {:book/tag {:tag/title v}})) ordered))]
+    (cond-> {:shelf/name "Read"}
+      (seq ordered) (assoc :shelf/saved (mapv (fn [i] {:db/id (book i)}) ordered))
+      (seq displayed) (assoc :book/_shelf displayed))))
+
+(defn- move [inside i]
+  (let [out? (contains? inside i)]
+    [[:db/add (book i) :book/shelf (if out? 2 1)]
+     [(if out? :db/retract :db/add) 1 :shelf/saved (book i)]]))
+
+(defn- step! [c sub [inside labels] [moves edits]]
+  (let [prior @sub from (:revision (d/db c))
+        next-inside (reduce (fn [s i] ((if (contains? s i) disj conj) s i)) inside moves)
+        after (merge labels edits)
+        want (expected next-inside after)]
+    ;; A refresh can span several transactions. A removed book may have
+    ;; changed and a newly inserted book may have gained its first title.
+    (when (seq moves) (d/transact! c (vec (mapcat #(move inside %) moves))))
+    (when (seq edits)
+      (d/transact! c
+        (mapv (fn [[i title]]
+                (if (nil? title) [:db/retract (tag i) :tag/title (get labels i)]
+                  [:db/add (tag i) :tag/title title])) edits)))
+    (let [db (d/db c) report (d/refresh! sub)]
+      (assert (= prior (expected inside labels)))
+      (assert (= want (d/q form db) @sub) (str "Moves " moves ", edits " edits))
+      (assert (= {:from from :to (:revision db) :changed? (not= prior want) :result want} report))
+      (when (= prior want) (assert (identical? prior @sub))))
+    [next-inside after]))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (let [ids (vec (range 97)) inside (set ids)
+        labels (into {} (for [i ids :when (not (zero? (mod i 5)))] [i (quot i 2)]))]
+    (d/transact! c
+      (into [{:db/id 1 :shelf/name "Read" :shelf/saved (mapv book (reverse ids))}
+             {:db/id 2 :shelf/name "Later"}]
+            (mapcat (fn [i]
+                      [{:db/id (book i) :book/shelf 1 :book/tag (tag i)}
+                       (cond-> {:db/id (tag i) :tag/code i}
+                         (contains? labels i) (assoc :tag/title (get labels i)))]) ids)))
+    (let [sub (d/subscribe form c) initial @sub]
+      (assert (= initial (expected inside labels)))
+      (let [first-step (step! c sub [inside labels] [[0 48 96] {0 100 48 nil 96 200}])]
+        (assert (identical? (nth (:shelf/saved initial) 64) (nth (:shelf/saved @sub) 62)))
+        (assert (identical? (first (:book/_shelf initial)) (first (:book/_shelf @sub))))
+        (reduce (fn [state op] (step! c sub state op)) first-step
+          [[[96 48 0] {48 24 49 nil}]
+           [[31 32 63 64] {32 400 63 nil 65 401}]
+           [[64 63 32 31] {31 500 64 501}]
+           [[] {0 nil 1 nil 49 24 65 nil}]
+           [[0 1 49] {1 600 2 601 96 nil}]
+           [[49 1 0] {0 602 96 603}]
+           ;; Exercise both sides of the sparse edit limit, then
+           ;; remove every book and restore the entire collection.
+           [(range 64) {}] [(range 64) {}]
+           [(range 65) {}] [(range 65) {}]
+           [ids {}] [(reverse ids) {}]
+           [[] {2 nil 63 604 96 605}]]))
+      (assert (= initial (expected inside labels)))
+      (d/close sub))))
+
+;; A single reference can move to a lower or higher ID. An identical
+;; title hides the swap from the reader but must rewire the next edit.
+(d/with-conn [c (d/create-conn nil schema)]
+  (let [high 4294967300]
+    (d/transact! c [{:db/id 1 :shelf/name "Read"}
+                    {:db/id 3 :book/shelf 1 :book/tag 4}
+                    {:db/id 4 :tag/title 7} {:db/id high :tag/title 7}
+                    {:db/id 5 :tag/code 5}])
+    (let [sub (d/subscribe form c)
+          edit! (fn [tx title]
+                  (let [prior @sub
+                        want (cond-> {:shelf/name "Read"}
+                               (some? title) (assoc :book/_shelf [{:book/tag {:tag/title title}}]))]
+                    (d/transact! c tx)
+                    (let [report (d/refresh! sub)]
+                      (assert (= want @sub (:result report) (d/q form (d/db c))) (str tx))
+                      (assert (= (not= prior want) (:changed? report)))
+                      (when (= prior want) (assert (identical? prior @sub))))))]
+      (edit! [[:db/add 3 :book/tag high]] 7)
+      (edit! [[:db/add 4 :tag/title 8]] 7)
+      (edit! [[:db/add high :tag/title 9]] 9)
+      (edit! [[:db/add 3 :book/tag 4] [:db/add 4 :tag/title 10]] 10)
+      (edit! [[:db/add 3 :book/tag 5]] nil)
+      (edit! [[:db/add 5 :tag/title 0]] 0)
+      (edit! [[:db/retract 3 :book/tag 5]] nil)
+      (edit! [[:db/add 3 :book/tag high]] 9)
+      (d/close sub))))
+
+;; A map selector with no nested pattern projects plain reference IDs.
+;; Its root still has to return the whole map.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :shelf/name "Read" :shelf/saved [3]}
+                  {:db/id 3 :book/shelf 1} {:db/id 4 :book/shelf 1}])
+  (let [q '[:find (pull ?s [:shelf/name {:shelf/saved nil}]) .
+            :where [?s :shelf/name "Read"]]
+        sub (d/subscribe q c)]
+    (assert (= {:shelf/name "Read" :shelf/saved [{:db/id 3}]} @sub (d/q q (d/db c))))
+    (d/transact! c [[:db/add 1 :shelf/saved 4]])
+    (assert (= {:shelf/name "Read" :shelf/saved [{:db/id 3} {:db/id 4}]}
+               (:result (d/refresh! sub)) (d/q q (d/db c))))
+    (d/close sub)))
+
+(println :subscription-membership-passed)

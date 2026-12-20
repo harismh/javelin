@@ -3,6 +3,8 @@
   (:require [clojure.set :as set]
             [javelin.pull :as pull]))
 
+(def ^:private max-edge-edits 64)
+
 (defn- decline! [] (throw (ex-info "Unsupported pull tree" {::decline true})))
 (defn- dense! [] (throw (ex-info "Pull tree discovery exceeds budget" {::dense true})))
 
@@ -43,39 +45,100 @@
     (get-in db [:ave attr eid] #{})
     (get-in db [:entities eid attr] #{})))
 
-(defn- edge-value [many? ids nodes]
-  (if many?
-    (let [[values positions]
-          (reduce (fn [[values positions] id]
-                    (if-let [v (:value (get nodes id))]
-                      [(conj values v) (assoc positions id (count values))]
-                      [values positions])) [[] {}] ids)]
-      {:value (when (seq values) values) :positions positions})
-    {:value (when-let [id (first ids)] (:value (get nodes id))) :positions {}}))
+(defn- lower-bound [ids id]
+  (loop [lo 0 hi (count ids)]
+    (if (< lo hi)
+      (let [mid (quot (+ lo hi) 2)]
+        (if (neg? (compare (nth ids mid) id))
+          (recur (inc mid) hi) (recur lo mid)))
+      lo)))
+
+(defn- has-id? [ids id]
+  (let [i (lower-bound ids id)]
+    (and (< i (count ids)) (= id (nth ids i)))))
+
+;; Persistent vectors have no insertion operation. Shift only the suffix
+;; through a transient, retaining the unchanged prefix and avoiding a second
+;; sort or a per-child position map.
+(defn- insert-at [v i x]
+  (let [n (count v) t (conj! (transient v) x)]
+    (loop [t t j n]
+      (if (> j i)
+        (recur (assoc! t j (nth v (dec j))) (dec j))
+        (persistent! (assoc! t i x))))))
+
+(defn- remove-at [v i]
+  (let [n (count v)]
+    (loop [t (transient v) j i]
+      (if (< j (dec n))
+        (recur (assoc! t j (nth v (inc j))) (inc j))
+        (pop (persistent! t))))))
+
+(defn- node-value [plan node]
+  (if (seq (:children plan)) (:value node) node))
+
+(defn- leaf? [plan] (empty? (:children plan)))
+
+(defn- edge-child [edge spec id]
+  (if (leaf? (:node spec))
+    (let [visible (:visible edge)
+          i (lower-bound visible id)]
+      (when (and (< i (count visible)) (= id (nth visible i)))
+        (if (:many? spec) (nth (:value edge) i) (:value edge))))
+    (get (:nodes edge) id)))
+
+(defn- edge-output [many? values]
+  (when (seq values) (if many? values (first values))))
+
+(defn- update-visible [edge many? id old-value new-value]
+  (let [visible (:visible edge)
+        i (lower-bound visible id)
+        values (if many? (or (:value edge) []) (if (some? (:value edge)) [(:value edge)] []))
+        [visible values]
+        (cond
+          (and (some? old-value) (some? new-value))
+          [visible (assoc values i new-value)]
+          (some? old-value) [(remove-at visible i) (remove-at values i)]
+          (some? new-value) [(insert-at visible i id) (insert-at values i new-value)]
+          :else [visible values])]
+    (assoc edge :visible (if (= (count visible) (count (:ids edge))) (:ids edge) visible)
+                :value (edge-output many? values))))
 
 (declare build-node)
 
-(defn- build-edge [db spec ids pull-fn prior]
-  (let [nodes (reduce (fn [out id]
-                        (assoc out id (or (get (:nodes prior) id)
-                                          (build-node db id (:node spec) pull-fn))))
-                      {} ids)]
-    (merge {:ids ids :nodes nodes} (edge-value (:many? spec) ids nodes))))
+(defn- build-edge [db spec ids pull-fn]
+  (let [plan (:node spec)
+        leaf (leaf? plan)
+        [nodes visible values]
+        (reduce
+          (fn [[nodes visible values] id]
+            (let [child (build-node db id plan pull-fn)
+                  v (node-value plan child)]
+              [(if leaf nodes (assoc! nodes id child))
+               (if (some? v) (conj! visible id) visible)
+               (if (some? v) (conj! values v) values)]))
+          [(transient {}) (transient []) (transient [])] ids)
+        visible (persistent! visible)
+        visible (if (= (count visible) (count ids)) ids visible)
+        values (persistent! values)]
+    {:ids ids :visible visible :value (edge-output (:many? spec) values)
+     :nodes (when-not leaf (persistent! nodes))}))
 
 (defn- put-value [value attr v]
   (let [m (if (nil? v) (dissoc (or value {}) attr) (assoc (or value {}) attr v))]
     (when (seq m) m)))
 
 (defn- build-node [db eid {:keys [flat children]} pull-fn]
-  (let [flat-value (when (seq flat) (pull-fn db flat eid))
-        [value edges]
-        (reduce-kv
-          (fn [[value edges] attr spec]
-            (let [ids (vec (sort (child-ids db eid spec)))
-                  edge (build-edge db spec ids pull-fn nil)]
-              [(put-value value attr (:value edge)) (assoc edges attr edge)]))
-          [flat-value {}] children)]
-    {:value value :edges edges}))
+  (let [flat-value (when (seq flat) (pull-fn db flat eid))]
+    (if (empty? children) flat-value
+      (let [[value edges]
+            (reduce-kv
+              (fn [[value edges] attr spec]
+                (let [ids (vec (sort (child-ids db eid spec)))
+                      edge (build-edge db spec ids pull-fn)]
+                  [(put-value value attr (:value edge)) (assoc edges attr edge)]))
+              [flat-value {}] children)]
+        {:value value :edges edges}))))
 
 (defn prepare
   "Prepare only literal, indexed pull trees. Nodes retain projected values and
@@ -83,54 +146,119 @@
   [db pattern eid pull-fn]
   (try
     (let [[node routes] (compile-node (:schema db) pattern [] {})]
-      {:plan node :routes routes :root eid :node (build-node db eid node pull-fn)})
+      (when (seq (:children node))
+        {:plan node :routes routes :root eid :node (build-node db eid node pull-fn)}))
     (catch cpp/jank.runtime.object_ref e
       (if (::decline (ex-data e)) nil (throw e)))))
 
 (defn- replace-child [node spec attr id child shape-changed]
   (let [edge (get-in node [:edges attr])
-        old (get-in edge [:nodes id])]
+        plan (:node spec)
+        old (edge-child edge spec id)
+        old-value (node-value plan old)
+        new-value (node-value plan child)]
     (if (identical? old child) node
-      (let [nodes (assoc (:nodes edge) id child)
-            old-value (:value old)
-            new-value (:value child)
-            _ (when (not= (nil? old-value) (nil? new-value)) (vreset! shape-changed true))
-            next-edge
-            (cond
-              (and old-value new-value (:many? spec))
-              (assoc edge :nodes nodes :value
-                     (assoc (:value edge) (get (:positions edge) id) new-value))
-              (and (nil? old-value) (nil? new-value)) (assoc edge :nodes nodes)
-              :else (merge (assoc edge :nodes nodes)
-                           (edge-value (:many? spec) (:ids edge) nodes)))
+      (let [_ (when (not= (nil? old-value) (nil? new-value)) (vreset! shape-changed true))
+            next-edge (cond-> (if (identical? old-value new-value) edge
+                               (update-visible edge (:many? spec) id old-value new-value))
+                        (not (leaf? plan)) (assoc-in [:nodes id] child))
             value (if (identical? old-value new-value) (:value node)
                     (put-value (:value node) attr (:value next-edge)))]
         (assoc node :value value :edges (assoc (:edges node) attr next-edge))))))
 
-(defn- patch-node [node plan eid path attr db pull-fn shape-changed]
+(defn- bounded-conj [out value]
+  (when (>= (count out) max-edge-edits) (dense!))
+  (conj out value))
+
+(defn- changed-ids [old new]
+  (if (identical? old new) []
+    (let [removed (reduce (fn [out id]
+                            (if (contains? new id) out (bounded-conj out id)))
+                          [] old)]
+      (reduce (fn [out id]
+                (if (contains? old id) out (bounded-conj out id)))
+              removed new))))
+
+(defn- edge-edits [before db eid spec sources edge]
+  (let [a (:attr spec)
+        ids (:ids edge)
+        candidates
+        (if (= :reverse (:direction spec))
+          sources
+          (changed-ids (child-ids before eid spec) (child-ids db eid spec)))]
+    (reduce
+      (fn [out id]
+        (let [was? (has-id? ids id)
+              now? (if (= :reverse (:direction spec))
+                     (contains? (get-in db [:entities id a] #{}) eid)
+                     (contains? (child-ids db eid spec) id))]
+          (if (= was? now?) out (bounded-conj out [id now?]))))
+      [] candidates)))
+
+(defn- edit-edge [edge spec edits db pull-fn]
+  (reduce
+    (fn [edge [id added?]]
+      (let [plan (:node spec)
+            leaf (leaf? plan)
+            i (lower-bound (:ids edge) id)
+            child (if added? (build-node db id plan pull-fn) (edge-child edge spec id))
+            value (node-value plan child)
+            ids (if added? (insert-at (:ids edge) i id) (remove-at (:ids edge) i))
+            next (cond-> (assoc edge :ids ids)
+                   (not leaf) (assoc :nodes (if added? (assoc (:nodes edge) id child)
+                                             (dissoc (:nodes edge) id))))]
+        (if (nil? value) next
+          (if added?
+            (update-visible next (:many? spec) id nil value)
+            (update-visible next (:many? spec) id value nil)))))
+    ;; Remove old children before adding replacements, especially for
+    ;; cardinality-one edges whose output cannot represent two values.
+    edge (sort-by (fn [[_ added?]] (if added? 1 0)) edits)))
+
+(defn- same-edge-output? [before after spec edits]
+  (let [a (:value before) b (:value after)]
+    (cond
+      (identical? a b) true
+      (not (:many? spec)) (= a b)
+      (not= (count (:visible before)) (count (:visible after))) false
+      :else
+      ;; Values outside the changed ID interval are shared and unchanged.
+      (let [lo (reduce min (count (:visible before))
+                       (map #(lower-bound (:visible before) (first %)) edits))
+            hi (min (dec (count (:visible before)))
+                    (reduce max 0 (map #(lower-bound (:visible after) (first %)) edits)))]
+        (loop [i lo]
+          (or (> i hi) (and (= (nth a i) (nth b i)) (recur (inc i)))))))))
+
+(defn- patch-node [node plan eid path attr sources before db pull-fn shape-changed]
   (if (seq path)
     (let [[edge-attr child-id] (first path)
           spec (get (:children plan) edge-attr)
-          child (get-in node [:edges edge-attr :nodes child-id])]
-      (if (and spec child)
+          edge (get-in node [:edges edge-attr])]
+      (if (and spec edge (has-id? (:ids edge) child-id))
         (replace-child node spec edge-attr child-id
-          (patch-node child (:node spec) child-id (rest path) attr db pull-fn shape-changed)
+          (patch-node (edge-child edge spec child-id) (:node spec) child-id
+                      (rest path) attr sources before db pull-fn shape-changed)
           shape-changed)
         node))
     (if-let [spec (get (:children plan) attr)]
       (let [edge (get-in node [:edges attr])
-            ids (vec (sort (child-ids db eid spec)))]
-        (if (= ids (:ids edge)) node
+            edits (edge-edits before db eid spec sources edge)]
+        (cond
+          (empty? edits) node
+          :else
           (let [_ (vreset! shape-changed true)
-                next-edge (build-edge db spec ids pull-fn edge)
-                value (if (= (:value edge) (:value next-edge)) (:value node)
-                        (put-value (:value node) attr (:value next-edge)))]
-            (assoc node :value value
+                next-edge (edit-edge edge spec edits db pull-fn)
+                same? (same-edge-output? edge next-edge spec edits)]
+            (assoc node :value (if same? (:value node)
+                                 (put-value (:value node) attr (:value next-edge)))
                         :edges (assoc (:edges node) attr next-edge)))))
       (let [v (get (pull-fn db [attr] eid) attr)
-            before (get (:value node) attr)]
-        (if (= before v) node
-          (assoc node :value (put-value (:value node) attr v)))))))
+            prior (node-value plan node)
+            old (get prior attr)]
+        (if (= old v) node
+          (if (leaf? plan) (put-value node attr v)
+            (assoc node :value (put-value prior attr v))))))))
 
 (defn- spend! [budget]
   (when (neg? (vswap! budget dec)) (dense!)))
@@ -175,20 +303,21 @@
                             (reduce
                               (fn [out target]
                                 (spend! budget)
-                                (reduce (fn [out p] (conj out [(vec p) attr target]))
+                                (reduce (fn [out p] (update out [(vec p) attr target] (fnil conj #{}) e))
                                         out (paths-to-root db root path target budget)))
                               out targets)))
                         out (get routes a)))
                     out ids))
                 out (filter #(contains? routes %) attributes)))
-            #{} entries)
-          next-node (reduce (fn [n [path attr target]]
-                              (patch-node n plan root path attr db pull-fn shape-changed))
-                            node (sort-by #(count (first %)) events))
+            {} entries)
+          next-node (reduce (fn [n [[path attr target] sources]]
+                              (patch-node n plan root path attr sources before db pull-fn shape-changed))
+                            node (sort-by #(count (ffirst %)) events))
           old-value (:value node)
           next-value (:value next-node)
           changed? (and (not (identical? old-value next-value))
-                        (or (not @shape-changed) (not= old-value next-value)))
+                        (or (not @shape-changed) (= 1 (count events))
+                            (not= old-value next-value)))
           next-node (if changed? next-node (assoc next-node :value old-value))]
       {:tree (assoc tree :node next-node) :changed? (boolean changed?)})
     (catch cpp/jank.runtime.object_ref e

@@ -32,8 +32,9 @@ if a later transaction adds a visible field.
 | Two same-price orders trade places | Update the internal IDs even if the displayed list of prices is equal. Suppress the callback when the answer is unchanged. |
 | A child gains its first projected field or loses its last | Update the list positions to account for the map appearing or disappearing. |
 
-A price edit can update a slot directly. Membership changes can still
-require sorting and rebuilding the affected vector. When a child occurs
+A price edit can update a slot directly. M69 sorted and rebuilt the
+affected vector on a membership change. [M72](0085-ordered-pull-membership.md)
+updates the ordered IDs and values for small changes. When a child occurs
 on two paths, each path uses its own pattern. The tree holds immutable
 values and indexes for the current answer. It needs no chain of prior
 trees or of transaction receipts.

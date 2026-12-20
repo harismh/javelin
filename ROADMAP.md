@@ -133,6 +133,7 @@ M68 [shares policy projections](#m68-share-policy-projections-during-delivery) w
 M69 [updates a nested pull](#m69-reuse-unchanged-children-in-a-nested-pull) when a child of a single root changes.
 M70 [updates a pull through a live filter](#m70-maintain-pulls-on-authorized-views) using only changes visible to the reader.
 M71 [shares delivery workers](#m71-share-delivery-workers-across-listeners) across listeners on a local store.
+M72 [updates ordered child lists](#m72-update-ordered-child-lists) when a few children enter or leave a nested pull.
 
 ## M0 Measure contention
 
@@ -1537,6 +1538,20 @@ closing a connection leaves listeners on sibling connections running.
 Measure [delivery, writer latency and idle cost](benchmarks/subscriptions/M71/README.md)
 as the listener count grows. Verify that the last close releases the
 workers and that a new listener can start immediately.
+
+## M72 Update ordered child lists
+
+Changing an order's price can replace one map. Transferring it to
+another customer also changes the positions of later orders. M71 sorted
+the list again and rebuilt its position map even for a single move.
+
+Keep [sorted child IDs](doc/adr/0085-ordered-pull-membership.md) with
+the current pull result. Find the affected positions, shift the suffix
+and reuse the other child maps. Check that two orders with the same price
+can exchange places without losing track of the next price edit.
+Measure [front, middle and tail changes](benchmarks/subscriptions/M72/README.md)
+on ordinary and filtered cards. Separate allocation during a refresh
+from the space retained by the active subscription and past answers.
 
 ## How to evaluate a change
 

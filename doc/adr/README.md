@@ -101,6 +101,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M69 | [0082 · Reuse unchanged children in a nested pull](0082-nested-pull-sharing.md) | 0063, 0076, 0079 |
 | M70 | [0083 · Maintain pulls on authorized views](0083-detached-view-transitions.md) | 0060, 0061, 0076, 0081, 0082 |
 | M71 | [0084 · Share delivery workers across listeners](0084-listener-scheduling.md) | 0079, 0080, 0081 |
+| M72 | [0085 · Update ordered child lists](0085-ordered-pull-membership.md) | 0076, 0082, 0083 |
 
 ## Reviewing a proposal
 

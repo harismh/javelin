@@ -1,0 +1,77 @@
+(ns m72-bench
+  "Repeat nested membership at front, middle, and tail with older answers retained."
+  (:require [javelin.core :as d]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m69-bench :as plain]
+            [m70-bench :as filtered]))
+
+(defn stress-step [shape n i]
+  (let [cycle (quot i 6)
+        position (quot (mod i 6) 2)
+        front? (zero? position)
+        middle? (= 1 position)
+        index (case position
+                0 (mod cycle 7)
+                1 (+ (quot n 2) (mod cycle 7))
+                2 (- n 1 (mod cycle 7)))
+        idx (plain/eligible index n)
+        away? (even? i)
+        transfer? (and (= shape :filtered) (not middle?))
+        phase (keyword (str (if transfer? "transfer-" "move-")
+                            (cond front? "front" middle? "middle" :else "tail")
+                            (if away? "-away" "-back")))]
+    [phase
+     (if transfer?
+       [[:db/add (plain/child-id idx) :child/group (if away? 2 1)]
+        [:db/add (plain/detail-id idx) :detail/group (if away? 2 1)]]
+       [[:db/add (plain/child-id idx) :child/parent (if away? 2 1)]])]))
+
+(defn stress-window! [ctx initial shape warmup cycles]
+  (let [n (:n ctx)
+        start (if (= shape :plain) plain/start! filtered/start!)
+        run-edit (if (= shape :plain) plain/run-edit! filtered/run-edit!)
+        expected (if (= shape :plain) plain/expected filtered/expected)
+        state (start ctx initial)
+        total (* 6 (+ warmup cycles))
+        warm-steps (* 6 warmup)]
+    (m62/checkpoint! :memory :active :active-gc)
+    (let [[final retained]
+          (loop [i 0 state state retained []]
+            (if (= i total) [state retained]
+              (let [[phase tx] (stress-step shape n i)
+                    scored? (>= i warm-steps)
+                    next-state (run-edit ctx state i phase tx scored?)
+                    next-retained (if scored? (conj retained [(:result state) (:model state)]) retained)]
+                (recur (inc i) next-state next-retained))))]
+      (m62/checkpoint! :memory :retained :retained-gc)
+      (doseq [[answer model] retained] (base/check! (expected model n) answer :retained-membership))
+      (base/emit! {:stage :retained :answers (count retained)})
+      final)))
+
+(defn stress! [shape n warmup cycles]
+  (let [schema (if (= shape :plain) plain/schema filtered/schema)
+        initial (if (= shape :plain) (plain/initial-model n) (filtered/initial-model n))
+        close (if (= shape :plain) plain/close! filtered/close!)]
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (doseq [tx (partition-all 512 (base/initial-tx initial))] (d/transact! conn (vec tx)))
+      (m62/checkpoint! :memory :loaded :loaded-gc)
+      (let [initial-revision (:revision (d/db conn)) ctx {:conn conn :mode :manual :n n}]
+        (let [final (stress-window! ctx initial shape warmup cycles)]
+          (m62/checkpoint! :memory :active-only :active-only-gc)
+          (close ctx final)
+          (m62/checkpoint! :memory :closed :closed-gc))
+        (m62/checkpoint! :memory :released :released-gc)
+        (base/emit! {:stage :done :mode :manual :posts n :warmup warmup :cycles cycles :protocol :stress
+                     :steps (* 6 (+ warmup cycles))
+                     :initial-revision initial-revision :final-revision (:revision (d/db conn))})))))
+
+(defn -main [shape mode n warmup cycles protocol]
+  (let [shape (keyword shape) t0 (base/nanos)]
+    (case (keyword protocol)
+      :stress (stress! shape (parse-long n) (parse-long warmup) (parse-long cycles))
+      (if (= shape :plain)
+        (plain/-main mode n warmup cycles protocol)
+        (filtered/-main mode n warmup cycles protocol)))
+    ;; Includes fixture, setup, correctness checks, fresh q, collection if requested, and close.
+    (base/emit! {:stage :whole :shape shape :elapsed-ns (- (base/nanos) t0)})))

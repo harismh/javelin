@@ -89,4 +89,22 @@
     (assert (every? d/closed? [a b w]))
     (assert (= saved (east "Rin" 75)))))
 
+;; A transfer can replace an order with one that looks identical. The
+;; visible version stays put, but later edits must follow the new ID.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c (conj rows {:db/id 24 :order/customer 10 :order/total 75 :row/branch "West"}))
+  (let [jo (d/filter c {:principal [:user/id "Jo"]})
+        s (d/subscribe form jo "Ada") saved @s]
+    (d/transact! c [[:db/add 22 :row/branch "West"] [:db/add 24 :row/branch "East"]])
+    (check! s jo 0 (east "Rin" 75))
+    (d/transact! c [[:db/add 22 :order/total 90]])
+    (check! s jo 0 (east "Rin" 75))
+    (d/transact! c [[:db/add 24 :order/total 81]])
+    (let [current (check! s jo 0 (east "Rin" 81))]
+      (assert (identical? (first (:order/_customer saved)) (first (:order/_customer current)))))
+    (d/transact! c [[:db/add 24 :row/branch "West"] [:db/add 22 :row/branch "East"]])
+    (check! s jo 1 (east "Rin" 90))
+    (assert (= saved (east "Rin" 75)))
+    (d/close jo)))
+
 (println :subscription-nested-filters-passed)

@@ -130,6 +130,7 @@ CASES = (
     Case('subscription_projections', 'batch', ':subscription-projections-passed'),
     Case('subscription_projection_traces', 'batch', ':subscription-projection-traces-passed'),
     Case('subscription_nested', 'batch', ':subscription-nested-passed'),
+    Case('subscription_membership', 'batch', ':subscription-membership-passed'),
     Case('subscription_rebuild', 'batch', ':subscription-rebuild-passed'),
     Case('subscription_rebuild_traces', 'batch', ':subscription-rebuild-traces-passed'),
     Case('subscription_rebuild_joins', 'batch', ':subscription-rebuild-joins-passed'),

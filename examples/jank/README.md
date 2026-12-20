@@ -212,10 +212,12 @@ if the renderer uses entity IDs as keys.
 On an eligible [nested pull](../../doc/adr/0082-nested-pull-sharing.md),
 a price edit replaces the changed order and the path to the card.
 The other orders keep their object identity. The subscription tracks
-IDs internally even when a component only requests prices. Moving
-an order can require rebuilding the list in its new order. A callback
-always receives the complete current card, including `nil` if the
-customer is no longer visible.
+IDs internally even when a component only requests prices. When an
+order moves to another customer, Javelin can [update the list in ID
+order](../../doc/adr/0085-ordered-pull-membership.md) and reuse the
+other order maps. Moving the first order shifts more entries than
+moving the last. A callback receives the complete current card,
+including `nil` if the customer is no longer visible.
 
 [Incremental refresh](../../doc/adr/0076-incremental-pull-projections.md)
 works with literal pull patterns over supported positive queries. A
