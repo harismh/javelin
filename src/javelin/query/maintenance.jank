@@ -101,13 +101,13 @@
 
 (defn- group-roots [plan db form-key inputs]
   (reduce
-                  (fn [out {:keys [all-form vars root-slot]}]
-                    (reduce (fn [out row]
-                              (let [root (nth row root-slot)
-                                    k (basis-key row vars (:basis plan))]
-                                (update-in out [root k] (fnil inc 0))))
-                            out (apply query/q all-form (cons db inputs))))
-                  {} (map (fn [branch] (assoc branch :all-form (get branch form-key))) (:branches plan))))
+    (fn [out {:keys [vars root-slot] :as branch}]
+      (reduce (fn [out row]
+                (let [root (nth row root-slot)
+                      k (basis-key row vars (:basis plan))]
+                  (update-in out [root k] (fnil inc 0))))
+              out (apply query/q (get branch form-key) (cons db inputs))))
+    {} (:branches plan)))
 
 (defn- rebuild [plan db]
   (let [by-root (group-roots plan db :all-form (:inputs plan))
@@ -115,10 +115,20 @@
     {:plan plan :db db :by-root by-root :support support
      :result (result plan support) :mode :build :revisited (count by-root)}))
 
+(defn- routes [branches]
+  (reduce (fn [out {:keys [patterns paths]}]
+            (reduce (fn [out [entity attr _]]
+                      (update out attr (fnil conj #{}) (get paths entity)))
+                    out patterns)) {} branches))
+
 (defn prepare
   "Prepare a positive connected query. Inputs contains values after the database.
-   The caller owns a track-changes! lease for the lifetime of incremental use."
-  [db form inputs]
+   The caller owns a track-changes! lease for the lifetime of incremental use.
+   The optional strategy controls internal route comparisons."
+  ([db form inputs] (prepare db form inputs {}))
+  ([db form inputs {:keys [strategy] :or {strategy :auto}}]
+  (when-not (contains? #{:auto :incremental :rebuild} strategy)
+    (unsupported :strategy))
   (when-not (and (map? (:entities db)) (nil? (:scan db)) (nil? (:row-root db)))
     (unsupported :source))
   (let [{:keys [find where in with] :as q} (query/sections form)
@@ -142,58 +152,126 @@
           _ (when-not (every? (fn [b] (set/subset? (set basis) (set (:vars b)))) plans)
               (unsupported :projection))
           plan {:root root :basis basis :count? count? :inputs (vec inputs)
-                :branches plans :form form}]
-      (rebuild plan db))))
+                :branches plans :form form :routes (routes plans) :strategy strategy}]
+      (assoc (rebuild plan db) :reason :initial :work {})))))
 
-(defn- reverse-roots [db path eid]
-  (reduce (fn [ids a]
-            (reduce (fn [out target] (into out (get-in db [:ave a target] #{}))) #{} ids))
-          #{eid} (reverse path)))
+(defn- bounded-union [out ids limit]
+  (cond
+    (and limit (> (count ids) limit)) [nil 1]
+    (or (nil? limit) (<= (+ (count out) (count ids)) limit))
+    [(into out ids) (count ids)]
+    :else (reduce (fn [[s n] id]
+                    (let [s (conj s id) n (inc n)]
+                      (if (> (count s) limit) (reduced [nil n]) [s n])))
+                  [out 0] ids)))
 
-(defn- affected-roots [plan old db changes]
-  (reduce (fn [out {:keys [e a]}]
-            (reduce (fn [out {:keys [patterns paths]}]
-                      (reduce (fn [out [entity attr _]]
-                                (if (= a attr)
-                                  (let [path (get paths entity)]
-                                    (into (into out (reverse-roots old path e))
-                                          (reverse-roots db path e)))
-                                  out)) out patterns))
-                    out (:branches plan))) #{} changes))
+(defn- reverse-roots [db path eid limit]
+  (loop [ids #{eid} attrs (reverse path) work 0]
+    (if-let [attr (first attrs)]
+      (let [[next-ids work]
+            (reduce (fn [[out work] target]
+                      (let [posting (get-in db [:ave attr target] #{})
+                            [out n] (bounded-union out posting limit)
+                            work (+ work n)]
+                        (if (nil? out) (reduced [nil work]) [out work])))
+                    [#{} work] ids)]
+        (if (nil? next-ids) [nil work] (recur next-ids (rest attrs) work)))
+      [ids work])))
+
+(defn- path-roots [old db path eid out limit]
+  (if (empty? path)
+    (bounded-union out #{eid} limit)
+    (reduce (fn [[out work] source]
+              (let [[roots n] (reverse-roots source path eid limit)
+                    [out m] (if roots (bounded-union out roots limit) [nil 0])
+                    work (+ work n m)]
+                (if (nil? out) (reduced [nil work]) [out work])))
+            [out 0] [old db])))
+
+(defn- affected-roots [plan old db changes limit]
+  (loop [changes (seq changes) seen #{} ids #{} work 0]
+    (if-let [{:keys [e a]} (first changes)]
+      (let [paths (get (:routes plan) a)]
+        (if (or (contains? seen [e a]) (nil? paths))
+          (recur (next changes) seen ids (inc work))
+          (let [[ids n]
+                (reduce (fn [[out work] path]
+                          (let [[out n] (path-roots old db path e out limit)
+                                work (+ work n)]
+                            (if (nil? out) (reduced [nil work]) [out work])))
+                        [ids 0] paths)
+                work (+ work n 1)]
+            (if (nil? ids) [nil work]
+              (recur (next changes) (conj seen [e a]) ids work)))))
+      [ids work])))
+
+(defn- cost-model [plan roots]
+  ;; A multi-arm query pays for each arm in both paths. Its full scan also
+  ;; carries the cost of combining alternatives. A single connected join
+  ;; typically benefits from an earlier switch to a full scan.
+  (let [multi? (> (count (:branches plan)) 1)
+        numerator (if multi? 3 1)
+        denominator (if multi? 4 3)]
+    {:limit (max 1 (quot (* roots numerator) denominator))
+     :estimated-rebuild (* roots numerator)
+     :incremental-weight denominator :rebuild-weight numerator}))
+
+(defn- rebuilt [plan db reason work]
+  (assoc (rebuild plan db) :reason reason :work work))
 
 (defn advance
-  "Advance an immutable maintained result, rebuilding when coverage is absent."
+  "Advance an immutable maintained result. Strategy controls apply only after
+   coverage and lineage checks. Discovery stops when the estimated full scan
+   is cheaper than the bounded recheck."
   [{:keys [plan db by-root support result] :as state} target]
-  (let [delta (when (and (identical? (store/source-id db) (store/source-id target))
-                         (= (:schema db) (:schema target)))
+  (let [same-source? (and (some? (store/source-id db))
+                          (identical? (store/source-id db) (store/source-id target)))
+        same-schema? (= (:schema db) (:schema target))
+        delta (when (and same-source? same-schema?)
                 (store/committed-changes target (:revision db)))
         entries (:entries delta)
         lineage? (if (seq entries)
                    (= (source-token db) (:parent-token (first entries)))
-                   (and delta (= (source-token db) (source-token target))))]
+                   (and delta (= (source-token db) (source-token target))))
+        strategy (:strategy plan)]
     (cond
       (and lineage? (= (:revision db) (:revision target)))
-      (assoc state :mode :incremental :revisited 0)
+      (assoc state :mode :incremental :reason :same-revision :work {:roots 0 :discovery 0} :revisited 0)
 
-      (not lineage?) (prepare target (:form plan) (:inputs plan))
+      (not lineage?)
+      (assoc (prepare target (:form plan) (:inputs plan) {:strategy strategy})
+             :reason (cond (not same-source?) :lineage
+                           (not same-schema?) :schema
+                           (nil? delta) :coverage
+                           :else :lineage)
+             :work {})
+
+      (= strategy :rebuild)
+      (rebuilt plan target :forced {})
 
       :else
-      (let [rs (affected-roots plan db target (:changes delta))
-            new-roots (cond
-                        (empty? rs) {}
-                        (= 1 (count rs)) (let [r (first rs) s (root-support plan target (:inputs plan) r)]
-                                          (if (seq s) {r s} {}))
-                        :else (group-roots plan target :many-form (conj (:inputs plan) rs)))
-            [by-root support result]
-            (reduce (fn [[by-root support result] r]
-                      (let [old (get by-root r {})
-                            new (get new-roots r {})
-                            keys (into (set (keys old)) (keys new))
-                            support (merge-support (merge-support support old -1) new 1)
-                            result (if (:count? plan) (count support)
-                                     (reduce (fn [s k] (if (contains? support k) (conj s k) (disj s k)))
-                                             result keys))]
-                        [(if (seq new) (assoc by-root r new) (dissoc by-root r)) support result]))
-                    [by-root support result] rs)]
-        {:plan plan :db target :by-root by-root :support support
-         :result result :mode :incremental :revisited (count rs)}))))
+      (let [cost (cost-model plan (count by-root))
+            limit (when (= strategy :auto) (:limit cost))
+            [rs discovery] (affected-roots plan db target (:changes delta) limit)
+            work (assoc cost :roots (when rs (count rs)) :discovery discovery)]
+        (if (nil? rs)
+          (rebuilt plan target :dense work)
+          (let [new-roots (cond
+                            (empty? rs) {}
+                            (= 1 (count rs)) (let [r (first rs) s (root-support plan target (:inputs plan) r)]
+                                              (if (seq s) {r s} {}))
+                            :else (group-roots plan target :many-form (conj (:inputs plan) rs)))
+                [by-root support result]
+                (reduce (fn [[by-root support result] r]
+                          (let [old (get by-root r {})
+                                new (get new-roots r {})
+                                keys (into (set (keys old)) (keys new))
+                                support (merge-support (merge-support support old -1) new 1)
+                                result (if (:count? plan) (count support)
+                                         (reduce (fn [s k] (if (contains? support k) (conj s k) (disj s k)))
+                                                 result keys))]
+                            [(if (seq new) (assoc by-root r new) (dissoc by-root r)) support result]))
+                        [by-root support result] rs)]
+            {:plan plan :db target :by-root by-root :support support
+             :result result :mode :incremental :reason (if (= strategy :incremental) :forced :sparse)
+             :work work :revisited (count rs)}))))))

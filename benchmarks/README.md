@@ -228,6 +228,20 @@ affected all 1,024 posts, updating the union took **67.96 ms** and a
 fresh query took **47.64 ms**. The number of posts reachable from a
 changed fact matters more here than the number of commits.
 
+The [adaptive comparison](query-maintenance/adaptive/README.md)
+times two ways to produce the same answer and the support counts
+needed for the next edit. When all 1,024 posts were affected, switching
+to a rebuild cut the median from **65.545 to 47.571 ms** for the union
+and **27.689 to 9.844 ms** for the join. For the small-edit sequence,
+the union took **0.228 ms** with automatic selection and **0.161 ms**
+with incremental updates forced. The sequence includes edits that
+leave the answer unchanged. Timing order also affected short reads.
+
+Across the full sequence of edits to 1,024 posts, automatic selection
+saved **28–31%** for joins and counts and **4.8%** for the union.
+With 128 posts, the union took **4.8% longer**. Each percentage is
+the median change across three paired runs.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

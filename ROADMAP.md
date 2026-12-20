@@ -1240,13 +1240,18 @@ disappears only when the last derivation goes away.
 
 An internal plan tracks those counts for a subset of positive joins,
 unions and scalar counts. It follows changed facts back to affected
-entities, rechecks them at the requested revision and publishes a new
-immutable result. Ordinary `d/q` calls keep no maintenance state.
+entities. A change to one owner can reach enough posts to make a
+full rebuild cheaper than updating each post. The plan can now choose
+between those routes at each revision. Both publish an immutable
+result and the counts needed for the next edit. Ordinary `d/q` calls
+keep no maintenance state.
 
 [ADR-0064](doc/adr/0064-incremental-positive-queries.md) describes the
 supported plans, the [independent checks](test/jank/incremental_witnesses.jank)
 and when a plan has to start over. The [maintenance study](benchmarks/query-maintenance/M52/README.md)
-compares small edits with updates affecting every post.
+compares small edits with updates affecting every post. The
+[adaptive follow-up](benchmarks/query-maintenance/adaptive/README.md)
+measures how well the plan chooses between the two routes.
 
 ## How to evaluate a change
 

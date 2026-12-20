@@ -1,0 +1,6717 @@
+[
+  {
+    "size": 128,
+    "layout": "balanced",
+    "query": "union",
+    "processes": 3,
+    "checks": 2376,
+    "total-ms": {
+      "auto": 58.407,
+      "incremental": 56.798,
+      "rebuild": 400.878,
+      "direct": 369.089,
+      "prepared": 365.464
+    },
+    "paired-auto-incremental-ratio": 1.0484956271428834,
+    "point-order": {
+      "paired-delta-us": 36.0,
+      "auto-first": {
+        "count": 75,
+        "delta-us": 40.0
+      },
+      "incremental-first": {
+        "count": 21,
+        "delta-us": 3.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 22,
+          "incremental-n": 21,
+          "delta-us": 7.5
+        },
+        {
+          "position": 1,
+          "auto-n": 19,
+          "incremental-n": 22,
+          "delta-us": 26.0
+        },
+        {
+          "position": 2,
+          "auto-n": 16,
+          "incremental-n": 19,
+          "delta-us": 50.0
+        },
+        {
+          "position": 3,
+          "auto-n": 18,
+          "incremental-n": 16,
+          "delta-us": 52.0
+        },
+        {
+          "position": 4,
+          "auto-n": 21,
+          "incremental-n": 18,
+          "delta-us": 41.5
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 195,
+      "dense": 6,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 96,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1755,
+          "incremental": 0.142,
+          "rebuild": 5.447,
+          "direct": 4.8635,
+          "prepared": 4.8095
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.5695,
+          "incremental": 0.515,
+          "rebuild": 6.614,
+          "direct": 5.673,
+          "prepared": 5.604
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 36,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.011,
+          "incremental": 0.003,
+          "rebuild": 6.2185,
+          "direct": 5.7,
+          "prepared": 5.629
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.454,
+          "incremental": 6.904,
+          "rebuild": 5.526,
+          "direct": 5.328,
+          "prepared": 5.049
+        },
+        "discovery": {
+          "auto": 409,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.031,
+          "incremental": 0.02,
+          "rebuild": 5.615,
+          "direct": 5.082,
+          "prepared": 5.35
+        },
+        "discovery": {
+          "auto": 130,
+          "incremental": 130
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 7.268,
+          "incremental": 9.241,
+          "rebuild": 7.007,
+          "direct": 6.861,
+          "prepared": 6.598
+        },
+        "discovery": {
+          "auto": 194,
+          "incremental": 256
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.613,
+          "incremental": 0.58,
+          "rebuild": 7.215,
+          "direct": 7.024,
+          "prepared": 6.975
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 7.253,
+          "incremental": 7.266,
+          "rebuild": 7.204,
+          "direct": 7.05,
+          "prepared": 7.127
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.007,
+          "incremental": 0.002,
+          "rebuild": 0.001,
+          "direct": 6.893,
+          "prepared": 6.91
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.1805,
+          "incremental": 0.141,
+          "rebuild": 6.614,
+          "direct": 6.2685,
+          "prepared": 5.614
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.793,
+          "incremental": 0.787,
+          "rebuild": 5.224,
+          "direct": 4.412,
+          "prepared": 4.362
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.499,
+          "incremental": 1.487,
+          "rebuild": 5.596,
+          "direct": 4.379,
+          "prepared": 4.65
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-40": {
+        "count": 3,
+        "affected": 40,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.96,
+          "incremental": 3.113,
+          "rebuild": 4.173,
+          "direct": 4.654,
+          "prepared": 4.617
+        },
+        "discovery": {
+          "auto": 170,
+          "incremental": 170
+        },
+        "control-miss": false
+      },
+      "density-48": {
+        "count": 3,
+        "affected": 48,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.546,
+          "incremental": 2.216,
+          "rebuild": 5.253,
+          "direct": 4.737,
+          "prepared": 3.24
+        },
+        "discovery": {
+          "auto": 204,
+          "incremental": 204
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.345,
+          "incremental": 2.856,
+          "rebuild": 5.407,
+          "direct": 4.72,
+          "prepared": 3.606
+        },
+        "discovery": {
+          "auto": 272,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-80": {
+        "count": 3,
+        "affected": 80,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.786,
+          "incremental": 4.766,
+          "rebuild": 5.469,
+          "direct": 4.864,
+          "prepared": 4.699
+        },
+        "discovery": {
+          "auto": 340,
+          "incremental": 340
+        },
+        "control-miss": false
+      },
+      "density-96": {
+        "count": 3,
+        "affected": 96,
+        "reason": "sparse",
+        "ms": {
+          "auto": 5.845,
+          "incremental": 5.619,
+          "rebuild": 4.098,
+          "direct": 4.887,
+          "prepared": 5.012
+        },
+        "discovery": {
+          "auto": 408,
+          "incremental": 408
+        },
+        "control-miss": true
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.454,
+          "incremental": 6.904,
+          "rebuild": 5.526,
+          "direct": 5.328,
+          "prepared": 5.049
+        },
+        "discovery": {
+          "auto": 409,
+          "incremental": 544
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 5.486,
+      "incremental": 5.252,
+      "rebuild": 5.285,
+      "direct": 4.597,
+      "prepared": 4.308
+    },
+    "heap-delta-kib": 296.0
+  },
+  {
+    "size": 128,
+    "layout": "balanced",
+    "query": "join",
+    "processes": 3,
+    "checks": 2376,
+    "total-ms": {
+      "auto": 15.186,
+      "incremental": 18.675,
+      "rebuild": 68.706,
+      "direct": 55.808,
+      "prepared": 55.467
+    },
+    "paired-auto-incremental-ratio": 0.7726278300686849,
+    "point-order": {
+      "paired-delta-us": 8.5,
+      "auto-first": {
+        "count": 67,
+        "delta-us": 10.0
+      },
+      "incremental-first": {
+        "count": 17,
+        "delta-us": -9.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 19,
+          "incremental-n": 17,
+          "delta-us": 1.0
+        },
+        {
+          "position": 1,
+          "auto-n": 18,
+          "incremental-n": 19,
+          "delta-us": 9.0
+        },
+        {
+          "position": 2,
+          "auto-n": 15,
+          "incremental-n": 18,
+          "delta-us": 8.5
+        },
+        {
+          "position": 3,
+          "auto-n": 15,
+          "incremental-n": 15,
+          "delta-us": 12.0
+        },
+        {
+          "position": 4,
+          "auto-n": 17,
+          "incremental-n": 15,
+          "delta-us": 9.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 186,
+      "dense": 15,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 84,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.0695,
+          "incremental": 0.06,
+          "rebuild": 0.8205,
+          "direct": 0.598,
+          "prepared": 0.595
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1955,
+          "incremental": 0.1835,
+          "rebuild": 0.816,
+          "direct": 0.582,
+          "prepared": 0.571
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 48,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.006,
+          "incremental": 0.003,
+          "rebuild": 0.8055,
+          "direct": 0.58,
+          "prepared": 0.5715
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 2.143,
+          "incremental": 3.275,
+          "rebuild": 0.804,
+          "direct": 0.58,
+          "prepared": 0.64
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.027,
+          "incremental": 0.018,
+          "rebuild": 0.766,
+          "direct": 1.941,
+          "prepared": 0.665
+        },
+        "discovery": {
+          "auto": 130,
+          "incremental": 130
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.024,
+          "incremental": 0.021,
+          "rebuild": 0.823,
+          "direct": 0.581,
+          "prepared": 0.566
+        },
+        "discovery": {
+          "auto": 128,
+          "incremental": 128
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.229,
+          "incremental": 0.21,
+          "rebuild": 0.847,
+          "direct": 0.537,
+          "prepared": 0.694
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 0.827,
+          "incremental": 0.793,
+          "rebuild": 0.831,
+          "direct": 0.577,
+          "prepared": 0.583
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.005,
+          "incremental": 0.002,
+          "rebuild": 0.001,
+          "direct": 0.594,
+          "prepared": 0.589
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.058,
+          "incremental": 0.0515,
+          "rebuild": 0.809,
+          "direct": 0.582,
+          "prepared": 0.5745
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.327,
+          "incremental": 0.325,
+          "rebuild": 0.851,
+          "direct": 0.627,
+          "prepared": 0.558
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.583,
+          "incremental": 0.653,
+          "rebuild": 0.82,
+          "direct": 0.643,
+          "prepared": 0.642
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-40": {
+        "count": 3,
+        "affected": 40,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.691,
+          "incremental": 0.681,
+          "rebuild": 0.79,
+          "direct": 0.603,
+          "prepared": 0.579
+        },
+        "discovery": {
+          "auto": 170,
+          "incremental": 170
+        },
+        "control-miss": false
+      },
+      "density-48": {
+        "count": 3,
+        "affected": 48,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.867,
+          "incremental": 0.928,
+          "rebuild": 0.936,
+          "direct": 1.721,
+          "prepared": 0.606
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 204
+        },
+        "control-miss": true
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.926,
+          "incremental": 1.108,
+          "rebuild": 0.821,
+          "direct": 0.574,
+          "prepared": 0.575
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-80": {
+        "count": 3,
+        "affected": 80,
+        "reason": "dense",
+        "ms": {
+          "auto": 2.035,
+          "incremental": 1.499,
+          "rebuild": 0.783,
+          "direct": 0.587,
+          "prepared": 0.591
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 340
+        },
+        "control-miss": false
+      },
+      "density-96": {
+        "count": 3,
+        "affected": 96,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.838,
+          "incremental": 2.871,
+          "rebuild": 0.824,
+          "direct": 0.601,
+          "prepared": 1.805
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 408
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 2.143,
+          "incremental": 3.275,
+          "rebuild": 0.804,
+          "direct": 0.58,
+          "prepared": 0.64
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 544
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 0.843,
+      "incremental": 0.837,
+      "rebuild": 0.844,
+      "direct": 0.737,
+      "prepared": 0.604
+    },
+    "heap-delta-kib": 40.0
+  },
+  {
+    "size": 128,
+    "layout": "balanced",
+    "query": "count",
+    "processes": 3,
+    "checks": 2376,
+    "total-ms": {
+      "auto": 13.461,
+      "incremental": 19.665,
+      "rebuild": 75.771,
+      "direct": 46.796,
+      "prepared": 40.378
+    },
+    "paired-auto-incremental-ratio": 0.6845156369183829,
+    "point-order": {
+      "paired-delta-us": 7.5,
+      "auto-first": {
+        "count": 67,
+        "delta-us": 9.0
+      },
+      "incremental-first": {
+        "count": 17,
+        "delta-us": -6.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 19,
+          "incremental-n": 17,
+          "delta-us": 0.0
+        },
+        {
+          "position": 1,
+          "auto-n": 18,
+          "incremental-n": 19,
+          "delta-us": 6.0
+        },
+        {
+          "position": 2,
+          "auto-n": 15,
+          "incremental-n": 18,
+          "delta-us": 6.0
+        },
+        {
+          "position": 3,
+          "auto-n": 15,
+          "incremental-n": 15,
+          "delta-us": 9.0
+        },
+        {
+          "position": 4,
+          "auto-n": 17,
+          "incremental-n": 15,
+          "delta-us": 9.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 186,
+      "dense": 15,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 84,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.066,
+          "incremental": 0.059,
+          "rebuild": 0.7905,
+          "direct": 0.465,
+          "prepared": 0.4615
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1925,
+          "incremental": 0.187,
+          "rebuild": 0.7815,
+          "direct": 0.469,
+          "prepared": 0.459
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 48,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.0055,
+          "incremental": 0.003,
+          "rebuild": 0.7645,
+          "direct": 0.466,
+          "prepared": 0.4535
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.818,
+          "incremental": 3.361,
+          "rebuild": 0.814,
+          "direct": 0.486,
+          "prepared": 0.475
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.02,
+          "incremental": 0.017,
+          "rebuild": 1.926,
+          "direct": 0.482,
+          "prepared": 0.428
+        },
+        "discovery": {
+          "auto": 130,
+          "incremental": 130
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.025,
+          "incremental": 0.019,
+          "rebuild": 1.948,
+          "direct": 0.465,
+          "prepared": 0.492
+        },
+        "discovery": {
+          "auto": 128,
+          "incremental": 128
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.212,
+          "incremental": 0.234,
+          "rebuild": 0.758,
+          "direct": 0.447,
+          "prepared": 0.42
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 0.806,
+          "incremental": 0.843,
+          "rebuild": 1.968,
+          "direct": 0.449,
+          "prepared": 0.44
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.003,
+          "incremental": 0.003,
+          "rebuild": 0.001,
+          "direct": 0.479,
+          "prepared": 0.494
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.0605,
+          "incremental": 0.052,
+          "rebuild": 0.7735,
+          "direct": 0.468,
+          "prepared": 0.4565
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.298,
+          "incremental": 0.316,
+          "rebuild": 0.739,
+          "direct": 0.448,
+          "prepared": 0.473
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.547,
+          "incremental": 0.559,
+          "rebuild": 0.801,
+          "direct": 0.462,
+          "prepared": 0.437
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-40": {
+        "count": 3,
+        "affected": 40,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.731,
+          "incremental": 0.729,
+          "rebuild": 1.899,
+          "direct": 0.476,
+          "prepared": 0.438
+        },
+        "discovery": {
+          "auto": 170,
+          "incremental": 170
+        },
+        "control-miss": false
+      },
+      "density-48": {
+        "count": 3,
+        "affected": 48,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.772,
+          "incremental": 0.817,
+          "rebuild": 0.818,
+          "direct": 1.618,
+          "prepared": 0.483
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 204
+        },
+        "control-miss": true
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.812,
+          "incremental": 1.134,
+          "rebuild": 0.796,
+          "direct": 0.472,
+          "prepared": 0.446
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-80": {
+        "count": 3,
+        "affected": 80,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.852,
+          "incremental": 2.489,
+          "rebuild": 0.751,
+          "direct": 0.445,
+          "prepared": 0.478
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 340
+        },
+        "control-miss": false
+      },
+      "density-96": {
+        "count": 3,
+        "affected": 96,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.84,
+          "incremental": 1.588,
+          "rebuild": 0.769,
+          "direct": 0.471,
+          "prepared": 0.474
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 408
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.818,
+          "incremental": 3.361,
+          "rebuild": 0.814,
+          "direct": 0.486,
+          "prepared": 0.475
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 544
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 0.81,
+      "incremental": 0.82,
+      "rebuild": 0.799,
+      "direct": 0.618,
+      "prepared": 0.455
+    },
+    "heap-delta-kib": 92.0
+  },
+  {
+    "size": 128,
+    "layout": "balanced",
+    "query": "count-with",
+    "processes": 3,
+    "checks": 2376,
+    "total-ms": {
+      "auto": 14.957,
+      "incremental": 16.334,
+      "rebuild": 69.941,
+      "direct": 55.948,
+      "prepared": 54.674
+    },
+    "paired-auto-incremental-ratio": 0.8446798089873883,
+    "point-order": {
+      "paired-delta-us": 9.0,
+      "auto-first": {
+        "count": 67,
+        "delta-us": 11.0
+      },
+      "incremental-first": {
+        "count": 17,
+        "delta-us": -11.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 19,
+          "incremental-n": 17,
+          "delta-us": -6.0
+        },
+        {
+          "position": 1,
+          "auto-n": 18,
+          "incremental-n": 19,
+          "delta-us": 3.5
+        },
+        {
+          "position": 2,
+          "auto-n": 15,
+          "incremental-n": 18,
+          "delta-us": 9.5
+        },
+        {
+          "position": 3,
+          "auto-n": 15,
+          "incremental-n": 15,
+          "delta-us": 12.0
+        },
+        {
+          "position": 4,
+          "auto-n": 17,
+          "incremental-n": 15,
+          "delta-us": 3.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 186,
+      "dense": 15,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 84,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.0655,
+          "incremental": 0.059,
+          "rebuild": 0.774,
+          "direct": 0.594,
+          "prepared": 0.582
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1945,
+          "incremental": 0.183,
+          "rebuild": 0.7795,
+          "direct": 0.587,
+          "prepared": 0.574
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 48,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.006,
+          "incremental": 0.003,
+          "rebuild": 0.788,
+          "direct": 0.5905,
+          "prepared": 0.5715
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.854,
+          "incremental": 2.118,
+          "rebuild": 2.057,
+          "direct": 0.609,
+          "prepared": 0.586
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.026,
+          "incremental": 0.021,
+          "rebuild": 0.797,
+          "direct": 0.573,
+          "prepared": 0.649
+        },
+        "discovery": {
+          "auto": 130,
+          "incremental": 130
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.024,
+          "incremental": 0.021,
+          "rebuild": 0.763,
+          "direct": 0.58,
+          "prepared": 0.596
+        },
+        "discovery": {
+          "auto": 128,
+          "incremental": 128
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.215,
+          "incremental": 0.178,
+          "rebuild": 2.198,
+          "direct": 0.584,
+          "prepared": 0.483
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 0.911,
+          "incremental": 0.837,
+          "rebuild": 0.826,
+          "direct": 0.546,
+          "prepared": 0.55
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.004,
+          "incremental": 0.002,
+          "rebuild": 0.001,
+          "direct": 0.575,
+          "prepared": 0.555
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.0595,
+          "incremental": 0.049,
+          "rebuild": 0.7795,
+          "direct": 0.589,
+          "prepared": 0.5715
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.343,
+          "incremental": 0.31,
+          "rebuild": 0.79,
+          "direct": 0.591,
+          "prepared": 0.628
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.571,
+          "incremental": 0.588,
+          "rebuild": 0.766,
+          "direct": 0.588,
+          "prepared": 0.568
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-40": {
+        "count": 3,
+        "affected": 40,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.658,
+          "incremental": 0.665,
+          "rebuild": 0.774,
+          "direct": 0.594,
+          "prepared": 1.763
+        },
+        "discovery": {
+          "auto": 170,
+          "incremental": 170
+        },
+        "control-miss": false
+      },
+      "density-48": {
+        "count": 3,
+        "affected": 48,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.82,
+          "incremental": 0.844,
+          "rebuild": 1.9,
+          "direct": 1.808,
+          "prepared": 0.569
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 204
+        },
+        "control-miss": true
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "dense",
+        "ms": {
+          "auto": 2.028,
+          "incremental": 2.227,
+          "rebuild": 0.778,
+          "direct": 0.58,
+          "prepared": 0.56
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-80": {
+        "count": 3,
+        "affected": 80,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.826,
+          "incremental": 1.43,
+          "rebuild": 1.982,
+          "direct": 0.609,
+          "prepared": 0.579
+        },
+        "discovery": {
+          "auto": 179,
+          "incremental": 340
+        },
+        "control-miss": true
+      },
+      "density-96": {
+        "count": 3,
+        "affected": 96,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.877,
+          "incremental": 1.643,
+          "rebuild": 0.849,
+          "direct": 0.627,
+          "prepared": 0.571
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 408
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "dense",
+        "ms": {
+          "auto": 0.854,
+          "incremental": 2.118,
+          "rebuild": 2.057,
+          "direct": 0.609,
+          "prepared": 0.586
+        },
+        "discovery": {
+          "auto": 178,
+          "incremental": 544
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 0.86,
+      "incremental": 0.884,
+      "rebuild": 0.862,
+      "direct": 0.722,
+      "prepared": 0.613
+    },
+    "heap-delta-kib": 84.0
+  },
+  {
+    "size": 1024,
+    "layout": "balanced",
+    "query": "union",
+    "processes": 3,
+    "checks": 2673,
+    "total-ms": {
+      "auto": 398.262,
+      "incremental": 423.674,
+      "rebuild": 3994.437,
+      "direct": 3631.329,
+      "prepared": 3634.057
+    },
+    "paired-auto-incremental-ratio": 0.9523310784151967,
+    "point-order": {
+      "paired-delta-us": 65.0,
+      "auto-first": {
+        "count": 91,
+        "delta-us": 73.0
+      },
+      "incremental-first": {
+        "count": 23,
+        "delta-us": 4.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 27,
+          "incremental-n": 23,
+          "delta-us": 16.0
+        },
+        {
+          "position": 1,
+          "auto-n": 25,
+          "incremental-n": 27,
+          "delta-us": 63.0
+        },
+        {
+          "position": 2,
+          "auto-n": 20,
+          "incremental-n": 25,
+          "delta-us": 60.5
+        },
+        {
+          "position": 3,
+          "auto-n": 19,
+          "incremental-n": 20,
+          "delta-us": 79.5
+        },
+        {
+          "position": 4,
+          "auto-n": 23,
+          "incremental-n": 19,
+          "delta-us": 64.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 222,
+      "dense": 6,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 114,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2145,
+          "incremental": 0.156,
+          "rebuild": 47.313,
+          "direct": 40.423,
+          "prepared": 39.9655
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.6485,
+          "incremental": 0.5845,
+          "rebuild": 54.504,
+          "direct": 48.634,
+          "prepared": 49.254
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 36,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.017,
+          "incremental": 0.0045,
+          "rebuild": 55.613,
+          "direct": 48.957,
+          "prepared": 49.7895
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 47.571,
+          "incremental": 65.545,
+          "rebuild": 49.145,
+          "direct": 48.492,
+          "prepared": 42.824
+        },
+        "discovery": {
+          "auto": 3217,
+          "incremental": 4352
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.25,
+          "incremental": 0.174,
+          "rebuild": 46.498,
+          "direct": 45.316,
+          "prepared": 45.846
+        },
+        "discovery": {
+          "auto": 1026,
+          "incremental": 1026
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 68.237,
+          "incremental": 83.641,
+          "rebuild": 71.289,
+          "direct": 66.879,
+          "prepared": 65.8
+        },
+        "discovery": {
+          "auto": 1538,
+          "incremental": 2048
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.707,
+          "incremental": 0.61,
+          "rebuild": 64.616,
+          "direct": 61.916,
+          "prepared": 60.005
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 66.0,
+          "incremental": 62.591,
+          "rebuild": 64.836,
+          "direct": 66.325,
+          "prepared": 62.898
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.012,
+          "incremental": 0.003,
+          "rebuild": 0.003,
+          "direct": 64.904,
+          "prepared": 63.918
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.228,
+          "incremental": 0.161,
+          "rebuild": 56.163,
+          "direct": 49.1755,
+          "prepared": 49.035
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.019,
+          "incremental": 0.919,
+          "rebuild": 44.91,
+          "direct": 32.811,
+          "prepared": 36.293
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.773,
+          "incremental": 1.716,
+          "rebuild": 45.42,
+          "direct": 35.692,
+          "prepared": 33.115
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.156,
+          "incremental": 3.208,
+          "rebuild": 46.375,
+          "direct": 34.849,
+          "prepared": 35.085
+        },
+        "discovery": {
+          "auto": 272,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 8.954,
+          "incremental": 6.348,
+          "rebuild": 43.054,
+          "direct": 33.682,
+          "prepared": 36.384
+        },
+        "discovery": {
+          "auto": 544,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 3,
+        "affected": 256,
+        "reason": "sparse",
+        "ms": {
+          "auto": 15.402,
+          "incremental": 14.836,
+          "rebuild": 43.384,
+          "direct": 36.285,
+          "prepared": 37.185
+        },
+        "discovery": {
+          "auto": 1088,
+          "incremental": 1088
+        },
+        "control-miss": false
+      },
+      "density-336": {
+        "count": 3,
+        "affected": 336,
+        "reason": "sparse",
+        "ms": {
+          "auto": 19.293,
+          "incremental": 18.961,
+          "rebuild": 44.742,
+          "direct": 35.279,
+          "prepared": 36.929
+        },
+        "discovery": {
+          "auto": 1428,
+          "incremental": 1428
+        },
+        "control-miss": false
+      },
+      "density-408": {
+        "count": 3,
+        "affected": 408,
+        "reason": "sparse",
+        "ms": {
+          "auto": 25.328,
+          "incremental": 25.086,
+          "rebuild": 44.564,
+          "direct": 37.942,
+          "prepared": 38.923
+        },
+        "discovery": {
+          "auto": 1734,
+          "incremental": 1734
+        },
+        "control-miss": false
+      },
+      "density-512": {
+        "count": 3,
+        "affected": 512,
+        "reason": "sparse",
+        "ms": {
+          "auto": 29.197,
+          "incremental": 29.908,
+          "rebuild": 45.383,
+          "direct": 39.292,
+          "prepared": 38.534
+        },
+        "discovery": {
+          "auto": 2176,
+          "incremental": 2176
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 3,
+        "affected": 640,
+        "reason": "sparse",
+        "ms": {
+          "auto": 40.292,
+          "incremental": 40.822,
+          "rebuild": 48.127,
+          "direct": 40.236,
+          "prepared": 40.924
+        },
+        "discovery": {
+          "auto": 2720,
+          "incremental": 2720
+        },
+        "control-miss": false
+      },
+      "density-768": {
+        "count": 3,
+        "affected": 768,
+        "reason": "sparse",
+        "ms": {
+          "auto": 47.758,
+          "incremental": 47.523,
+          "rebuild": 44.969,
+          "direct": 41.092,
+          "prepared": 43.915
+        },
+        "discovery": {
+          "auto": 3264,
+          "incremental": 3264
+        },
+        "control-miss": true
+      },
+      "density-1024": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 47.571,
+          "incremental": 65.545,
+          "rebuild": 49.145,
+          "direct": 48.492,
+          "prepared": 42.824
+        },
+        "discovery": {
+          "auto": 3217,
+          "incremental": 4352
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 45.504,
+      "incremental": 41.723,
+      "rebuild": 45.882,
+      "direct": 35.422,
+      "prepared": 36.558
+    },
+    "heap-delta-kib": 2860.0
+  },
+  {
+    "size": 1024,
+    "layout": "balanced",
+    "query": "join",
+    "processes": 3,
+    "checks": 2673,
+    "total-ms": {
+      "auto": 86.691,
+      "incremental": 120.24,
+      "rebuild": 656.462,
+      "direct": 474.393,
+      "prepared": 466.593
+    },
+    "paired-auto-incremental-ratio": 0.7200907059615081,
+    "point-order": {
+      "paired-delta-us": 42.0,
+      "auto-first": {
+        "count": 83,
+        "delta-us": 45.0
+      },
+      "incremental-first": {
+        "count": 19,
+        "delta-us": 6.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 23,
+          "incremental-n": 19,
+          "delta-us": 2.0
+        },
+        {
+          "position": 1,
+          "auto-n": 23,
+          "incremental-n": 23,
+          "delta-us": 44.0
+        },
+        {
+          "position": 2,
+          "auto-n": 20,
+          "incremental-n": 23,
+          "delta-us": 54.5
+        },
+        {
+          "position": 3,
+          "auto-n": 17,
+          "incremental-n": 20,
+          "delta-us": 38.0
+        },
+        {
+          "position": 4,
+          "auto-n": 19,
+          "incremental-n": 17,
+          "delta-us": 50.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 213,
+      "dense": 15,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 102,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1105,
+          "incremental": 0.0685,
+          "rebuild": 8.7105,
+          "direct": 6.327,
+          "prepared": 6.5435
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.268,
+          "incremental": 0.2185,
+          "rebuild": 8.653,
+          "direct": 6.127,
+          "prepared": 5.5775
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 48,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.013,
+          "incremental": 0.004,
+          "rebuild": 8.327,
+          "direct": 6.1675,
+          "prepared": 5.532
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.844,
+          "incremental": 27.689,
+          "rebuild": 9.774,
+          "direct": 5.07,
+          "prepared": 7.151
+        },
+        "discovery": {
+          "auto": 1404,
+          "incremental": 4352
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.258,
+          "incremental": 0.183,
+          "rebuild": 9.578,
+          "direct": 7.278,
+          "prepared": 7.458
+        },
+        "discovery": {
+          "auto": 1026,
+          "incremental": 1026
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.264,
+          "incremental": 0.184,
+          "rebuild": 10.075,
+          "direct": 7.746,
+          "prepared": 5.233
+        },
+        "discovery": {
+          "auto": 1024,
+          "incremental": 1024
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.304,
+          "incremental": 0.228,
+          "rebuild": 9.455,
+          "direct": 6.946,
+          "prepared": 5.015
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 6.991,
+          "incremental": 9.5,
+          "rebuild": 8.989,
+          "direct": 4.96,
+          "prepared": 6.784
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.009,
+          "incremental": 0.002,
+          "rebuild": 0.003,
+          "direct": 5.314,
+          "prepared": 7.505
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.0985,
+          "incremental": 0.0595,
+          "rebuild": 8.3615,
+          "direct": 6.139,
+          "prepared": 6.1165
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.409,
+          "incremental": 0.351,
+          "rebuild": 8.338,
+          "direct": 6.17,
+          "prepared": 4.448
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.698,
+          "incremental": 0.644,
+          "rebuild": 7.893,
+          "direct": 4.793,
+          "prepared": 6.335
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.283,
+          "incremental": 1.178,
+          "rebuild": 8.203,
+          "direct": 6.106,
+          "prepared": 6.293
+        },
+        "discovery": {
+          "auto": 272,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.224,
+          "incremental": 2.355,
+          "rebuild": 8.459,
+          "direct": 6.52,
+          "prepared": 4.6
+        },
+        "discovery": {
+          "auto": 544,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 3,
+        "affected": 256,
+        "reason": "sparse",
+        "ms": {
+          "auto": 6.491,
+          "incremental": 4.666,
+          "rebuild": 8.704,
+          "direct": 6.133,
+          "prepared": 4.825
+        },
+        "discovery": {
+          "auto": 1088,
+          "incremental": 1088
+        },
+        "control-miss": false
+      },
+      "density-336": {
+        "count": 3,
+        "affected": 336,
+        "reason": "sparse",
+        "ms": {
+          "auto": 7.725,
+          "incremental": 7.884,
+          "rebuild": 8.695,
+          "direct": 6.905,
+          "prepared": 4.669
+        },
+        "discovery": {
+          "auto": 1428,
+          "incremental": 1428
+        },
+        "control-miss": false
+      },
+      "density-408": {
+        "count": 3,
+        "affected": 408,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.015,
+          "incremental": 9.335,
+          "rebuild": 8.487,
+          "direct": 6.687,
+          "prepared": 4.677
+        },
+        "discovery": {
+          "auto": 1420,
+          "incremental": 1734
+        },
+        "control-miss": false
+      },
+      "density-512": {
+        "count": 3,
+        "affected": 512,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.712,
+          "incremental": 11.793,
+          "rebuild": 9.353,
+          "direct": 7.119,
+          "prepared": 4.734
+        },
+        "discovery": {
+          "auto": 1415,
+          "incremental": 2176
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 3,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.465,
+          "incremental": 16.987,
+          "rebuild": 9.092,
+          "direct": 7.222,
+          "prepared": 6.755
+        },
+        "discovery": {
+          "auto": 1407,
+          "incremental": 2720
+        },
+        "control-miss": false
+      },
+      "density-768": {
+        "count": 3,
+        "affected": 768,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.986,
+          "incremental": 19.537,
+          "rebuild": 9.503,
+          "direct": 7.206,
+          "prepared": 7.484
+        },
+        "discovery": {
+          "auto": 1405,
+          "incremental": 3264
+        },
+        "control-miss": false
+      },
+      "density-1024": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.844,
+          "incremental": 27.689,
+          "rebuild": 9.774,
+          "direct": 5.07,
+          "prepared": 7.151
+        },
+        "discovery": {
+          "auto": 1404,
+          "incremental": 4352
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 8.536,
+      "incremental": 8.558,
+      "rebuild": 8.116,
+      "direct": 7.028,
+      "prepared": 6.142
+    },
+    "heap-delta-kib": 1212.0
+  },
+  {
+    "size": 1024,
+    "layout": "balanced",
+    "query": "count",
+    "processes": 3,
+    "checks": 2673,
+    "total-ms": {
+      "auto": 73.444,
+      "incremental": 105.28,
+      "rebuild": 630.156,
+      "direct": 378.959,
+      "prepared": 367.189
+    },
+    "paired-auto-incremental-ratio": 0.686063611984198,
+    "point-order": {
+      "paired-delta-us": 35.0,
+      "auto-first": {
+        "count": 83,
+        "delta-us": 38.0
+      },
+      "incremental-first": {
+        "count": 19,
+        "delta-us": -5.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 23,
+          "incremental-n": 19,
+          "delta-us": 0.0
+        },
+        {
+          "position": 1,
+          "auto-n": 23,
+          "incremental-n": 23,
+          "delta-us": 35.0
+        },
+        {
+          "position": 2,
+          "auto-n": 20,
+          "incremental-n": 23,
+          "delta-us": 36.5
+        },
+        {
+          "position": 3,
+          "auto-n": 17,
+          "incremental-n": 20,
+          "delta-us": 37.0
+        },
+        {
+          "position": 4,
+          "auto-n": 19,
+          "incremental-n": 17,
+          "delta-us": 44.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 213,
+      "dense": 15,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 102,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.104,
+          "incremental": 0.066,
+          "rebuild": 8.3185,
+          "direct": 5.24,
+          "prepared": 4.912
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.25,
+          "incremental": 0.21,
+          "rebuild": 8.4665,
+          "direct": 5.1095,
+          "prepared": 5.0095
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 48,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.013,
+          "incremental": 0.004,
+          "rebuild": 8.434,
+          "direct": 5.1565,
+          "prepared": 4.99
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.963,
+          "incremental": 22.373,
+          "rebuild": 8.243,
+          "direct": 5.809,
+          "prepared": 3.579
+        },
+        "discovery": {
+          "auto": 1404,
+          "incremental": 4352
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.222,
+          "incremental": 0.142,
+          "rebuild": 8.171,
+          "direct": 5.55,
+          "prepared": 6.015
+        },
+        "discovery": {
+          "auto": 1026,
+          "incremental": 1026
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.198,
+          "incremental": 0.124,
+          "rebuild": 8.91,
+          "direct": 6.028,
+          "prepared": 5.449
+        },
+        "discovery": {
+          "auto": 1024,
+          "incremental": 1024
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.278,
+          "incremental": 0.21,
+          "rebuild": 8.176,
+          "direct": 5.647,
+          "prepared": 3.6
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 8.579,
+          "incremental": 8.525,
+          "rebuild": 8.489,
+          "direct": 3.703,
+          "prepared": 5.813
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.009,
+          "incremental": 0.003,
+          "rebuild": 0.002,
+          "direct": 5.793,
+          "prepared": 3.663
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.0955,
+          "incremental": 0.0585,
+          "rebuild": 8.4395,
+          "direct": 5.133,
+          "prepared": 4.9885
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.387,
+          "incremental": 0.344,
+          "rebuild": 7.738,
+          "direct": 4.906,
+          "prepared": 5.063
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.658,
+          "incremental": 2.158,
+          "rebuild": 8.453,
+          "direct": 5.286,
+          "prepared": 5.286
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.206,
+          "incremental": 1.24,
+          "rebuild": 9.814,
+          "direct": 4.935,
+          "prepared": 5.219
+        },
+        "discovery": {
+          "auto": 272,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 2.37,
+          "incremental": 3.92,
+          "rebuild": 7.837,
+          "direct": 5.316,
+          "prepared": 3.52
+        },
+        "discovery": {
+          "auto": 544,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 3,
+        "affected": 256,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.407,
+          "incremental": 5.982,
+          "rebuild": 7.477,
+          "direct": 3.468,
+          "prepared": 5.091
+        },
+        "discovery": {
+          "auto": 1088,
+          "incremental": 1088
+        },
+        "control-miss": false
+      },
+      "density-336": {
+        "count": 3,
+        "affected": 336,
+        "reason": "sparse",
+        "ms": {
+          "auto": 7.24,
+          "incremental": 7.243,
+          "rebuild": 7.466,
+          "direct": 3.648,
+          "prepared": 4.959
+        },
+        "discovery": {
+          "auto": 1428,
+          "incremental": 1428
+        },
+        "control-miss": false
+      },
+      "density-408": {
+        "count": 3,
+        "affected": 408,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.225,
+          "incremental": 8.574,
+          "rebuild": 7.712,
+          "direct": 5.068,
+          "prepared": 3.359
+        },
+        "discovery": {
+          "auto": 1420,
+          "incremental": 1734
+        },
+        "control-miss": false
+      },
+      "density-512": {
+        "count": 3,
+        "affected": 512,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.332,
+          "incremental": 10.878,
+          "rebuild": 8.235,
+          "direct": 3.707,
+          "prepared": 3.361
+        },
+        "discovery": {
+          "auto": 1415,
+          "incremental": 2176
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 3,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.534,
+          "incremental": 13.29,
+          "rebuild": 8.338,
+          "direct": 3.659,
+          "prepared": 5.58
+        },
+        "discovery": {
+          "auto": 1407,
+          "incremental": 2720
+        },
+        "control-miss": false
+      },
+      "density-768": {
+        "count": 3,
+        "affected": 768,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.519,
+          "incremental": 17.407,
+          "rebuild": 6.385,
+          "direct": 5.483,
+          "prepared": 5.456
+        },
+        "discovery": {
+          "auto": 1405,
+          "incremental": 3264
+        },
+        "control-miss": false
+      },
+      "density-1024": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.963,
+          "incremental": 22.373,
+          "rebuild": 8.243,
+          "direct": 5.809,
+          "prepared": 3.579
+        },
+        "discovery": {
+          "auto": 1404,
+          "incremental": 4352
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 7.754,
+      "incremental": 7.274,
+      "rebuild": 7.553,
+      "direct": 5.025,
+      "prepared": 3.398
+    },
+    "heap-delta-kib": 1456.0
+  },
+  {
+    "size": 1024,
+    "layout": "balanced",
+    "query": "count-with",
+    "processes": 3,
+    "checks": 2673,
+    "total-ms": {
+      "auto": 80.961,
+      "incremental": 114.103,
+      "rebuild": 655.274,
+      "direct": 507.687,
+      "prepared": 492.721
+    },
+    "paired-auto-incremental-ratio": 0.7095431320824168,
+    "point-order": {
+      "paired-delta-us": 42.0,
+      "auto-first": {
+        "count": 83,
+        "delta-us": 48.0
+      },
+      "incremental-first": {
+        "count": 19,
+        "delta-us": 3.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 23,
+          "incremental-n": 19,
+          "delta-us": 4.0
+        },
+        {
+          "position": 1,
+          "auto-n": 23,
+          "incremental-n": 23,
+          "delta-us": 41.0
+        },
+        {
+          "position": 2,
+          "auto-n": 20,
+          "incremental-n": 23,
+          "delta-us": 53.5
+        },
+        {
+          "position": 3,
+          "auto-n": 17,
+          "incremental-n": 20,
+          "delta-us": 38.0
+        },
+        {
+          "position": 4,
+          "auto-n": 19,
+          "incremental-n": 17,
+          "delta-us": 48.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 213,
+      "dense": 15,
+      "coverage": 3,
+      "same-revision": 3
+    },
+    "variants": {
+      "point": {
+        "count": 102,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1115,
+          "incremental": 0.069,
+          "rebuild": 8.634,
+          "direct": 6.6645,
+          "prepared": 6.561
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 36,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.26,
+          "incremental": 0.209,
+          "rebuild": 8.947,
+          "direct": 6.8085,
+          "prepared": 6.7755
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 48,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.014,
+          "incremental": 0.004,
+          "rebuild": 8.992,
+          "direct": 6.6055,
+          "prepared": 6.7425
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.082,
+          "incremental": 24.742,
+          "rebuild": 9.055,
+          "direct": 7.511,
+          "prepared": 4.866
+        },
+        "discovery": {
+          "auto": 1404,
+          "incremental": 4352
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.326,
+          "incremental": 0.143,
+          "rebuild": 8.816,
+          "direct": 7.206,
+          "prepared": 4.885
+        },
+        "discovery": {
+          "auto": 1026,
+          "incremental": 1026
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 3,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.224,
+          "incremental": 0.19,
+          "rebuild": 9.224,
+          "direct": 4.96,
+          "prepared": 6.92
+        },
+        "discovery": {
+          "auto": 1024,
+          "incremental": 1024
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 3,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.288,
+          "incremental": 0.23,
+          "rebuild": 8.964,
+          "direct": 4.923,
+          "prepared": 6.948
+        },
+        "discovery": {
+          "auto": 96,
+          "incremental": 96
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 3,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 8.951,
+          "incremental": 9.274,
+          "rebuild": 9.552,
+          "direct": 4.587,
+          "prepared": 4.793
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 3,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.009,
+          "incremental": 0.003,
+          "rebuild": 0.002,
+          "direct": 7.07,
+          "prepared": 4.62
+        },
+        "discovery": {
+          "auto": 0,
+          "incremental": 0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 108,
+        "ms": {
+          "auto": 0.1105,
+          "incremental": 0.0605,
+          "rebuild": 8.94,
+          "direct": 6.6195,
+          "prepared": 6.727
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 108
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 3,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.375,
+          "incremental": 0.317,
+          "rebuild": 7.95,
+          "direct": 6.316,
+          "prepared": 6.113
+        },
+        "discovery": {
+          "auto": 68,
+          "incremental": 68
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 3,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.647,
+          "incremental": 0.589,
+          "rebuild": 7.992,
+          "direct": 6.352,
+          "prepared": 4.551
+        },
+        "discovery": {
+          "auto": 136,
+          "incremental": 136
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 3,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.184,
+          "incremental": 1.181,
+          "rebuild": 8.68,
+          "direct": 6.188,
+          "prepared": 6.189
+        },
+        "discovery": {
+          "auto": 272,
+          "incremental": 272
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 3,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.074,
+          "incremental": 2.214,
+          "rebuild": 8.246,
+          "direct": 6.209,
+          "prepared": 4.684
+        },
+        "discovery": {
+          "auto": 544,
+          "incremental": 544
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 3,
+        "affected": 256,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.698,
+          "incremental": 6.41,
+          "rebuild": 8.061,
+          "direct": 6.379,
+          "prepared": 6.441
+        },
+        "discovery": {
+          "auto": 1088,
+          "incremental": 1088
+        },
+        "control-miss": false
+      },
+      "density-336": {
+        "count": 3,
+        "affected": 336,
+        "reason": "sparse",
+        "ms": {
+          "auto": 5.824,
+          "incremental": 7.403,
+          "rebuild": 8.312,
+          "direct": 6.469,
+          "prepared": 6.449
+        },
+        "discovery": {
+          "auto": 1428,
+          "incremental": 1428
+        },
+        "control-miss": false
+      },
+      "density-408": {
+        "count": 3,
+        "affected": 408,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.477,
+          "incremental": 9.098,
+          "rebuild": 8.227,
+          "direct": 4.864,
+          "prepared": 6.454
+        },
+        "discovery": {
+          "auto": 1420,
+          "incremental": 1734
+        },
+        "control-miss": false
+      },
+      "density-512": {
+        "count": 3,
+        "affected": 512,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.087,
+          "incremental": 11.504,
+          "rebuild": 8.489,
+          "direct": 6.809,
+          "prepared": 7.309
+        },
+        "discovery": {
+          "auto": 1415,
+          "incremental": 2176
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 3,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.145,
+          "incremental": 13.493,
+          "rebuild": 8.691,
+          "direct": 7.124,
+          "prepared": 6.726
+        },
+        "discovery": {
+          "auto": 1407,
+          "incremental": 2720
+        },
+        "control-miss": false
+      },
+      "density-768": {
+        "count": 3,
+        "affected": 768,
+        "reason": "dense",
+        "ms": {
+          "auto": 8.885,
+          "incremental": 18.711,
+          "rebuild": 9.068,
+          "direct": 7.068,
+          "prepared": 6.654
+        },
+        "discovery": {
+          "auto": 1405,
+          "incremental": 3264
+        },
+        "control-miss": false
+      },
+      "density-1024": {
+        "count": 3,
+        "affected": 1024,
+        "reason": "dense",
+        "ms": {
+          "auto": 9.082,
+          "incremental": 24.742,
+          "rebuild": 9.055,
+          "direct": 7.511,
+          "prepared": 4.866
+        },
+        "discovery": {
+          "auto": 1404,
+          "incremental": 4352
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 7.987,
+      "incremental": 8.095,
+      "rebuild": 7.703,
+      "direct": 6.168,
+      "prepared": 6.022
+    },
+    "heap-delta-kib": 1856.0
+  },
+  {
+    "size": 640,
+    "layout": "balanced",
+    "query": "union",
+    "processes": 2,
+    "checks": 1782,
+    "total-ms": {
+      "auto": 252.975,
+      "incremental": 273.003,
+      "rebuild": 2455.494,
+      "direct": 2223.619,
+      "prepared": 2248.0735
+    },
+    "paired-auto-incremental-ratio": 0.926486324113853,
+    "point-order": {
+      "paired-delta-us": 55.5,
+      "auto-first": {
+        "count": 63,
+        "delta-us": 57.0
+      },
+      "incremental-first": {
+        "count": 13,
+        "delta-us": 2.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 18,
+          "incremental-n": 13,
+          "delta-us": -18.0
+        },
+        {
+          "position": 1,
+          "auto-n": 19,
+          "incremental-n": 18,
+          "delta-us": 58.5
+        },
+        {
+          "position": 2,
+          "auto-n": 15,
+          "incremental-n": 19,
+          "delta-us": 62.0
+        },
+        {
+          "position": 3,
+          "auto-n": 11,
+          "incremental-n": 15,
+          "delta-us": 67.0
+        },
+        {
+          "position": 4,
+          "auto-n": 13,
+          "incremental-n": 11,
+          "delta-us": 96.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 148,
+      "dense": 4,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 76,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.21,
+          "incremental": 0.1525,
+          "rebuild": 28.7865,
+          "direct": 24.9415,
+          "prepared": 25.4535
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 24,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.675,
+          "incremental": 0.5815,
+          "rebuild": 35.062,
+          "direct": 30.9835,
+          "prepared": 30.5695
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 24,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.017,
+          "incremental": 0.0045,
+          "rebuild": 33.554,
+          "direct": 29.775,
+          "prepared": 29.8945
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 29.788,
+          "incremental": 41.4985,
+          "rebuild": 29.9595,
+          "direct": 27.8185,
+          "prepared": 27.002
+        },
+        "discovery": {
+          "auto": 2008.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.156,
+          "incremental": 0.132,
+          "rebuild": 26.9915,
+          "direct": 26.3475,
+          "prepared": 27.1655
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 39.963,
+          "incremental": 47.983,
+          "rebuild": 38.1485,
+          "direct": 36.199,
+          "prepared": 37.403
+        },
+        "discovery": {
+          "auto": 962.0,
+          "incremental": 1280.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.696,
+          "incremental": 0.5975,
+          "rebuild": 39.916,
+          "direct": 39.5665,
+          "prepared": 38.2395
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 39.478,
+          "incremental": 40.243,
+          "rebuild": 41.77,
+          "direct": 40.5255,
+          "prepared": 38.5535
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.0125,
+          "incremental": 0.003,
+          "rebuild": 0.0045,
+          "direct": 40.7725,
+          "prepared": 37.6235
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.2195,
+          "incremental": 0.1475,
+          "rebuild": 34.9705,
+          "direct": 30.9835,
+          "prepared": 31.348
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 72
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.848,
+          "incremental": 0.8,
+          "rebuild": 25.7955,
+          "direct": 20.792,
+          "prepared": 20.841
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 2.559,
+          "incremental": 2.564,
+          "rebuild": 25.131,
+          "direct": 20.9055,
+          "prepared": 21.769
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.147,
+          "incremental": 4.0485,
+          "rebuild": 26.837,
+          "direct": 21.8285,
+          "prepared": 23.759
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 7.3985,
+          "incremental": 8.387,
+          "rebuild": 27.991,
+          "direct": 22.53,
+          "prepared": 23.3285
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 9.8045,
+          "incremental": 9.3845,
+          "rebuild": 26.872,
+          "direct": 22.2645,
+          "prepared": 24.689
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-208": {
+        "count": 2,
+        "affected": 208,
+        "reason": "sparse",
+        "ms": {
+          "auto": 12.8325,
+          "incremental": 12.472,
+          "rebuild": 31.244,
+          "direct": 24.448,
+          "prepared": 24.4305
+        },
+        "discovery": {
+          "auto": 884.0,
+          "incremental": 884.0
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "sparse",
+        "ms": {
+          "auto": 16.4695,
+          "incremental": 15.7235,
+          "rebuild": 28.86,
+          "direct": 22.8515,
+          "prepared": 23.3925
+        },
+        "discovery": {
+          "auto": 1088.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "sparse",
+        "ms": {
+          "auto": 18.366,
+          "incremental": 19.4465,
+          "rebuild": 28.3155,
+          "direct": 24.8505,
+          "prepared": 24.1605
+        },
+        "discovery": {
+          "auto": 1360.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-400": {
+        "count": 2,
+        "affected": 400,
+        "reason": "sparse",
+        "ms": {
+          "auto": 24.4685,
+          "incremental": 26.081,
+          "rebuild": 29.1215,
+          "direct": 25.071,
+          "prepared": 24.9035
+        },
+        "discovery": {
+          "auto": 1700.0,
+          "incremental": 1700.0
+        },
+        "control-miss": false
+      },
+      "density-480": {
+        "count": 2,
+        "affected": 480,
+        "reason": "sparse",
+        "ms": {
+          "auto": 28.356,
+          "incremental": 28.31,
+          "rebuild": 28.648,
+          "direct": 26.786,
+          "prepared": 27.2425
+        },
+        "discovery": {
+          "auto": 2040.0,
+          "incremental": 2040.0
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 29.788,
+          "incremental": 41.4985,
+          "rebuild": 29.9595,
+          "direct": 27.8185,
+          "prepared": 27.002
+        },
+        "discovery": {
+          "auto": 2008.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 28.181,
+      "incremental": 26.8815,
+      "rebuild": 28.2585,
+      "direct": 21.785,
+      "prepared": 21.8235
+    },
+    "heap-delta-kib": 1772.0
+  },
+  {
+    "size": 640,
+    "layout": "balanced",
+    "query": "join",
+    "processes": 2,
+    "checks": 1782,
+    "total-ms": {
+      "auto": 57.9145,
+      "incremental": 70.617,
+      "rebuild": 406.0405,
+      "direct": 296.2235,
+      "prepared": 298.2915
+    },
+    "paired-auto-incremental-ratio": 0.8202315937180247,
+    "point-order": {
+      "paired-delta-us": 32.0,
+      "auto-first": {
+        "count": 57,
+        "delta-us": 33.0
+      },
+      "incremental-first": {
+        "count": 11,
+        "delta-us": -18.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 14,
+          "incremental-n": 11,
+          "delta-us": 1.5
+        },
+        {
+          "position": 1,
+          "auto-n": 17,
+          "incremental-n": 14,
+          "delta-us": 31.0
+        },
+        {
+          "position": 2,
+          "auto-n": 15,
+          "incremental-n": 17,
+          "delta-us": 33.0
+        },
+        {
+          "position": 3,
+          "auto-n": 11,
+          "incremental-n": 15,
+          "delta-us": 37.0
+        },
+        {
+          "position": 4,
+          "auto-n": 11,
+          "incremental-n": 11,
+          "delta-us": 25.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 142,
+      "dense": 10,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 68,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.098,
+          "incremental": 0.065,
+          "rebuild": 5.619,
+          "direct": 4.165,
+          "prepared": 4.186
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 24,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2485,
+          "incremental": 0.2085,
+          "rebuild": 5.5845,
+          "direct": 3.2915,
+          "prepared": 4.292
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 32,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.012,
+          "incremental": 0.004,
+          "rebuild": 5.3415,
+          "direct": 3.6525,
+          "prepared": 4.215
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.2065,
+          "incremental": 14.3405,
+          "rebuild": 5.336,
+          "direct": 4.7995,
+          "prepared": 3.708
+        },
+        "discovery": {
+          "auto": 874.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1295,
+          "incremental": 0.115,
+          "rebuild": 4.0215,
+          "direct": 4.765,
+          "prepared": 2.783
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.144,
+          "incremental": 0.092,
+          "rebuild": 5.0195,
+          "direct": 2.8335,
+          "prepared": 5.005
+        },
+        "discovery": {
+          "auto": 640.0,
+          "incremental": 640.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2675,
+          "incremental": 0.2155,
+          "rebuild": 5.054,
+          "direct": 5.018,
+          "prepared": 2.7595
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 5.957,
+          "incremental": 4.2755,
+          "rebuild": 6.1355,
+          "direct": 3.054,
+          "prepared": 3.9205
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.0085,
+          "incremental": 0.0025,
+          "rebuild": 0.0035,
+          "direct": 5.272,
+          "prepared": 2.837
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.0985,
+          "incremental": 0.0565,
+          "rebuild": 5.412,
+          "direct": 3.825,
+          "prepared": 4.2415
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 72
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.362,
+          "incremental": 0.307,
+          "rebuild": 5.659,
+          "direct": 2.7495,
+          "prepared": 4.2945
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.428,
+          "incremental": 0.6665,
+          "rebuild": 5.5305,
+          "direct": 4.171,
+          "prepared": 3.6265
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.276,
+          "incremental": 2.7415,
+          "rebuild": 4.102,
+          "direct": 4.4485,
+          "prepared": 4.571
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.113,
+          "incremental": 3.057,
+          "rebuild": 5.761,
+          "direct": 3.68,
+          "prepared": 3.5305
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.771,
+          "incremental": 3.6475,
+          "rebuild": 5.7515,
+          "direct": 2.8215,
+          "prepared": 4.2465
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-208": {
+        "count": 2,
+        "affected": 208,
+        "reason": "sparse",
+        "ms": {
+          "auto": 5.2765,
+          "incremental": 4.5315,
+          "rebuild": 4.899,
+          "direct": 3.608,
+          "prepared": 4.2965
+        },
+        "discovery": {
+          "auto": 884.0,
+          "incremental": 884.0
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "dense",
+        "ms": {
+          "auto": 6.096,
+          "incremental": 6.0935,
+          "rebuild": 5.754,
+          "direct": 3.641,
+          "prepared": 3.809
+        },
+        "discovery": {
+          "auto": 886.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.8645,
+          "incremental": 6.5675,
+          "rebuild": 5.0605,
+          "direct": 2.9645,
+          "prepared": 3.919
+        },
+        "discovery": {
+          "auto": 878.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-400": {
+        "count": 2,
+        "affected": 400,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.4095,
+          "incremental": 8.2985,
+          "rebuild": 5.061,
+          "direct": 4.6755,
+          "prepared": 2.817
+        },
+        "discovery": {
+          "auto": 878.0,
+          "incremental": 1700.0
+        },
+        "control-miss": false
+      },
+      "density-480": {
+        "count": 2,
+        "affected": 480,
+        "reason": "dense",
+        "ms": {
+          "auto": 6.294,
+          "incremental": 10.5705,
+          "rebuild": 5.062,
+          "direct": 2.922,
+          "prepared": 3.8125
+        },
+        "discovery": {
+          "auto": 875.0,
+          "incremental": 2040.0
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.2065,
+          "incremental": 14.3405,
+          "rebuild": 5.336,
+          "direct": 4.7995,
+          "prepared": 3.708
+        },
+        "discovery": {
+          "auto": 874.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 4.94,
+      "incremental": 4.5945,
+      "rebuild": 5.363,
+      "direct": 2.9485,
+      "prepared": 4.5945
+    },
+    "heap-delta-kib": 928.0
+  },
+  {
+    "size": 640,
+    "layout": "balanced",
+    "query": "count",
+    "processes": 2,
+    "checks": 1782,
+    "total-ms": {
+      "auto": 51.8615,
+      "incremental": 75.4385,
+      "rebuild": 375.18,
+      "direct": 233.2455,
+      "prepared": 221.295
+    },
+    "paired-auto-incremental-ratio": 0.6875919939701991,
+    "point-order": {
+      "paired-delta-us": 32.5,
+      "auto-first": {
+        "count": 57,
+        "delta-us": 35.0
+      },
+      "incremental-first": {
+        "count": 11,
+        "delta-us": -4.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 14,
+          "incremental-n": 11,
+          "delta-us": 1.0
+        },
+        {
+          "position": 1,
+          "auto-n": 17,
+          "incremental-n": 14,
+          "delta-us": 29.0
+        },
+        {
+          "position": 2,
+          "auto-n": 15,
+          "incremental-n": 17,
+          "delta-us": 28.0
+        },
+        {
+          "position": 3,
+          "auto-n": 11,
+          "incremental-n": 15,
+          "delta-us": 30.0
+        },
+        {
+          "position": 4,
+          "auto-n": 11,
+          "incremental-n": 11,
+          "delta-us": 36.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 142,
+      "dense": 10,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 68,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.0965,
+          "incremental": 0.0655,
+          "rebuild": 5.3305,
+          "direct": 2.411,
+          "prepared": 2.302
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 24,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.236,
+          "incremental": 0.2015,
+          "rebuild": 4.9885,
+          "direct": 2.2665,
+          "prepared": 2.3135
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 32,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.0105,
+          "incremental": 0.004,
+          "rebuild": 5.128,
+          "direct": 2.283,
+          "prepared": 2.2345
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.6115,
+          "incremental": 15.672,
+          "rebuild": 4.6845,
+          "direct": 3.8935,
+          "prepared": 2.0945
+        },
+        "discovery": {
+          "auto": 874.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.166,
+          "incremental": 0.1115,
+          "rebuild": 4.695,
+          "direct": 3.9085,
+          "prepared": 2.349
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1305,
+          "incremental": 0.1005,
+          "rebuild": 3.704,
+          "direct": 3.314,
+          "prepared": 3.07
+        },
+        "discovery": {
+          "auto": 640.0,
+          "incremental": 640.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2575,
+          "incremental": 0.206,
+          "rebuild": 3.857,
+          "direct": 3.097,
+          "prepared": 3.8285
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 3.9275,
+          "incremental": 5.7725,
+          "rebuild": 3.8745,
+          "direct": 3.2455,
+          "prepared": 3.044
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.007,
+          "incremental": 0.0015,
+          "rebuild": 0.0035,
+          "direct": 2.2095,
+          "prepared": 3.125
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.0825,
+          "incremental": 0.056,
+          "rebuild": 5.1265,
+          "direct": 2.273,
+          "prepared": 2.2355
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 72
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.3535,
+          "incremental": 0.311,
+          "rebuild": 5.318,
+          "direct": 2.8705,
+          "prepared": 2.906
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.691,
+          "incremental": 0.635,
+          "rebuild": 5.234,
+          "direct": 3.0215,
+          "prepared": 2.9275
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.9385,
+          "incremental": 1.107,
+          "rebuild": 5.5395,
+          "direct": 2.212,
+          "prepared": 3.0315
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 2.245,
+          "incremental": 3.6265,
+          "rebuild": 5.3275,
+          "direct": 2.9195,
+          "prepared": 2.78
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.431,
+          "incremental": 3.45,
+          "rebuild": 4.6035,
+          "direct": 3.681,
+          "prepared": 2.185
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-208": {
+        "count": 2,
+        "affected": 208,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.1565,
+          "incremental": 4.979,
+          "rebuild": 5.605,
+          "direct": 2.217,
+          "prepared": 2.8935
+        },
+        "discovery": {
+          "auto": 884.0,
+          "incremental": 884.0
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.568,
+          "incremental": 6.0895,
+          "rebuild": 4.085,
+          "direct": 3.808,
+          "prepared": 2.1705
+        },
+        "discovery": {
+          "auto": 886.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.8125,
+          "incremental": 7.913,
+          "rebuild": 4.9055,
+          "direct": 3.151,
+          "prepared": 3.969
+        },
+        "discovery": {
+          "auto": 878.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-400": {
+        "count": 2,
+        "affected": 400,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.653,
+          "incremental": 9.183,
+          "rebuild": 4.86,
+          "direct": 3.0135,
+          "prepared": 3.033
+        },
+        "discovery": {
+          "auto": 878.0,
+          "incremental": 1700.0
+        },
+        "control-miss": false
+      },
+      "density-480": {
+        "count": 2,
+        "affected": 480,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.7015,
+          "incremental": 10.645,
+          "rebuild": 5.7365,
+          "direct": 3.135,
+          "prepared": 3.1885
+        },
+        "discovery": {
+          "auto": 875.0,
+          "incremental": 2040.0
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.6115,
+          "incremental": 15.672,
+          "rebuild": 4.6845,
+          "direct": 3.8935,
+          "prepared": 2.0945
+        },
+        "discovery": {
+          "auto": 874.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 4.751,
+      "incremental": 4.4355,
+      "rebuild": 5.1385,
+      "direct": 2.2225,
+      "prepared": 2.1565
+    },
+    "heap-delta-kib": 1610.0
+  },
+  {
+    "size": 640,
+    "layout": "balanced",
+    "query": "count-with",
+    "processes": 2,
+    "checks": 1782,
+    "total-ms": {
+      "auto": 55.4075,
+      "incremental": 69.436,
+      "rebuild": 387.433,
+      "direct": 293.944,
+      "prepared": 293.69
+    },
+    "paired-auto-incremental-ratio": 0.8000105029273026,
+    "point-order": {
+      "paired-delta-us": 32.0,
+      "auto-first": {
+        "count": 57,
+        "delta-us": 33.0
+      },
+      "incremental-first": {
+        "count": 11,
+        "delta-us": -1.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 14,
+          "incremental-n": 11,
+          "delta-us": -0.5
+        },
+        {
+          "position": 1,
+          "auto-n": 17,
+          "incremental-n": 14,
+          "delta-us": 35.5
+        },
+        {
+          "position": 2,
+          "auto-n": 15,
+          "incremental-n": 17,
+          "delta-us": 27.0
+        },
+        {
+          "position": 3,
+          "auto-n": 11,
+          "incremental-n": 15,
+          "delta-us": 37.0
+        },
+        {
+          "position": 4,
+          "auto-n": 11,
+          "incremental-n": 11,
+          "delta-us": 41.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 142,
+      "dense": 10,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 68,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.0955,
+          "incremental": 0.063,
+          "rebuild": 5.375,
+          "direct": 4.206,
+          "prepared": 4.2335
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 24,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2345,
+          "incremental": 0.198,
+          "rebuild": 5.1785,
+          "direct": 4.158,
+          "prepared": 3.518
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 32,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.012,
+          "incremental": 0.004,
+          "rebuild": 5.2555,
+          "direct": 3.662,
+          "prepared": 4.184
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.891,
+          "incremental": 13.511,
+          "rebuild": 4.9105,
+          "direct": 2.9185,
+          "prepared": 3.87
+        },
+        "discovery": {
+          "auto": 874.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.139,
+          "incremental": 0.112,
+          "rebuild": 4.75,
+          "direct": 3.7255,
+          "prepared": 2.8755
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1295,
+          "incremental": 0.0865,
+          "rebuild": 4.9275,
+          "direct": 2.7475,
+          "prepared": 4.903
+        },
+        "discovery": {
+          "auto": 640.0,
+          "incremental": 640.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.268,
+          "incremental": 0.212,
+          "rebuild": 3.8815,
+          "direct": 3.96,
+          "prepared": 4.572
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 4.883,
+          "incremental": 5.046,
+          "rebuild": 5.981,
+          "direct": 2.79,
+          "prepared": 2.8185
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.0085,
+          "incremental": 0.002,
+          "rebuild": 0.004,
+          "direct": 4.005,
+          "prepared": 3.966
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.0895,
+          "incremental": 0.0595,
+          "rebuild": 5.3165,
+          "direct": 3.6035,
+          "prepared": 3.68
+        },
+        "affected-min": 0,
+        "affected-max": 9,
+        "routes": {
+          "sparse": 72
+        }
+      }
+    },
+    "density": {
+      "density-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.412,
+          "incremental": 0.357,
+          "rebuild": 5.46,
+          "direct": 3.6535,
+          "prepared": 3.5075
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.4105,
+          "incremental": 0.592,
+          "rebuild": 4.5555,
+          "direct": 4.335,
+          "prepared": 3.5335
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.872,
+          "incremental": 1.12,
+          "rebuild": 5.3345,
+          "direct": 2.8055,
+          "prepared": 3.547
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.734,
+          "incremental": 2.264,
+          "rebuild": 5.499,
+          "direct": 4.464,
+          "prepared": 2.777
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 4.2245,
+          "incremental": 2.942,
+          "rebuild": 5.3685,
+          "direct": 4.4845,
+          "prepared": 2.7775
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-208": {
+        "count": 2,
+        "affected": 208,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.4735,
+          "incremental": 4.9365,
+          "rebuild": 5.4305,
+          "direct": 3.4705,
+          "prepared": 4.27
+        },
+        "discovery": {
+          "auto": 884.0,
+          "incremental": 884.0
+        },
+        "control-miss": false
+      },
+      "density-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.855,
+          "incremental": 5.9465,
+          "rebuild": 5.226,
+          "direct": 3.657,
+          "prepared": 4.3415
+        },
+        "discovery": {
+          "auto": 886.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.85,
+          "incremental": 7.1645,
+          "rebuild": 5.48,
+          "direct": 4.7325,
+          "prepared": 4.5305
+        },
+        "discovery": {
+          "auto": 878.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-400": {
+        "count": 2,
+        "affected": 400,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.9955,
+          "incremental": 10.4415,
+          "rebuild": 6.0705,
+          "direct": 2.831,
+          "prepared": 4.6885
+        },
+        "discovery": {
+          "auto": 878.0,
+          "incremental": 1700.0
+        },
+        "control-miss": false
+      },
+      "density-480": {
+        "count": 2,
+        "affected": 480,
+        "reason": "dense",
+        "ms": {
+          "auto": 6.104,
+          "incremental": 9.8705,
+          "rebuild": 4.7235,
+          "direct": 4.4535,
+          "prepared": 2.9895
+        },
+        "discovery": {
+          "auto": 875.0,
+          "incremental": 2040.0
+        },
+        "control-miss": false
+      },
+      "density-640": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.891,
+          "incremental": 13.511,
+          "rebuild": 4.9105,
+          "direct": 2.9185,
+          "prepared": 3.87
+        },
+        "discovery": {
+          "auto": 874.0,
+          "incremental": 2720.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 4.5075,
+      "incremental": 4.3135,
+      "rebuild": 5.13,
+      "direct": 4.196,
+      "prepared": 3.255
+    },
+    "heap-delta-kib": 2140.0
+  },
+  {
+    "size": 640,
+    "layout": "skew",
+    "query": "union",
+    "processes": 2,
+    "checks": 1848,
+    "total-ms": {
+      "auto": 376.514,
+      "incremental": 373.3315,
+      "rebuild": 2650.5075,
+      "direct": 2263.6805,
+      "prepared": 2272.795
+    },
+    "paired-auto-incremental-ratio": 1.0085302729956735,
+    "point-order": {
+      "paired-delta-us": 61.5,
+      "auto-first": {
+        "count": 66,
+        "delta-us": 66.5
+      },
+      "incremental-first": {
+        "count": 14,
+        "delta-us": 10.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 15,
+          "incremental-n": 14,
+          "delta-us": 8.0
+        },
+        {
+          "position": 1,
+          "auto-n": 17,
+          "incremental-n": 15,
+          "delta-us": 55.0
+        },
+        {
+          "position": 2,
+          "auto-n": 18,
+          "incremental-n": 17,
+          "delta-us": 50.0
+        },
+        {
+          "position": 3,
+          "auto-n": 16,
+          "incremental-n": 18,
+          "delta-us": 57.5
+        },
+        {
+          "position": 4,
+          "auto-n": 14,
+          "incremental-n": 16,
+          "delta-us": 72.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 152,
+      "dense": 6,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 80,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2125,
+          "incremental": 0.154,
+          "rebuild": 30.7635,
+          "direct": 25.204,
+          "prepared": 25.348
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 16,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.642,
+          "incremental": 0.581,
+          "rebuild": 33.2425,
+          "direct": 29.261,
+          "prepared": 26.9295
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 24,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.015,
+          "incremental": 0.004,
+          "rebuild": 34.009,
+          "direct": 29.1875,
+          "prepared": 29.121
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 32.4665,
+          "incremental": 39.633,
+          "rebuild": 29.836,
+          "direct": 26.794,
+          "prepared": 27.496
+        },
+        "discovery": {
+          "auto": 1955.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1555,
+          "incremental": 0.096,
+          "rebuild": 31.174,
+          "direct": 26.998,
+          "prepared": 28.408
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 43.17,
+          "incremental": 46.772,
+          "rebuild": 44.2075,
+          "direct": 38.263,
+          "prepared": 40.4945
+        },
+        "discovery": {
+          "auto": 962.0,
+          "incremental": 1280.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.7145,
+          "incremental": 0.668,
+          "rebuild": 39.715,
+          "direct": 36.214,
+          "prepared": 36.673
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 40.67,
+          "incremental": 40.5985,
+          "rebuild": 38.8095,
+          "direct": 35.987,
+          "prepared": 35.5065
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.0135,
+          "incremental": 0.0065,
+          "rebuild": 0.0025,
+          "direct": 38.058,
+          "prepared": 41.33
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.2245,
+          "incremental": 0.16,
+          "rebuild": 34.2275,
+          "direct": 27.0305,
+          "prepared": 27.479
+        },
+        "affected-min": 0,
+        "affected-max": 320,
+        "routes": {
+          "sparse": 72
+        }
+      }
+    },
+    "density": {
+      "density-small-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.9325,
+          "incremental": 0.805,
+          "rebuild": 27.8425,
+          "direct": 21.706,
+          "prepared": 20.706
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-small-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.6115,
+          "incremental": 1.613,
+          "rebuild": 29.431,
+          "direct": 21.0625,
+          "prepared": 22.2665
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-small-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.083,
+          "incremental": 4.3455,
+          "rebuild": 28.5425,
+          "direct": 23.5405,
+          "prepared": 21.1655
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-small-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 8.185,
+          "incremental": 7.107,
+          "rebuild": 29.595,
+          "direct": 22.8465,
+          "prepared": 22.146
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-small-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 10.018,
+          "incremental": 9.632,
+          "rebuild": 29.3725,
+          "direct": 23.8685,
+          "prepared": 22.2615
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-small-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "sparse",
+        "ms": {
+          "auto": 15.1145,
+          "incremental": 15.5015,
+          "rebuild": 31.623,
+          "direct": 23.822,
+          "prepared": 23.7825
+        },
+        "discovery": {
+          "auto": 1088.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-small-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "sparse",
+        "ms": {
+          "auto": 20.082,
+          "incremental": 19.8615,
+          "rebuild": 30.296,
+          "direct": 23.718,
+          "prepared": 24.6425
+        },
+        "discovery": {
+          "auto": 1360.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-hot": {
+        "count": 2,
+        "affected": 320,
+        "reason": "sparse",
+        "ms": {
+          "auto": 18.614,
+          "incremental": 19.5085,
+          "rebuild": 31.755,
+          "direct": 28.1835,
+          "prepared": 29.677
+        },
+        "discovery": {
+          "auto": 1282.0,
+          "incremental": 1282.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus4": {
+        "count": 2,
+        "affected": 352,
+        "reason": "sparse",
+        "ms": {
+          "auto": 23.1865,
+          "incremental": 21.6435,
+          "rebuild": 31.5435,
+          "direct": 25.215,
+          "prepared": 24.658
+        },
+        "discovery": {
+          "auto": 1418.0,
+          "incremental": 1418.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus12": {
+        "count": 2,
+        "affected": 416,
+        "reason": "sparse",
+        "ms": {
+          "auto": 25.4415,
+          "incremental": 25.0455,
+          "rebuild": 30.739,
+          "direct": 29.445,
+          "prepared": 28.306
+        },
+        "discovery": {
+          "auto": 1690.0,
+          "incremental": 1690.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus24": {
+        "count": 2,
+        "affected": 512,
+        "reason": "dense",
+        "ms": {
+          "auto": 29.9005,
+          "incremental": 30.423,
+          "rebuild": 30.712,
+          "direct": 24.215,
+          "prepared": 24.8045
+        },
+        "discovery": {
+          "auto": 1957.0,
+          "incremental": 2098.0
+        },
+        "control-miss": true
+      },
+      "density-all": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 32.4665,
+          "incremental": 39.633,
+          "rebuild": 29.836,
+          "direct": 26.794,
+          "prepared": 27.496
+        },
+        "discovery": {
+          "auto": 1955.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 29.731,
+      "incremental": 29.7315,
+      "rebuild": 30.12,
+      "direct": 21.395,
+      "prepared": 22.35
+    },
+    "heap-delta-kib": 1146.0
+  },
+  {
+    "size": 640,
+    "layout": "skew",
+    "query": "join",
+    "processes": 2,
+    "checks": 1848,
+    "total-ms": {
+      "auto": 76.404,
+      "incremental": 109.171,
+      "rebuild": 397.9465,
+      "direct": 282.572,
+      "prepared": 288.1345
+    },
+    "paired-auto-incremental-ratio": 0.6996214406598871,
+    "point-order": {
+      "paired-delta-us": 30.0,
+      "auto-first": {
+        "count": 59,
+        "delta-us": 32.0
+      },
+      "incremental-first": {
+        "count": 13,
+        "delta-us": -14.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 13,
+          "incremental-n": 13,
+          "delta-us": 6.0
+        },
+        {
+          "position": 1,
+          "auto-n": 15,
+          "incremental-n": 13,
+          "delta-us": 28.0
+        },
+        {
+          "position": 2,
+          "auto-n": 16,
+          "incremental-n": 15,
+          "delta-us": 33.5
+        },
+        {
+          "position": 3,
+          "auto-n": 15,
+          "incremental-n": 16,
+          "delta-us": 27.0
+        },
+        {
+          "position": 4,
+          "auto-n": 13,
+          "incremental-n": 15,
+          "delta-us": 30.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 136,
+      "dense": 22,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 72,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.0935,
+          "incremental": 0.064,
+          "rebuild": 5.258,
+          "direct": 2.8855,
+          "prepared": 2.868
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 16,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2505,
+          "incremental": 0.2215,
+          "rebuild": 5.279,
+          "direct": 3.908,
+          "prepared": 2.8655
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 32,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.012,
+          "incremental": 0.004,
+          "rebuild": 5.253,
+          "direct": 2.824,
+          "prepared": 3.9145
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 3.9315,
+          "incremental": 13.2195,
+          "rebuild": 5.586,
+          "direct": 2.724,
+          "prepared": 4.4045
+        },
+        "discovery": {
+          "auto": 565.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1185,
+          "incremental": 0.074,
+          "rebuild": 4.7385,
+          "direct": 2.7695,
+          "prepared": 4.485
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.3005,
+          "incremental": 0.105,
+          "rebuild": 3.915,
+          "direct": 3.595,
+          "prepared": 3.674
+        },
+        "discovery": {
+          "auto": 640.0,
+          "incremental": 640.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.284,
+          "incremental": 0.2485,
+          "rebuild": 3.948,
+          "direct": 4.5635,
+          "prepared": 2.633
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 5.189,
+          "incremental": 6.12,
+          "rebuild": 6.106,
+          "direct": 3.6535,
+          "prepared": 2.806
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.0085,
+          "incremental": 0.005,
+          "rebuild": 0.0025,
+          "direct": 5.124,
+          "prepared": 2.673
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.086,
+          "incremental": 0.061,
+          "rebuild": 5.275,
+          "direct": 2.8535,
+          "prepared": 3.8935
+        },
+        "affected-min": 0,
+        "affected-max": 320,
+        "routes": {
+          "sparse": 64,
+          "dense": 8
+        }
+      }
+    },
+    "density": {
+      "density-small-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.38,
+          "incremental": 0.336,
+          "rebuild": 5.57,
+          "direct": 3.5975,
+          "prepared": 3.3775
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-small-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.5425,
+          "incremental": 0.6905,
+          "rebuild": 5.5885,
+          "direct": 4.3895,
+          "prepared": 3.6125
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-small-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 2.1035,
+          "incremental": 1.108,
+          "rebuild": 5.702,
+          "direct": 2.853,
+          "prepared": 2.6555
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-small-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.6375,
+          "incremental": 3.1915,
+          "rebuild": 3.881,
+          "direct": 3.3415,
+          "prepared": 2.7705
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-small-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.053,
+          "incremental": 3.6875,
+          "rebuild": 4.817,
+          "direct": 3.7045,
+          "prepared": 3.716
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-small-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.033,
+          "incremental": 6.466,
+          "rebuild": 4.032,
+          "direct": 3.6355,
+          "prepared": 3.345
+        },
+        "discovery": {
+          "auto": 884.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-small-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.072,
+          "incremental": 7.537,
+          "rebuild": 4.0875,
+          "direct": 4.3195,
+          "prepared": 2.575
+        },
+        "discovery": {
+          "auto": 881.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-hot": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.6715,
+          "incremental": 5.7245,
+          "rebuild": 5.722,
+          "direct": 2.836,
+          "prepared": 3.7415
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 1282.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus4": {
+        "count": 2,
+        "affected": 352,
+        "reason": "dense",
+        "ms": {
+          "auto": 3.823,
+          "incremental": 8.188,
+          "rebuild": 4.8385,
+          "direct": 2.7835,
+          "prepared": 4.616
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 1418.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus12": {
+        "count": 2,
+        "affected": 416,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.9105,
+          "incremental": 7.247,
+          "rebuild": 5.7605,
+          "direct": 2.6585,
+          "prepared": 4.672
+        },
+        "discovery": {
+          "auto": 370.0,
+          "incremental": 1690.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus24": {
+        "count": 2,
+        "affected": 512,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.0345,
+          "incremental": 11.028,
+          "rebuild": 5.7815,
+          "direct": 2.771,
+          "prepared": 4.5085
+        },
+        "discovery": {
+          "auto": 635.0,
+          "incremental": 2098.0
+        },
+        "control-miss": false
+      },
+      "density-all": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 3.9315,
+          "incremental": 13.2195,
+          "rebuild": 5.586,
+          "direct": 2.724,
+          "prepared": 4.4045
+        },
+        "discovery": {
+          "auto": 565.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 4.4585,
+      "incremental": 4.4215,
+      "rebuild": 5.2715,
+      "direct": 3.672,
+      "prepared": 2.8765
+    },
+    "heap-delta-kib": 1148.0
+  },
+  {
+    "size": 640,
+    "layout": "skew",
+    "query": "count",
+    "processes": 2,
+    "checks": 1848,
+    "total-ms": {
+      "auto": 75.3135,
+      "incremental": 109.031,
+      "rebuild": 375.204,
+      "direct": 215.3175,
+      "prepared": 206.496
+    },
+    "paired-auto-incremental-ratio": 0.6906793861979775,
+    "point-order": {
+      "paired-delta-us": 25.0,
+      "auto-first": {
+        "count": 59,
+        "delta-us": 26.0
+      },
+      "incremental-first": {
+        "count": 13,
+        "delta-us": -5.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 13,
+          "incremental-n": 13,
+          "delta-us": 3.0
+        },
+        {
+          "position": 1,
+          "auto-n": 15,
+          "incremental-n": 13,
+          "delta-us": 27.0
+        },
+        {
+          "position": 2,
+          "auto-n": 16,
+          "incremental-n": 15,
+          "delta-us": 27.5
+        },
+        {
+          "position": 3,
+          "auto-n": 15,
+          "incremental-n": 16,
+          "delta-us": 25.5
+        },
+        {
+          "position": 4,
+          "auto-n": 13,
+          "incremental-n": 15,
+          "delta-us": 22.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 136,
+      "dense": 22,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 72,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.089,
+          "incremental": 0.065,
+          "rebuild": 5.177,
+          "direct": 2.071,
+          "prepared": 2.06
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 16,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.224,
+          "incremental": 0.2015,
+          "rebuild": 4.8325,
+          "direct": 2.6935,
+          "prepared": 1.9135
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 32,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.01,
+          "incremental": 0.004,
+          "rebuild": 4.916,
+          "direct": 2.0115,
+          "prepared": 1.965
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.499,
+          "incremental": 14.212,
+          "rebuild": 5.3665,
+          "direct": 1.986,
+          "prepared": 2.6975
+        },
+        "discovery": {
+          "auto": 565.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1205,
+          "incremental": 0.0835,
+          "rebuild": 4.4225,
+          "direct": 2.1325,
+          "prepared": 2.954
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.1035,
+          "incremental": 0.105,
+          "rebuild": 3.4635,
+          "direct": 2.948,
+          "prepared": 1.8525
+        },
+        "discovery": {
+          "auto": 640.0,
+          "incremental": 640.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.251,
+          "incremental": 0.24,
+          "rebuild": 3.5435,
+          "direct": 1.9045,
+          "prepared": 3.812
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 4.4715,
+          "incremental": 4.629,
+          "rebuild": 4.372,
+          "direct": 2.956,
+          "prepared": 1.9295
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.007,
+          "incremental": 0.0045,
+          "rebuild": 0.0015,
+          "direct": 3.88,
+          "prepared": 2.0125
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.081,
+          "incremental": 0.061,
+          "rebuild": 4.895,
+          "direct": 2.0195,
+          "prepared": 1.952
+        },
+        "affected-min": 0,
+        "affected-max": 320,
+        "routes": {
+          "sparse": 64,
+          "dense": 8
+        }
+      }
+    },
+    "density": {
+      "density-small-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.3325,
+          "incremental": 0.304,
+          "rebuild": 4.235,
+          "direct": 2.752,
+          "prepared": 2.6555
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-small-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.432,
+          "incremental": 0.6225,
+          "rebuild": 5.2065,
+          "direct": 1.995,
+          "prepared": 2.809
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-small-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.94,
+          "incremental": 1.1265,
+          "rebuild": 5.3445,
+          "direct": 2.8175,
+          "prepared": 2.0275
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-small-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.8845,
+          "incremental": 2.184,
+          "rebuild": 4.375,
+          "direct": 3.557,
+          "prepared": 1.942
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-small-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.5625,
+          "incremental": 4.2825,
+          "rebuild": 4.6575,
+          "direct": 2.78,
+          "prepared": 2.7645
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-small-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.403,
+          "incremental": 5.3,
+          "rebuild": 5.2095,
+          "direct": 3.6575,
+          "prepared": 2.757
+        },
+        "discovery": {
+          "auto": 884.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-small-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.377,
+          "incremental": 7.0815,
+          "rebuild": 5.2635,
+          "direct": 2.999,
+          "prepared": 2.832
+        },
+        "discovery": {
+          "auto": 881.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-hot": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.1145,
+          "incremental": 7.088,
+          "rebuild": 5.249,
+          "direct": 2.897,
+          "prepared": 2.007
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 1282.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus4": {
+        "count": 2,
+        "affected": 352,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.377,
+          "incremental": 8.1755,
+          "rebuild": 4.541,
+          "direct": 1.932,
+          "prepared": 3.5095
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 1418.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus12": {
+        "count": 2,
+        "affected": 416,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.5125,
+          "incremental": 10.223,
+          "rebuild": 4.559,
+          "direct": 2.8445,
+          "prepared": 2.923
+        },
+        "discovery": {
+          "auto": 370.0,
+          "incremental": 1690.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus24": {
+        "count": 2,
+        "affected": 512,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.443,
+          "incremental": 11.713,
+          "rebuild": 5.3145,
+          "direct": 1.9245,
+          "prepared": 2.7945
+        },
+        "discovery": {
+          "auto": 635.0,
+          "incremental": 2098.0
+        },
+        "control-miss": false
+      },
+      "density-all": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.499,
+          "incremental": 14.212,
+          "rebuild": 5.3665,
+          "direct": 1.986,
+          "prepared": 2.6975
+        },
+        "discovery": {
+          "auto": 565.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 3.5025,
+      "incremental": 4.1705,
+      "rebuild": 4.4385,
+      "direct": 2.5495,
+      "prepared": 1.9565
+    },
+    "heap-delta-kib": 1784.0
+  },
+  {
+    "size": 640,
+    "layout": "skew",
+    "query": "count-with",
+    "processes": 2,
+    "checks": 1848,
+    "total-ms": {
+      "auto": 72.239,
+      "incremental": 108.225,
+      "rebuild": 382.951,
+      "direct": 286.958,
+      "prepared": 270.719
+    },
+    "paired-auto-incremental-ratio": 0.6681071060289445,
+    "point-order": {
+      "paired-delta-us": 29.5,
+      "auto-first": {
+        "count": 59,
+        "delta-us": 31.0
+      },
+      "incremental-first": {
+        "count": 13,
+        "delta-us": -5.0
+      },
+      "same-position": [
+        {
+          "position": 0,
+          "auto-n": 13,
+          "incremental-n": 13,
+          "delta-us": 3.0
+        },
+        {
+          "position": 1,
+          "auto-n": 15,
+          "incremental-n": 13,
+          "delta-us": 29.0
+        },
+        {
+          "position": 2,
+          "auto-n": 16,
+          "incremental-n": 15,
+          "delta-us": 30.0
+        },
+        {
+          "position": 3,
+          "auto-n": 15,
+          "incremental-n": 16,
+          "delta-us": 30.5
+        },
+        {
+          "position": 4,
+          "auto-n": 13,
+          "incremental-n": 15,
+          "delta-us": 29.0
+        }
+      ]
+    },
+    "routes": {
+      "sparse": 136,
+      "dense": 22,
+      "coverage": 2,
+      "same-revision": 2
+    },
+    "variants": {
+      "point": {
+        "count": 72,
+        "affected": 1,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.094,
+          "incremental": 0.0655,
+          "rebuild": 5.2655,
+          "direct": 4.2225,
+          "prepared": 2.7315
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 2.0
+        },
+        "control-miss": false
+      },
+      "fanout": {
+        "count": 16,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.2425,
+          "incremental": 0.2045,
+          "rebuild": 5.2105,
+          "direct": 2.6395,
+          "prepared": 3.4565
+        },
+        "discovery": {
+          "auto": 39.0,
+          "incremental": 39.0
+        },
+        "control-miss": false
+      },
+      "zero": {
+        "count": 32,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.01,
+          "incremental": 0.004,
+          "rebuild": 5.1595,
+          "direct": 3.4075,
+          "prepared": 2.7955
+        },
+        "discovery": {
+          "auto": 0.5,
+          "incremental": 0.5
+        },
+        "control-miss": false
+      },
+      "all-roots": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.8455,
+          "incremental": 14.1925,
+          "rebuild": 4.9685,
+          "direct": 2.6655,
+          "prepared": 3.5255
+        },
+        "discovery": {
+          "auto": 565.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      },
+      "unrelated-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1355,
+          "incremental": 0.071,
+          "rebuild": 5.4095,
+          "direct": 2.7265,
+          "prepared": 3.7795
+        },
+        "discovery": {
+          "auto": 642.0,
+          "incremental": 642.0
+        },
+        "control-miss": false
+      },
+      "tag-bulk": {
+        "count": 2,
+        "affected": 0,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.1435,
+          "incremental": 0.108,
+          "rebuild": 4.6035,
+          "direct": 2.5695,
+          "prepared": 3.672
+        },
+        "discovery": {
+          "auto": 640.0,
+          "incremental": 640.0
+        },
+        "control-miss": false
+      },
+      "gap-32": {
+        "count": 2,
+        "affected": 8,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.254,
+          "incremental": 0.224,
+          "rebuild": 4.4465,
+          "direct": 2.6595,
+          "prepared": 4.5535
+        },
+        "discovery": {
+          "auto": 96.0,
+          "incremental": 96.0
+        },
+        "control-miss": false
+      },
+      "gap-33": {
+        "count": 2,
+        "affected": 8,
+        "reason": "coverage",
+        "ms": {
+          "auto": 4.7495,
+          "incremental": 4.8425,
+          "rebuild": 3.8105,
+          "direct": 3.6045,
+          "prepared": 3.622
+        },
+        "discovery": {},
+        "control-miss": false
+      },
+      "same-revision": {
+        "count": 2,
+        "affected": 0,
+        "reason": "same-revision",
+        "ms": {
+          "auto": 0.0075,
+          "incremental": 0.0045,
+          "rebuild": 0.0015,
+          "direct": 2.8025,
+          "prepared": 2.6605
+        },
+        "discovery": {
+          "auto": 0.0,
+          "incremental": 0.0
+        },
+        "control-miss": false
+      },
+      "small-edit": {
+        "count": 72,
+        "ms": {
+          "auto": 0.086,
+          "incremental": 0.0605,
+          "rebuild": 5.108,
+          "direct": 2.7515,
+          "prepared": 2.84
+        },
+        "affected-min": 0,
+        "affected-max": 320,
+        "routes": {
+          "sparse": 64,
+          "dense": 8
+        }
+      }
+    },
+    "density": {
+      "density-small-16": {
+        "count": 2,
+        "affected": 16,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.3855,
+          "incremental": 0.34,
+          "rebuild": 5.466,
+          "direct": 3.5845,
+          "prepared": 3.5945
+        },
+        "discovery": {
+          "auto": 68.0,
+          "incremental": 68.0
+        },
+        "control-miss": false
+      },
+      "density-small-32": {
+        "count": 2,
+        "affected": 32,
+        "reason": "sparse",
+        "ms": {
+          "auto": 0.6135,
+          "incremental": 0.5725,
+          "rebuild": 4.55,
+          "direct": 3.3225,
+          "prepared": 4.2475
+        },
+        "discovery": {
+          "auto": 136.0,
+          "incremental": 136.0
+        },
+        "control-miss": false
+      },
+      "density-small-64": {
+        "count": 2,
+        "affected": 64,
+        "reason": "sparse",
+        "ms": {
+          "auto": 1.184,
+          "incremental": 2.0275,
+          "rebuild": 4.583,
+          "direct": 4.3335,
+          "prepared": 3.51
+        },
+        "discovery": {
+          "auto": 272.0,
+          "incremental": 272.0
+        },
+        "control-miss": false
+      },
+      "density-small-128": {
+        "count": 2,
+        "affected": 128,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.0375,
+          "incremental": 3.048,
+          "rebuild": 5.3165,
+          "direct": 4.4605,
+          "prepared": 3.46
+        },
+        "discovery": {
+          "auto": 544.0,
+          "incremental": 544.0
+        },
+        "control-miss": false
+      },
+      "density-small-160": {
+        "count": 2,
+        "affected": 160,
+        "reason": "sparse",
+        "ms": {
+          "auto": 3.6375,
+          "incremental": 2.867,
+          "rebuild": 5.5075,
+          "direct": 4.5315,
+          "prepared": 4.3395
+        },
+        "discovery": {
+          "auto": 680.0,
+          "incremental": 680.0
+        },
+        "control-miss": false
+      },
+      "density-small-256": {
+        "count": 2,
+        "affected": 256,
+        "reason": "dense",
+        "ms": {
+          "auto": 3.678,
+          "incremental": 6.177,
+          "rebuild": 4.4065,
+          "direct": 4.5185,
+          "prepared": 3.534
+        },
+        "discovery": {
+          "auto": 884.0,
+          "incremental": 1088.0
+        },
+        "control-miss": false
+      },
+      "density-small-320": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.0635,
+          "incremental": 7.443,
+          "rebuild": 3.833,
+          "direct": 4.32,
+          "prepared": 2.528
+        },
+        "discovery": {
+          "auto": 881.0,
+          "incremental": 1360.0
+        },
+        "control-miss": false
+      },
+      "density-hot": {
+        "count": 2,
+        "affected": 320,
+        "reason": "dense",
+        "ms": {
+          "auto": 3.688,
+          "incremental": 7.1105,
+          "rebuild": 4.6685,
+          "direct": 3.627,
+          "prepared": 2.637
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 1282.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus4": {
+        "count": 2,
+        "affected": 352,
+        "reason": "dense",
+        "ms": {
+          "auto": 3.7415,
+          "incremental": 7.758,
+          "rebuild": 4.756,
+          "direct": 4.4345,
+          "prepared": 2.464
+        },
+        "discovery": {
+          "auto": 2.0,
+          "incremental": 1418.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus12": {
+        "count": 2,
+        "affected": 416,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.8485,
+          "incremental": 8.9025,
+          "rebuild": 5.472,
+          "direct": 2.708,
+          "prepared": 2.7745
+        },
+        "discovery": {
+          "auto": 370.0,
+          "incremental": 1690.0
+        },
+        "control-miss": false
+      },
+      "density-hot-plus24": {
+        "count": 2,
+        "affected": 512,
+        "reason": "dense",
+        "ms": {
+          "auto": 5.814,
+          "incremental": 10.759,
+          "rebuild": 3.695,
+          "direct": 4.4175,
+          "prepared": 2.676
+        },
+        "discovery": {
+          "auto": 635.0,
+          "incremental": 2098.0
+        },
+        "control-miss": false
+      },
+      "density-all": {
+        "count": 2,
+        "affected": 640,
+        "reason": "dense",
+        "ms": {
+          "auto": 4.8455,
+          "incremental": 14.1925,
+          "rebuild": 4.9685,
+          "direct": 2.6655,
+          "prepared": 3.5255
+        },
+        "discovery": {
+          "auto": 565.0,
+          "incremental": 2642.0
+        },
+        "control-miss": false
+      }
+    },
+    "startup-ms": {
+      "auto": 4.3315,
+      "incremental": 4.2595,
+      "rebuild": 5.0495,
+      "direct": 3.859,
+      "prepared": 2.9005
+    },
+    "heap-delta-kib": 2366.0
+  }
+]

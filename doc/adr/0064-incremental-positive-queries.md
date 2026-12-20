@@ -55,21 +55,53 @@ Summing their weights would overcount repeated values.
 
 1. Check the store, schema, revision chain and starting token. Rebuild
    from the requested snapshot if any link or exact payload is missing.
-2. For each changed fact, find every place its attribute occurs in
-   the plan. Follow the reference path backwards through indexed
-   postings in both snapshots. Removing a link can make a root
+2. At preparation time the plan records the reference paths for each
+   attribute. Follow them backwards from each changed entity through
+   indexed postings in both snapshots. Removing a link can make a root
    unreachable in the new snapshot. Adding one can make it reachable
-   for the first time.
-3. Take the union of the affected roots. With no roots there is no
-   query to run. Bind a single root as a scalar or supply several
-   through one collection input per branch, such as `[?p ...]`.
-   Replace each root's contributions with its matches at the target
-   revision. Rechecking a root once handles changes to both sides of
-   a join in one commit.
-4. Update membership for the touched keys and return the new state.
+   for the first time. Look up each entity and attribute pair once,
+   even when several transactions replaced the same value.
+3. Collect the affected roots until the [recheck budget](#choosing-a-refresh-route)
+   is exceeded. If that happens, discard the partial set and run every
+   branch over the target snapshot. Rebuild the contributions, support
+   totals and answer together. The next edit can use them immediately.
+4. Otherwise, skip query execution for an empty set, bind a single root
+   as a scalar or supply several through one collection input per branch,
+   such as `[?p ...]`. Replace each root's contributions with its matches
+   at the target revision. Rechecking a root once handles changes to
+   both sides of a join in one commit.
+5. Update membership for the touched keys and return the new state.
    Replacing one derivation with another in the same interval never
    exposes an intermediate removal. A reader holding the previous
    result can continue using it.
+
+## Choosing a refresh route
+
+A change to one owner can affect one post or thousands. The decision
+depends on how many posts the plan needs to revisit. A complete
+refresh must produce the support needed for the next edit. Timing an
+ordinary `d/q` measures only the cost of returning today's answer.
+
+The selector estimates the size of a full refresh from the number
+of roots that contributed to the previous result. For a single branch
+it allows a recheck of up to one third of that count. For multiple
+branches it allows three quarters. Round down, with a minimum of one.
+The ratios approximate the relative costs of the two ways to produce
+the same maintained state. The plan makes a new choice each time
+it advances. Applications supply no hints.
+
+A posting whose length alone exceeds the budget can end the search
+without copying its IDs. For smaller postings the plan checks the
+number of distinct IDs as it combines them. This also bounds each
+intermediate set along a path with several references. A large
+intermediate set can lead to a rebuild even if few posts would
+remain at the end of that path. Likewise, a highly selective query
+can have few contributing roots in a large store. These estimates
+affect execution cost. Both routes use the same logical revision.
+
+The internal tests can force a recheck or a full refresh for comparison.
+Neither control bypasses the history, schema or lineage checks. An
+expired interval requires a fresh plan even for a single changed fact.
 
 ## Scope and costs
 
@@ -97,7 +129,15 @@ single retractions and its inverse it compares the model with direct,
 prepared and maintained results. It checks the internal support map
 as well. Of the 448 retractions, 232 change the answer, 32 change only
 the support and 184 change neither. The middle group catches a bug
-that comparing visible rows alone would miss.
+that comparing visible rows alone would miss. Each transition runs
+with automatic selection and with forced incremental execution.
+
+A second test changes the category shared by 96 posts that already
+have both labels. All their counts change while every visible row
+stays the same. Removing a tag from one post then checks that the
+incremental route uses the counts from the rebuild. A two-role join
+checks that an early decision to rebuild survives a second reference
+path to the same attribute.
 
 The [plan tests](../../test/jank/query_maintenance.jank) exercise counts
 with and without `:with`, scalar inputs inside union arms and changes to
@@ -117,6 +157,15 @@ planning work. Even so, when every post was affected, updating the
 union took 67.96 ms and a fresh query took 47.64 ms. The scalar count
 without `:with` took 24.94 ms to update and 3.38 ms to recompute.
 Rebuilding support after a gap also costs more than computing the
-answer alone. A future planner should compare the cost of following
-the affected references with a scan for each query shape before
-choosing to maintain a result.
+answer alone. These results motivated the [adaptive comparison](../../benchmarks/query-maintenance/adaptive/README.md),
+which measures the cost of choosing a route and preparing for the
+next edit.
+
+In that comparison, changing every owner's category reached all
+1,024 posts. The join took 9.844 ms with automatic selection and
+27.689 ms with incremental updates forced. The union illustrates
+where the estimate can miss. With exactly 768 posts affected, the
+selector stayed within its three-quarter budget and took 47.758 ms.
+Forcing a rebuild took 44.969 ms. These are medians over three runs
+on this fixture. The budgets are heuristics, and a caller that needs
+only one answer can still save work by using an ordinary query.

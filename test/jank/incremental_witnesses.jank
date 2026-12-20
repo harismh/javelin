@@ -34,26 +34,33 @@
 (defn rows [counts] (into #{} (keep (fn [[row n]] (when (pos? n) row)) counts)))
 (defn retract [i] (into [:db/retract] (nth facts i)))
 
-;; Commit each change through the ordinary writer. Every deletion and its
-;; inverse must flow through the incremental path, including 2 -> 1 -> 2.
-(defn check-state [conn prepared maintained mask]
-  (let [db (d/db conn)
-        counts (model mask)
-        expected (rows counts)
+;; Check the contributions by post as well as the answer. A rebuild with
+;; stale contributions can return the right rows until the next edit.
+(defn check-answers [db prepared states counts context]
+  (let [expected (rows counts)
+        support (select-keys counts expected)
+        by-root (reduce-kv (fn [m row n] (assoc-in m [(first row) row] n)) {} support)
         actual (d/q (:form fixture) db)
         reused (d/execute-prepared prepared db [])]
-    (verify! (= expected actual reused (:result maintained))
-             {:mask mask :expected expected :direct actual :prepared reused
-              :maintained (:result maintained)})
-    (verify! (= (select-keys counts expected) (:support maintained))
-             {:mask mask :expected counts :support (:support maintained)})
-    maintained))
+    (verify! (= expected actual reused)
+             {:at context :expected expected :direct actual :prepared reused})
+    (doseq [state states]
+      (verify! (and (= expected (:result state)) (= support (:support state))
+                    (= by-root (:by-root state)))
+               {:at context :reason (:reason state) :expected support
+                :actual (:support state) :by-root (:by-root state)}))
+    states))
 
-(defn move! [conn prepared maintained tx mask]
+;; Run automatic selection and the original incremental route on exactly
+;; the same committed revisions, including every reversal of a deletion.
+(defn move! [conn prepared states tx mask]
   (d/transact-ack! conn tx)
-  (let [next-state (incq/advance maintained (d/db conn))]
-    (verify! (= :incremental (:mode next-state)) {:mask mask :mode (:mode next-state)})
-    (check-state conn prepared next-state mask)))
+  (let [db (d/db conn)
+        [auto forced :as next-states] (mapv #(incq/advance % db) states)]
+    (verify! (= :incremental (:mode forced)) {:mask mask :mode (:mode forced)})
+    (verify! (or (= :incremental (:mode auto)) (= :dense (:reason auto)))
+             {:mask mask :reason (:reason auto)})
+    (check-answers db prepared next-states (model mask) mask)))
 
 (defn edits [previous target]
   (vec (for [i (range 7) :when (not= (present? previous i) (present? target i))]
@@ -68,7 +75,7 @@
   (reduce (fn [state i]
             (let [target (- mask (bit-shift-left 1 i))
                   after (move! conn prepared state [(retract i)] target)]
-              (vswap! totals update (effect state after) (fnil inc 0))
+              (vswap! totals update (effect (first state) (first after)) (fnil inc 0))
               (move! conn prepared after [(nth (:initial fixture) i)] mask)))
           initial (filter #(present? mask %) (range 7))))
 
@@ -79,15 +86,77 @@
         prepared (d/prepare-q original form)
         totals (volatile! {})
         release (store/track-changes! conn)
-        first-state (incq/prepare original form [])]
+        initial [(incq/prepare original form [])
+                 (incq/prepare original form [] {:strategy :incremental})]]
     (try
-      (loop [mask 127 before (check-state conn prepared first-state 127)]
+      (verify! (= (set (:expected fixture)) (rows (model 127))) {:issue :fixture-answer})
+      (loop [mask 127 before (check-answers original prepared initial (model 127) 127)]
         (let [after (check-edges! conn prepared before mask totals)]
           (when (pos? mask)
             (recur (dec mask) (move! conn prepared after (edits mask (dec mask)) (dec mask))))))
       (verify! (= {:changed 232 :support-only 32 :neither 184} @totals) @totals)
-      (verify! (= (set (:expected fixture)) (:result first-state)
-                  (d/execute-prepared prepared original [])) {:issue :retained-result})
+      (check-answers original prepared initial (model 127) :retained)
+      (finally (release)))))
+
+;; One owner supplies a second derivation for a label on every post.
+;; Changing the category swaps all those supports without changing any
+;; visible row. The next single tag removal must see the new counts.
+(def posts (range 10 106))
+(defn post-counts [category removed]
+  (into {} (for [post posts label ["x" "y"]]
+             [[post label] (+ (if (= category label) 1 0)
+                              (if (contains? removed [post label]) 0 1))])))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn (into [{:db/id 1 :person/kind "x"}]
+                          (for [p posts] {:db/id p :post/owner 1 :post/tag ["x" "y"]})))
+  (let [db (d/db conn)
+        form (:form fixture)
+        prepared (d/prepare-q db form)
+        release (store/track-changes! conn)
+        original (incq/prepare db form [])]
+    (try
+      (reduce (fn [prior [edit reason category removed]]
+                (d/transact-ack! conn [edit])
+                (let [target (d/db conn)
+                      state (incq/advance prior target)]
+                  (verify! (= reason (:reason state))
+                           {:edit edit :expected reason :actual (:reason state)})
+                  (check-answers target prepared [state] (post-counts category removed) edit)
+                  state))
+              original
+              [[[:db/add 1 :person/kind "y"] :dense "y" #{}]
+               [[:db/retract 10 :post/tag "x"] :sparse "y" #{[10 "x"]}]
+               [[:db/add 1 :person/kind "x"] :dense "x" #{[10 "x"]}]
+               [[:db/retract 10 :post/tag "y"] :sparse "x" #{[10 "x"] [10 "y"]}]])
+      (check-answers db prepared [original] (post-counts "x" #{}) :before-switches)
+      (finally (release)))))
+
+;; The same attribute is reachable by two reference paths. For each
+;; person one posting is large and the other contains just one post.
+;; Try both people so the check is independent of path iteration order.
+(def both-roles
+  '[:find ?post ?a ?b
+    :where [?post :post/owner ?owner] [?post :post/editor ?editor]
+           [?owner :person/kind ?a] [?editor :person/kind ?b]])
+(d/with-conn [conn (d/create-conn nil (assoc schema :post/editor {:db/valueType :db.type/ref}))]
+  (d/transact! conn
+    (into [{:db/id 1 :person/kind "x"} {:db/id 2 :person/kind "y"}]
+          (for [p posts] {:db/id p :post/owner (if (= p 10) 2 1)
+                          :post/editor (if (= p 10) 1 2)})))
+  (let [release (store/track-changes! conn)]
+    (try
+      (reduce (fn [prior [person a b]]
+                (d/transact-ack! conn [[:db/add person :person/kind (if (= person 1) a b)]])
+                (let [db (d/db conn)
+                      state (incq/advance prior db)
+                      expected (set (for [p posts] (if (= p 10) [p b a] [p a b])))]
+                  (verify! (and (= :dense (:reason state))
+                                (= expected (:result state) (d/q both-roles db)))
+                           {:person person :reason (:reason state) :work (:work state)})
+                  state))
+              (incq/prepare (d/db conn) both-roles [])
+              [[1 "a" "y"] [2 "a" "b"]])
       (finally (release)))))
 
 (println :incremental-witnesses-passed)

@@ -27,7 +27,7 @@
                     [:db/add 10 :post/owner 1] [:db/add 11 :post/owner 2]
                     [:db/add 10 :post/tag "x"]])
     (let [db (d/db c)
-          a (m/prepare db form [])
+          a (m/prepare db form [] {:strategy :incremental})
           b (m/prepare db count-form [])
           w (m/prepare db with-form [])]
       (assert (= (d/q form db) (:result a)))
@@ -103,7 +103,7 @@
                     [:db/add 1 :person/team 3] [:db/add 2 :person/team 4]
                     [:db/add 3 :team/name "A"] [:db/add 4 :team/name "B"]
                     [:db/add 10 :post/owner 1] [:db/add 11 :post/owner 2]])
-    (let [plan (m/prepare (d/db c) deep-form ["x"])]
+    (let [plan (m/prepare (d/db c) deep-form ["x"] {:strategy :incremental})]
       (d/transact! c [[:db/add 1 :person/team 4] [:db/add 4 :team/name "C"]
                       [:db/add 11 :post/owner 1]])
       (let [next (m/advance plan (d/db c))]
@@ -111,4 +111,47 @@
         (assert (= (d/q deep-form (d/db c) "x") (:result next)))
         (assert (= 2 (:revisited next)))))
     (release)))
+
+(def deep-count '[:find (count ?name) . :with ?p :in $ ?wanted
+                  :where [?p :post/owner ?o] [?o :person/team ?t]
+                         [?t :team/name ?name] [?o :person/kind ?wanted]])
+(d/with-conn [c (d/create-conn nil deep-schema)]
+  (let [release (store/track-changes! c)]
+    (d/transact! c (into [[:db/add 1 :person/kind "x"] [:db/add 2 :person/kind "x"]
+                          [:db/add 1 :person/team 3] [:db/add 2 :person/team 4]
+                          [:db/add 3 :team/name "A"] [:db/add 4 :team/name "B"]]
+                         (map (fn [i] [:db/add (+ 100 i) :post/owner (if (< i 8) 1 2)])
+                              (range 12))))
+    (let [db (d/db c)
+          auto (m/prepare db deep-count ["x"])
+          inc-plan (m/prepare db deep-count ["x"] {:strategy :incremental})
+          full (m/prepare db deep-count ["x"] {:strategy :rebuild})
+          check (fn [a i f reason]
+                  (assert (= reason (:reason a)))
+                  (assert (= (d/q deep-count (d/db c) "x") (:result a)))
+                  (assert (= (:support i) (:support a) (:support f)))
+                  (assert (= (:by-root i) (:by-root a) (:by-root f))))]
+      (d/transact! c [[:db/add 3 :team/name "C"]])
+      (let [db (d/db c)
+            a (m/advance auto db) i (m/advance inc-plan db) f (m/advance full db)]
+        (check a i f :dense)
+        (assert (= :build (:mode a)))
+        (assert (= :forced (:reason f)))
+        (assert (= 8 (:revisited i)))
+        (d/transact! c [[:db/add 100 :post/owner 2]])
+        (let [db (d/db c)
+              a (m/advance a db) i (m/advance i db) f (m/advance f db)]
+          (check a i f :sparse)
+          (assert (= 1 (:revisited a)))
+          (assert (= :incremental (:mode a)))
+          (assert (= :same-revision (:reason (m/advance a db))))
+          (d/transact! c [[:db/add 999 :person/kind "other"]])
+          (let [db (d/db c) a (m/advance a db)]
+            (assert (= :sparse (:reason a)))
+            (assert (= 0 (:revisited a)))
+            (release)
+            (d/transact! c [[:db/add 4 :team/name "D"]])
+            (let [a (m/advance a (d/db c))]
+              (assert (= :coverage (:reason a)))
+              (assert (= (d/q deep-count (d/db c) "x") (:result a))))))))))
 (println :query-maintenance-passed)

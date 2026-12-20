@@ -232,6 +232,11 @@ density brackets.
 
 ## Reproduction
 
+This driver expects incremental execution for every covered edit.
+Use the original M52 engine from `f257d159` to reproduce these timings.
+The [adaptive selection study](../adaptive/README.md) compares both
+ways of producing the next maintained state on the newer engine.
+
 The [complete observations](evidence/results.json.gz) include the individual
 latencies, memory estimates, affected-root counts, routes, and validation
 counts. The [raw native transcripts](evidence/final-raw.tar.gz) preserve all 24
@@ -243,7 +248,7 @@ local DLMDB library according to the [Javelin build guide](../../../examples/jan
 ```sh
 scratch=$(mktemp -d)
 mkdir -p "$scratch/source"
-cp -R src "$scratch/source/src"
+git archive f257d159 src | tar -x -C "$scratch/source"
 tools=benchmarks/query-maintenance/M52/tools
 sh "$tools/build.sh" "$scratch/source/src" "$scratch/build"
 python3 -B "$tools/score.py" "$scratch/build/maintenance-bench" "$scratch/results" \

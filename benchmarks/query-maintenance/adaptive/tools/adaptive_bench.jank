@@ -1,0 +1,242 @@
+(ns adaptive-bench
+  "Matched adaptive, forced incremental, rebuilt state and ordinary query clocks."
+  (:require [maintenance-bench :as base]
+            [javelin.core :as d]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.store :as store]))
+
+(def strategies [:auto :incremental :rebuild])
+(def arms [:auto :incremental :rebuild :direct :prepared])
+(defn owner-for [idx n layout]
+  (if (= :skew layout)
+    (if (< idx (quot n 2)) 1 (+ 2 (quot (- idx (quot n 2)) 8)))
+    (base/owner-for idx n)))
+(defn initial-model [n layout]
+  (if (= layout :balanced)
+    (base/initial-model n)
+    (let [owners (inc (quot n 16))]
+      (merge
+        (into {} (map (fn [p] [p {:person/kind (nth base/labels (mod (dec p) (count base/labels)))}]))
+              (range 1 (inc owners)))
+        (into {} (map (fn [i]
+                        (let [owner (owner-for i n layout)
+                              kind (nth base/labels (mod (dec owner) (count base/labels)))]
+                          [(+ 10000 i) {:post/owner owner :post/tag #{kind "shared"}}])))
+              (range n))))))
+(defn reference [model kind]
+  (let [total (base/reference model kind)
+        roots (reduce-kv (fn [out post attrs]
+                          (if-let [owner (:post/owner attrs)]
+                            (let [support (:support (base/reference (select-keys model [post owner]) kind))]
+                              (if (seq support) (assoc out post support) out))
+                            out)) {} model)]
+    (assoc total :by-root roots)))
+(defn verify-state! [expected state phase]
+  (base/check! (:result expected) (:result state) [phase :result])
+  (base/check! (:support expected) (:support state) [phase :support])
+  (base/check! (:by-root expected) (:by-root state) [phase :by-root]))
+(defn verify! [expected fresh prepared states phase]
+  (base/check! (:result expected) fresh [phase :direct])
+  (base/check! (:result expected) prepared [phase :prepared])
+  (doseq [strategy strategies] (verify-state! expected (get states strategy) [phase strategy])))
+(defn owner-ids [model] (vec (sort (keep (fn [[id attrs]] (when (:person/kind attrs) id)) model))))
+(defn sparse-step [model n layout i]
+  ;; Preserve the M52 nine-step cycle, choosing both hot and ordinary owners
+  ;; in the skew fixture and restoring the immutable fixture's original owner.
+  (let [cycle (quot i 9)
+        idx (if (= :skew layout)
+              (+ (mod (* cycle 7) (quot n 2)) (if (even? cycle) (quot n 2) 0))
+              (mod (* cycle 7) n))
+        p (+ 10000 idx)
+        original (owner-for idx n layout)
+        owner (or (get-in model [p :post/owner]) original)
+        owners (owner-ids model)
+        target (inc (mod owner (count owners)))
+        label (get-in model [owner :person/kind])]
+    (case (mod i 9)
+      0 [:support-only [[[(if (contains? (get-in model [p :post/tag]) label) :db/retract :db/add) p :post/tag label]]]]
+      1 [:category [[(base/change-owner-kind model owner)]]]
+      2 [:simultaneous [[[:db/add p :post/owner target] (base/change-owner-kind model target)]]]
+      3 [:owner-remove [[[:db/retract p :post/owner owner]]]]
+      4 [:owner-restore [[[:db/add p :post/owner original]]]]
+      5 [:repeated-fact [[[:db/add p :post/owner owner]]]]
+      6 [:net-zero [[[:db/add p :post/tag "temporary"] [:db/retract p :post/tag "temporary"]]]]
+      7 [:unrelated [[[:db/add p :post/noise i]]]]
+      8 [:gap-four [[(base/change-owner-kind model owner)]
+                    [[:db/add p :post/noise (+ i 10000)]]
+                    [[:db/add p :post/noise (+ i 20000)]]
+                    [[:db/add p :post/noise (+ i 30000)]]]])))
+(defn density-plan [model n layout]
+  (let [owners (owner-ids model) total (count owners)]
+    (if (= :skew layout)
+      (let [small (vec (rest owners))
+            ns (sort (set (filter #(<= % (count small)) [2 4 8 16 20 32 (count small)])))]
+        (concat
+          (map (fn [k] [(keyword (str "density-small-" (* 8 k))) (vec (take k small))]) ns)
+          [[:density-hot [1]]
+           [:density-hot-plus4 (into [1] (take 4 small))]
+           [:density-hot-plus12 (into [1] (take 12 small))]
+           [:density-hot-plus24 (into [1] (take 24 small))]
+           [:density-all owners]]))
+      (let [ns (sort (set (filter #(and (pos? %) (<= % total))
+                                  [2 4 8 16 (quot total 4) (quot total 3) (quot (* total 2) 5)
+                                   (quot total 2) (quot (* total 5) 8) (quot (* total 3) 4) total])))]
+        (map (fn [k] [(keyword (str "density-" (* 8 k))) (vec (take k owners))]) ns)))))
+(defn bulk-step [model [phase owners]]
+  [phase [(mapv #(base/change-owner-kind model %) owners)]])
+(defn gap-step [model n gap]
+  (let [p (+ 10000 (dec n)) owner (get-in model [p :post/owner])]
+    [(keyword (str "gap-" gap))
+     (into [[(base/change-owner-kind model owner)]]
+           (map #(vector [:db/add p :post/noise (+ (* gap 100000) %)]) (range (dec gap))))]))
+(defn changed-pairs [before after batches]
+  ;; All effective edits are evaluated by the independent scalar/set model.
+  ;; The gap controls change the relevant owner once, then unrelated noise.
+  (into #{} (filter (fn [[e a]] (not= (get-in before [e a]) (get-in after [e a]))))
+        (map (fn [[_ e a _]] [e a]) (mapcat identity batches))))
+(defn affected-roots [before after kind batches]
+  (let [pairs (changed-pairs before after batches)
+        owners (into #{} (keep (fn [[e a]] (when (= a :person/kind) e))) pairs)
+        direct (into #{} (keep (fn [[e a]] (when (or (= a :post/owner)
+                                                      (and (= kind :union) (= a :post/tag))) e))) pairs)
+        incoming (fn [model] (into #{} (keep (fn [[e attrs]] (when (contains? owners (:post/owner attrs)) e))) model))]
+    (into (into direct (incoming before)) (incoming after))))
+(defn rotate [i round]
+  (let [offset (mod (+ i round) (count arms))]
+    (into (subvec arms offset) (subvec arms 0 offset))))
+(defn reason [state] (:reason state))
+(defn check-routes! [states phase affected gap]
+  (let [auto (:auto states) inc-state (:incremental states) rebuilt (:rebuild states)
+        overflow? (= phase :gap-33)
+        same? (zero? gap)]
+    (base/check! (if overflow? :build :incremental) (:mode inc-state) [phase :forced-incremental])
+    (base/check! (if same? :incremental :build) (:mode rebuilt) [phase :forced-rebuild])
+    (when-not overflow? (base/check! affected (:revisited inc-state) [phase :affected-roots]))
+    (when overflow?
+      (doseq [strategy strategies]
+        (base/check! :build (:mode (get states strategy)) [phase strategy :coverage])
+        (base/check! :coverage (reason (get states strategy)) [phase strategy :coverage-reason])))
+    (when (and (not overflow?) (<= affected 1))
+      (base/check! :incremental (:mode auto) [phase :sparse-or-same]))
+    (when (and (not overflow?) (= :build (:mode auto)))
+      (base/check! :dense (reason auto) [phase :cost-reason]))))
+(defn emit-sample! [phase i arm measurement]
+  (let [[value elapsed] measurement]
+    (if (contains? (set strategies) arm)
+      (base/emit! {:stage :sample :phase phase :round i :arm arm :elapsed-ns elapsed
+                   :route (:mode value) :reason (:reason value) :revisited (:revisited value)
+                   :work (:work value)})
+      (base/emit! {:stage :sample :phase phase :round i :arm arm :elapsed-ns elapsed}))))
+(defn run-step! [conn kind form prepared model states phase batches i [round pin]]
+  (let [before-rev (:revision (d/db conn))
+        [model-next commit-ns] (base/timed #(reduce (fn [m tx]
+                                                       (d/transact! conn tx)
+                                                       (reduce base/apply-form m tx)) model batches))
+        db (d/db conn)
+        expected (reference model-next kind)
+        affected (count (affected-roots model model-next kind batches))
+        gap (-' (:revision db) before-rev)
+        probes {:direct #(d/q form db) :prepared #(d/execute-prepared prepared db [])
+                :auto #(maintenance/advance (:auto states) db)
+                :incremental #(maintenance/advance (:incremental states) db)
+                :rebuild #(maintenance/advance (:rebuild states) db)}
+        measures (reduce (fn [m arm] (assoc m arm (base/timed (get probes arm)))) {} (rotate i round))
+        states-next (into {} (map (fn [strategy] [strategy (first (get measures strategy))])) strategies)
+        auto (:auto states-next)
+        effect (cond (not= (:result (:auto states)) (:result auto)) :changed
+                     (not= (:support (:auto states)) (:support auto)) :support-only
+                     :else :neither)]
+    (verify! expected (first (:direct measures)) (first (:prepared measures)) states-next phase)
+    (check-routes! states-next phase affected gap)
+    ;; Pin both sides of the first cost-driven switch and the first
+    ;; overflow rebuild. Check them after subsequent sparse/dense advances.
+    (when (and (= :build (:mode auto)) (contains? #{:dense :coverage} (:reason auto))
+               (not (contains? @pin (:reason auto))))
+      (swap! pin assoc (:reason auto)
+                 [[(reference model kind) (:auto states)] [expected auto]]))
+    (base/emit! {:stage :step :phase phase :round i :checks 11 :effect effect
+                 :commits (count batches) :revision-gap gap :affected affected
+                 :edit-and-model-ns commit-ns :roots (count (:by-root auto))
+                 :basis (count (:support auto)) :support-count (reduce + 0 (vals (:support auto)))})
+    (doseq [arm arms] (emit-sample! phase i arm (get measures arm)))
+    [model-next states-next (inc i)]))
+(defn run-trace! [conn kind n layout form prepared model states cycles context]
+  (let [first-half (* 9 (quot cycles 2))
+        state [model states 0]
+        sparse (fn [[model states i] step]
+                 (let [[phase batches] (sparse-step model n layout step)]
+                   (run-step! conn kind form prepared model states phase batches i context)))
+        [model states i] (reduce sparse state (range first-half))
+        densities (density-plan model n layout)
+        p (+ 10000 (dec n))
+        restore (owner-for (dec n) n layout)
+        paired (fn [[model states i] density]
+                 (let [[phase batches] (bulk-step model density)
+                       [model states i] (run-step! conn kind form prepared model states phase batches i context)
+                       [model states i] (run-step! conn kind form prepared model states :mixed-remove
+                                                   [[[:db/retract p :post/owner restore]]] i context)]
+                   (run-step! conn kind form prepared model states :mixed-restore
+                               [[[:db/add p :post/owner restore]]] i context)))
+        [model states i] (reduce paired [model states i] densities)
+        [model states i] (run-step! conn kind form prepared model states :unrelated-bulk
+                                    [(mapv (fn [idx] [:db/add (+ 10000 idx) :post/noise (+ 700000 idx)]) (range n))]
+                                    i context)
+        [model states i] (run-step! conn kind form prepared model states :tag-bulk
+                                    [(mapv (fn [idx] [:db/add (+ 10000 idx) :post/tag "dense-tag"]) (range n))]
+                                    i context)
+        [model states i] (run-step! conn kind form prepared model states :mixed-remove
+                                    [[[:db/retract p :post/owner restore]]] i context)
+        [model states i] (run-step! conn kind form prepared model states :mixed-restore
+                                    [[[:db/add p :post/owner restore]]] i context)
+        [model states i] (reduce sparse [model states i] (range first-half (* 9 cycles)))
+        [phase batches] (gap-step model n 32)
+        [model states i] (run-step! conn kind form prepared model states phase batches i context)
+        [phase batches] (gap-step model n 33)
+        [model states i] (run-step! conn kind form prepared model states phase batches i context)
+        [model states i] (run-step! conn kind form prepared model states :overflow-remove
+                                    [[[:db/retract p :post/owner restore]]] i context)
+        [model states i] (run-step! conn kind form prepared model states :overflow-restore
+                                    [[[:db/add p :post/owner restore]]] i context)]
+    (run-step! conn kind form prepared model states :same-revision [] i context)))
+(defn study! [conn kind n layout cycles round]
+  (let [model (initial-model n layout) form (get base/forms kind)]
+    (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+    (let [db (d/db conn) expected (reference model kind)
+          [fresh direct-ns] (base/timed #(d/q form db))
+          [prepared prepare-ns] (base/timed #(d/prepare-q db form))
+          [reused prepared-ns] (base/timed #(d/execute-prepared prepared db []))
+          release (store/track-changes! conn)]
+      (try
+        (base/heap! :before-maintenance)
+        (let [offset (mod round (count strategies))
+              order (into (subvec strategies offset) (subvec strategies 0 offset))
+              startup (reduce (fn [out strategy]
+                                (assoc out strategy (base/timed #(maintenance/prepare db form [] {:strategy strategy}))))
+                              {} order)
+              originals (into {} (map (fn [strategy] [strategy (first (get startup strategy))])) strategies)
+              pin (atom {})]
+          (verify! expected fresh reused originals :initial)
+          (base/emit! {:stage :startup :checks 11 :query kind :posts n :layout layout :direct-ns direct-ns
+                       :prepare-ns prepare-ns :prepared-ns prepared-ns
+                       :auto-ns (second (:auto startup)) :incremental-ns (second (:incremental startup))
+                       :rebuild-ns (second (:rebuild startup))
+                       :basis (count (:support (:auto originals))) :roots (count (:by-root (:auto originals)))})
+          (base/heap! :maintained)
+          (let [[model final steps] (run-trace! conn kind n layout form prepared model originals cycles [round pin])
+                saved (reduce into [] (vals @pin))]
+            (base/emit! {:stage :retained-progress :phase :initial})
+            (doseq [strategy strategies] (verify-state! expected (get originals strategy) [:retained-initial strategy]))
+            (base/emit! {:stage :retained-progress :phase :switch})
+            (doseq [[expected state] saved] (verify-state! expected state :retained-switch))
+            (base/emit! {:stage :retained-progress :phase :prepared})
+            (base/check! (:result expected) (d/execute-prepared prepared db []) :retained-prepared)
+            (base/check! true (contains? @pin :coverage) :coverage-transition-pinned)
+            (base/check! true (contains? @pin :dense) :cost-transition-pinned)
+            (base/emit! {:stage :retained :checks (+ 10 (* 3 (count saved))) :pinned (count saved)
+                         :cost-switch-pinned? (contains? @pin :dense) :final-roots (count (:by-root (:auto final)))})
+            (base/heap! :after-trace)
+            (base/emit! {:stage :done :query kind :posts n :layout layout :cycles cycles :steps steps})))
+        (finally (release))))))
+(defn -main [kind n layout cycles round]
+  (d/with-conn [conn (d/create-conn nil base/schema)]
+    (study! conn (keyword kind) (parse-long n) (keyword layout) (parse-long cycles) (parse-long round))))
