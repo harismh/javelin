@@ -222,7 +222,9 @@
 (defn- auth-denied! []
   (throw (ex-info "Authorization denied" {:error :auth/denied})))
 
-(defn- authorized-view-at [handle database]
+(defn- authorized-view-at
+  ([handle database] (authorized-view-at handle database false))
+  ([handle database coalesce?]
   (let [{:keys [protected principal resolver policy? identity principal-eid selection] :as state} @((:javelin.auth/access (meta handle)))]
     (when-not protected (auth-denied!))
     (if policy?
@@ -244,9 +246,7 @@
                     key [(:revision database) (:schema database) (:policies database)
                          (if signature [:scope signature] [:principal principal-eid])]
                     cache (:policy-cache state)
-                    shared (policy-cache/lookup cache key)
-                    entry (if shared
-                            (assoc shared :reuse :shared)
+                    build (fn []
                             (let [ids (when prior (store/changed-rows database (:source-revision prior)))
                                   attrs (when prior (store/changed-attributes database (:source-revision prior)))
                                   grants (policy/refresh database principal-eid
@@ -256,11 +256,22 @@
                                           (auth-projection/selected-advance database (:rows grants) prior (:changed grants))
                                           (auth-projection/selected database (:rows grants)))
                                   entry (assoc entry :grants grants :reuse :local)]
-                              (policy-cache/remember! cache key entry)))]
-                (reset! selection entry)
+                              entry))
+                    [entry shared?] (if coalesce?
+                                      (policy-cache/get-or-build! cache key build)
+                                      (if-let [shared (policy-cache/lookup cache key)]
+                                        [shared true]
+                                        [(policy-cache/remember! cache key (build)) false]))
+                    entry (if shared? (assoc entry :reuse :shared) entry)]
+                (when (and coalesce? (not (identical? state @((:javelin.auth/access (meta handle))))))
+                  (auth-denied!))
+                (swap! selection (fn [old]
+                                   (if (and old (identical? (:source-id old) (:source-id entry))
+                                            (> (:source-revision old) (:source-revision entry)))
+                                     old entry)))
                 (:view entry)))))
         (let [grant (auth-projection/grant resolver principal)]
-          (auth-projection/project (:cache protected) database grant)))))
+          (auth-projection/project (:cache protected) database grant))))))
 
 (defn- authorized-view [handle]
   (let [{:keys [protected]} @((:javelin.auth/access (meta handle)))]
@@ -587,9 +598,9 @@
       rows)
     (plan-query :execute false form inputs :auto)))
 
-(defn- policy-subscription-view [handle conn]
+(defn- policy-subscription-view [handle conn automatic?]
   (let [db (store/db conn)]
-    {:db (authorized-view-at handle db) :source-revision (:revision db)}))
+    {:db (authorized-view-at handle db automatic?) :source-revision (:revision db)}))
 
 (defn subscribe
   "Run a query on a local connection or policy handle and retain its immutable
@@ -599,7 +610,7 @@
   (let [filtered? (auth/handle? conn)
         _ (when filtered? (auth-inputs! form (cons conn inputs)))
         source (if filtered? (auth/policy-connection conn) conn)
-        resolve-view (when filtered? (fn [] (policy-subscription-view conn source)))]
+        resolve-view (when filtered? (fn [automatic?] (policy-subscription-view conn source automatic?)))]
     (subscription/subscribe source form inputs (fn [db] (apply q form db inputs))
       (fn [db pattern id] (pull db pattern id))
       (fn [db pattern]

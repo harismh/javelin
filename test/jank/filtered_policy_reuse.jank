@@ -100,6 +100,41 @@
   (assert (empty? (:entries @c)))
   (cache/release! c))
 
+;; A projection finishing after the last handle closed cannot repopulate
+;; the cache, even if a fresh handle acquired it while the work ran.
+(doseq [action [:close :reopen]]
+  (let [c (cache/create) key [7 :east] pending (atom nil)]
+    (cache/acquire! c)
+    (assert
+      (try
+        (cache/get-or-build! c key
+          (fn []
+            (reset! pending (get-in @c [:flights key]))
+            (if (= action :close) (cache/close! c)
+              (do (cache/release! c) (cache/acquire! c)))
+            {:n 7}))
+        false
+        (catch cpp/jank.runtime.object_ref e (= :auth/denied (:error (ex-data e))))))
+    (assert (and (realized? @pending) (nil? @@pending)))
+    (assert (and (empty? (:entries @c)) (empty? (:flights @c))))
+    (cache/release! c)))
+
+;; The 33rd distinct key can finish without waiting for another scope.
+(let [c (cache/create)]
+  (cache/acquire! c)
+  (letfn [(fill [n]
+            (cache/get-or-build! c [1 n]
+              (fn []
+                (if (= n 32)
+                  (assert (= 32 (count (:flights @c))))
+                  (fill (inc n)))
+                {:n n})))]
+    (assert (= [{:n 0} false] (fill 0)))
+    (assert (= [{:n 0} true] (cache/get-or-build! c [1 0] (fn [] (assert false)))))
+    (assert (empty? (:flights @c)))
+    (assert (= 32 (count (:entries @c))))
+    (cache/release! c)))
+
 ;; A multi-hop fallback shares only for the same verified principal.
 (let [s (assoc schema :db/policies
                '{:multi {:read [?e :item/name _] :in [$ ?p]

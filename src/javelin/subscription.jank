@@ -156,7 +156,7 @@
     (throw (ex-info "Subscriptions require a local connection" {:error :subscription/source})))
   (let [shape (shape form inputs)
         filtered? (some? resolve-view)
-        source (if filtered? (resolve-view)
+        source (if filtered? (resolve-view false)
                  (let [db (store/db conn)] {:db db :source-revision (:revision db)}))
         db (:db source)
         cache (store/subscription-cache conn)
@@ -295,7 +295,7 @@
 
 (defn- next-state [old state busy]
   (let [filtered? (:filtered? old)
-        source (if filtered? ((:resolve-view old))
+        source (if filtered? ((:resolve-view old) (some? (:flight busy)))
                  (let [db (store/db (:conn old))] {:db db :source-revision (:revision db)}))
         db (:db source)
         key (:cache-key old)

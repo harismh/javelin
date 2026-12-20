@@ -182,12 +182,38 @@ Jo’s card and adds it to Kai’s. The reader checks the relationship at
 both revisions to find everyone affected by the move. For a single
 lookup at a fixed revision, use `(d/pull db pattern id)`.
 
+#### A composed pull for a screen
+
+For a screen with an order list, let the order component supply its
+fields. Assemble the query once before subscribing. The following
+definition gives the same `customer-card` as the example above.
+
+```clojure
+(def order-fields [:order/total])
+(def card-fields [:customer/name {:order/_customer order-fields}])
+(def customer-card
+  {:find [(list 'pull '?c card-fields) '.]
+   :in '[$ ?name]
+   :where '[[?c :customer/name ?name]]})
+```
+
+Bind `sub` to `(d/subscribe customer-card c "Jo")`. The screen reads a
+single immutable value. Render `@sub` first, then the `:result` of each
+[listener report](#listening-for-changes). A changed order can still
+require projecting the whole card, including its other orders. For
+large lists, a query with one root per item can reuse unchanged items.
+
 [Incremental refresh](../../doc/adr/0076-incremental-pull-projections.md)
 works with literal pull patterns over supported positive queries. A
 result can have one row per root entity, including nested collections
 of related entities. If the query orders rows, it must order by that
 root ID alone to use this optimization. A scalar can have at most one
-matching root. Other queries continue to run through `d/q`.
+matching root. Other queries continue to run through `d/q`. With a
+[live policy filter](#authorized-reads), the subscription evaluates
+the query on the authorized view and sends a replacement only when
+the visible result changes.
+
+#### Subscription lifetime and sharing
 
 Close a subscription with `d/close` when you finish reading it. Closing
 its connection also closes it. A closed handle dereferences to `nil`

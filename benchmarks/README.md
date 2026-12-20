@@ -726,7 +726,33 @@ With **no subscriptions**, the 1,024-post write totals were within
 1% of each other. At 8,192 posts, M67 took 54.0 ms against 24.9 ms
 on M66. Five more pairs yielded medians of 72.5 and 41.8 ms. M67
 took longer in three of those pairs. The two dense writes in each
-run account for most of the time. The cause remains open.
+run account for most of the time.
+
+### Sharing filtered snapshots
+
+[M68](subscriptions/M68/README.md) reran the four-reader filter trace
+on both builds. The table gives medians of three runs with 1,024 posts,
+18 writes and 49 visible updates per run. The last column measures
+the delay from the start of a write until the last expected listener
+received its answer, pooled across the three runs.
+
+| Build | Manual total | Automatic total | Automatic p99 to last answer |
+| --- | ---: | ---: | ---: |
+| M67 | 310.1 ms | 1,097.5 ms | 123.8 ms |
+| M68 | 311.3 ms | 356.3 ms | 44.8 ms |
+
+Automatic delivery took **67.5% less time** and remained 14.5% slower
+than manual refresh. In a separate trace, [sharing the projection](../doc/adr/0081-shared-policy-projections.md)
+reduced the number of filtered snapshots from 73 to 38. All 76 checks
+of the readers' policy bindings still ran.
+
+With no listeners, extending the 8,192-post test to 100 writes per run
+gave median totals of 327.6 ms on M66 and 306.1 ms on M67. Results
+varied widely. The median dense write took 34.1 and 33.9 ms respectively.
+In a separate M67 profile, notification took 12 microseconds in total
+over 50 writes. Some slow writes coincided with garbage collection.
+These measurements leave the short-run difference unresolved. M68
+keeps the writer unchanged.
 
 ## Analytics and graphs
 

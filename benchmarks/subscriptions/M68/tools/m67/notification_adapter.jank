@@ -1,0 +1,35 @@
+(ns notification-adapter
+  (:require [javelin.store :as store]
+            [maintenance-bench :as base]))
+
+(defn verify-idle! [conn]
+  (base/check! nil @(-> conn meta ::store/store :notifications) :no-listeners))
+
+(defn run-with [mode events observe f]
+  (let [original (deref #'store/notify!)]
+    (case mode
+      :disabled (with-redefs-fn {#'store/notify! (fn [_ _] nil)} f)
+      :profile (let [sample (observe events :notify original)]
+                 (with-redefs-fn {#'store/notify! (fn [state reason]
+                                                   (base/check! nil @(:notifications state) :no-listeners)
+                                                   (sample state reason))} f))
+      (f))))
+
+(defn loop-calls [f state n]
+  (loop [i 0]
+    (when (< i n)
+      (f state :commit)
+      (recur (inc' i)))))
+
+(defn micro! [conn n]
+  (let [state (-> conn meta ::store/store)
+        notify (deref #'store/notify!)
+        noop (fn [_ _] nil)]
+    (verify-idle! conn)
+    (loop-calls notify state 10000)
+    (loop-calls noop state 10000)
+    (doseq [round (range 5) arm (if (even? round) [:normal :noop] [:noop :normal])]
+      (let [f (if (= arm :normal) notify noop)
+            [_ elapsed] (base/timed #(loop-calls f state n))]
+        (base/emit! {:stage :micro :arm arm :round round :calls n :elapsed-ns elapsed})))
+    (verify-idle! conn)))

@@ -1,0 +1,68 @@
+(ns m68-writer-probe
+  "Isolate writer clocks, allocation/collection and idle publication notification."
+  (:include "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [maintenance-bench :as base]
+            [m67-bench :as m67]
+            [m62-bench :as m62]
+            [notification-adapter :as notify]))
+
+(cpp/raw "
+namespace m68_gc {
+struct counters { uint64_t bytes, cycles; };
+inline counters read() {
+  GC_prof_stats_s gc{};
+  GC_get_prof_stats(&gc, sizeof(gc));
+  return {gc.allocd_bytes_before_gc + gc.bytes_allocd_since_gc, gc.gc_no};
+}
+}")
+
+(defn gc-now []
+  (let [x (cpp/m68_gc.read)] [(long (.-bytes x)) (long (.-cycles x))]))
+
+(defn observe [events component original]
+  (fn [& args]
+    (let [[before g0] (gc-now)
+          t0 (base/nanos)
+          result (apply original args)
+          elapsed (- (base/nanos) t0)
+          [after g1] (gc-now)]
+      (vswap! events conj {:component component :elapsed-ns elapsed :allocated-bytes (- after before) :gc-cycles (- g1 g0)})
+      result)))
+
+(defn instrument [events f]
+  (with-redefs-fn {#'store/changes (observe events :changes (deref #'store/changes))
+                   #'store/persist-result! (observe events :persist (deref #'store/persist-result!))
+                   #'store/write-current (observe events :write-current (deref #'store/write-current))
+                   #'store/report (observe events :receipt (deref #'store/report))
+                   #'store/publish! (observe events :publish (deref #'store/publish!))}
+    f))
+
+(defn trace! [conn model n steps events]
+  (loop [step 0 model model]
+    (when (< step steps)
+      (let [[phase tx] (m67/aligned-step model n step)
+            plan (m67/prepare-write conn model tx)
+            _ (vreset! events [])
+            [a g0] (gc-now)
+            result (m67/commit! plan)
+            [b g1] (gc-now)]
+        (m67/check-write! plan result step phase)
+        (base/emit! {:stage :write-gc :step step :phase phase :allocated-bytes (- b a) :gc-cycles (- g1 g0)})
+        (doseq [e @events] (base/emit! (assoc e :stage :component :step step :phase phase)))
+        (recur (inc step) (:after plan))))))
+
+(defn -main [mode n steps]
+  (let [mode (keyword mode) n (parse-long n) steps (parse-long steps)
+        model (base/initial-model n)]
+    (d/with-conn [conn (d/create-conn nil base/schema)]
+      (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+      (notify/verify-idle! conn)
+      (let [initial (:revision (d/db conn)) events (volatile! [])
+            f #(trace! conn model n steps events)]
+        (if (= mode :micro)
+          (notify/micro! conn steps)
+          (notify/run-with mode events observe #(if (= mode :profile) (instrument events f) (f))))
+        (notify/verify-idle! conn)
+        (base/emit! {:stage :done :mode mode :posts n :steps steps :initial-revision initial :final-revision (:revision (d/db conn))})))))

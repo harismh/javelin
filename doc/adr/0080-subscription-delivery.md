@@ -83,6 +83,10 @@ compute 20 answers and reuse 60. The workers revisit 2,192 roots in
 total, down from 8,768. We measured elapsed time in separate runs
 with this instrumentation disabled.
 
+With a live filter, readers have to construct the authorized snapshot
+before reaching the query cache. [M68](0081-shared-policy-projections.md)
+also shares that construction when the readers have the same grants.
+
 ## Authorization and cancellation
 
 For a [live filter](0060-filtered-databases.md), each attempt resolves

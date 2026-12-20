@@ -1,0 +1,63 @@
+(ns m68-scope-probe
+  "Unscored, concurrent policy/projection work and identity observations."
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [javelin.filter.policy :as policy]
+            [javelin.filter.cache :as cache]
+            [javelin.auth.projection :as projection]
+            [maintenance-bench :as base]
+            [m67-bench :as bench]))
+
+(defn observe-db [events component original]
+  (fn [& args]
+    (let [revision (:revision (first args)) t0 (base/nanos)
+          value (apply original args) elapsed (- (base/nanos) t0)]
+      (swap! events conj {:stage :policy-component :component component :source-revision revision :elapsed-ns elapsed})
+      value)))
+
+(defn observe-cache [events component original]
+  (fn [state key & args]
+    (let [before (count (:flights @state)) revision (first key) t0 (base/nanos)
+          value (apply original state key args) elapsed (- (base/nanos) t0)]
+      (swap! events conj {:stage :policy-component :component component :source-revision revision :elapsed-ns elapsed
+                          :hit? (some? value) :flights-before before :flights-after (count (:flights @state))})
+      value)))
+
+(defn identity-id! [identities view]
+  (loop []
+    (let [old @identities existing (some (fn [[i candidate]] (when (identical? view candidate) i)) (map-indexed vector old))]
+      (if (some? existing) existing
+        (if (compare-and-set! identities old (conj old view)) (count old) (recur))))))
+
+(defn observe-view [events identities original]
+  (fn [handle database & args]
+    (let [state @((:javelin.auth/access (meta handle)))
+          principal (:principal-eid state)
+          scope (first (get-in database [:entities principal :user/group]))
+          t0 (base/nanos) value (apply original handle database args) elapsed (- (base/nanos) t0)
+          identity (identity-id! identities value)]
+      (swap! events conj {:stage :policy-view :source-revision (:revision database) :principal principal :scope scope
+                          :view-id identity :elapsed-ns elapsed})
+      value)))
+
+(defn observe-delivery [events original]
+  (fn [reader report expected step phase commit]
+    (let [result (original reader report expected step phase commit)]
+      (when (:changed? expected)
+        (let [status (sub/status (:operation reader))]
+          (swap! events conj {:stage :delivery-route :reader (:reader reader) :step step :phase phase
+                              :mode (:mode status) :reason (:reason status) :shared? (:shared? status)})))
+      result)))
+
+(defn -main [mode n]
+  (let [events (atom []) identities (atom [])
+        redefs {#'policy/resolve-scope (observe-db events :resolve-scope policy/resolve-scope)
+                #'policy/refresh (observe-db events :policy-refresh policy/refresh)
+                #'projection/selected (observe-db events :selected projection/selected)
+                #'projection/selected-advance (observe-db events :selected-advance projection/selected-advance)
+                #'cache/lookup (observe-cache events :cache-lookup cache/lookup)
+                #'cache/remember! (observe-cache events :cache-remember cache/remember!)
+                #'d/authorized-view-at (observe-view events identities (deref #'d/authorized-view-at))
+                #'bench/delivery! (observe-delivery events bench/delivery!)}]
+    (with-redefs-fn redefs #(bench/-main "filter" mode n "4" "18" "timing"))
+    (doseq [event @events] (base/emit! event))))

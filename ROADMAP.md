@@ -129,6 +129,7 @@ M64 [rebuilds subscription state in one pass](#m64-rebuild-subscription-state-in
 M65 [uses indexed joins during rebuilds](#m65-indexed-joins-for-subscription-rebuilds) and collects the rows that enter or leave a result.
 M66 [shares immutable subscription results](#m66-share-immutable-subscription-results) across readers of the same authorized snapshot.
 M67 [delivers subscription changes](#m67-deliver-subscription-changes) to a listener as the store publishes new revisions.
+M68 [shares policy projections](#m68-share-policy-projections-during-delivery) when several listeners need the same authorized snapshot.
 
 ## M0 Measure contention
 
@@ -1481,6 +1482,18 @@ one pending signal per store. Recheck access for a live filter and
 send only a changed answer. The [decision record](doc/adr/0080-subscription-delivery.md)
 defines when a callback can run. The [measurements](benchmarks/subscriptions/M67/README.md)
 separate the cost of committing a write from the wait for its result.
+
+## M68 Share policy projections during delivery
+
+When four listeners wake together, several can build identical filtered
+databases before any of them has finished. That also prevents them from
+sharing the query result, which requires the same snapshot object.
+
+Verify each reader's identity and resolve the policy bindings on the
+revision being read. Let one worker build the visible rows and indexes
+for matching readers. Keep the [final revision check](doc/adr/0081-shared-policy-projections.md)
+and delivery cursor private to each reader. The [measurements](benchmarks/subscriptions/M68/README.md)
+also revisit the cost of large writes with no listeners attached.
 
 ## How to evaluate a change
 

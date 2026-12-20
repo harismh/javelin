@@ -90,6 +90,8 @@ it refreshes or closes.
 On a miss, the M49 reader could [apply one transaction](0060-filtered-databases.md#how-an-edit-reaches-a-report)
 to its previous selection. [M51](0063-committed-changes.md) extends
 that path to several transactions when it has complete coverage.
+[M68](0081-shared-policy-projections.md) lets listeners with matching
+bindings share the construction of a selection that is still in progress.
 
 ## How to check the result
 

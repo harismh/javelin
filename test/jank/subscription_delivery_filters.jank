@@ -1,6 +1,8 @@
 (ns subscription-delivery-filter-checks
   (:include "unistd.h")
   (:require [javelin.core :as d]
+            [javelin.filter.cache :as cache]
+            [javelin.filter.policy :as policy]
             [javelin.store :as store]))
 
 (def schema
@@ -107,5 +109,92 @@
       (await! #(realized? finished))
       (assert (and (empty? @reports) (nil? @sub)))
       (d/close jo))))
+
+;; Jo starts the projection. Kai has the same grants but a different
+;; identity. A third listener in West must progress while East is paused.
+(doseq [outcome [:share :failure :transfer :close]]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c (conj data {:db/id 3 :user/id "Lee" :user/branch "West"}))
+    (let [jo (reader c "Jo") kai (reader c "Kai") lee (reader c "Lee")
+          owner (d/subscribe totals jo) peer (d/subscribe totals kai)
+          other (d/subscribe totals lee) selections (store/policy-cache c)
+          a (atom []) b (atom []) w (atom []) attempts (atom 0)
+          entered (promise) waiting (promise) resume (promise)
+          refresh policy/refresh get-entry cache/get-or-build!
+          observe (fn [cache key build]
+                    (when (get-in @cache [:flights key]) (deliver waiting true))
+                    (get-entry cache key build))
+          compute (fn [db who prior ids attrs scope]
+                    (when (and (not= 3 who) (= 1 (swap! attempts inc)))
+                      (deliver entered true)
+                      (await! #(realized? resume))
+                      (when (= :failure outcome) (throw (ex-info "Projection failed" {}))))
+                    (refresh db who prior ids attrs scope))
+          east {:from 0 :to 1 :changed? true :result #{[11 50]}}
+          west {:from 0 :to 1 :changed? true :result #{[12 80]}}]
+      (d/transact! c [[:db/add 11 :order/total 50] [:db/add 12 :order/total 80]])
+      (with-redefs [policy/refresh compute cache/get-or-build! observe]
+        (try
+          (d/listen! owner #(swap! a conj %))
+          (await! #(realized? entered))
+          (d/listen! peer #(swap! b conj %))
+          (await! #(realized? waiting))
+          (d/listen! other #(swap! w conj %))
+          (await! #(seq @w))
+          (assert (= [west] @w))
+          (assert (and (empty? @a) (empty? @b) (= 1 @attempts)))
+          (when (= outcome :transfer) (d/transact! c [[:db/add 2 :user/branch "West"]]))
+          (when (= outcome :close) (d/close jo))
+          (finally (deliver resume true)))
+        (await! #(and (seq @b) (or (seq @a) (d/closed? owner))
+                      (empty? (:flights @selections)))))
+      (assert (= [(if (= outcome :transfer) west east)] @b))
+      (assert (= @peer (d/q totals kai)))
+      (if (or (= outcome :failure) (= outcome :close))
+        (do (assert (and (empty? @a) (nil? @owner)))
+            (assert (= (if (= outcome :failure) 2 1) @attempts)))
+        (do (assert (= [east] @a))
+            (when (= outcome :share)
+              (assert (= 1 @attempts))
+              (assert (identical? @owner @peer)))))
+      (doseq [h [jo kai lee]] (d/close h))
+      (assert (empty? (:entries @selections))))))
+
+;; Compose one screen from the customer and order patterns. An order
+;; leaving the reader's scope removes the child while the root survives.
+(let [s (-> schema
+            (assoc :customer/name {:db/valueType :db.type/string}
+                   :customer/branch {:db/valueType :db.type/string}
+                   :order/customer {:db/valueType :db.type/ref})
+            (update :db/policies merge
+              '{:name {:read [?c :customer/name _] :in [$ ?who]
+                       :where [[?who :user/branch ?branch] [?c :customer/branch ?branch]]}
+                :link {:read [?o :order/customer _] :in [$ ?who]
+                       :where [[?who :user/branch ?branch] [?o :order/branch ?branch]]}}))
+      order-fields [:order/total]
+      card-fields [:customer/name {:order/_customer order-fields}]
+      card {:find [(list 'pull '?c card-fields) '.]
+            :in '[$ ?name] :where '[[?c :customer/name ?name]]}]
+  (d/with-conn [c (d/create-conn nil s)]
+    (d/transact! c (into data [{:db/id 4 :customer/name "Ada" :customer/branch "East"}
+                               [:db/add 11 :order/customer 4] [:db/add 12 :order/customer 4]]))
+    (let [jo (reader c "Jo") kai (reader c "Kai")
+          a (d/subscribe card jo "Ada") b (d/subscribe card kai "Ada")
+          initial @a reports (atom []) peer (atom [])]
+      (assert (= initial @b {:customer/name "Ada" :order/_customer [{:order/total 42}]}))
+      (d/listen! a #(swap! reports conj %))
+      (d/listen! b #(swap! peer conj %))
+      (d/transact! c [[:db/add 11 :order/branch "West"] [:db/add 11 :order/total 51]])
+      (await! #(and (seq @reports) (seq @peer)))
+      (assert (= @reports @peer [{:from 0 :to 1 :changed? true :result {:customer/name "Ada"}}]))
+      (assert (= @a @b (d/q card jo "Ada")))
+      (d/transact! c [[:db/add 1 :user/branch "West"]])
+      (await! #(= 2 (count @reports)))
+      (assert (= {:from 1 :to 2 :changed? true :result nil} (last @reports)))
+      (assert (nil? (d/q card jo "Ada")))
+      (assert (= {:customer/name "Ada"} @b (d/q card kai "Ada")))
+      (assert (= 42 (get-in initial [:order/_customer 0 :order/total])))
+      (d/close jo)
+      (d/close kai))))
 
 (println :subscription-delivery-filters-passed)

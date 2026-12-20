@@ -3,7 +3,7 @@
 
 (def ^:private capacity 32)
 
-(defn create [] (atom {:handles 0 :entries {} :order [] :revision nil :closed? false}))
+(defn create [] (atom {:handles 0 :entries {} :order [] :flights {} :revision nil :closed? false}))
 
 (defn acquire! [cache]
   (swap! cache (fn [state]
@@ -12,26 +12,35 @@
                  (update state :handles inc)))
   nil)
 
-(defn release! [cache]
-  (swap! cache (fn [state]
-                 (let [n (max 0 (dec (:handles state)))]
-                   (if (pos? n) (assoc state :handles n)
-                     (assoc state :handles 0 :entries {} :order [])))))
-  nil)
-
 (defn close! [cache]
-  (swap! cache assoc :closed? true :handles 0 :entries {} :order [])
-  nil)
+  (loop []
+    (let [old @cache
+          next (assoc old :handles 0 :entries {} :order [] :flights {} :revision nil :closed? true)]
+      (if (compare-and-set! cache old next)
+        (doseq [signal (vals (:flights old))] (deliver signal nil))
+        (recur)))))
+
+(defn release! [cache]
+  (loop []
+    (let [old @cache
+          n (max 0 (dec (:handles old)))]
+      (if (pos? n)
+        (when-not (compare-and-set! cache old (assoc old :handles n)) (recur))
+        (let [next (assoc old :handles 0 :entries {} :order [] :flights {} :revision nil)]
+          (if (compare-and-set! cache old next)
+            (doseq [signal (vals (:flights old))] (deliver signal nil))
+            (recur)))))))
 
 (defn lookup [cache key]
   (when key (get-in @cache [:entries key])))
 
-(defn remember! [cache key entry]
+(defn remember! [cache key entry & [signal]]
   (when key
     (swap! cache
       (fn [{:keys [handles entries order revision closed?] :as state}]
         (let [incoming (first key)]
-          (if (or closed? (zero? handles) (and revision (< incoming revision))) state
+          (if (or closed? (zero? handles) (and revision (< incoming revision))
+                  (and signal (not (identical? signal (get-in state [:flights key]))))) state
             (let [new-revision? (or (nil? revision) (> incoming revision))
                   entries (if new-revision? {} entries)
                   order (if new-revision? [] order)
@@ -42,3 +51,57 @@
                 (assoc state :revision incoming :entries (assoc entries key entry)
                              :order (conj order key)))))))))
   entry)
+
+(defn- retire-flight! [cache key signal]
+  (loop []
+    (let [old @cache]
+      (when (identical? signal (get-in old [:flights key]))
+        (when-not (compare-and-set! cache old (update old :flights dissoc key))
+          (recur))))))
+
+(defn get-or-build!
+  "Coalesce internal policy projection work. Each caller must first validate
+   its own handle and derive the exact policy key on the pinned snapshot.
+   Returns [entry shared?]. The build function must contain only trusted
+   policy/index work, never a resolver or application callback."
+  [cache key build]
+  (loop []
+    (let [old @cache
+          entry (get-in old [:entries key])
+          flight (get-in old [:flights key])]
+        (cond
+          (or (:closed? old) (zero? (:handles old)))
+          (throw (ex-info "Authorization denied" {:error :auth/denied}))
+
+          entry [entry true]
+
+          flight
+          (if-let [entry @flight] [entry true] (recur))
+
+          ;; Bound retained work without blocking unrelated policy keys.
+          (>= (count (:flights old)) capacity)
+          [(build) false]
+
+          :else
+          (let [signal (promise)]
+            (if-not (compare-and-set! cache old (assoc-in old [:flights key] signal))
+              (recur)
+              (try
+                ;; A manual reader may have published since the first lookup.
+                (let [shared (lookup cache key)
+                      entry (or shared (build))
+                      _ (when-not shared (remember! cache key entry signal))
+                      entry (or (lookup cache key) entry)]
+                  (when-not (identical? signal (get-in @cache [:flights key]))
+                    (throw (ex-info "Authorization denied" {:error :auth/denied})))
+                  (retire-flight! cache key signal)
+                  (deliver signal entry)
+                  [entry (boolean shared)])
+                (catch cpp/jank.runtime.object_ref e
+                  (retire-flight! cache key signal)
+                  (deliver signal nil)
+                  (throw e))
+                (catch :default e
+                  (retire-flight! cache key signal)
+                  (deliver signal nil)
+                  (throw e)))))))))

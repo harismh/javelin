@@ -97,6 +97,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M65 | [0078 · Use indexed joins for subscription rebuilds](0078-subscription-probes.md) | 0064, 0075, 0076, 0077 |
 | M66 | [0079 · Share immutable subscription results](0079-shared-subscriptions.md) | 0060, 0061, 0075, 0076, 0078 |
 | M67 | [0080 · Deliver changed subscription results](0080-subscription-delivery.md) | 0060, 0063, 0075, 0079 |
+| M68 | [0081 · Share policy projections during delivery](0081-shared-policy-projections.md) | 0061, 0063, 0079, 0080 |
 
 ## Reviewing a proposal
 

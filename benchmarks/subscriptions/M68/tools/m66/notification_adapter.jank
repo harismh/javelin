@@ -1,0 +1,6 @@
+(ns notification-adapter)
+(defn verify-idle! [_] nil)
+(defn run-with [mode _ _ f]
+  (when (= mode :disabled) (throw (ex-info "M66 has no notification body" {})))
+  (f))
+(defn micro! [_ _] (throw (ex-info "M66 has no notification body" {})))
