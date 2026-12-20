@@ -118,6 +118,7 @@ M53 [tests a shared provenance compiler](#m53-test-a-shared-provenance-compiler)
 M54 [shares the join graph and native operators](#m54-share-the-join-graph-and-native-operators) with the provenance compiler.
 M55 [defers explanation planning](#m55-defer-explanation-planning) until a query needs to visit individual facts.
 M56 [explains minima](#m56-explain-minima) when several matches tie or a transaction removes a winner.
+M57 [maintains aggregates](#m57-maintain-aggregates) when a transaction changes the facts behind a result.
 
 ## M0 Measure contention
 
@@ -1315,6 +1316,20 @@ compiler keeps track of those alternatives. The
 [comparison](benchmarks/provenance/M56/README.md) separates the cost
 of finding minima on the full JOB database from that of explaining
 and maintaining them on smaller fixtures.
+
+## M57 Maintain aggregates
+
+Two drivers exchange their ratings. The lowest rating stays the same,
+but a different driver now holds it. A reader that keeps an explanation
+needs the new facts. A reader that keeps only the minimum can reuse
+the value.
+
+The [retained query](doc/adr/0069-incremental-aggregates.md) tracks
+which combinations of values enter or leave a group. Counts and sums
+can change when a combination gains its first proof or loses its last.
+Removing the last proof of a minimum promotes the next candidate. The
+[comparison](benchmarks/provenance/M57/README.md) measures the cost of
+updating these results and rebuilding them after larger edits.
 
 ## How to evaluate a change
 

@@ -4,6 +4,8 @@
   (:require [javelin.edn :as edn]
             [javelin.native-string :as bytes]
             [javelin.query.provenance :as provenance]
+            [javelin.query.provenance-aggregate :as aggregate]
+            [javelin.query.provenance-strategy :as strategy]
             [javelin.store :as store]))
 
 ;; A root owns a self-contained, topologically ordered expression graph. The
@@ -214,31 +216,87 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
                  (when (neg? v) (invalid! :negative-support))
                  (if (pos? v) (assoc out key v) (dissoc out key)))) total part))
 
+(defn- add-delta [delta part sign]
+  (reduce-kv (fn [out key n]
+               (let [v (+' (get out key 0) (*' sign n))]
+                 (if (zero? v) (dissoc out key) (assoc out key v))))
+             delta part))
+
+(defn- apply-delta [support delta]
+  (reduce-kv (fn [[support crossings] key n]
+               (let [before (get support key 0) after (+' before n)]
+                 (when (neg? after) (invalid! :negative-support))
+                 [(if (zero? after) (dissoc support key) (assoc support key after))
+                  (if (= (zero? before) (zero? after)) crossings
+                    (conj crossings [key (pos? after)]))]))
+             [support []] delta))
+
 (defn- source-schema [source] (:schema source))
 (defn- source-token [db] (:javelin.store/change-token (meta db)))
+
+(defn- aggregate-fields [plan support]
+  (if (seq (:aggregates plan))
+    (let [index (aggregate/prepare plan support)]
+      (cond-> {:aggregate-state index :result (:result index)
+               :aggregate-mode :build :aggregate-reason :root-build :aggregate-work (:work index)}
+        (:minima? plan) (assoc :winners (:winners index))))
+    {:result (provenance/answer-support plan support)}))
 
 (defn- rebuild [plan db options reason]
   (let [plan (provenance/upgrade plan)
         symbolic (provenance/contributions plan db nil :symbolic)
         roots (into {} (map (fn [[root graph]] [root (root-package root graph options)])) symbolic)
         support (reduce #(merge-support %1 (:support %2) 1) {} (vals roots))]
-    (cond-> {:plan plan :db db :roots roots :support support :result (provenance/answer-support plan support)
-             :options options :representation (:representation options)
-             :mode :build :reason reason :revisited (count roots)}
-      (:minima? plan) (assoc :winners (provenance/winners plan support)))))
+    (merge {:plan plan :db db :roots roots :support support
+            :options options :representation (:representation options)
+            :mode :build :reason reason :revisited (count roots)}
+           (aggregate-fields plan support))))
 
 (defn prepare
   "Retain the positive expression graph and support for one immutable source."
   ([plan db] (prepare plan db {}))
   ([plan db options]
-   (let [options (merge {:representation :packed :compress? true} options)]
+   (let [options (merge {:representation :packed :compress? true
+                         :strategy :auto :aggregate-strategy :auto} options)]
      (when-not (contains? #{:dag :packed} (:representation options)) (invalid! :representation))
+     (when-not (every? #{:auto :incremental :rebuild}
+                       [(:strategy options) (:aggregate-strategy options)]) (invalid! :strategy))
      (when-not plan (invalid! :plan))
      (when (and (some? (source-schema db)) (not= (:schema plan) (source-schema db))) (invalid! :schema))
      (rebuild plan db options :initial))))
 
+(defn- refresh-aggregates [state support crossings]
+  (let [{:keys [plan options]} state]
+    (if (seq (:aggregates plan))
+      (let [decision (strategy/aggregate-decision
+                       {:strategy (:aggregate-strategy options)
+                        :basis-count (count support) :crossing-count (count crossings)})
+            index (case (:mode decision)
+                    :reuse (:aggregate-state state)
+                    :incremental (aggregate/advance (:aggregate-state state) crossings support)
+                    :build (aggregate/prepare plan support))
+            fallback? (and (= :incremental (:mode decision))
+                           (or (not (get-in state [:aggregate-state :incremental?]))
+                               (not (:incremental? index))))]
+        (cond-> {:aggregate-state index :result (:result index)
+                 :aggregate-mode (if fallback? :build (:mode decision))
+                 :aggregate-reason (if fallback? :nonintegral (:reason decision))
+                 :aggregate-work (merge (:work decision)
+                                        (if (= :reuse (:mode decision))
+                                          {:memberships 0 :groups 0 :output-changes 0}
+                                          (:work index)))}
+          (:minima? plan) (assoc :winners (:winners index))))
+      {:result (if (seq crossings) (provenance/answer-support plan support) (:result state))
+       :aggregate-mode :reuse :aggregate-reason :nonaggregate
+       :aggregate-work {:memberships 0 :groups 0 :output-changes 0}})))
+
+(defn- reuse-fields [state]
+  {:aggregate-mode :reuse :aggregate-reason :unchanged
+   :aggregate-work {:memberships 0 :groups 0 :output-changes 0}})
+
 (defn advance
-  "Refresh only affected roots on a covered local revision, or safely rebuild."
+  "Refresh covered roots and distinct aggregate memberships, or safely rebuild.
+   Strategy options control experiments only and never bypass lineage checks."
   [{:keys [plan db roots support options] :as state} target]
   (let [same-source? (and (some? (store/source-id db))
                           (identical? (store/source-id db) (store/source-id target)))
@@ -250,7 +308,9 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
                    (and delta (= (source-token db) (source-token target))))]
     (cond
       (and lineage? (= (:revision db) (:revision target)))
-      (assoc state :db target :mode :incremental :reason :same-revision :revisited 0)
+      (merge (assoc state :db target :mode :incremental :reason :same-revision :revisited 0
+                          :root-work {:probes 0 :visits 0 :units 0})
+             (reuse-fields state))
       (not same-schema?)
       (let [next-plan (provenance/compile-plan (source-schema target) (:form plan) (:inputs plan))]
         (when-not next-plan (invalid! :schema))
@@ -258,20 +318,33 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
       (not lineage?)
       (rebuild plan target options (if (and same-source? (nil? delta)) :coverage :lineage))
       :else
-      (if-let [affected (provenance/affected-roots plan db target (:changes delta))]
-        (let [symbolic (provenance/contributions plan target affected :symbolic)
-              [roots support]
-              (reduce (fn [[roots support] root]
-                        (let [old (get roots root)
-                              graph (get symbolic root)
-                              new (when (seq graph) (root-package root graph options))
-                              support (merge-support (merge-support support (:support old) -1) (:support new) 1)]
-                          [(if new (assoc roots root new) (dissoc roots root)) support]))
-                      [roots support] affected)]
-          (cond-> (assoc state :db target :roots roots :support support :result (provenance/answer-support plan support)
-                               :mode :incremental :reason :covered :revisited (count affected))
-            (:minima? plan) (assoc :winners (provenance/winners plan support))))
-        (rebuild plan target options :unsupported-delta)))))
+      (let [context {:strategy (:strategy options) :root-count (count roots)}
+            discovery (if (= :rebuild (:strategy options))
+                        {:roots #{} :complete? false :work {:probes 0 :visits 0 :units 0}}
+                        (provenance/affected-roots-bounded plan db target (:changes delta)
+                                                           (strategy/budget context)))
+            decision (strategy/decision (assoc context :discovery discovery))]
+        (if (= :build (:mode decision))
+          (assoc (rebuild plan target options (:reason decision)) :root-work (:work decision))
+          (let [affected (:roots discovery)
+                symbolic (when (seq affected) (provenance/contributions plan target affected :symbolic))
+                [next-roots changes]
+                (reduce (fn [[roots changes] root]
+                          (let [old (get roots root)
+                                graph (get symbolic root)
+                                new (when (seq graph) (root-package root graph options))
+                                new (if (= old new) old new)
+                                changes (if (identical? old new) changes
+                                          (add-delta (add-delta changes (:support old) -1) (:support new) 1))]
+                            [(if new (assoc roots root new) (dissoc roots root)) changes]))
+                        [roots {}] affected)
+                [next-support crossings] (apply-delta support changes)
+                fields (if (seq crossings) (refresh-aggregates state next-support crossings)
+                         (reuse-fields state))]
+            (merge (assoc state :db target :roots next-roots :support next-support
+                                :mode :incremental :reason :covered :revisited (count affected)
+                                :root-work (:work decision))
+                   fields)))))))
 
 (defn shared-roots
   "Count root packages shared by object identity across two immutable states."

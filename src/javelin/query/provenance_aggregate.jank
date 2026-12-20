@@ -1,0 +1,204 @@
+(ns javelin.query.provenance-aggregate
+  "Immutable indexes over distinct projected basis rows."
+  (:require [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.query.provenance :as provenance]))
+
+(def ^:private sql-null :datalevin-bench.core/sql-null)
+(def ^:private sql-min 'datalevin-bench.core/sql-min)
+
+(defn- value-order [sql? a b]
+  (cond
+    (and sql? (= a sql-null)) (if (= b sql-null) 0 1)
+    (and sql? (= b sql-null)) -1
+    :else (expr/ordered-compare a b)))
+
+;; Persistent AVL nodes follow the balancing algorithm in search/idoc.
+;; Each value owns its tied basis rows.
+(defn- height [n] (or (:height n) 0))
+(defn- node [value bases left right]
+  {:value value :bases bases :left left :right right
+   :height (inc (max (height left) (height right)))})
+(defn- rotate-left [n]
+  (let [r (:right n)]
+    (node (:value r) (:bases r)
+          (node (:value n) (:bases n) (:left n) (:left r)) (:right r))))
+(defn- rotate-right [n]
+  (let [l (:left n)]
+    (node (:value l) (:bases l) (:left l)
+          (node (:value n) (:bases n) (:right l) (:right n)))))
+(defn- balance [n]
+  (let [l (:left n) r (:right n) d (- (height l) (height r))]
+    (cond
+      (> d 1) (rotate-right
+                (if (< (height (:left l)) (height (:right l)))
+                  (node (:value n) (:bases n) (rotate-left l) r) n))
+      (< d -1) (rotate-left
+                 (if (> (height (:left r)) (height (:right r)))
+                   (node (:value n) (:bases n) l (rotate-right r)) n))
+      :else n)))
+(defn- smallest [n]
+  (if (:left n) (recur (:left n)) n))
+(defn- delete-value [n value sql?]
+  (let [c (value-order sql? value (:value n))]
+    (cond
+      (neg? c) (balance (node (:value n) (:bases n) (delete-value (:left n) value sql?) (:right n)))
+      (pos? c) (balance (node (:value n) (:bases n) (:left n) (delete-value (:right n) value sql?)))
+      (nil? (:left n)) (:right n)
+      (nil? (:right n)) (:left n)
+      :else (let [s (smallest (:right n))]
+              (balance (node (:value s) (:bases s) (:left n)
+                             (delete-value (:right n) (:value s) sql?)))))))
+(defn- change-value [n value basis present? sql?]
+  (if (nil? n)
+    (if present? (node value #{basis} nil nil)
+      (throw (ex-info "Missing aggregate candidate" {:basis basis})))
+    (let [c (value-order sql? value (:value n))]
+      (cond
+        (neg? c) (balance (node (:value n) (:bases n)
+                                (change-value (:left n) value basis present? sql?) (:right n)))
+        (pos? c) (balance (node (:value n) (:bases n) (:left n)
+                                (change-value (:right n) value basis present? sql?)))
+        :else (let [bases (if present? (conj (:bases n) basis) (disj (:bases n) basis))]
+                (if (seq bases) (assoc n :bases bases) (delete-value n value sql?)))))))
+
+(defn- layout [plan]
+  (let [slots (zipmap (:basis plan) (range))
+        aggregates (mapv (fn [[op variable]] {:op op :slot (slots variable)}) (:aggregates plan))
+        group-slots (mapv slots (:groups plan))
+        group-index (zipmap (:groups plan) (range))
+        aggregate-index (zipmap (:aggregates plan) (range))]
+    {:plan plan :group-slots group-slots :aggregates aggregates
+     :find (mapv (fn [column]
+                   (if (expr/variable? column)
+                     [:group (group-index column)]
+                     [:aggregate (aggregate-index column)]))
+                 (:find plan))
+     :sum-slots (into [] (comp (filter #(= 'sum (:op %))) (map :slot)) aggregates)}))
+
+(defn- group-key [layout basis]
+  (mapv #(nth basis %) (:group-slots layout)))
+
+(defn- empty-group [layout]
+  {:n 0
+   :values (mapv (fn [{:keys [op]}]
+                   (case op
+                     count nil
+                     sum 0
+                     (min datalevin-bench.core/sql-min) nil))
+                 (:aggregates layout))})
+
+(defn- change-group [layout group basis present?]
+  (let [sign (if present? 1 -1)
+        n (+ (:n group) sign)
+        values
+        (mapv (fn [{:keys [op slot]} value]
+                (let [v (nth basis slot)]
+                  (case op
+                    count value
+                    sum (+' value (*' sign v))
+                    (min datalevin-bench.core/sql-min)
+                    (change-value value v basis present? (= op sql-min)))))
+              (:aggregates layout) (:values group))]
+    (when (neg? n) (throw (ex-info "Negative aggregate membership" {:basis basis})))
+    {:n n :values values}))
+
+(defn- group-summary [layout key group]
+  (when (and group (pos? (:n group)))
+    (let [minima? (get-in layout [:plan :minima?])
+          values
+          (mapv (fn [{:keys [op]} value]
+                  (case op
+                    count (:n group)
+                    sum value
+                    (min datalevin-bench.core/sql-min)
+                    (let [{v :value bases :bases} (smallest value)]
+                      {:value (if (and (= op sql-min) (= v sql-null)) nil v)
+                       :basis bases})))
+                (:aggregates layout) (:values group))]
+      {:tuple (mapv (fn [[kind i]]
+                      (if (= kind :group) (nth key i)
+                        (let [v (nth values i)] (if minima? (:value v) v))))
+                    (:find layout))
+       :winners (when minima? values)})))
+
+(defn- result-of [layout rows]
+  (let [plan (:plan layout)]
+    (cond
+      (:scalar? plan) (ffirst rows)
+      (get-in plan [:query :order-by])
+      (query/finish-relation (:query plan) (:inputs plan) false false
+                             (fn [rf init] (reduce rf init rows)))
+      :else rows)))
+
+(defn- integral-sums? [layout crossings]
+  (every? (fn [[basis _]] (every? #(integer? (nth basis %)) (:sum-slots layout))) crossings))
+
+(defn- empty-state [layout]
+  {:layout layout :incremental? true :groups {} :positions {} :row-keys [] :rows []
+   :result (result-of layout []) :winners {}})
+
+(defn- set-row [state key before after]
+  (let [{:keys [positions row-keys rows]} state]
+    (cond
+      (= before after) state
+      (nil? before)
+      (assoc state :positions (assoc positions key (count rows))
+                   :row-keys (conj row-keys key) :rows (conj rows after))
+      (nil? after)
+      (let [i (positions key) last-i (dec (count rows)) last-key (peek row-keys)
+            positions (dissoc positions key)
+            positions (if (= i last-i) positions (assoc positions last-key i))
+            rows (if (= i last-i) (pop rows) (pop (assoc rows i (peek rows))))
+            row-keys (if (= i last-i) (pop row-keys) (pop (assoc row-keys i last-key)))]
+        (assoc state :positions positions :row-keys row-keys :rows rows))
+      :else (assoc state :rows (assoc rows (positions key) after)))))
+
+(defn- apply-crossings [state crossings]
+  (let [layout (:layout state)
+        grouped (group-by (fn [[basis _]] (group-key layout basis)) crossings)
+        [next output-changes]
+        (reduce-kv
+          (fn [[state changed] key changes]
+            (let [old (get (:groups state) key)
+                  group (reduce (fn [g [basis present?]] (change-group layout g basis present?))
+                                (or old (empty-group layout)) changes)
+                  before (group-summary layout key old)
+                  after (group-summary layout key group)
+                  state (if (pos? (:n group))
+                          (assoc-in state [:groups key] group)
+                          (update state :groups dissoc key))
+                  state (if (= (:tuple before) (:tuple after)) state
+                          (set-row state key (:tuple before) (:tuple after)))
+                  state (if (and (get-in layout [:plan :minima?])
+                                 (not= (:winners before) (:winners after)))
+                          (if after (assoc-in state [:winners key] (:winners after))
+                            (update state :winners dissoc key))
+                          state)]
+              [state (if (= (:tuple before) (:tuple after)) changed (inc changed))]))
+          [state 0] grouped)
+        next (if (zero? output-changes) next
+               (assoc next :result (result-of layout (:rows next))))]
+    (assoc next :work {:memberships (count crossings) :groups (count grouped)
+                       :output-changes output-changes})))
+
+(defn prepare
+  "Build indexes from positive support keys. Nonintegral sums use the reference
+   evaluator so floating-point subtraction cannot drift."
+  [plan support]
+  (let [layout (layout plan)
+        crossings (map (fn [basis] [basis true]) (keys support))]
+    (if (integral-sums? layout crossings)
+      (apply-crossings (empty-state layout) (vec crossings))
+      {:layout layout :incremental? false :result (provenance/answer-support plan support)
+       :winners {} :work {:memberships (count support) :groups 0 :output-changes 0}})))
+
+(defn advance
+  "Apply distinct membership crossings [basis present?]. Support is the
+   authoritative new map, used for exact fallback when sums are nonintegral."
+  [state crossings support]
+  (cond
+    (empty? crossings) (assoc state :work {:memberships 0 :groups 0 :output-changes 0})
+    (and (:incremental? state) (integral-sums? (:layout state) crossings))
+    (apply-crossings state crossings)
+    :else (prepare (get-in state [:layout :plan]) support)))

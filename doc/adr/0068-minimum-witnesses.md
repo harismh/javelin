@@ -2,6 +2,9 @@
 
 **Experiment · [M56](../../ROADMAP.md#m56-explain-minima)** · [Decision records](README.md)
 
+[M57](0069-incremental-aggregates.md) follows the winning values and
+their proofs across transactions.
+
 ## One result can have several winners
 
 [JOB query 13a](../../test/reference/job/expected.edn) asks for the

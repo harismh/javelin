@@ -1,0 +1,39 @@
+(ns provenance-strategy-checks
+  (:require [javelin.query.provenance-strategy :as policy]))
+
+(defn choose [strategy n affected complete?]
+  (policy/decision {:strategy strategy :root-count n
+                    :discovery {:roots (set (range affected)) :complete? complete?
+                                :work {:probes 2 :visits affected :units (+ 2 affected)}}}))
+
+(assert (= 256 (policy/budget {:root-count 0})))
+(assert (= 256 (policy/budget {:root-count 32})))
+(assert (= 1024 (policy/budget {:root-count 128})))
+(assert (nil? (policy/budget {:strategy :incremental :root-count 128})))
+(assert (= 0 (policy/budget {:strategy :rebuild :root-count 128})))
+(assert (= :incremental (:mode (choose :auto 32 32 true))))
+(assert (= :sparse (:reason (choose :auto 128 0 true))))
+(assert (= :incremental (:mode (choose :auto 128 96 true))))
+(assert (= :dense (:reason (choose :auto 128 97 true))))
+(assert (= :build (:mode (choose :auto 128 0 false))))
+(assert (= :discovery-budget (:reason (choose :incremental 128 0 false))))
+(assert (= :incremental (:mode (choose :incremental 128 128 true))))
+(assert (= :forced (:reason (choose :rebuild 128 0 false))))
+(assert (= {:previous-roots 128 :root-cutoff 96 :visit-budget 1024
+            :discovery-complete? true :affected-roots 42 :probes 2 :visits 42 :units 44}
+           (:work (choose :auto 128 42 true))))
+
+(defn aggregate [strategy basis crossings]
+  (policy/aggregate-decision {:strategy strategy :basis-count basis :crossing-count crossings}))
+
+(doseq [strategy [:auto :incremental :rebuild]]
+  (assert (= :reuse (:mode (aggregate strategy 128 0)))))
+(assert (= :incremental (:mode (aggregate :auto 0 32))))
+(assert (= :incremental (:mode (aggregate :auto 128 85))))
+(assert (= :dense (:reason (aggregate :auto 128 86))))
+(assert (= :build (:mode (aggregate :auto 0 128))))
+(assert (= :incremental (:mode (aggregate :incremental 3 128))))
+(assert (= :forced (:reason (aggregate :rebuild 128 1))))
+(assert (= {:basis-count 128 :crossings 32 :crossing-cutoff 85}
+           (:work (aggregate :auto 128 32))))
+(println :provenance-strategy-passed)

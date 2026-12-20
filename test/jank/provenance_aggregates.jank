@@ -1,0 +1,95 @@
+(ns provenance-aggregate-checks
+  (:require [javelin.core :as d]
+            [javelin.query.provenance :as p]
+            [javelin.query.provenance-aggregate :as aggregate]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
+
+(def schema {:item/group {:db/valueType :db.type/string}
+             :item/value {:db/valueType :db.type/long}
+             :item/other {:db/valueType :db.type/long}
+             :item/real {:db/valueType :db.type/double}
+             :item/text {:db/valueType :db.type/string}
+             :item/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})
+(def grouped
+  '[:find ?group (count ?value) (sum ?value) :with ?e
+    :where [?e :item/group ?group] [?e :item/value ?value] [?e :item/tag "a"]
+           (or [?e :item/tag "b"] [?e :item/tag "c"])])
+(def minima
+  '[:find ?group (min ?value) (min ?other)
+    :with ?e :where [?e :item/group ?group] [?e :item/value ?value] [?e :item/other ?other]])
+(def ordered
+  '[:find ?group (count ?value) (sum ?value) :with ?e
+    :where [?e :item/group ?group] [?e :item/value ?value] :order-by ?group])
+(def scalar '[:find (sum ?v) . :with ?e :where [?e :item/value ?v]])
+(def floating '[:find (sum ?v) . :with ?e :where [?e :item/real ?v]])
+(defn checked [form state]
+  (let [plan (:plan state) db (:db state)
+        fresh (retained/prepare plan db {:representation (:representation state)})
+        actual (:result state) expected (:result fresh)
+        scalar? (:scalar? plan)
+        ordered? (get-in plan [:query :order-by])]
+    (assert (= (:support state) (:support fresh)))
+    (assert (= (:winners state) (:winners fresh)))
+    (assert (= (if (or scalar? ordered?) actual (frequencies actual))
+               (if (or scalar? ordered?) expected (frequencies expected))))
+    (assert (= (if (or scalar? ordered?) actual (frequencies actual))
+               (if (or scalar? ordered?) (d/q form db) (frequencies (d/q form db)))))
+    state))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :item/group "a" :item/value 2 :item/other 9 :item/tag ["a" "b" "c"]}
+                  {:db/id 2 :item/group "a" :item/value 2 :item/other 4 :item/tag ["a" "b"]}
+                  {:db/id 3 :item/group "b" :item/value 5 :item/other 1 :item/tag ["a" "c"]}])
+  (let [lease (store/track-changes! c)
+        forms [grouped minima ordered scalar]
+        plans (mapv #(p/compile-plan (:schema (d/db c)) %) forms)
+        states (mapv (fn [form plan]
+                       (checked form (retained/prepare plan (d/db c)
+                                     {:representation :dag :strategy :incremental :aggregate-strategy :incremental})))
+                     forms plans)]
+    (try
+      ;; One alternative proof disappears without changing distinct membership.
+      (d/transact! c [[:db/retract 1 :item/tag "b"]])
+      (let [next (mapv (fn [form state] (checked form (retained/advance state (d/db c)))) forms states)]
+        (assert (= :reuse (:aggregate-mode (first next))))
+        (assert (identical? (:result (first states)) (:result (first next))))
+        (assert (not= (:support (first states)) (:support (first next))))
+        ;; Remove tied minima and promote the next value.
+        (d/transact! c [[:db/add 1 :item/value 7] [:db/add 2 :item/value 6]])
+        (let [after (mapv (fn [form state] (checked form (retained/advance state (d/db c)))) forms next)]
+          (assert (= 6 (get-in (second after) [:winners ["a"] 0 :value])))
+          (assert (= :incremental (:aggregate-mode (second after))))
+          (d/transact! c [[:db/retract 3 :item/group "b"]])
+          (doseq [[form state] (map vector forms after)]
+            (checked form (retained/advance state (d/db c))))
+          (doseq [[form state] (map vector forms states)] (checked form state))))
+      (finally (lease)))))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :item/real 10000000000000000.0} {:db/id 2 :item/real 1.0}])
+  (let [lease (store/track-changes! c)
+        plan (p/compile-plan (:schema (d/db c)) floating)
+        state (checked floating (retained/prepare plan (d/db c)
+                                  {:aggregate-strategy :incremental}))]
+    (try
+      (d/transact! c [[:db/retract 1 :item/real 10000000000000000.0]])
+      (let [next (checked floating (retained/advance state (d/db c)))]
+        (assert (= :build (:aggregate-mode next)))
+        (assert (= 1.0 (:result next)))
+        (assert (= :nonintegral (:aggregate-reason next))))
+      (finally (lease)))))
+
+;; Exercise both AVL rotation directions, ties, deletion and UTF-16 order.
+(let [plan (p/compile-plan schema '[:find (min ?v) . :with ?e :where [?e :item/text ?v]])
+      rows [["z" 1] ["m" 2] ["a" 3] ["𐀀" 4] ["\ue000" 5] ["b" 6] ["a" 7]]
+      initial (aggregate/prepare plan {})]
+  (loop [index initial support {} changes (concat (map #(vector % true) rows)
+                                                  (map #(vector % false) rows))]
+    (when-let [[basis present? :as change] (first changes)]
+      (let [support (if present? (assoc support basis 1) (dissoc support basis))
+            index (aggregate/advance index [change] support)]
+        (assert (= (:result index) (p/answer-support plan support)))
+        (assert (= (:winners index) (p/winners plan support)))
+        (recur index support (next changes))))))
+(println :provenance-aggregates-passed)

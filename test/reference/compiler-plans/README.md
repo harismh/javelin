@@ -175,6 +175,16 @@ can use the typed operator without constructing its witnesses. The
 [JOB corpus](../job/README.md) checks all 113 original queries through
 the logical evaluator.
 
+The [aggregate tests](../../jank/provenance_aggregates.jank) compare
+retained counts, sums and minima with fresh results after edits. The
+[witness tests](../../jank/provenance_witnesses.jank) exchange two
+drivers' scores across commits. Readers reaching the same revision
+in one or two steps must agree on both the results and the facts
+behind them. Five more queries cover all 64 subsets of six tags.
+Each query has an independent rule for counting its supporting rows.
+The [strategy tests](../../jank/provenance_strategy.jank) check when
+the engine can reuse an answer, update it or rebuild it.
+
 From the repository root, use a writable scratch directory.
 
 ```sh
@@ -184,6 +194,7 @@ script/test-jank --focus query_maintenance --focus incremental_witnesses
 script/test-jank --focus provenance --focus provenance_storage --focus provenance_witnesses
 script/test-jank --focus provenance_graph --focus provenance_native --focus provenance_planning
 script/test-jank --focus provenance_minima --focus provenance_native_minima --focus provenance_job
+script/test-jank --focus provenance_aggregates --focus provenance_strategy
 script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
 script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
 

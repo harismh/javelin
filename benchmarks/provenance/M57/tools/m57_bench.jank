@@ -1,0 +1,178 @@
+(ns m57-bench
+  "Matched retained root and aggregate routes, plus immutable footprint controls."
+  (:include "unistd.h")
+  (:require [clojure.set :as set]
+            [maintenance-bench :as base]
+            [provenance-bench :as model]
+            [m57-fixture :as fixture]
+            [javelin.core :as d]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
+
+(def paired-arms [:ordinary :prepared :maintained])
+(def forced-arms [:auto :root-incremental :root-rebuild :aggregate-incremental :aggregate-rebuild])
+(defn options [representation arm]
+  (assoc {:representation representation}
+    :strategy (case arm
+                (:root-incremental :aggregate-incremental :aggregate-rebuild) :incremental
+                :root-rebuild :rebuild
+                :auto)
+    :aggregate-strategy (case arm :aggregate-incremental :incremental :aggregate-rebuild :rebuild :auto)))
+
+(defn check-state! [want state phase]
+  (base/check! (:result want) (:result state) [phase :result])
+  (base/check! (:support want) (:support state) [phase :support])
+  (base/check! (:winners want) (:winners state) [phase :winners])
+  (base/check! (:support want) (proof/support (retained/contributions state)) [phase :decoded]))
+
+(defn crossing-count [old next]
+  (let [a (set (keys (:support old))) b (set (keys (:support next)))]
+    (+ (count (set/difference a b)) (count (set/difference b a)))))
+
+(defn root-check! [version phase arm old state crossed]
+  (let [mode (:mode state) reason (:reason state)
+        shared (retained/shared-roots old state)
+        aggregate-mode (:aggregate-mode state)]
+    (when (= mode :incremental)
+      (assert (>= shared (- (count (:roots old)) (:revisited state)))))
+    (when (= phase :gap-33)
+      (assert (= :build mode)))
+    (when (= phase :same-revision)
+      (assert (= :incremental mode))
+      (assert (= :same-revision reason)))
+    (when (and (= version "m57") (= mode :incremental) (zero? crossed))
+      (assert (= :reuse aggregate-mode))
+      (assert (identical? (:result old) (:result state)))
+      (assert (identical? (:winners old) (:winners state))))
+    (when (and (= version "m57") (= phase :irrelevant) (not= arm :root-rebuild))
+      (assert (= :incremental mode))
+      (assert (zero? (:revisited state)))
+      (assert (= (count (:roots old)) shared)))
+    (when (and (= version "m57") (not (contains? #{:gap-33 :same-revision} phase)))
+      (case arm
+        :root-rebuild (assert (= :build mode))
+        (:root-incremental :aggregate-incremental :aggregate-rebuild)
+        (assert (= :incremental mode))
+        nil))
+    shared))
+
+(defn report-state! [phase arm elapsed old state shared crossed]
+  (let [work (:root-work state)
+        aggregate-work (:aggregate-work state)]
+    (base/emit! {:stage :sample :phase phase :arm arm :elapsed-ns elapsed
+                 :mode (:mode state) :reason (:reason state) :revisited (:revisited state)
+                 :roots-before (count (:roots old)) :roots-after (count (:roots state)) :shared shared
+                 :crossings crossed :basis-before (count (:support old)) :basis-after (count (:support state))
+                 :aggregate-mode (:aggregate-mode state) :aggregate-reason (:aggregate-reason state)
+                 :probes (:probes work) :visits (:visits work) :units (:units work)
+                 :root-cutoff (:root-cutoff work) :visit-budget (:visit-budget work)
+                 :affected-roots (:affected-roots work)
+                 :discovery-complete? (:discovery-complete? work)
+                 :aggregate-memberships (:memberships aggregate-work) :aggregate-groups (:groups aggregate-work)
+                 :aggregate-output-changes (:output-changes aggregate-work)
+                 :aggregate-cutoff (:crossing-cutoff aggregate-work)
+                 :aggregate-crossings (:crossings aggregate-work)})))
+
+(defn start! [db plan representation arms want]
+  (reduce (fn [out arm]
+            (if (contains? #{:ordinary :prepared} arm)
+              out
+              (let [[state elapsed] (base/timed #(retained/prepare plan db (options representation arm)))]
+                (check-state! want state [arm :start])
+                (base/emit! {:stage :startup :arm arm :elapsed-ns elapsed
+                             :roots (count (:roots state)) :basis (count (:support state))
+                             :aggregate-index? (boolean (:aggregate-state state))})
+                (assoc out arm state))))
+          {} arms))
+
+(defn step! [context data states phase batches ordinal]
+  (let [{:keys [conn plan form prepared shape version representation arms round n]} context
+        old-want (fixture/reference shape data)
+        data (reduce (fn [m tx] (d/transact! conn tx) (reduce base/apply-form m tx))
+                     data batches)
+        db (d/db conn)
+        want (fixture/reference shape data)
+        crossed (crossing-count old-want want)
+        ops (merge {:ordinary #(d/q form db) :prepared #(d/execute-prepared prepared db [])}
+                   (into {} (map (fn [[arm state]] [arm #(retained/advance state db)]) states)))
+        results (reduce (fn [out arm] (assoc out arm (base/timed (get ops arm))))
+                        {} (model/rotated arms (+ ordinal round)))
+        next-states (into {} (map (fn [[arm _]] [arm (first (get results arm))]) states))
+        fresh (or (:root-rebuild next-states)
+                  (retained/prepare plan db {:representation representation}))
+        graph (retained/contributions fresh)]
+    (check-state! want fresh [phase :fresh])
+    (when (contains? #{:remove-one-score :owner-proof-only :all-roots-proof-only :all-roots-proof-only-again} phase)
+      (assert (zero? crossed)))
+    (when (= phase :wide-one-root) (assert (> crossed n)))
+    (base/emit! {:stage :expected :phase phase :crossings crossed :basis (count (:support want))
+                 :proofs (reduce + (vals (:support want))) :batches (count batches)})
+    (doseq [arm arms]
+      (let [[value elapsed] (get results arm)]
+        (if (contains? #{:ordinary :prepared} arm)
+          (do
+            (base/check! (:result want) value [phase arm])
+            (base/emit! {:stage :sample :phase phase :arm arm :elapsed-ns elapsed}))
+          (let [old (get states arm)
+                shared (root-check! version phase arm old value crossed)]
+            (check-state! old-want old [phase arm :historical])
+            (check-state! want value [phase arm])
+            (base/check! graph (retained/contributions value) [phase arm :graph])
+            (when (and (= version "m57") (>= n 1024) (= phase :owner-fanout)
+                       (contains? #{:maintained :auto} arm))
+              (assert (= :build (:mode value)))
+              (assert (= :discovery-budget (:reason value))))
+            (report-state! phase arm elapsed old value shared crossed)))))
+    {:data data :states next-states}))
+
+(defn load! [conn data]
+  (doseq [tx (partition-all 512 (base/initial-tx data))]
+    (d/transact! conn (vec tx))))
+
+(defn trace! [conn version mode shape n round representation data]
+  (let [db (d/db conn)
+        form (get fixture/forms shape)
+        [plan compile-ns] (base/timed #(proof/compile-plan (:schema db) form))
+        [prepared prepare-ns] (base/timed #(d/prepare-q db form))
+        _ (assert (some? plan))
+        arms (if (= mode "forced") forced-arms paired-arms)
+        want (fixture/reference shape data)
+        states (start! db plan representation (model/rotated arms round) want)
+        context {:conn conn :plan plan :form form :prepared prepared :shape shape :version version
+                 :representation representation :arms arms :round round :n n}]
+    (base/emit! {:stage :plan :compile-ns compile-ns :prepare-ns prepare-ns
+                 :keys (count (:support want)) :proofs (reduce + (vals (:support want)))})
+    (loop [i 0 data data current states]
+      (when (< i (fixture/trace-size shape))
+        (let [[phase batches] (fixture/trace-step shape n data i)
+              result (step! context data current phase batches i)]
+          (recur (inc i) (:data result) (:states result)))))
+    (doseq [[arm state] states] (check-state! want state [arm :original]))
+    (base/emit! {:stage :done :version (keyword version) :shape shape :mode (keyword mode)
+                 :posts n :steps (fixture/trace-size shape) :representation representation})))
+
+(defn memory! [conn version shape n representation data]
+  (let [db (d/db conn) want (fixture/reference shape data)
+        [plan compile-ns] (base/timed #(proof/compile-plan (:schema db) (get fixture/forms shape)))]
+    (base/heap! :before-retention)
+    (cpp/usleep (cpp/uint32_t 200000))
+    (let [[state build-ns] (base/timed #(retained/prepare plan db {:representation representation}))]
+      (check-state! want state :memory)
+      (base/heap! :retained)
+      (cpp/usleep (cpp/uint32_t 200000))
+      (base/emit! {:stage :done :mode :memory :version (keyword version) :shape shape :posts n
+                   :roots (count (:roots state)) :basis (count (:support state)) :build-ns build-ns
+                   :compile-ns compile-ns :representation representation
+                   :aggregate-index? (boolean (or (:aggregate state) (:aggregate-state state)))}))))
+
+(defn -main [version mode kind size round-text representation-text]
+  (let [shape (keyword kind) n (parse-long size) round (parse-long round-text)
+        representation (keyword representation-text) data (fixture/fixture shape n)]
+    (d/with-conn [c (d/create-conn nil fixture/schema)]
+      (load! c data)
+      (if (= mode "memory")
+        (memory! c version shape n representation data)
+        (let [release (store/track-changes! c)]
+          (try (trace! c version mode shape n round representation data)
+               (finally (release))))))))

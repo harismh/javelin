@@ -339,6 +339,33 @@ uses smaller databases. With 1,024 posts, removing one of four proofs
 of the minimum score left the score unchanged. Updating its packed
 explanation took **1.50 ms** against **35.80 ms** to rebuild it.
 
+### Updating aggregates across revisions
+
+[M57](provenance/M57/README.md) tracks when a distinct combination
+of values gains its first proof or loses its last. The table shows
+median refresh time over three paired runs with 1,024 posts. Both
+versions retained the same answers and explanations.
+
+| Edit | Query and storage | M56 | M57 |
+| --- | --- | ---: | ---: |
+| Change an unrelated attribute | Packed minima | 1.306 ms | 0.030 ms |
+| Remove one of four proofs of the minimum | Packed minima | 1.497 ms | 0.057 ms |
+| Remove the final proofs of the minimum | Packed minima | 1.549 ms | 0.086 ms |
+| Change one score | Grouped count and sum, proof graph | 0.776 ms | 0.102 ms |
+| Change half the scores | Grouped count and sum, proof graph | 9.528 ms | 10.745 ms |
+
+The [aggregate index](../doc/adr/0069-incremental-aggregates.md)
+helps most with small edits. Maintaining it also costs space. At
+16,384 posts, the grouped count and sum workload used **276 MiB**
+of process footprint against **259 MiB** for M56. These are the
+midpoints of two runs per version.
+
+For queries that only return answers, the compiler still ran **263 of
+266** queries natively. In the first run, 262 met the 5% warm time
+target against both ordinary and prepared execution. STATS-CEB query 23
+missed it, then met it in all six follow-up runs with nine warm samples
+per path in each run.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

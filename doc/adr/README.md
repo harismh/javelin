@@ -85,6 +85,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M54 | [0066 · Share the join graph and native operators](0066-shared-join-graph.md) | 0008, 0010, 0036, 0039, 0065 |
 | M55 | [0067 · Defer explanation planning](0067-deferred-provenance-planning.md) | 0063, 0065, 0066 |
 | M56 | [0068 · Explain minima and ties](0068-minimum-witnesses.md) | 0008, 0063, 0065, 0066, 0067 |
+| M57 | [0069 · Maintain aggregates across revisions](0069-incremental-aggregates.md) | 0063, 0064, 0065, 0068 |
 
 ## Reviewing a proposal
 

@@ -580,9 +580,10 @@
   [plan roots]
   (answer-support plan (into {} (mapcat seq (vals roots)))))
 
-(defn affected-roots
-  "Find roots affected by logical EAV changes, using both endpoint snapshots."
-  [plan old target changes]
+(defn affected-roots-bounded
+  "Discover affected roots at both endpoints. A limit bounds index probes and
+   visited candidates together. An incomplete result must never be applied."
+  [plan old target changes limit]
   (check-source! plan old)
   (check-source! plan target)
   (let [plan (upgrade plan)
@@ -590,19 +591,48 @@
         target (logical-source target)
         routes (reduce (fn [out branch] (merge-with set/union out (:routes branch)))
                        {} (:branches plan))
-        reverse-path (fn [source path eid]
-                         (reduce (fn [ids [direction a]]
-                                   (reduce (fn [out v]
-                                             (if (= :out direction)
-                                               (into out (map first (scan source nil a v)))
-                                               (into out (map #(nth % 2) (scan source v a nil)))))
-                                           #{} ids)) #{eid} (reverse path)))]
-    (reduce (fn [out [e a]]
-              (reduce (fn [out path]
-                        (into (into out (reverse-path old path e))
-                              (reverse-path target path e)))
-                      out (get routes a)))
-            #{} (into #{} (map (juxt :e :a)) changes))))
+        work (volatile! {:probes 0 :visits 0 :units 0})
+        complete? (volatile! true)
+        charge! (fn [kind]
+                  (if (and (some? limit) (>= (:units @work) limit))
+                    (do (vreset! complete? false) false)
+                    (do (vswap! work #(-> % (update kind inc) (update :units inc))) true)))
+        reverse-path
+        (fn [source path eid]
+          (loop [ids (if (or (seq path) (charge! :visits)) #{eid} #{}) steps (seq (reverse path))]
+            (if (or (nil? steps) (not @complete?)) ids
+              (let [[direction attr] (first steps)
+                    next-ids
+                    (reduce
+                      (fn [out v]
+                        (if-not (charge! :probes) (reduced out)
+                          (loop [out out facts (seq (if (= :out direction)
+                                                     (scan source nil attr v)
+                                                     (scan source v attr nil)))]
+                            (if (nil? facts) out
+                              (if-not (charge! :visits) out
+                                (recur (conj out (if (= :out direction)
+                                                   (first (first facts)) (nth (first facts) 2)))
+                                       (next facts)))))))
+                      #{} ids)]
+                (recur next-ids (next steps))))))
+        roots
+        (reduce
+          (fn [out [e a]]
+            (let [out (reduce
+                        (fn [out path]
+                          (if-not @complete? (reduced out)
+                            (let [out (into out (reverse-path old path e))]
+                              (if @complete? (into out (reverse-path target path e)) out))))
+                        out (get routes a))]
+              (if @complete? out (reduced out))))
+          #{} (into #{} (map (juxt :e :a)) changes))]
+    {:roots roots :complete? @complete? :work @work}))
+
+(defn affected-roots
+  "Find roots affected by logical EAV changes at both endpoints."
+  [plan old target changes]
+  (:roots (affected-roots-bounded plan old target changes nil)))
 
 (defn- unique-basis? [plan]
   (when (= 1 (count (:branches plan)))

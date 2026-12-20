@@ -1,0 +1,119 @@
+(ns m57-fixture
+  "Independent fixtures for root and aggregate density, ties, and fanout."
+  (:require [minima-bench :as minima]
+            [maintenance-bench :as base]))
+
+(def schema (assoc minima/schema :post/value {:db/valueType :db.type/long
+                                               :db/cardinality :db.cardinality/many}))
+(def density-form '[:find ?kind (count ?score) (sum ?score) :with ?p
+                    :where [?p :post/owner ?o] [?p :post/score ?score] [?o :person/kind ?kind]
+                    :order-by ?kind])
+(def stable-form '[:find (count ?kind) .
+                   :where [?p :post/owner ?o] [?o :person/kind ?kind]])
+(def wide-form '[:find ?kind (count ?value) (sum ?value) :with ?p
+                 :where [?p :post/owner ?o] [?p :post/value ?value] [?o :person/kind ?kind]
+                 :order-by ?kind])
+(def fanout-form '[:find (min ?score) (min ?kind)
+                   :where [?p :post/owner ?o] [?p :post/score ?score]
+                          [(>= ?score 100)] [?o :person/kind ?kind]])
+(def forms {:minima minima/form :density density-form :stable stable-form :wide wide-form :fanout fanout-form})
+
+(defn fixture [shape n]
+  (case shape
+    :wide (merge
+            (into {} (map (fn [owner] [owner {:person/kind (if (= owner 1) "a" "normal")}]))
+                  (range 1 (inc n)))
+            (into {} (map (fn [i]
+                            [(+ 10000 i) {:post/owner (inc i)
+                                         :post/value (if (zero? i) (set (range 1 (inc n))) #{(+ 100000 i)})}]))
+                  (range n)))
+    :fanout (assoc (into {} (map (fn [i]
+                                  [(+ 10000 i) {:post/owner 1 :post/score (if (< i 8) (+ 100 i) (inc (mod i 9)))}]))
+                        (range n))
+                   1 {:person/kind "a"})
+    (minima/fixture n)))
+
+(defn group-reference [shape data]
+  (let [support (reduce-kv
+                  (fn [m post attrs]
+                    (if-let [owner (:post/owner attrs)]
+                      (let [label (get-in data [owner :person/kind])
+                            values (if (= shape :wide) (:post/value attrs)
+                                       (if-let [score (:post/score attrs)] [score] []))]
+                        (reduce (fn [out value] (update out [label value post] (fnil inc 0)))
+                                m values))
+                      m))
+                  {} data)
+        groups (group-by first (keys support))]
+    {:support support
+     :result (mapv (fn [[label rows]] [label (count rows) (reduce +' 0 (map second rows))])
+                   (sort-by first groups))}))
+
+(defn reference [shape data]
+  (case shape
+    :minima (minima/reference data)
+    (:density :wide) (group-reference shape data)
+    :stable (let [support (reduce-kv
+                            (fn [m _ attrs]
+                              (if-let [owner (:post/owner attrs)]
+                                (update m [(get-in data [owner :person/kind])] (fnil inc 0)) m))
+                            {} data)]
+              {:support support :result (when (seq support) (count support))})
+    :fanout (let [support (reduce-kv
+                            (fn [m _ attrs]
+                              (if (and (:post/owner attrs) (>= (:post/score attrs 0) 100))
+                                (update m [(:post/score attrs) (get-in data [(:post/owner attrs) :person/kind])]
+                                        (fnil inc 0)) m))
+                            {} data)
+                  rows (keys support)
+                  winners (when (seq rows) (mapv #(minima/independent-winner rows % false) (range 2)))]
+              {:support support :winners (if winners {[] winners} {})
+               :result (if winners (list (mapv :value winners)) (list))})))
+
+(def density-phases [:density-one :density-eighth :density-quarter :density-third :density-half
+                     :density-threequarters :density-all])
+(defn rotate-kind [kind]
+  (case kind "z" "y" "y" "a" "a" "m" "m" "z" "z"))
+
+(defn trace-size [shape]
+  (case shape :minima 11 :density 10 :stable 6 :wide 6 :fanout 7))
+
+(defn gap [tx]
+  (into [tx] (map #(vector [:db/add 10000 :post/noise (+ 500 %)]) (range 32))))
+
+(defn trace-step [shape n data i]
+  (cond
+    (= i 0) [:same-revision []]
+    (= shape :minima) (minima/trace-step data (dec i))
+    (= i 1) [:irrelevant [[[:db/add 10000 :post/noise 1]]]]
+    (= shape :density)
+    (if (= i 9)
+      [:gap-33 (gap [[:db/add 1 :person/kind "new"]])]
+      (let [phase (nth density-phases (- i 2))
+            count (case phase :density-one 1 :density-eighth (quot n 8)
+                        :density-quarter (quot n 4) :density-third (quot n 3)
+                        :density-half (quot n 2) :density-threequarters (quot (* 3 n) 4)
+                        :density-all n)]
+        [phase [(mapv (fn [post] [:db/add post :post/score (+ 100 (get-in data [post :post/score]))])
+                       (range 10000 (+ 10000 count)))]]))
+    (= shape :stable)
+    (case i
+      2 [:owner-proof-only [[[:db/add 5 :person/kind "a"]]]]
+      (3 4) [(if (= i 3) :all-roots-proof-only :all-roots-proof-only-again)
+             [(vec (for [[owner attrs] data :let [kind (:person/kind attrs)] :when kind]
+                     [:db/add owner :person/kind (rotate-kind kind)]))]]
+      5 [:gap-33 (gap [[:db/add 1 :person/kind "new"]])])
+    (= shape :wide)
+    (case i
+      2 [:wide-one-root [[[:db/add 1 :person/kind "b"]]]]
+      3 [:narrow-one-root [[[:db/add 2 :person/kind "z"]]]]
+      4 [:wide-root-restore [[[:db/add 1 :person/kind "a"]]]]
+      5 [:gap-33 (gap [[:db/add 1 :person/kind "c"]])])
+    (= shape :fanout)
+    (case i
+      2 [:new-root [[[:db/add 10008 :post/score 108]]]]
+      3 [:owner-fanout [[[:db/add 1 :person/kind "b"]]]]
+      4 [:remove-all [(vec (for [[post attrs] data :let [score (:post/score attrs)] :when (and score (>= score 100))]
+                           [:db/retract post :post/score score]))]]
+      5 [:return-root [[[:db/add 10000 :post/score 101]]]]
+      6 [:gap-33 (gap [[:db/add 1 :person/kind "c"]])])))

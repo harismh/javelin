@@ -1,0 +1,53 @@
+(ns javelin.query.provenance-strategy
+  "Bounded policy for refreshing root packages and distinct aggregate indexes.")
+
+(defn- root-cutoff [root-count]
+  ;; A full logical walk and a restricted walk use the same factor walker.
+  ;; Incremental refresh additionally removes the old root contributions.
+  ;; Small retained states are cheap to patch and preserve package sharing.
+  (max 32 (quot (*' root-count 3) 4)))
+
+(defn budget
+  "Maximum probes and candidate visits for bounded root discovery. A forced
+   incremental refresh uses no budget; a forced rebuild needs no roots."
+  [{:keys [strategy root-count] :or {strategy :auto}}]
+  (case strategy
+    :incremental nil
+    :rebuild 0
+    :auto (max 256 (*' root-count 8))))
+
+(defn decision
+  "Choose root refresh after history/lineage checks. A partial discovery is
+   never used for incremental refresh, regardless of the requested strategy."
+  [{:keys [strategy root-count discovery] :or {strategy :auto} :as context}]
+  (let [cutoff (root-cutoff root-count)
+        roots (:roots discovery)
+        complete? (:complete? discovery)
+        work (merge (:work discovery)
+                    {:previous-roots root-count :root-cutoff cutoff
+                     :visit-budget (budget context) :discovery-complete? (boolean complete?)
+                     :affected-roots (when complete? (count roots))})]
+    (cond
+      (= strategy :rebuild) {:mode :build :reason :forced :work work}
+      (not complete?) {:mode :build :reason :discovery-budget :work work}
+      (= strategy :incremental) {:mode :incremental :reason :forced :work work}
+      (> (count roots) cutoff) {:mode :build :reason :dense :work work}
+      :else {:mode :incremental :reason :sparse :work work})))
+
+(defn- crossing-cutoff [basis-count]
+  ;; A rebuild creates indexes over the new support, while a patch may
+  ;; need both removals and additions. The target size bounds rebuild work.
+  (max 32 (quot (*' basis-count 2) 3)))
+
+(defn aggregate-decision
+  "Choose aggregate index refresh from distinct membership crossings.
+   Zero crossings reuse the immutable result."
+  [{:keys [strategy basis-count crossing-count] :or {strategy :auto}}]
+  (let [cutoff (crossing-cutoff basis-count)
+        work {:basis-count basis-count :crossings crossing-count :crossing-cutoff cutoff}]
+    (cond
+      (zero? crossing-count) {:mode :reuse :reason :unchanged :work work}
+      (= strategy :rebuild) {:mode :build :reason :forced :work work}
+      (= strategy :incremental) {:mode :incremental :reason :forced :work work}
+      (> crossing-count cutoff) {:mode :build :reason :dense :work work}
+      :else {:mode :incremental :reason :sparse :work work})))

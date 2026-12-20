@@ -183,4 +183,87 @@
           (verify-delivery! db (delivery-case 0) initial))
         (finally (release))))))
 
+;; Two drivers exchange scores over two commits. A reader skipping the
+;; intermediate tie sees the same distinct inputs, with new supporting facts.
+(defn check-scores! [{:keys [plan db] :as state} scores expected]
+  (let [roots (storage/contributions state)]
+    (assert (= expected (:result state) (d/q (:form plan) db)))
+    (assert (= (frequencies (map vector (vals scores))) (:support state) (p/support roots)))
+    (doseq [[driver score] scores]
+      (assert (= [:fact [driver :driver/rating score]] (get-in roots [driver [score]]))))
+    (when (:minima? plan)
+      (let [v (ffirst expected)]
+        (assert (= {[] [{:value v :basis #{[v]}}]} (:winners state)))))))
+
+(d/with-conn [conn (d/create-conn nil {:driver/rating {:db/valueType :db.type/long}})]
+  (d/transact! conn [[:db/add 40 :driver/rating 1] [:db/add 41 :driver/rating 2]])
+  (let [release (store/track-changes! conn)
+        before (d/db conn)]
+    (try
+      (d/transact! conn [[:db/add 40 :driver/rating 2]])
+      (let [tied (d/db conn)]
+        (d/transact! conn [[:db/add 41 :driver/rating 1]])
+        (doseq [representation [:dag :packed]
+                [find original during] [['[(min ?n)] [[1]] [[2]]]
+                                        ['[(count ?n) (sum ?n)] [[2 3]] [[1 2]]]]]
+          (let [plan (p/compile-plan (:schema before) {:find find :where '[[?d :driver/rating ?n]]})
+                first-state (storage/prepare plan before {:representation representation})
+                tie (storage/advance first-state tied)
+                direct (storage/advance first-state (d/db conn))
+                stepped (storage/advance tie (d/db conn))]
+            (assert (identical? (:result first-state) (:result direct)))
+            (when (:minima? plan)
+              (assert (identical? (:winners first-state) (:winners direct))))
+            (doseq [current [direct stepped]]
+              (check-scores! current {40 2 41 1} original))
+            (check-scores! tie {40 2 41 2} during)
+            (check-scores! first-state {40 1 41 2} original))))
+      (finally (release)))))
+
+;; Each tag contributes a proof. Vary every subset so that groups can
+;; disappear, return and change their relative order. For each query the
+;; function next to it specifies the distinct combination independently.
+(let [schema {:e/team {:db/valueType :db.type/string}
+              :e/pay {:db/valueType :db.type/long}
+              :e/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}}
+      team {1 "East" 2 "East" 3 "East" 4 "West" 5 "West"}
+      pay {1 -3 2 -3 3 2 4 -3 5 2}
+      tags [[1 "z"] [1 "a"] [2 "x"] [3 "b"] [4 "a"] [5 "z"]]
+      where '[[?e :e/team ?team] [?e :e/pay ?pay] [?e :e/tag ?tag]]
+      shapes [[{:find '[?team (count ?pay) (sum ?pay)] :order-by '[1 :desc ?team]}
+               (fn [e _] [(team e) (pay e)])]
+              [{:find '[(min ?pay) ?team (min ?tag)] :with '[?e] :order-by '[?team]}
+               (fn [e t] [(team e) (pay e) t e])]
+              [{:find '[(count ?pay) .] :with '[?team]} (fn [e _] [(pay e) (team e)])]
+              [{:find '[(sum ?pay) .] :with '[?e ?tag]} (fn [e t] [(pay e) e t])]
+              [{:find '[(min ?tag) .]} (fn [_ t] [t])]]
+      edit (fn [before after]
+             (vec (for [[i [e tag]] (map-indexed vector tags)
+                        :when (not= (present? before i) (present? after i))]
+                    [(if (present? after i) :db/add :db/retract) e :e/tag tag])))
+      check (fn [db mask states]
+              (doseq [[[_ basis] {:keys [plan] :as state}] (map vector shapes states)]
+                (let [counts (frequencies (for [[i pair] (map-indexed vector tags)
+                                                :when (present? mask i)]
+                                            (apply basis pair)))]
+                  (assert (= counts (:support state) (p/support (storage/contributions state))))
+                  (assert (= (d/q (:form plan) db) (:result state)))
+                  (when (:minima? plan)
+                    (assert (= (p/winners plan counts) (:winners state)))))))]
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (d/transact! conn (into (mapv (fn [e] {:db/id e :e/team (team e) :e/pay (pay e)}) (keys team))
+                            (edit 0 63)))
+    (let [release (store/track-changes! conn)]
+      (try
+        (let [db (d/db conn)
+              initial (mapv (fn [[q _]] (storage/prepare (p/compile-plan (:schema db) (assoc q :where where)) db))
+                            shapes)]
+          (loop [mask 63 states initial]
+            (check (d/db conn) mask states)
+            (when (pos? mask)
+              (d/transact! conn (edit mask (dec mask)))
+              (recur (dec mask) (mapv #(storage/advance % (d/db conn)) states))))
+          (check db 63 initial))
+        (finally (release))))))
+
 (println :provenance-witnesses-passed)
