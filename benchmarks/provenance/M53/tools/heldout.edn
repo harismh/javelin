@@ -1,0 +1,6 @@
+[:find (count ?mark) . :with ?kind
+ :where [?entry :post/owner ?author]
+        [?author :person/kind ?kind]
+        (or-join [?entry ?mark]
+          [?entry :post/tag ?mark]
+          (and [?entry :post/owner ?who] [?who :person/kind ?mark]))]

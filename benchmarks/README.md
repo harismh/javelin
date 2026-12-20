@@ -13,6 +13,7 @@ cost separately.
 - [Record access and writes](#record-access-and-writes) covers YCSB, contention and durability.
 - [Authorized reads](#authorized-reads) compares access policies and the cost of maintaining visible facts.
 - [Query maintenance](#query-maintenance) compares updating a result with rerunning the query.
+- [Factorized provenance](#factorized-provenance) measures the cost of keeping the facts behind an answer.
 - [Analytics and graphs](#analytics-and-graphs) covers join counts, updates, graph traversals and disk spilling.
 - [Catalog search](#catalog-search) covers ingestion, text, documents, vector recall and reopening.
 - [Recovery and replication](#recovery-and-replication) covers backups, replay lag and compaction.
@@ -241,6 +242,32 @@ Across the full sequence of edits to 1,024 posts, automatic selection
 saved **28–31%** for joins and counts and **4.8%** for the union.
 With 128 posts, the union took **4.8% longer**. Each percentage is
 the median change across three paired runs.
+
+## Factorized provenance
+
+The [M53 experiment](provenance/M53/README.md) asks whether the
+same plan can compute an answer, count its derivations and explain
+which facts contributed. The [prototype](../doc/adr/0065-factorized-provenance.md)
+runs separately from the public planner.
+
+With 1,024 posts, eight tags per post and 16 badges per owner, there
+were 131,072 matching combinations. The query asked for each post once.
+Keeping the two choices separate reduced median time from **856.06 ms**
+for ordinary `d/q` to **28.63 ms**. On a simpler join the same approach
+took **10.49 ms** against **6.65 ms** for `d/q`.
+
+For the tag and badge query, packing the explanations reduced the
+estimated extra heap in use after collection from **22.60 to 12.90 MiB**.
+Peak physical footprint rose from **90.97 to 107.44 MiB** across the
+isolated runs. Both representations keep their state in memory.
+
+Only five of the 146 STATS-CEB counts compiled. All five reused the
+existing weighted tree and stayed within 5% of ordinary and prepared
+execution. The four accepted [M24](relations/composition.md) and
+[M27](relations/distinct-aggregation.md) queries used the prototype's
+row evaluator and took **72–115 times** as long as ordinary `d/q`. The
+compiler declined all 113 original JOB queries. The separate example
+on the small JOB fixture measures one join from that workload.
 
 ## Analytics and graphs
 

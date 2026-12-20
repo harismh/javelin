@@ -81,6 +81,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M50 | [0062 · Check compiled queries across revisions](0062-compiler-test-feedback.md) | 0003, 0029, 0040 |
 | M51 | [0063 · Refresh readers across several committed revisions](0063-committed-changes.md) | 0006, 0007, 0060, 0061 |
 | M52 | [0064 · Maintain a positive query across revisions](0064-incremental-positive-queries.md) | 0008, 0038, 0039, 0062, 0063 |
+| M53 | [0065 · Compile factorized provenance](0065-factorized-provenance.md) | 0008, 0009, 0036, 0039, 0063, 0064 |
 
 ## Reviewing a proposal
 

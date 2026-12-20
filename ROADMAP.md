@@ -114,6 +114,7 @@ M49 [shares the work of filtering a database](#m49-policy-construction-and-reuse
 M50 [checks compiler changes across revisions](#m50-check-compiler-changes-across-revisions).
 M51 [tracks committed changes](#m51-track-committed-changes) so readers can catch up across transactions.
 M52 [maintains positive query results](#m52-maintain-positive-query-results) as the supporting facts change.
+M53 [tests a shared provenance compiler](#m53-test-a-shared-provenance-compiler) for answers, support counts and explanations.
 
 ## M0 Measure contention
 
@@ -1252,6 +1253,23 @@ and when a plan has to start over. The [maintenance study](benchmarks/query-main
 compares small edits with updates affecting every post. The
 [adaptive follow-up](benchmarks/query-maintenance/adaptive/README.md)
 measures how well the plan chooses between the two routes.
+
+## M53 Test a shared provenance compiler
+
+One film has 20 actors and 10 directors. A query that projects the film
+returns one row. There are 200 ways to produce it. An explanation can
+keep the two lists of credits and the instruction to combine them.
+That takes 30 references to facts, plus the structure of the expression.
+
+The [prototype](src/javelin/query/provenance.jank) compiles a positive
+query once and interprets the same factors as membership, counts or
+expressions over facts. An optional [retained result](src/javelin/query/provenance_storage.jank)
+can share unchanged expressions across revisions. Ordinary `d/q` calls
+continue to use the existing planner and store no provenance.
+
+[ADR-0065](doc/adr/0065-factorized-provenance.md) describes the experiment.
+The [measurements](benchmarks/provenance/M53/README.md) separate the
+cost of answering a query from the cost of keeping its explanation.
 
 ## How to evaluate a change
 

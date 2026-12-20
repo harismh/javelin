@@ -1,0 +1,99 @@
+(ns provenance-checks
+  (:include "filesystem" "string")
+  (:require [javelin.core :as d]
+            [javelin.columns :as columns]
+            [javelin.columns.io :as io]
+            [javelin.query :as query]
+            [javelin.query.provenance :as p]))
+
+(def schema {:tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :label {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :owner {:db/valueType :db.type/ref}
+             :kind {:db/valueType :db.type/string}
+             :score {:db/valueType :db.type/long}})
+(def forms
+  ['[:find ?e :where [?e :tag ?t] [?e :label ?l]]
+   '[:find ?e ?t :where [?e :tag ?t] [?e :label ?l]]
+   '[:find (count ?e) . :where [?e :tag ?t] [?e :label ?l]]
+   '[:find (count ?e) . :with ?t ?l :where [?e :tag ?t] [?e :label ?l]]
+   '[:find ?t (count ?e) :where [?e :tag ?t] [?e :label ?l]]
+   '[:find (sum ?score) . :where [?e :score ?score] [?e :tag ?t]]
+   '[:find ?e ?v :where [?e :owner ?o]
+       (or-join [?e ?v] [?e :tag ?v] (and [?e :owner ?who] [?who :kind ?v]))]
+   '[:find ?e :where (or [?e :kind "x"] [?e :kind "y"]) :order-by ?e :desc]
+   '[:find ?e :where [?e :score ?score] [(>= ?score 4)] :order-by ?e]
+   '[:find ?e :in $ ?kind :where [?e :owner ?o] [?o :kind ?kind]]])
+
+(defn same-answer? [form expected actual]
+  (let [q (query/sections form)
+        find (:find q)
+        grouped? (and (some seq? find) (not= '. (last find)) (not (:order-by q)))]
+    (if grouped?
+      (and (sequential? actual) (= (set expected) (set actual)) (= (count expected) (count actual)))
+      (= expected actual))))
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :kind "x"} {:db/id 2 :kind "y"}
+                  {:db/id 10 :owner 1 :tag ["x" "y"] :label ["a" "b" "c"] :score 3}
+                  {:db/id 11 :owner 2 :tag ["x"] :label ["a"] :score 4}])
+  (let [db (d/db c)]
+    (doseq [form forms]
+      (let [inputs (if (= form (last forms)) ["x"] [])
+            plan (p/compile-plan schema form inputs)
+            expected (apply d/q form (cons db inputs))]
+        (assert (some? plan))
+        (doseq [mode [:boolean :support :symbolic :answer]]
+          (let [r (p/evaluate plan db mode)]
+            (assert (same-answer? form expected (:answer r)))
+            (when (:roots r)
+              (assert (same-answer? form expected (p/answer plan (:roots r))))
+              (assert (same-answer? form expected (p/answer-support plan (p/support (:roots r))))))))))
+    (let [plan (p/compile-plan schema (first forms))
+          roots (p/contributions plan db #{10} :symbolic)
+          node (get-in roots [10 [10]])]
+      (assert (= 6 (get (p/support roots) [10])))
+      ;; Two independent leaves remain sums under a product.
+      (assert (= :times (first node)))
+      (assert (= roots (p/contributions plan db #{10} :symbolic)))
+      (assert (= #{10} (p/affected-roots plan db db [{:e 10 :a :tag}]))))
+    (let [empty-plan (p/compile-plan schema '[:find (count ?e) . :where [?e :kind "missing"]])]
+      (assert (nil? (:answer (p/evaluate empty-plan db :answer)))))
+    (doseq [bad ['[:find ?e :where [?e :tag _]]
+                 '[:find ?e :where [?e :tag ?t] [?e :tag ?t]]
+                 '[:find ?e :where [?e :tag ?t] [?a :owner ?b] [?b :owner ?a]]
+                 '[:find (sum ?v) . :where [?e :tag ?v]]
+                 '[:find ?e :where [?e :tag ?v] (not [?e :kind ?v])]]]
+      (assert (nil? (p/compile-plan schema bad))))
+    (assert (try (p/evaluate (p/compile-plan schema (first forms)) {:columns {}} :support)
+                 false (catch cpp/jank.runtime.object_ref _ true)))))
+
+(defn be [width value]
+  (let [bytes (cpp/std.string)]
+    (dotimes [i width]
+      (.push_back bytes (cpp/cast cpp/char (cpp/int (bit-and 255 (unsigned-bit-shift-right value (* 8 (- width 1 i))))))))
+    bytes))
+(let [path (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-provenance"))
+      facts (str path "/facts") schema-file (str path "/schema") snapshot (str path "/store")
+      typed {:a {:db/valueType :db.type/long} :b {:db/valueType :db.type/long}}
+      form '[:find (count ?e) . :where [?e :a 1] [?e :b ?v]]]
+  (try
+    (io/write-text! schema-file ":a l\n:b l\n")
+    (io/write-text! facts (apply str (map (fn [[e a v]] (str (be 8 e) (be 1 a) (be 8 v)))
+                                          [[1 0 1] [1 1 7] [2 0 1] [2 1 8]])))
+    (columns/import! facts schema-file snapshot)
+    (let [db (d/open-column-db snapshot)]
+      (try
+        (let [plan (p/compile-plan typed form)
+              native (p/native-answer plan db)]
+          (assert (= :weighted-tree (:lowering native)))
+          (assert (= 2 (:answer native))))
+        (let [form '[:find ?v (count ?e) :where [?e :a 1] [?e :b ?v]]
+              plan (p/compile-plan typed form)
+              native (p/native-answer plan db)]
+          (assert (= :grouped-typed (:lowering native)))
+          (assert (= (d/q form db) (:answer native))))
+        (let [form '[:find (count ?e) . :where [?e :a 1] [?e :b ?v] [(>= ?v 8)]]
+              plan (p/compile-plan typed form)]
+          (assert (= 1 (:answer (p/native-answer plan db)))))
+        (finally (d/close-db db))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string path))))))
+(println :provenance-passed)

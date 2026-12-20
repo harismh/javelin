@@ -1,0 +1,324 @@
+(ns javelin.query.provenance-storage
+  "Opt-in immutable retention of positive logical fact witnesses."
+  (:include "string" "cstdint" "cstddef" "zlib.h" "jtl/immutable_string.hpp")
+  (:require [javelin.edn :as edn]
+            [javelin.native-string :as bytes]
+            [javelin.query.provenance :as provenance]
+            [javelin.store :as store]))
+
+;; A root owns a self-contained, topologically ordered expression graph. The
+;; dictionary names logical facts and projected basis values, never storage
+;; offsets. Each node is encoded once; repeated operands retain their edges.
+(cpp/raw "
+namespace javelin_provenance_storage {
+inline void number(std::string *out, uint64_t n) {
+  while(n >= 128) { out->push_back(char((n & 127) | 128)); n >>= 7; }
+  out->push_back(char(n));
+}
+struct reader {
+  const char *data; size_t size, at = 0; bool good = true;
+  reader(const char *p, size_t n) : data(p), size(n) {}
+  size_t remaining() const { return size - at; }
+  uint64_t number() {
+    uint64_t n = 0;
+    for(unsigned shift = 0; shift < 64; shift += 7) {
+      if(at == size) { good = false; return 0; }
+      uint8_t b = uint8_t(data[at++]);
+      if(shift == 63 && b > 1) { good = false; return 0; }
+      n |= uint64_t(b & 127) << shift;
+      if(!(b & 128)) return n;
+    }
+    good = false; return 0;
+  }
+  const char *field(size_t n) {
+    if(n > remaining()) { good = false; return nullptr; }
+    auto p = data + at; at += n; return p;
+  }
+};
+inline std::string zip(const char *data, size_t n) {
+  uLongf size = compressBound(uLong(n));
+  std::string out(size, '\\0');
+  if(compress2(reinterpret_cast<Bytef *>(out.data()), &size,
+               reinterpret_cast<const Bytef *>(data), uLong(n), 1) != Z_OK) return {};
+  out.resize(size); return out;
+}
+inline bool unzip(const char *data, size_t n, size_t expected, std::string *out) {
+  out->assign(expected, '\\0');
+  uLongf size = expected;
+  return uncompress(reinterpret_cast<Bytef *>(out->data()), &size,
+                    reinterpret_cast<const Bytef *>(data), uLong(n)) == Z_OK && size == expected;
+}
+}
+")
+
+(def ^:private version 1)
+(def ^:private max-root-bytes 67108864)
+
+(defn- invalid! [reason]
+  (throw (ex-info "Invalid packed provenance root" {:provenance-storage/reason reason})))
+
+(defn- byte-size [text]
+  (let [s (cpp/cast cpp/jtl.immutable_string text)] (long (.size s))))
+
+(defn- zip [text]
+  (let [s (cpp/cast cpp/jtl.immutable_string text)
+        out (cpp/javelin_provenance_storage.zip (.data s) (.size s))]
+    (bytes/owned (.data out) (.size out))))
+
+(defn- encode-payload [text compress?]
+  (let [raw-bytes (byte-size text)]
+    (when (> raw-bytes max-root-bytes) (invalid! :root-size))
+    (let [compressed (when compress? (zip text))
+          n (when compressed (byte-size compressed))]
+      (if (and n (pos? n) (< n raw-bytes))
+        {:codec :zlib :data compressed :raw-bytes raw-bytes :bytes n}
+        {:codec :raw :data text :raw-bytes raw-bytes :bytes raw-bytes}))))
+
+(defn- decode-payload [{:keys [codec data raw-bytes]}]
+  (when-not (and (string? data) (integer? raw-bytes) (<= 0 raw-bytes max-root-bytes))
+    (invalid! :payload))
+  (case codec
+    :raw (do (when-not (= raw-bytes (byte-size data)) (invalid! :raw-size)) data)
+    :zlib (let [s (cpp/cast cpp/jtl.immutable_string data) out (cpp/std.string)]
+            (when-not (cpp/javelin_provenance_storage.unzip (.data s) (.size s)
+                        (cpp/size_t raw-bytes) (cpp/& out)) (invalid! :compression))
+            (bytes/owned (.data out) (.size out)))
+    (invalid! :codec)))
+
+(defn- intern-node! [node {:keys [ids nodes facts] :as context}]
+  (if-let [id (get @ids node)]
+    id
+    (let [record (case (first node)
+                   :one (do (when-not (= 1 (count node)) (invalid! :one)) [3])
+                   :fact (let [fact (second node) id (count @facts)]
+                           (when-not (and (= 2 (count node)) (vector? fact) (= 3 (count fact)))
+                             (invalid! :fact))
+                           (vswap! facts conj fact)
+                           [0 id])
+                   (:times :plus) (into [(if (= :times (first node)) 1 2)]
+                                      (map #(intern-node! % context)) (rest node))
+                   (invalid! :node))
+          id (count @nodes)]
+      (vswap! nodes conj record)
+      (vswap! ids assoc node id)
+      id)))
+
+(defn- graph-table [graph]
+  (let [context {:ids (volatile! {}) :nodes (volatile! []) :facts (volatile! [])}
+        basis (vec (keys graph))
+        roots (mapv (fn [key]
+                      (when-not (vector? key) (invalid! :basis))
+                      (intern-node! (get graph key) context)) basis)]
+    {:basis basis :roots roots :nodes @(:nodes context) :facts @(:facts context)}))
+
+(defmacro ^:private put! [out value]
+  `(cpp/javelin_provenance_storage.number (cpp/& ~out) (cpp/uint64_t ~value)))
+
+(defn pack-root
+  "Store a root's basis-to-expression graph as a self-contained packed blob."
+  ([graph] (pack-root graph true))
+  ([graph compress?]
+   (let [{:keys [basis roots nodes facts]} (graph-table graph)
+         dictionary (edn/encode [facts basis])
+         dict (cpp/cast cpp/jtl.immutable_string dictionary)
+         out (cpp/std.string)]
+     (put! out version)
+     (put! out (.size dict))
+     (.append out (.data dict) (.size dict))
+     (put! out (count nodes))
+     (doseq [[tag & args] nodes]
+       (put! out tag)
+       (case tag
+         0 (put! out (first args))
+         (1 2) (do (put! out (count args))
+                   (doseq [id args] (put! out id)))
+         3 nil))
+     (doseq [id roots] (put! out id))
+     (assoc (encode-payload (bytes/owned (.data out) (.size out)) compress?)
+            :nodes (count nodes) :facts (count facts) :basis (count basis)
+            :edges (reduce (fn [n node] (if (contains? #{1 2} (first node)) (+ n (dec (count node))) n)) 0 nodes)))))
+
+(defn- read-number! [cursor]
+  (let [r (cpp/unbox (:* javelin_provenance_storage.reader) cursor)
+        n (long (.number r))]
+    (when (or (neg? n) (not (.-good r))) (invalid! :varint))
+    n))
+
+(defn- read-count! [cursor]
+  (let [r (cpp/unbox (:* javelin_provenance_storage.reader) cursor)
+        n (read-number! cursor)]
+    (when (cpp/> (cpp/size_t n) (.remaining r)) (invalid! :length))
+    n))
+
+(defn- read-field! [cursor]
+  (let [r (cpp/unbox (:* javelin_provenance_storage.reader) cursor)
+        n (read-count! cursor)
+        p (.field r (cpp/size_t n))]
+    (when (cpp/== p cpp/nullptr) (invalid! :field))
+    (bytes/owned p (cpp/size_t n))))
+
+(defn- read-node! [cursor nodes facts]
+  (let [tag (read-number! cursor)]
+    (case tag
+      0 (let [i (read-number! cursor)]
+          (when (>= i (count facts)) (invalid! :fact-index))
+          [:fact (nth facts i)])
+      (1 2) (let [n (read-count! cursor)]
+              (loop [i 0 children [(if (= tag 1) :times :plus)]]
+                (if (= i n) children
+                  (let [child (read-number! cursor)]
+                    (when (>= child (count nodes)) (invalid! :edge))
+                    (recur (inc i) (conj children (nth nodes child)))))))
+      3 [:one]
+      (invalid! :tag))))
+
+(defn unpack-root
+  "Reconstruct the exact symbolic graph, sharing repeated node references."
+  [package]
+  (let [raw (decode-payload package)
+        data (cpp/cast cpp/jtl.immutable_string raw)
+        r (cpp/javelin_provenance_storage.reader (.data data) (.size data))
+        cursor (cpp/box (cpp/& r))]
+    (when-not (= version (read-number! cursor)) (invalid! :version))
+    (let [[facts basis :as dict] (edn/read-string (read-field! cursor))]
+      (when-not (and (vector? dict) (= 2 (count dict)) (vector? facts) (vector? basis)
+                     (every? #(and (vector? %) (= 3 (count %))) facts) (every? vector? basis))
+        (invalid! :dictionary))
+      (let [n (read-count! cursor)
+            nodes (loop [i 0 nodes []]
+                    (if (= i n) nodes (recur (inc i) (conj nodes (read-node! cursor nodes facts)))))
+            graph (reduce (fn [m key]
+                            (let [id (read-number! cursor)]
+                              (when (or (>= id n) (contains? m key)) (invalid! :basis-index))
+                              (assoc m key (nth nodes id)))) {} basis)]
+        (when-not (cpp/== (.remaining r) (cpp/size_t 0)) (invalid! :trailing))
+        graph))))
+
+(defn- root-package [root graph {:keys [representation compress?]}]
+  (let [support (provenance/support {root graph})]
+    (case representation
+      :dag {:graph graph :support support}
+      :packed {:packed (pack-root graph compress?) :support support}
+      (invalid! :representation))))
+
+(defn unpack [state root]
+  (when-let [package (get (:roots state) root)]
+    (if (contains? package :graph) (:graph package) (unpack-root (:packed package)))))
+
+(defn contributions [state]
+  (into {} (map (fn [root] [root (unpack state root)])) (keys (:roots state))))
+
+(defn- merge-support [total part sign]
+  (reduce-kv (fn [out key n]
+               (let [v (+' (get out key 0) (*' sign n))]
+                 (when (neg? v) (invalid! :negative-support))
+                 (if (pos? v) (assoc out key v) (dissoc out key)))) total part))
+
+(defn- source-schema [source] (:schema source))
+(defn- source-token [db] (:javelin.store/change-token (meta db)))
+
+(defn- rebuild [plan db options reason]
+  (let [symbolic (provenance/contributions plan db nil :symbolic)
+        roots (into {} (map (fn [[root graph]] [root (root-package root graph options)])) symbolic)
+        support (reduce #(merge-support %1 (:support %2) 1) {} (vals roots))]
+    {:plan plan :db db :roots roots :support support :result (provenance/answer-support plan support)
+     :options options :representation (:representation options)
+     :mode :build :reason reason :revisited (count roots)}))
+
+(defn prepare
+  "Retain the positive expression graph and support for one immutable source."
+  ([plan db] (prepare plan db {}))
+  ([plan db options]
+   (let [options (merge {:representation :packed :compress? true} options)]
+     (when-not (contains? #{:dag :packed} (:representation options)) (invalid! :representation))
+     (when-not plan (invalid! :plan))
+     (when (and (some? (source-schema db)) (not= (:schema plan) (source-schema db))) (invalid! :schema))
+     (rebuild plan db options :initial))))
+
+(defn advance
+  "Refresh only affected roots on a covered local revision, or safely rebuild."
+  [{:keys [plan db roots support options] :as state} target]
+  (let [same-source? (and (some? (store/source-id db))
+                          (identical? (store/source-id db) (store/source-id target)))
+        same-schema? (= (source-schema db) (source-schema target))
+        delta (when (and same-source? same-schema?) (store/committed-changes target (:revision db)))
+        entries (:entries delta)
+        lineage? (if (seq entries)
+                   (= (source-token db) (:parent-token (first entries)))
+                   (and delta (= (source-token db) (source-token target))))]
+    (cond
+      (and lineage? (= (:revision db) (:revision target)))
+      (assoc state :db target :mode :incremental :reason :same-revision :revisited 0)
+      (not same-schema?)
+      (let [next-plan (provenance/compile-plan (source-schema target) (:form plan) (:inputs plan))]
+        (when-not next-plan (invalid! :schema))
+        (rebuild next-plan target options :schema))
+      (not lineage?)
+      (rebuild plan target options (if (and same-source? (nil? delta)) :coverage :lineage))
+      :else
+      (if-let [affected (provenance/affected-roots plan db target (:changes delta))]
+        (let [symbolic (provenance/contributions plan target affected :symbolic)
+              [roots support]
+              (reduce (fn [[roots support] root]
+                        (let [old (get roots root)
+                              graph (get symbolic root)
+                              new (when (seq graph) (root-package root graph options))
+                              support (merge-support (merge-support support (:support old) -1) (:support new) 1)]
+                          [(if new (assoc roots root new) (dissoc roots root)) support]))
+                      [roots support] affected)]
+          (assoc state :db target :roots roots :support support :result (provenance/answer-support plan support)
+                       :mode :incremental :reason :covered :revisited (count affected)))
+        (rebuild plan target options :unsupported-delta)))))
+
+(defn shared-roots
+  "Count root packages shared by object identity across two immutable states."
+  [before after]
+  (count (filter (fn [[root package]] (identical? package (get (:roots after) root))) (:roots before))))
+
+(defn diagnostics
+  "Actual retained payload bytes (packed mode), logical graph and root counts.
+   The support maps and database/source are common to both modes."
+  [state]
+  (reduce-kv
+    (fn [out root package]
+      (let [graph (if (:packed package) nil (get package :graph))
+            p (or (:packed package) (pack-root graph false))]
+        (-> out
+          (update :nodes + (:nodes p))
+          (update :facts + (:facts p))
+          (update :edges + (:edges p))
+          (update :basis-occurrences + (:basis p))
+          (update :uncompressed-packed-bytes + (:raw-bytes p))
+          (update :packed-bytes + (if (:packed package) (:bytes p) 0))
+          (update :compressed-roots + (if (= :zlib (:codec p)) 1 0))
+          (update :symbolic-edn-bytes + (if graph (byte-size (edn/encode graph)) 0)))))
+    {:roots (count (:roots state)) :basis-keys (count (:support state))
+     :witnesses (reduce +' 0 (vals (:support state))) :nodes 0 :facts 0 :edges 0
+     :basis-occurrences 0 :uncompressed-packed-bytes 0 :packed-bytes 0 :compressed-roots 0 :symbolic-edn-bytes 0}
+    (:roots state)))
+
+(defn- flatten-node [node]
+  (case (first node)
+    :one [[]]
+    :fact [[(second node)]]
+    :plus (reduce (fn [out child] (into out (flatten-node child))) [] (rest node))
+    :times (reduce (fn [left child]
+                     (let [right (flatten-node child)]
+                       (vec (for [a left b right] (into a b))))) [[]] (rest node))
+    (invalid! :node)))
+
+(defn flat-diagnostics
+  "Materialize bounded flat witness lists and measure their actual encoded and
+   compressed sizes. Decline rather than expand beyond the witness limit."
+  [state max-witnesses]
+  (let [witnesses (reduce +' 0 (vals (:support state)))]
+    (if (> witnesses max-witnesses) {:declined :witness-limit :witnesses witnesses}
+      (reduce-kv
+        (fn [out root _]
+          (let [graph (unpack state root)
+                flat (into {} (map (fn [[basis node]] [basis (flatten-node node)])) graph)
+                raw (edn/encode flat)
+                p (encode-payload raw true)]
+            (-> out (update :flat-edn-bytes + (:raw-bytes p))
+                    (update :flat-compressed-bytes + (:bytes p)))))
+        {:witnesses witnesses :flat-edn-bytes 0 :flat-compressed-bytes 0} (:roots state)))))

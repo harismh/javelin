@@ -1,0 +1,111 @@
+(ns corpus-bench
+  "Coverage inventory and matched answer-only measurements of archived forms."
+  (:require [maintenance-bench :as base]
+            [count-workload :as count-workload]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]))
+
+(defn compile-case [schema {:keys [form args]}]
+  (proof/compile-result schema form (or args [])))
+(defn inventory! [suite schema cases]
+  (doseq [case cases]
+    (let [{:keys [plan reason]} (compile-case schema case)]
+      (base/emit! {:stage :coverage :suite suite :id (:id case) :accepted? (some? plan)
+                   :reason (if (keyword? reason) reason (when (sequential? reason) (first reason)))
+                   :detail reason})))
+  (base/emit! {:stage :done :mode :inventory :suite suite :cases (count cases)}))
+(defn expected-answer [case value]
+  (cond (:scalar? case) (if (= 0 value) nil value)
+        (= :tuple (:shape case)) value
+        (:ordered? case) (vec value)
+        :else (set value)))
+(defn case! [db case expected repeats round]
+  (let [{:keys [id form args]} case args (or args [])
+        expected (expected-answer case expected)
+        [ordinary ordinary-ns] (base/timed #(apply d/q form db args))
+        [prepared prepare-ns] (base/timed #(d/prepare-q db form))
+        [reused prepared-ns] (base/timed #(d/execute-prepared prepared db args))
+        [result compile-ns] (base/timed #(compile-case (:schema db) case))
+        plan (:plan result)]
+    (when-not plan (throw (ex-info "Selected corpus case declined" {:id id :reason (:reason result)})))
+    (let [[answer answer-ns] (base/timed #(proof/evaluate plan db :answer))]
+      (base/check! expected ordinary [id :ordinary])
+      (base/check! expected reused [id :prepared])
+      (base/check! expected (:answer answer) [id :answer])
+      (base/emit! {:stage :startup :id id :ordinary-ns ordinary-ns :prepare-ns prepare-ns
+                   :prepared-ns prepared-ns :compile-ns compile-ns :answer-ns answer-ns :lowering (:lowering answer)})
+      (let [ops {:ordinary #(apply d/q form db args) :prepared #(d/execute-prepared prepared db args)
+                 :answer #(proof/evaluate plan db :answer)}
+            arms [:ordinary :prepared :answer]]
+        (dotimes [i repeats]
+          (let [offset (mod (+ i round) (count arms))]
+            (doseq [arm (into (subvec arms offset) (subvec arms 0 offset))]
+              (let [[value elapsed] (base/timed (get ops arm))]
+                (base/check! expected (if (= arm :answer) (:answer value) value) [id arm])
+                (base/emit! {:stage :warm :id id :arm arm :round i :elapsed-ns elapsed
+                             :lowering (when (= arm :answer) (:lowering value))})))))))
+      (base/emit! {:stage :done :mode :score :id id :repeats repeats})))
+(defn stats-cases [dir]
+  (mapv (fn [{:keys [id query expected-count]}]
+          {:id id :form (count-workload/scalar-count query) :expected expected-count :scalar? true})
+        (edn/read-string (slurp (str dir "/queries.edn")))))
+(defn stats! [mode dir id repeats round]
+  (let [cases (stats-cases dir) db (d/open-column-db (str dir "/columns"))]
+    (try
+      (case mode
+        "inventory" (inventory! :stats (:schema db) cases)
+        "score" (let [case (first (filter #(= (parse-long id) (:id %)) cases))]
+                    (case! db case (:expected case) repeats round)))
+      (finally (d/close-db db)))))
+(defn relations! [mode suite dir workload id repeats round]
+  (let [cases (edn/read-string (slurp workload))
+        db (d/open-column-db (str dir "/columns"))]
+    (try
+      (case mode
+        "inventory" (inventory! suite (:schema db) cases)
+        "score" (let [case (first (filter #(= (keyword id) (:id %)) cases))
+                      expected (edn/read-string (slurp (str dir "/" id ".edn")))]
+                    (case! db case expected repeats round))
+        "retained" (let [case (first (filter #(= (keyword id) (:id %)) cases))
+                         expected (expected-answer case (edn/read-string (slurp (str dir "/" id ".edn"))))
+                         plan (:plan (compile-case (:schema db) case))
+                         [dag dag-ns] (base/timed #(retained/prepare plan db {:representation :dag}))
+                         [packed packed-ns] (base/timed #(retained/prepare plan db))]
+                     (base/check! expected (:result dag) :retained-dag)
+                     (base/check! expected (:result packed) :retained-packed)
+                     (base/check! (retained/contributions dag) (retained/contributions packed) :retained-graph)
+                     (base/check! (:support dag) (:support packed) :retained-support)
+                     (base/emit! {:stage :retained-build :id (:id case) :dag-ns dag-ns :packed-ns packed-ns})
+                     (base/emit! (assoc (retained/diagnostics dag) :stage :payload :representation :dag))
+                     (base/emit! (assoc (retained/diagnostics packed) :stage :payload :representation :packed))
+                     (base/emit! {:stage :done :mode :retained :id (:id case)})))
+      (finally (d/close-db db)))))
+(def job-slice '[:find ?mc ?title ?country
+                 :where [?mc :movie-companies/movie ?t] [?t :title/title ?title]
+                        [?mc :movie-companies/company ?cn] [?cn :company-name/country-code ?country]])
+(defn job! [mode corpus fixtures repeats round]
+  (let [{:keys [schema items]} (edn/read-string (slurp corpus))
+        data (:fixture (edn/read-string (slurp fixtures)))]
+    (case mode
+      "inventory" (inventory! :job schema (mapv (fn [[id form]] {:id (keyword (name id)) :form form}) items))
+      "slice" (let [by-id (into {} (map (juxt :db/id identity)) data)
+                    expected (into #{} (keep (fn [row]
+                                               (let [movie (get by-id (:movie-companies/movie row))
+                                                     company (get by-id (:movie-companies/company row))
+                                                     title (:title/title movie) country (:company-name/country-code company)]
+                                                 (when (and title country) [(:db/id row) title country])))) data)
+                    case {:id :movie-company-title-country :form job-slice :args []}]
+                ;; The slice is a positive connected subtree of the JOB
+                ;; movie-company and title paths, not an original query.
+                (d/with-conn [c (d/create-conn nil schema)]
+                  (d/transact! c data)
+                  (let [db (d/db c)]
+                    (case! db case expected repeats round)))))))
+(defn -main [mode suite & args]
+  (case suite
+    "job" (let [[corpus fixtures repeats round] args] (job! mode corpus fixtures (parse-long repeats) (parse-long round)))
+    "stats" (let [[dir id repeats round] args] (stats! mode dir id (parse-long repeats) (parse-long round)))
+    ("m24" "m27") (let [[dir workload id repeats round] args]
+                     (relations! mode (keyword suite) dir workload id (parse-long repeats) (parse-long round)))))

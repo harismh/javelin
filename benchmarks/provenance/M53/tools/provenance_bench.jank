@@ -1,0 +1,242 @@
+(ns provenance-bench
+  "Matched ordinary, unified and retained provenance on the same logical plans."
+  (:include "unistd.h")
+  (:require [maintenance-bench :as base]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.query.maintenance :as m52]
+            [javelin.store :as store]))
+
+(def factor-form '[:find ?p :where [?p :post/owner ?owner] [?p :post/tag ?tag]
+                   [?owner :person/badge ?badge]])
+(def forms (assoc base/forms :factor factor-form))
+(defn schema [kind]
+  (if (= kind :factor)
+    (assoc base/schema :person/badge {:db/valueType :db.type/string :db/cardinality :db.cardinality/many})
+    base/schema))
+(defn initial-model [kind n]
+  (let [model (base/initial-model n)]
+    (if (= kind :factor)
+      (reduce-kv (fn [out e attrs]
+                   (assoc out e (if (:person/kind attrs)
+                                  (assoc attrs :person/badge (into #{} (map #(str "badge-" %)) (range 16)))
+                                  (assoc attrs :post/tag (into (:post/tag attrs) (map #(str "tag-" %)) (range 6))))))
+                 {} model)
+      model)))
+(defn apply-form [model [op e a v :as form]]
+  (if (= a :person/badge)
+    (update-in model [e a] (fnil (if (= op :db/add) conj disj) #{}) v)
+    (base/apply-form model form)))
+(defn reference [model kind]
+  (cond
+    (= kind :heldout)
+    (let [support (reduce-kv (fn [out e attrs]
+                               (if-let [person (:post/owner attrs)]
+                                 (let [label (get-in model [person :person/kind])
+                                       tagged (reduce (fn [m tag] (update m [tag label] (fnil inc 0))) out (:post/tag attrs))]
+                                   (if label (update tagged [label label] (fnil inc 0)) tagged)) out)) {} model)]
+      {:support support :result (count support)})
+    (= kind :factor)
+    (let [support (reduce-kv (fn [out e attrs]
+                              (let [n (* (count (:post/tag attrs))
+                                         (count (get-in model [(:post/owner attrs) :person/badge])))]
+                                (if (pos? n) (assoc out [e] n) out))) {} model)]
+      {:support support :result (set (keys support))})
+    :else (base/reference model kind)))
+(defn verify-answer! [expected result phase]
+  (base/check! (:result expected) result phase))
+(defn verify-support! [expected support phase]
+  (base/check! (:support expected) support phase))
+(defn verify-eval! [expected mode value phase]
+  (verify-answer! expected (:answer value) [phase mode :answer])
+  (case mode
+    :support (verify-support! expected (:support value) [phase mode :support])
+    :symbolic (verify-support! expected (proof/support (:roots value)) [phase mode :support])
+    nil))
+(defn verify-states! [expected dag packed phase]
+  (doseq [state [dag packed]]
+    (verify-answer! expected (:result state) [phase :retained-answer])
+    (verify-support! expected (:support state) [phase :retained-support]))
+  (base/check! (retained/contributions dag) (retained/contributions packed) [phase :symbolic-roundtrip]))
+(def warm-arms [:ordinary :prepared :answer :support :symbolic])
+(def advance-arms [:ordinary :answer :m52-advance :dag-advance :packed-advance :dag-build :packed-build])
+(defn rotated [arms i]
+  (let [offset (mod i (count arms))] (into (subvec arms offset) (subvec arms 0 offset))))
+(defn warm! [db form prepared plan expected repeats round]
+  (let [ops {:ordinary #(d/q form db) :prepared #(d/execute-prepared prepared db [])
+             :answer #(proof/evaluate plan db :answer)
+             :support #(proof/evaluate plan db :support)
+             :symbolic #(proof/evaluate plan db :symbolic)}]
+    (dotimes [i repeats]
+      (doseq [arm (rotated warm-arms (+ i round))]
+        (let [[value elapsed] (base/timed (get ops arm))]
+          (if (contains? #{:ordinary :prepared} arm)
+            (verify-answer! expected value [:warm arm])
+            (verify-eval! expected arm value :warm))
+          (base/emit! {:stage :warm :arm arm :round i :elapsed-ns elapsed
+                       :lowering (when (map? value) (:lowering value))}))))))
+(defn owner-edit [model kind owner i]
+  (if (= kind :factor)
+    [:db/add owner :person/badge (str "gain-" i)]
+    (base/change-owner-kind model owner)))
+(defn trace-step [model kind n i]
+  (let [p 10000 owner (or (get-in model [p :post/owner]) 1) next-owner (inc (mod owner (base/person-count n)))
+        label (get-in model [owner :person/kind])]
+    (case i
+      0 [:support-only [[[(if (contains? (get-in model [p :post/tag]) label) :db/retract :db/add) p :post/tag label]]]]
+      1 [:owner [[(owner-edit model kind owner i)]]]
+      2 [:simultaneous [[[:db/add p :post/owner next-owner] (owner-edit model kind next-owner i)]]]
+      3 [:net-zero [[[:db/add p :post/tag "temporary"] [:db/retract p :post/tag "temporary"]]]]
+      4 [:unrelated [[[:db/add p :post/noise 1]]]]
+      5 [:gap-four (into [[(owner-edit model kind owner i)]]
+                        (map #(vector [:db/add p :post/noise (+ 100 %)]) (range 3)))]
+      6 [:all-owners [(mapv #(owner-edit model kind % i) (range 1 (inc (base/person-count n))))]]
+      7 [:gap-33 (into [[(owner-edit model kind owner i)]]
+                      (map #(vector [:db/add p :post/noise (+ 200 %)]) (range 32)))]
+      8 [:remove [[[:db/retract p :post/owner owner]]]]
+      9 [:restore [[[:db/add p :post/owner 1]]]])))
+(defn check-sharing! [before next phase]
+  (let [shared (retained/shared-roots before next)
+        expected (if (= :incremental (:mode next))
+                   (max 0 (- (count (:roots before)) (:revisited next))) 0)]
+    (assert (>= shared expected))
+    (base/emit! {:stage :sharing :phase phase :representation (:representation next)
+                 :previous-roots (count (:roots before)) :shared shared :revisited (:revisited next)})))
+(defn step! [conn kind plan model states phase batches ordinal round]
+  (let [rev (:revision (d/db conn))
+        model (reduce (fn [m tx] (d/transact! conn tx) (reduce apply-form m tx)) model batches)
+        db (d/db conn)
+        expected (reference model kind)
+        ops {:ordinary #(d/q (:form plan) db) :answer #(proof/evaluate plan db :answer)
+             :m52-advance #(m52/advance (:m52 states) db)
+             :dag-advance #(retained/advance (:dag states) db)
+             :packed-advance #(retained/advance (:packed states) db)
+             :dag-build #(retained/prepare plan db {:representation :dag})
+             :packed-build #(retained/prepare plan db)}
+        samples (reduce (fn [m arm] (assoc m arm (base/timed (get ops arm)))) {} (rotated advance-arms (+ ordinal round)))
+        maintained (first (:m52-advance samples))
+        dag (first (:dag-advance samples)) packed (first (:packed-advance samples))
+        dag-build (first (:dag-build samples)) packed-build (first (:packed-build samples))]
+    (verify-answer! expected (first (:ordinary samples)) [phase :ordinary])
+    (verify-eval! expected :answer (first (:answer samples)) phase)
+    (verify-answer! expected (:result maintained) [phase :m52-answer])
+    (verify-support! expected (:support maintained) [phase :m52-support])
+    (verify-states! expected dag packed phase)
+    (verify-states! expected dag-build packed-build [phase :full])
+    (base/check! (retained/contributions dag-build) (retained/contributions dag) [phase :advance-graph])
+    (base/check! (if (= phase :gap-33) :build :incremental) (:mode packed) [phase :route])
+    (base/check! (:mode packed) (:mode dag) [phase :dag-route])
+    (check-sharing! (:dag states) dag phase)
+    (check-sharing! (:packed states) packed phase)
+    (base/emit! {:stage :step :phase phase :round ordinal :gap (- (:revision db) rev)
+                 :checks 17 :m52-route (:mode maintained) :m52-reason (:reason maintained) :mode (:mode packed) :reason (:reason packed) :revisited (:revisited packed)
+                 :roots (count (:roots packed)) :basis (count (:support packed))})
+    (doseq [arm advance-arms]
+      (base/emit! {:stage :sample :phase phase :arm arm :round ordinal :elapsed-ns (second (get samples arm))}))
+    [model {:dag dag :packed packed :m52 maintained}]))
+(defn study! [conn kind n repeats round]
+  (let [model (initial-model kind n) form (get forms kind) expected (reference model kind)]
+    (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+    (let [db (d/db conn)
+          [ordinary ordinary-ns] (base/timed #(d/q form db))
+          [prepared prepare-ns] (base/timed #(d/prepare-q db form))
+          [prepared-answer prepared-ns] (base/timed #(d/execute-prepared prepared db []))
+          [plan compile-ns] (base/timed #(proof/compile-plan (schema kind) form))
+          _ (assert plan)
+          [answer answer-ns] (base/timed #(proof/evaluate plan db :answer))
+          [support support-ns] (base/timed #(proof/evaluate plan db :support))
+          [symbolic symbolic-ns] (base/timed #(proof/evaluate plan db :symbolic))
+          lease (store/track-changes! conn)]
+      (try
+        (verify-answer! expected ordinary :initial-ordinary)
+        (verify-answer! expected prepared-answer :initial-prepared)
+        (verify-eval! expected :answer answer :initial)
+        (verify-eval! expected :support support :initial)
+        (verify-eval! expected :symbolic symbolic :initial)
+        (let [[maintained maintained-ns] (base/timed #(m52/prepare db form []))
+              _ (verify-answer! expected (:result maintained) :initial-m52)
+              _ (verify-support! expected (:support maintained) :initial-m52)
+              [dag dag-ns] (base/timed #(retained/prepare plan db {:representation :dag}))
+              [packed packed-ns] (base/timed #(retained/prepare plan db))
+              _ (verify-states! expected dag packed :initial)
+              _ (base/check! (:roots symbolic) (retained/contributions packed) :initial-compiler)
+              originals {:dag dag :packed packed :m52 maintained}]
+          (base/emit! {:stage :startup :query kind :posts n :ordinary-ns ordinary-ns :prepare-ns prepare-ns
+                       :prepared-ns prepared-ns :compile-ns compile-ns :answer-ns answer-ns :support-ns support-ns
+                       :symbolic-ns symbolic-ns :m52-ns maintained-ns :dag-ns dag-ns :packed-ns packed-ns :lowering (:lowering answer)})
+          (base/emit! (assoc (retained/diagnostics dag) :stage :payload :representation :dag :phase :initial))
+          (base/emit! (assoc (retained/diagnostics packed) :stage :payload :representation :packed :phase :initial))
+          (base/emit! (assoc (retained/flat-diagnostics packed 200000) :stage :flat-payload :phase :initial))
+          (warm! db form prepared plan expected repeats round)
+          (let [[model states] (reduce (fn [[m states] i]
+                                        (let [[phase txs] (trace-step m kind n i)]
+                                          (step! conn kind plan m states phase txs i round)))
+                                      [model originals] (range 10))]
+            (verify-states! expected (:dag originals) (:packed originals) :retained-original)
+            (verify-answer! expected (:result (:m52 originals)) :retained-m52)
+            (verify-support! expected (:support (:m52 originals)) :retained-m52)
+            (verify-answer! expected (d/execute-prepared prepared db []) :retained-prepared)
+            (base/emit! {:stage :retained :checks 8})
+            (base/emit! {:stage :done :query kind :posts n :repeats repeats :steps 10})))
+        (finally (lease))))))
+(defn memory! [conn kind n representation]
+  (let [model (initial-model kind n) form (get forms kind)]
+    (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+    (let [db (d/db conn) expected (reference model kind)]
+      ;; Timing the acquisition is separate from the two sample plateaus.
+      (base/heap! :before-retention)
+      (cpp/usleep (cpp/uint32_t 150000))
+      (let [[state elapsed] (base/timed #(case representation
+                                    :ordinary {:result (d/q form db)}
+                                    :m52 (m52/prepare db form [])
+                                    (retained/prepare (proof/compile-plan (schema kind) form) db {:representation representation})))]
+        (verify-answer! expected (:result state) :memory)
+        (when-not (= representation :ordinary) (verify-support! expected (:support state) :memory))
+        (base/heap! :retained)
+        (cpp/usleep (cpp/uint32_t 150000))
+        (base/emit! {:stage :done :mode :memory :query kind :posts n :representation representation
+                     :roots (count (or (:roots state) (:by-root state)))
+                     :basis (count (:support state)) :build-ns elapsed})))))
+(defn heldout! [conn form n]
+  (let [model (base/initial-model n) expected (reference model :heldout)]
+    (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+    (let [db (d/db conn) plan (proof/compile-plan base/schema form) prepared (d/prepare-q db form)
+          lease (store/track-changes! conn)]
+      (try
+        (assert plan)
+        (let [dag (retained/prepare plan db {:representation :dag}) packed (retained/prepare plan db)
+              m (m52/prepare db form []) originals {:dag dag :packed packed :m52 m}
+              edits [[[:db/add 1 :person/kind "y"]] [[:db/retract 10000 :post/tag "x"]]
+                     (mapv #(vector :db/retract % :post/tag "x") (range 10001 10008))
+                     [[:db/add 1 :person/kind "x"]]]]
+          (verify-states! expected dag packed :heldout-initial)
+          (verify-answer! expected (d/q form db) :heldout-ordinary)
+          (verify-answer! expected (d/execute-prepared prepared db []) :heldout-prepared)
+          (doseq [mode [:answer :support :symbolic]] (verify-eval! expected mode (proof/evaluate plan db mode) :heldout-initial))
+          (base/check! 8 (:result packed) :heldout-initial-count)
+          (base/check! 384 (reduce + 0 (vals (:support packed))) :heldout-initial-weight)
+          (base/emit! {:stage :heldout :step 0 :answer (:result packed) :weight (reduce + 0 (vals (:support packed)))})
+          (let [[m states] (reduce (fn [[m states] [i tx]]
+                                    (let [phase (keyword (str "heldout-" (inc i)))
+                                          [m states] (step! conn :heldout plan m states phase [tx] i 0)
+                                          packed (:packed states)
+                                          weight (reduce + 0 (vals (:support packed)))
+                                          x-y (get (:support packed) ["x" "y"] 0)]
+                                      (base/check! (nth [9 9 8 8] i) (:result packed) phase)
+                                      (base/check! (nth [384 383 376 376] i) weight phase)
+                                      (base/check! (nth [8 7 0 0] i) x-y phase)
+                                      (base/emit! {:stage :heldout :step (inc i) :answer (:result packed) :weight weight :x-y x-y})
+                                      [m states])) [model originals] (map-indexed vector edits))]
+            (verify-states! expected (:dag originals) (:packed originals) :heldout-retained)
+            (verify-answer! expected (d/execute-prepared prepared db []) :heldout-retained-prepared)
+            (base/emit! {:stage :done :mode :heldout :steps 4})))
+        (finally (lease))))))
+(defn -main [mode kind n arg & [round-text]]
+  (let [kind (keyword kind) n (parse-long n)]
+    (d/with-conn [conn (d/create-conn nil (schema kind))]
+      (case mode
+        "bench" (study! conn kind n (parse-long arg) (parse-long round-text))
+        "memory" (memory! conn kind n (keyword arg))
+        "heldout" (heldout! conn (edn/read-string (slurp arg)) n)))))

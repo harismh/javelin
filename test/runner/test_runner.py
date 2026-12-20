@@ -70,7 +70,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("vector_generation", selected)
         self.assertTrue(runner.SENTINELS <= selected)
         selected = runner.affected({"test/reference/compiler-plans/scenarios.edn"})
-        self.assertTrue({"compiler_scenarios", "incremental_witnesses"} <= selected)
+        self.assertTrue({"compiler_scenarios", "incremental_witnesses", "provenance_witnesses"} <= selected)
 
     def test_real_batch_markers_and_status(self):
         cases = [Case("first", "batch", ":first-passed"), Case("second", "batch", ":second-passed")]

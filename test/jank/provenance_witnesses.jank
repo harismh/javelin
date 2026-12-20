@@ -1,0 +1,123 @@
+(ns provenance-witnesses
+  "Check symbolic witnesses independently of the compiler and the packed codec."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as p]
+            [javelin.query.provenance-storage :as storage]
+            [javelin.store :as store]))
+
+(def schema {:post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :post/owner {:db/valueType :db.type/ref}
+             :person/kind {:db/valueType :db.type/string}})
+(def fixture (edn/read-string (slurp "test/reference/compiler-plans/scenarios.edn")))
+(def facts (mapv #(vec (rest %)) (:initial fixture)))
+(def tokens (zipmap facts (range (count facts))))
+(assert (= [[1 :person/kind "x"] [2 :person/kind "y"]
+            [10 :post/owner 1] [11 :post/owner 2]
+            [10 :post/tag "x"] [10 :post/tag "y"] [11 :post/tag "x"]] facts))
+
+;; Each vector lists the input tokens in one proof, with repetition.
+;; The category arm reads the same owner link inside and outside the union.
+(def proofs {[10 "x"] [[2 4] [0 2 2]]
+             [10 "y"] [[2 5]]
+             [11 "x"] [[3 6]]
+             [11 "y"] [[1 3 3]]})
+
+(defn present? [mask i] (pos? (bit-and mask (bit-shift-left 1 i))))
+
+(defn expected [mask]
+  (reduce-kv
+    (fn [acc row terms]
+      (let [valid (filterv (fn [term] (every? #(present? mask %) term)) terms)]
+        (if (seq valid) (assoc acc row (frequencies valid)) acc)))
+    {} proofs))
+
+;; Expand only these tiny test expressions. Comparing multisets catches
+;; duplicated alternatives and missing factors even when all inputs are true.
+(defn expand [[op & args]]
+  (case op
+    :one [[]]
+    :fact (let [i (get tokens (first args))]
+            (assert (some? i))
+            [[i]])
+    :plus (reduce into [] (map expand args))
+    :times (reduce (fn [left right]
+                     (vec (for [x left y right] (vec (sort (into x y))))))
+                   [[]] (map expand args))))
+
+(defn verify-proofs! [want roots]
+  (let [per-post (reduce-kv (fn [m row terms] (assoc-in m [(first row) row] terms)) {} want)]
+    (assert (= (set (keys per-post)) (set (keys roots))))
+    (doseq [[post entries] roots]
+      (assert (= (get per-post post)
+                 (reduce-kv (fn [m row expr] (assoc m row (frequencies (expand expr))))
+                            {} entries))))))
+
+(defn check-revision! [plan db mask states]
+  (let [want (expected mask)
+        rows (set (keys want))
+        support (reduce-kv (fn [m k terms] (assoc m k (reduce + 0 (vals terms)))) {} want)
+        visible (p/evaluate plan db :boolean)
+        weighted (p/evaluate plan db :support)
+        symbolic (p/evaluate plan db :symbolic)]
+    (assert (= rows (d/q (:form fixture) db)
+               (:answer visible) (:answer weighted) (:answer symbolic)))
+    (assert (= support (:support weighted)))
+    (verify-proofs! want (:roots symbolic))
+    (doseq [state states]
+      (assert (= rows (:result state)))
+      (assert (= support (:support state)))
+      (verify-proofs! want (storage/contributions state)))))
+
+(defn transaction [before after]
+  (vec (for [i (range (count facts)) :when (not= (present? before i) (present? after i))]
+         (into [(if (present? after i) :db/add :db/retract)] (nth facts i)))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn (:initial fixture))
+  (let [db (d/db conn)
+        plan (p/compile-plan (:schema db) (:form fixture))
+        release (store/track-changes! conn)]
+    (try
+      (assert (some? plan))
+      (let [initial (mapv #(storage/prepare plan db {:representation %}) [:dag :packed])]
+        ;; One transaction can add and remove several facts. Include the
+        ;; completely empty revision and recheck the original after 127 edits.
+        (loop [mask 127 states initial]
+          (check-revision! plan (d/db conn) mask states)
+          (when (pos? mask)
+            (d/transact-ack! conn (transaction mask (dec mask)))
+            (let [next-db (d/db conn)]
+              (recur (dec mask) (mapv #(storage/advance % next-db) states)))))
+        (check-revision! plan db 127 initial))
+      (finally (release)))))
+
+;; Independent choices must stay factored. Expanding a pair at a time
+;; would store 400 fact occurrences to explain one visible film.
+(defn fact-count [[op & args]]
+  (case op
+    :fact 1
+    :one 0
+    (reduce + 0 (map fact-count args))))
+
+(let [many {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+      credits {:film/actor many :film/director many}
+      form '[:find ?film :where [?film :film/actor ?a] [?film :film/director ?d]]
+      by-actor '[:find (count ?film) . :with ?a
+                 :where [?film :film/actor ?a] [?film :film/director ?d]]]
+  (d/with-conn [conn (d/create-conn nil credits)]
+    (d/transact! conn [{:db/id 1 :film/actor (vec (range 20))
+                         :film/director (vec (range 100 110))}])
+    (let [db (d/db conn)
+          plan (p/compile-plan (:schema db) form)
+          count-plan (p/compile-plan (:schema db) by-actor)
+          films (storage/prepare plan db)
+          actors (storage/prepare count-plan db)]
+      (assert (= #{[1]} (d/q form db) (:result films)))
+      (assert (= {[1] 200} (:support films)))
+      (assert (= 30 (fact-count (get (storage/unpack films 1) [1]))))
+      (assert (= 20 (d/q by-actor db) (:result actors)))
+      (assert (= 20 (count (:support actors))))
+      (assert (every? #(= 10 %) (vals (:support actors)))))))
+
+(println :provenance-witnesses-passed)

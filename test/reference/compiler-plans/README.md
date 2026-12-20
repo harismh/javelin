@@ -146,12 +146,22 @@ queries verify the visible rows. A separate case changes the category
 of a shared owner. The visible answer stays the same after a rebuild,
 but the next tag removal depends on the new counts.
 
+The [provenance check](../../jank/provenance_witnesses.jank) compares
+the actual facts used in each derivation across all 128 subsets of
+the same fixture. It expands the small expressions and compares
+multisets of products. Using the owner link twice must leave two
+copies of its token in a product. Both the in-memory graph and the
+decoded packed form must agree with the independent model. A separate
+film example checks that 30 credits stay factored when they support
+200 actor and director pairs.
+
 From the repository root, use a writable scratch directory.
 
 ```sh
 work=$(mktemp -d)
 script/test-jank --focus compiler_scenarios
 script/test-jank --focus query_maintenance --focus incremental_witnesses
+script/test-jank --focus provenance --focus provenance_storage --focus provenance_witnesses
 script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
 script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
 
