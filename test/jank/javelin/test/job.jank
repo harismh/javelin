@@ -27,3 +27,27 @@
   (let [q1a (second (first (filter #(= 'q-1a (first %)) items)))]
     (same-rows! :nullable-all-null nullable-all-null (q q1a nullable-db)))
   (println "JANK-JOB-PASSED" (count items) "POPULATED-NONEMPTY" (count (filter seq (vals populated)))))
+
+(defn verify-witness! [q fixture-db schema items historical]
+  ;; Keep the original corpus and entity count unchanged. These separate
+  ;; witnesses make previously empty queries return rows.
+  (let [rows (edn/read-string (slurp "test/reference/job/witness-fixture.edn"))
+        {:keys [positive without-voice]}
+        (edn/read-string (slurp "test/reference/job/witness-answers.edn"))
+        forms (into {} items)
+        populated (fixture-db rows schema)
+        miss (fixture-db (mapv #(if (= 31 (:db/id %)) (dissoc % :cast-info/note) %) rows) schema)]
+    (assert (= 28 (count positive)))
+    (assert (every? (comp seq val) positive))
+    (assert (contains? without-voice 'q-10a))
+    (assert (empty? (get without-voice 'q-10a)))
+    (assert (= (get positive 'q-10b) (get without-voice 'q-10b)))
+    (let [families (set (keep (fn [[id result]]
+                                (when (seq result) (second (re-find #"^q-(\d+)" (str id)))))
+                              (concat historical positive)))]
+      (assert (= (set (map str (range 1 34))) families)))
+    (doseq [[phase db answers] [[:positive populated positive] [:without-voice miss without-voice]]
+            [id expected] answers]
+      (assert (contains? forms id))
+      (same-rows! [phase id] expected (q (get forms id) db)))
+    (println "JANK-JOB-WITNESSES-PASSED" (count positive))))

@@ -1,0 +1,41 @@
+Actual default --quick runtime output, cached AOT memory group:
+:jank-transaction-checks-passed
+:jank-index-build-passed
+JANK-QUERY-PASSED
+JANK-SEMIJOIN-PLAN-PASSED
+M50-COMPILED-COMPLETE
+
+Actual default --quick runtime output, cached scenario group:
+Compiler scenario coverage {:seed 1701, :cases 2, :families 16}
+:compiler-scenarios-passed
+
+Actual --focus query runtime output, cached AOT:
+JANK-QUERY-PASSED
+M50-COMPILED-COMPLETE
+
+Actual --focus compiler_scenarios --cases 10 runtime output, cached AOT:
+Compiler scenario coverage {:seed 1701, :cases 10, :families 64}
+:compiler-scenarios-passed
+
+Actual --focus compiler_scenarios --replay replay-check.edn runtime output, cached AOT:
+:compiler-scenarios-passed
+
+Actual --focus signed_bounds runtime output, cold AOT:
+:aot-signed-bounds-passed
+
+Earlier scenario build ran the two cases successfully but was not published
+because the cache key changed during compilation:
+Compiler scenario coverage {:seed 1701, :cases 2, :families 16}
+:compiler-scenarios-passed
+Build inputs changed during execution; rerun after edits finish.
+
+Historical direct JIT baseline, query cold and warm each:
+JANK-QUERY-PASSED
+
+Matched quick --jit --isolated (cold and warm both emitted all five check markers):
+:jank-transaction-checks-passed
+:jank-index-build-passed
+JANK-QUERY-PASSED
+JANK-SEMIJOIN-PLAN-PASSED
+Compiler scenario coverage {:seed 1701, :cases 2, :families 16}
+:compiler-scenarios-passed

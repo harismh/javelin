@@ -15,4 +15,4 @@ if [ ! -f "$include/dlmdb.h" ] || [ ! -f "$library" ]; then
 fi
 export XDG_CACHE_HOME=${JANK_CACHE_HOME:-"$build/cache"}
 exec "${JANK:-jank}" --module-path "$root/src${JANK_MODULE_PATH:+:$JANK_MODULE_PATH}" \
-  --target-dir "$build" -I "$include" -l "$library" "$@"
+  --target-dir "${JANK_TARGET_DIR:-$build}" -I "$include" -l "$library" "$@"

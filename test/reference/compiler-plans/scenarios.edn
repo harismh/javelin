@@ -1,0 +1,22 @@
+{:description "Overlapping union witnesses disappear independently"
+ :form [:find ?p ?label
+        :where [?p :post/owner ?owner]
+               (or-join [?p ?label]
+                 [?p :post/tag ?label]
+                 (and [?p :post/owner ?who] [?who :person/kind ?label]))]
+ :initial [[:db/add 1 :person/kind "x"]
+           [:db/add 2 :person/kind "y"]
+           [:db/add 10 :post/owner 1]
+           [:db/add 11 :post/owner 2]
+           [:db/add 10 :post/tag "x"]
+           [:db/add 10 :post/tag "y"]
+           [:db/add 11 :post/tag "x"]]
+ :expected [[10 "x"] [10 "y"] [11 "x"] [11 "y"]]
+ :steps [{:edit [:db/retract 10 :post/tag "x"]
+          :expected [[10 "x"] [10 "y"] [11 "x"] [11 "y"]]}
+         {:edit [:db/add 1 :person/kind "z"]
+          :expected [[10 "y"] [10 "z"] [11 "x"] [11 "y"]]}
+         {:edit [:db/retract 11 :post/tag "x"]
+          :expected [[10 "y"] [10 "z"] [11 "y"]]}
+         {:edit [:db/retract 10 :post/tag "y"]
+          :expected [[10 "z"] [11 "y"]]}]}

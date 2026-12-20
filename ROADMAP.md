@@ -111,6 +111,7 @@ M46 [checks mixed workloads during compaction](#m46-mixed-transactional-and-anal
 M47 [authorizes reads within one tenant store](#m47-authorized-reads).
 M48 [filters snapshots and live connections](#m48-filtered-databases).
 M49 [shares the work of filtering a database](#m49-policy-construction-and-reuse).
+M50 [checks compiler changes across revisions](#m50-check-compiler-changes-across-revisions).
 
 ## M0 Measure contention
 
@@ -1191,6 +1192,30 @@ permissions took 0.78 ms. The next lookup after one visible edit took
 70 ms. The [M49 study](benchmarks/authorization/M49/README.md) also
 tests eviction, revocation and rules that need additional joins.
 See [ADR-0061](doc/adr/0061-policy-reuse.md) for the reuse criteria.
+
+## M50 Check compiler changes across revisions
+
+Two posts have three tags between them. A query that counts posts
+returns two. Add `:with ?tag` to count each post and tag together and
+the answer becomes three. Retract one tag and the same prepared query
+must return two for the new revision and three for the original.
+
+The [generated scenarios](test/reference/compiler-plans/README.md)
+compare direct and prepared execution with an independent model after
+each edit. Sixteen combinations cover every pair of filters, branches
+and result shapes. The extended run checks all 64 combinations.
+The [runner](examples/jank/README.md#tests) separates a quick local
+check from the full regression suite and the larger generated run.
+
+The [small JOB fixtures](test/reference/job/README.md) now produce
+at least one nonempty result in **all 33 query families**, up from 11.
+The original 113 queries still run on the original data. A second
+fixture adds positive answers for 28 more queries and tests how
+removing a single cast note changes the results.
+
+See [ADR-0062](doc/adr/0062-compiler-test-feedback.md) for the checks
+and the [runner measurements](benchmarks/testing/M50/README.md) for
+the cost of compiling and rerunning them.
 
 ## How to evaluate a change
 

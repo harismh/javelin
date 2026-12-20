@@ -78,6 +78,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M47 | [0059 · Authorize reads before query execution](0059-authorized-reads.md) | 0003, 0010–0012, 0016, 0019 |
 | M48 | [0060 · Filter snapshots and live connections](0060-filtered-databases.md) | 0003, 0006, 0010, 0011, 0059 |
 | M49 | [0061 · Share the work of filtering a database](0061-policy-reuse.md) | 0003, 0006, 0059, 0060 |
+| M50 | [0062 · Check compiled queries across revisions](0062-compiler-test-feedback.md) | 0003, 0029, 0040 |
 
 ## Reviewing a proposal
 

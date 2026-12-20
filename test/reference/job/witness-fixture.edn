@@ -1,0 +1,115 @@
+;; Separate from the historical 74-entity fixture. Two movies exercise
+;; overlapping predicates and joins. The third supplies the Fox case.
+[{:db/id 1 :company-name/country-code "[us]" :company-name/name "US Studio"}
+ {:db/id 2 :company-name/country-code "[ru]" :company-name/name "Russian Studio"}
+ {:db/id 3 :company-name/country-code "[de]" :company-name/name "20th Century Fox Witness"}
+ {:db/id 4 :company-type/kind "production companies"}
+ {:db/id 5 :company-type/kind "distributors"}
+ {:db/id 6 :role-type/role "actor"}
+ {:db/id 7 :role-type/role "actress"}
+ {:db/id 8 :kind-type/kind "movie"}
+ {:db/id 9 :info-type/info "genres"}
+ {:db/id 10 :info-type/info "rating"}
+ {:db/id 11 :info-type/info "release dates"}
+ {:db/id 12 :info-type/info "budget"}
+ {:db/id 13 :info-type/info "bottom 10 rank"}
+ {:db/id 14 :info-type/info "votes"}
+ {:db/id 15 :info-type/info "countries"}
+ {:db/id 16 :keyword/keyword "murder"}
+ {:db/id 17 :keyword/keyword "sequel"}
+ {:db/id 18 :keyword/keyword "hero"}
+ {:db/id 19 :link-type/link "sequel"}
+ {:db/id 20 :char-name/name "Witness Hero"}
+ {:db/id 21 :name/name "Tim Witness" :name/gender "m"}
+ {:db/id 22 :name/name "Angela Witness" :name/gender "f"}
+ {:db/id 23 :aka-name/person 22 :aka-name/name "Angela"}
+ {:db/id 24 :title/title "Birdemic Witness" :title/production-year 2012 :title/kind 8}
+ {:db/id 25 :title/title "Earlier Witness" :title/production-year 2007 :title/kind 8}
+ {:db/id 26 :title/title "Fox Witness" :title/production-year 1998 :title/kind 8}
+ {:db/id 27 :movie-companies/movie 24 :movie-companies/company 1 :movie-companies/company-type 4
+  :movie-companies/note "(2001) (worldwide)"}
+ {:db/id 28 :movie-companies/movie 24 :movie-companies/company 2 :movie-companies/company-type 4}
+ {:db/id 29 :movie-companies/movie 25 :movie-companies/company 1 :movie-companies/company-type 4
+  :movie-companies/note "(worldwide)"}
+ {:db/id 30 :movie-companies/movie 26 :movie-companies/company 3 :movie-companies/company-type 5
+  :movie-companies/note "Fox production"}
+ {:db/id 31 :cast-info/movie 24 :cast-info/person 22 :cast-info/person-role 20
+  :cast-info/role 6 :cast-info/note "(voice) (uncredited)"}
+ {:db/id 32 :cast-info/movie 24 :cast-info/person 21 :cast-info/person-role 20
+  :cast-info/role 6 :cast-info/note "(producer)"}
+ {:db/id 33 :cast-info/movie 24 :cast-info/person 21 :cast-info/person-role 20
+  :cast-info/note "(writer)"}
+ {:db/id 34 :cast-info/movie 25 :cast-info/person 22 :cast-info/person-role 20
+  :cast-info/role 7 :cast-info/note "(voice)"}
+ {:db/id 35 :movie-info/movie 24 :movie-info/info-type 12 :movie-info/info "$100"}
+ {:db/id 36 :movie-info/movie 25 :movie-info/info-type 9 :movie-info/info "Drama"}
+ {:db/id 37 :movie-info/movie 24 :movie-info/info-type 9 :movie-info/info "Horror"}
+ {:db/id 38 :movie-info/movie 24 :movie-info/info-type 11 :movie-info/info "USA: 2001"
+  :movie-info/note "internet"}
+ {:db/id 39 :movie-info/movie 25 :movie-info/info-type 11 :movie-info/info "USA: 2007"}
+ {:db/id 40 :movie-info/movie 24 :movie-info/info-type 15 :movie-info/info "USA"}
+ {:db/id 41 :movie-info-idx/movie 24 :movie-info-idx/info-type 13 :movie-info-idx/info "1"}
+ {:db/id 42 :movie-info-idx/movie 24 :movie-info-idx/info-type 10 :movie-info-idx/info "8.1"}
+ {:db/id 43 :movie-info-idx/movie 25 :movie-info-idx/info-type 10 :movie-info-idx/info "8.2"}
+ {:db/id 44 :movie-keyword/movie 24 :movie-keyword/keyword 16}
+ {:db/id 45 :movie-keyword/movie 24 :movie-keyword/keyword 18}
+ {:db/id 46 :movie-keyword/movie 26 :movie-keyword/keyword 17}
+ {:db/id 47 :movie-link/movie 26 :movie-link/linked-movie 24 :movie-link/link-type 19}
+ {:db/id 48 :aka-title/movie 24}
+ {:db/id 49 :cast-info/movie 24 :cast-info/person 22 :cast-info/person-role 20
+  :cast-info/role 7 :cast-info/note "(voice)"}
+ {:db/id 50 :movie-info-idx/movie 24 :movie-info-idx/info-type 14 :movie-info-idx/info "100"}
+ {:db/id 51 :movie-info/movie 24 :movie-info/info-type 11 :movie-info/info "USA: 2011"}
+ ;; Additional witnesses for linked, complete-cast and keyword families.
+ {:db/id 52 :comp-cast-type/kind "cast"}
+ {:db/id 53 :comp-cast-type/kind "crew"}
+ {:db/id 54 :comp-cast-type/kind "complete"}
+ {:db/id 55 :comp-cast-type/kind "complete+verified"}
+ {:db/id 56 :char-name/name "Iron Man Tony Stark"}
+ {:db/id 57 :keyword/keyword "superhero"}
+ {:db/id 58 :keyword/keyword "marvel-cinematic-universe"}
+ {:db/id 59 :keyword/keyword "computer-animation"}
+ {:db/id 60 :name/name "Downey Robert" :name/gender "m"}
+ {:db/id 61 :cast-info/movie 24 :cast-info/person 60 :cast-info/person-role 56}
+ {:db/id 62 :complete-cast/movie 24 :complete-cast/subject 52 :complete-cast/status 55}
+ {:db/id 63 :movie-keyword/movie 24 :movie-keyword/keyword 17}
+ {:db/id 64 :movie-keyword/movie 24 :movie-keyword/keyword 57}
+ {:db/id 65 :movie-keyword/movie 24 :movie-keyword/keyword 58}
+ {:db/id 66 :movie-companies/movie 24 :movie-companies/company 1 :movie-companies/company-type 4
+  :movie-companies/note "(theatrical) (France)"}
+ {:db/id 67 :movie-info/movie 24 :movie-info/info-type 15 :movie-info/info "Germany"}
+ {:db/id 68 :company-name/country-code "[gb]" :company-name/name "Lionsgate Witness"}
+ {:db/id 69 :movie-companies/movie 24 :movie-companies/company 68 :movie-companies/company-type 4}
+ {:db/id 70 :title/title "Shrek 2" :title/production-year 2004 :title/kind 8}
+ {:db/id 71 :char-name/name "Queen"}
+ {:db/id 72 :info-type/info "trivia"}
+ {:db/id 73 :cast-info/movie 70 :cast-info/person 22 :cast-info/person-role 71
+  :cast-info/role 7 :cast-info/note "(voice)"}
+ {:db/id 74 :person-info/person 22 :person-info/info-type 72}
+ {:db/id 75 :movie-companies/movie 70 :movie-companies/company 1 :movie-companies/company-type 4}
+ {:db/id 76 :movie-info/movie 70 :movie-info/info-type 11 :movie-info/info "USA: 2007"}
+ {:db/id 77 :movie-keyword/movie 70 :movie-keyword/keyword 59}
+ {:db/id 78 :complete-cast/movie 70 :complete-cast/subject 52 :complete-cast/status 55}
+ {:db/id 79 :title/title "German Witness" :title/production-year 2012 :title/kind 8}
+ {:db/id 80 :movie-companies/movie 79 :movie-companies/company 2 :movie-companies/company-type 4
+  :movie-companies/note "(2001)"}
+ {:db/id 81 :movie-info/movie 79 :movie-info/info-type 15 :movie-info/info "Germany"}
+ {:db/id 82 :movie-info-idx/movie 79 :movie-info-idx/info-type 10 :movie-info-idx/info "6.0"}
+ {:db/id 83 :movie-keyword/movie 79 :movie-keyword/keyword 16}
+ {:db/id 84 :complete-cast/movie 79 :complete-cast/subject 53 :complete-cast/status 54}
+ {:db/id 85 :title/title "Warner Witness" :title/production-year 1998 :title/kind 8}
+ {:db/id 86 :company-name/country-code "[de]" :company-name/name "Warner Film"}
+ {:db/id 87 :movie-companies/movie 85 :movie-companies/company 86 :movie-companies/company-type 4}
+ {:db/id 88 :movie-keyword/movie 85 :movie-keyword/keyword 17}
+ {:db/id 89 :movie-link/movie 85 :movie-link/linked-movie 24 :movie-link/link-type 90}
+ {:db/id 90 :link-type/link "follows"}
+ {:db/id 91 :movie-info/movie 85 :movie-info/info-type 15 :movie-info/info "Germany"}
+ {:db/id 92 :complete-cast/movie 85 :complete-cast/subject 52 :complete-cast/status 54}
+ {:db/id 93 :kind-type/kind "tv series"}
+ {:db/id 94 :title/title "Series One" :title/production-year 2000 :title/kind 93}
+ {:db/id 95 :title/title "Series Two" :title/production-year 2007 :title/kind 93}
+ {:db/id 96 :movie-companies/movie 94 :movie-companies/company 1 :movie-companies/company-type 4}
+ {:db/id 97 :movie-companies/movie 95 :movie-companies/company 2 :movie-companies/company-type 4}
+ {:db/id 98 :movie-info-idx/movie 94 :movie-info-idx/info-type 10 :movie-info-idx/info "7.0"}
+ {:db/id 99 :movie-info-idx/movie 95 :movie-info-idx/info-type 10 :movie-info-idx/info "2.0"}
+ {:db/id 100 :movie-link/movie 94 :movie-link/linked-movie 95 :movie-link/link-type 19}]

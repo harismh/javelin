@@ -1,0 +1,13 @@
+{:format :compiler-scenarios/v1
+ :case {:seed 1701
+        :model {:people {1 {:kind "x" :active 1}}
+                :posts {10 {:owner 1 :score 4 :tags #{"x" "y"}}}}
+        :edits [[:db/retract 10 :post/tag "y"]]
+        :queries [{:id [:all :tag :projection]
+                   :filter :all :branch :tag :mode :projection :floor 0
+                   :form {:in [$ ?floor]
+                          :find [?p ?label ?score]
+                          :where [[?p :post/owner ?owner]
+                                  [?p :post/score ?score]
+                                  [(>= ?score ?floor)]
+                                  [?p :post/tag ?label]]}}]}}

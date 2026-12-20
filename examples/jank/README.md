@@ -783,14 +783,73 @@ Javelin does not use the USearch accelerator.
 ## Tests
 
 ```sh
-script/test-jank
+script/test-jank --quick
+script/test-jank --focus query
+script/test-jank --changed --base HEAD
+script/test-jank --full --jobs 2
 ```
+
+`--quick` executes the transaction, index-build, query and semijoin checks
+and the generated compiler scenarios (including their checked-in transition
+fixture). The first run compiles two AOT executables. Subsequent runs reuse
+those executables and run all selected assertions again. Engine and macro
+changes invalidate the compiled executable. The scenario executable also
+accepts a new seed or replay file without recompiling. `--jit` exercises the
+same quick selection through jank's JIT compiler. Cold compilation and any
+engine-source change can take minutes, so `--focus NAME --jit` is useful for
+a single check immediately after changing engine code. Use `--quick --watch`
+for repeated checks with the selected compiled inputs unchanged.
+
+`--full` is the default and runs the entire historical regression inventory,
+including all JIT compiler plan and execution checks, the expanded generated
+cases, on-disk fixtures and separate-process tests. Only reviewed,
+namespaced checks with no arguments or global overrides share a JIT process.
+`--isolated` runs these checks separately for diagnostics. The signed bounds
+check always uses an ahead-of-time build. Use `--jobs` to limit concurrent groups.
+The default is one worker.
+
+`--changed` follows source namespace dependencies from the chosen Git revision
+(`HEAD` by default) and includes staged, unstaged and untracked changes. It
+always selects the compiler plans, generated properties and scenarios,
+JIT/AOT kernel checks and other correctness sentinels. Removed modules,
+runner changes and unrecognized inputs select the full inventory. Core
+namespace edits can select most of the suite. Use
+`--list` with any selection to inspect its exact tests and process groupings.
+`--focus` selects one named test and can be repeated. `--watch` reruns the
+requested selection after source or test edits, checking the compilation
+cache again each time. Bare `--watch` uses quick mode.
+
+```sh
+script/test-jank --focus compiler_properties --seed 1701 --cases 6
+script/test-jank --stress --focus compiler_properties
+script/test-jank --focus compiler_scenarios --cases 10
+script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
+script/test-jank --focus compiler_properties --replay /path/to/failure.edn
+script/test-jank --stress --recovery-binary target/jank/recovery/recovery-driver
+```
+
+Stress mode runs the compiler properties on at least 100 disk seeds and the
+scenario generator on 10 full-cross seeds by default. A compiled recovery
+binary adds the abrupt process-exit driver. Build it with
+`script/build-jank-benchmark recovery`. Stress can be narrowed with `--focus`.
+The negative controls in [mutations.py](../../test/jank/mutations.py) exercise
+isolated copies of the source with deliberate faults.
+
+Logs, isolated compiler artifacts and failure replay files are recorded in
+`target/jank/testing` by default. Use `--build-root` for an independent cache
+and log tree. Successful temporary database stores are removed. Each test
+must emit its own success marker and pass the process exit check, even on an
+AOT cache hit. To check only the runner's scheduling, selection and cache
+contracts without starting jank, run
+`python3 -m unittest discover -s test/runner`.
+[Measured local runner timings](../../benchmarks/testing/M50/README.md)
+record cold and cached costs and the scope of the comparisons.
 
 The suite uses temporary stores and ephemeral loopback sockets. A C++17
 compiler builds the [reference importer](../../test/reference/columns/import.cpp)
 to check the column files byte for byte. The suite runs all 113 JOB queries
-on small [fixtures](../../test/reference/job/fixtures.edn) and compares the
-results with [saved JVM answers](../../test/reference/job/expected.edn).
+on small [fixtures](../../test/reference/job/README.md) and compares the
+results with saved Datalevin JVM answers.
 The default run needs neither a JVM nor an IMDb download.
 
 To regenerate those answers, point `--jvm-root` at a compiled Datalevin

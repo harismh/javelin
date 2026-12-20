@@ -15,6 +15,7 @@ cost separately.
 - [Analytics and graphs](#analytics-and-graphs) covers join counts, updates, graph traversals and disk spilling.
 - [Catalog search](#catalog-search) covers ingestion, text, documents, vector recall and reopening.
 - [Recovery and replication](#recovery-and-replication) covers backups, replay lag and compaction.
+- [Regression test timings](testing/M50/README.md) show how compilation and caching affect local test runs.
 
 The reports distinguish a process’s physical footprint from its resident
 memory. On macOS the footprint can exclude clean file-backed pages.

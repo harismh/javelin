@@ -119,3 +119,37 @@ Review the reason for each plan change and the accompanying execution and
 answer assertions. Apply the intended fixture edits explicitly and run
 `script/test-jank`. To try an alternate fixture without changing the
 repository, pass `--check /path/to/fixture.edn` after the scratch path.
+
+## Composed compiler scenarios
+
+[`compiler_scenarios.jank`](../../jank/compiler_scenarios.jank) runs a
+bounded grammar of score filters, correlated negation, tag and owner
+lookups, overlapping unions, projections and aggregates. The independent
+model uses maps and sets. The quick run covers every pair of filter,
+branch and output mode. A run of at least ten seeds covers the full
+cross-product. Variable renaming and independent lookup order vary with
+the seed. Each prepared query is reused across current, simulated and
+retained snapshots after individual edits.
+
+The checked-in [scenario](scenarios.edn) records each transition as
+overlapping witnesses disappear. A separate multivalue count detects
+loss of `:with`. The harness also checks a deliberately injected mismatch,
+shrinks it, saves and reloads the case, and verifies the clean replay.
+
+From the repository root, use a writable scratch directory.
+
+```sh
+work=$(mktemp -d)
+script/test-jank --focus compiler_scenarios
+script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
+script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
+
+# Direct invocation
+JANK_MODULE_PATH="$PWD/test/jank" script/jank run test/jank/compiler_scenarios.jank -- "$work"
+```
+
+Failures retain `initial.edn` and, when reproducible, `replay.edn` in a
+unique directory under the scratch root. The reducer preserves the
+failure signature and tries at most 24 reductions. The entrypoint rejects
+files from other suites. The generated model currently uses two entity
+types and one multivalued attribute.

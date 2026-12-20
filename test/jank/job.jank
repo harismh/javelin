@@ -23,4 +23,5 @@
       populated (fixture-db fixture schema)
       nullable (fixture-db nullable-fixture schema)]
   (assert (= 74 (count (:entities populated))))
-  (job/verify! query/q corpus blank populated nullable))
+  (job/verify! query/q corpus blank populated nullable)
+  (job/verify-witness! query/q fixture-db schema (:items corpus) (:populated corpus)))

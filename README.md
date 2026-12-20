@@ -519,7 +519,8 @@ service only on a trusted local machine.
   and text workloads.
 
 See the [roadmap](ROADMAP.md) and [architecture decisions](doc/adr/README.md)
-for design status. Run [`script/test-jank`](script/test-jank) for the
+for design status. Run [`script/test-jank --quick`](script/test-jank) for
+local checks or `script/test-jank --full` for the
 [regression suite](examples/jank/README.md#tests).
 
 ## Credits

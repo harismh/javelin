@@ -1,0 +1,362 @@
+(ns javelin.test.compiler-scenarios
+  (:include "filesystem" "cstdio")
+  (:require [clojure.walk :as walk]
+            [javelin.columns.io :as io]
+            [javelin.core :as d]
+            [javelin.edn :as edn]))
+
+;; A small query grammar. Each fragment contributes both clauses and an
+;; independent operation on ordinary model records. Only the model uses the
+;; latter; it never calls the query engine.
+(def schema
+  {:person/kind {:db/valueType :db.type/string}
+   :person/active {:db/valueType :db.type/long}
+   :post/owner {:db/valueType :db.type/ref}
+   :post/score {:db/valueType :db.type/long}
+   :post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})
+
+(defn draw-source [seed]
+  (let [n (volatile! (inc (mod seed 2147483646)))]
+    (fn [bound] (mod (vswap! n #(mod (* % 48271) 2147483647)) bound))))
+
+(def filters
+  [{:id :all :clauses []}
+   {:id :active :clauses '[[?owner :person/active 1]]}
+   {:id :not-blocked :clauses '[(not [?p :post/tag "z"])]}
+   {:id :not-inactive :clauses '[(not-join [?owner] [?owner :person/active 0])]}])
+
+(defn admitted? [filter-id post person]
+  (case filter-id
+    :all true
+    :active (= 1 (:active person))
+    :not-blocked (not (contains? (:tags post) "z"))
+    :not-inactive (not= 0 (:active person))))
+
+(def branches
+  [{:id :tag :clauses '[[?p :post/tag ?label]]}
+   {:id :kind :clauses '[[?owner :person/kind ?label]]}
+   {:id :union
+    :clauses '[(or-join [?p ?label]
+                [?p :post/tag ?label]
+                (and [?p :post/owner ?w] [?w :person/kind ?label]))]}
+   {:id :filtered-union
+    :clauses '[(or-join [?p ?label]
+                (and [?p :post/tag ?label] (not [?p :post/tag "z"]))
+                (and [?p :post/owner ?w] [?w :person/kind ?label]
+                     [?w :person/active 1]))]}])
+
+(defn labels-for [branch-id post person]
+  (case branch-id
+    :tag (:tags post)
+    :kind #{(:kind person)}
+    :union (conj (:tags post) (:kind person))
+    :filtered-union (into (if (contains? (:tags post) "z") #{} (:tags post))
+                          (if (= 1 (:active person)) #{(:kind person)} #{}))))
+
+(defn output-form [clauses mode]
+  (let [base {:in '[$ ?floor] :where (into '[[?p :post/owner ?owner]
+                                             [?p :post/score ?score]
+                                             [(>= ?score ?floor)]] clauses)}]
+    (case mode
+      :projection (assoc base :find '[?p ?label ?score])
+      :groups (assoc base :find '[?label (sum ?score) (count ?p)] :order-by '[?label])
+      :with (-> base
+                (update :where conj '[?p :post/tag ?tag])
+                (assoc :find '[?label (sum ?score) (count ?p)]
+                       :with '[?tag] :order-by '[?label]))
+      :count (assoc base :find '[(count ?p) .] :with '[?label]))))
+
+(defn expected-rows [model {:keys [filter branch mode floor]}]
+  (let [rows (for [[p post] (:posts model)
+                   :let [person (get-in model [:people (:owner post)])]
+                   :when (and (>= (:score post) floor) (admitted? filter post person))
+                   label (labels-for branch post person)]
+               [p label (:score post) (:tags post)])]
+    (case mode
+      :projection (set (map #(subvec (vec %) 0 3) rows))
+      :count (let [n (count (set (map #(subvec (vec %) 0 2) rows)))]
+               (when (pos? n) n))
+      (:groups :with)
+      (->> (set (if (= mode :with)
+                  (for [[p label score tags] rows tag tags] [label score p tag])
+                  (for [[p label score _] rows] [label score p])))
+           (group-by first)
+           (map (fn [[label xs]] [label (reduce + 0 (map second xs)) (count xs)]))
+           sort vec))))
+
+(defn make-model [seed]
+  (let [draw (draw-source seed)
+        people (into {} (for [i (range 1 5)]
+                          [i {:kind (nth ["x" "y" "A"] (draw 3))
+                              :active (draw 2)}]))
+        posts (into {} (for [i (range 10 18)]
+                        [i {:owner (inc (draw 4)) :score (- (draw 9) 3)
+                            :tags (into #{} (repeatedly (inc (draw 3))
+                                                       #(nth ["x" "y" "z"] (draw 3))))}]))]
+    {:people people :posts posts}))
+
+(defn model-change [model [op e a v]]
+  (case a
+    :post/tag (update-in model [:posts e :tags] (if (= op :db/add) conj disj) v)
+    :post/score (assoc-in model [:posts e :score] v)
+    :person/kind (assoc-in model [:people e :kind] v)
+    :person/active (assoc-in model [:people e :active] v)
+    :post/owner (assoc-in model [:posts e :owner] v)))
+
+(defn model-tx [model]
+  (vec (concat
+    (for [[e {:keys [kind active]}] (:people model)
+          [a v] [[:person/kind kind] [:person/active active]]]
+      [:db/add e a v])
+    (for [[e {:keys [owner score tags]}] (:posts model)
+          [a v] (concat [[:post/owner owner] [:post/score score]]
+                         (map #(vector :post/tag %) tags))]
+      [:db/add e a v]))))
+
+(defn history [seed model]
+  (let [draw (draw-source (+ seed 71))
+        p (+ 10 (draw 8)) owner (inc (draw 4))
+        tag (first (sort (get-in model [:posts p :tags])))]
+    [[:db/retract p :post/tag tag]
+     [:db/add p :post/score (- (draw 9) 3)]
+     [:db/add p :post/owner owner]
+     [:db/add owner :person/kind (nth ["x" "y" "A"] (draw 3))]
+     [:db/add owner :person/active (- 1 (get-in model [:people owner :active]))]
+     [:db/add p :post/tag "z"]]))
+
+(defn rename-form [form seed]
+  (let [draw (draw-source seed)
+        vars (volatile! #{})]
+    (walk/postwalk (fn [x] (when (and (symbol? x) (= \? (first (name x))))
+                            (vswap! vars conj x)) x) form)
+    (let [names (mapv second (sort-by first (mapv (fn [i v] [[(draw 100000) i] v]) (range) (sort-by str @vars))))
+          renames (into {} (map (fn [v n] [v (symbol (str "?v" n))]) names (range)))]
+      (walk/postwalk #(get renames % %) form))))
+
+(def ^:dynamic *full-cross* false)
+
+(defn specs [seed]
+  (vec (for [[fi f] (map-indexed vector filters)
+             [bi b] (map-indexed vector branches)
+             mode (if *full-cross* [:projection :groups :with :count]
+                    [(nth [:projection :groups :with :count] (mod (+ fi bi) 4))])
+             :let [id [(:id f) (:id b) mode]
+                   form (output-form (:clauses b) mode)
+                   ;; Owner and score lookups are independent. Keep the
+                   ;; comparison and branch after their required bindings.
+                   form (assoc form :where
+                          (let [[owner score predicate & tail] (:where form)
+                                tail (into (:clauses f) tail)]
+                            (into (if (odd? seed) [score owner predicate] [owner score predicate])
+                                  tail)))
+                   form (rename-form form seed)]]
+         {:id id :filter (:id f) :branch (:id b) :mode mode
+          :floor (- (mod seed 5) 2) :form form})))
+
+(def ^:dynamic *inject-failure* false)
+
+(defn check-answer! [scenario phase path spec model result]
+  (let [expected (expected-rows model spec)
+        actual (if (and *inject-failure* (= phase :initial) (= path :prepared)) nil result)]
+    (when-not (= expected actual)
+      (throw (ex-info "Compiler scenario mismatch"
+               {:scenario scenario :phase phase :path path :query (:id spec)
+                :expected expected :actual actual :form (:form spec) :args [(:floor spec)]})))))
+
+(defn check-state! [scenario phase db model prepared]
+  (doseq [[spec operation] prepared]
+    (let [args [(:floor spec)]]
+      (check-answer! scenario phase :prepared spec model (d/execute-prepared operation db args))
+      (check-answer! scenario phase :direct spec model (apply d/q (:form spec) db args)))))
+
+(defn run-case! [{:keys [seed model edits queries]}]
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (d/transact! conn (model-tx model))
+    (let [old (d/db conn)
+          prepared (mapv (fn [spec] [spec (d/prepare-q old (:form spec))]) queries)]
+      (check-state! seed :initial old model prepared)
+      (loop [rest-edits edits current model held []]
+        (if-let [edit (first rest-edits)]
+          (let [previous (d/db conn)
+                simulated (d/db-with previous [edit])
+                next-model (model-change current edit)]
+            (check-state! seed :simulated simulated next-model prepared)
+            (d/transact! conn [edit])
+            (check-state! seed :current (d/db conn) next-model prepared)
+            (check-state! seed :retained previous current prepared)
+            (recur (next rest-edits) next-model (conj held [previous current])))
+          (do
+            (check-state! seed :original old model prepared)
+            (doseq [[snapshot prior] held]
+              (check-state! seed :held snapshot prior prepared))))))))
+
+(defn make-case [seed]
+  (let [model (make-model seed)]
+    {:seed seed :model model :edits (history seed model) :queries (specs seed)}))
+
+(defn save-failure! [directory name sample failure]
+  (let [path (str directory "/" name ".edn")
+        file (io/open-file path "wbx")
+        data (cpp/cast cpp/jtl.immutable_string (edn/encode {:format :compiler-scenarios/v1 :case sample :failure failure}))]
+    (try
+      (io/check (cpp/== (.size data) (cpp/fwrite (.data data) 1 (.size data)
+                                                (cpp/unbox (:* FILE) file)))
+                "Cannot save compiler scenario failure" {})
+      (finally (io/close-file file)))
+    path))
+
+(defn failure-of [sample]
+  (try (run-case! sample) nil
+       (catch cpp/jank.runtime.object_ref e
+         {:message (try (ex-message e) (catch cpp/jank.runtime.object_ref _ nil))
+          :data (try (ex-data e) (catch cpp/jank.runtime.object_ref _ nil))})))
+
+(defn failure-signature [failure]
+  (when failure
+    [(:message failure) (select-keys (:data failure) [:scenario :phase :path :query])]))
+
+(defn smaller-cases [sample]
+  (let [edits (:edits sample)]
+    (concat
+      (for [q (:queries sample)]
+        (assoc sample :queries [q]))
+      (for [i (range (count edits))]
+        (assoc sample :edits (into (subvec edits 0 i) (subvec edits (inc i)))))
+      (for [p (keys (get-in sample [:model :posts]))]
+        (-> sample
+            (update-in [:model :posts] dissoc p)
+            (update :edits #(filterv (fn [[_ e]] (not= e p)) %)))))))
+
+(defn shrink-failure [sample failure]
+  (let [query-id (get-in failure [:data :query])
+        isolated (when query-id
+                   (update sample :queries #(filterv (fn [q] (= query-id (:id q))) %)))
+        signature (failure-signature failure)
+        sample (if (and isolated (seq (:queries isolated))
+                        (= signature (failure-signature (failure-of isolated))))
+                 isolated sample)
+        attempts (volatile! 0)]
+    (loop [current sample]
+      (if (>= @attempts 24)
+        current
+        (if-let [next (some (fn [candidate]
+                              (when (< @attempts 24)
+                                (vswap! attempts inc)
+                                (when (= signature (failure-signature (failure-of candidate)))
+                                  candidate)))
+                            (remove #(= current %) (smaller-cases current)))]
+          (recur next)
+          current)))))
+
+(defn run-sample! [root sample]
+  (when-let [failure (failure-of sample)]
+    (let [dir (io/create-staging! (str root "/compiler-scenario-failure"))
+          initial (save-failure! dir "initial" sample failure)
+          small (if (get-in failure [:data :query]) (shrink-failure sample failure) sample)
+          reproduced (failure-of small)
+          replay (if (= (failure-signature failure) (failure-signature reproduced))
+                   (save-failure! dir "replay" small reproduced)
+                   initial)]
+      (println "Compiler scenario failure" {:initial initial :replay replay :failure failure})
+      (throw (ex-info "Compiler scenario failed" {:initial initial :replay replay :failure failure})))))
+
+(defn with-multivalue! []
+  ;; A lost :with would count two posts instead of three (post, tag) pairs.
+  (let [form '[:find (count ?p) . :with ?tag :where [?p :post/tag ?tag]]]
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (d/transact! conn [[:db/add 10 :post/tag "x"] [:db/add 10 :post/tag "y"]
+                         [:db/add 11 :post/tag "x"]])
+      (let [old (d/db conn) prepared (d/prepare-q old form)]
+        (doseq [[phase db expected] [[:initial old 3]
+                                      [:simulated (d/db-with old [[:db/retract 10 :post/tag "y"]]) 2]]]
+          (let [actual (d/execute-prepared prepared db [])]
+            (when-not (= expected actual)
+              (throw (ex-info "Multivalue with scenario failed"
+                              {:scenario :with-multivalue :phase phase :expected expected :actual actual})))))
+        (d/transact! conn [[:db/retract 10 :post/tag "y"]])
+        (assert (= 2 (d/execute-prepared prepared (d/db conn) [])))
+        (assert (= 3 (d/execute-prepared prepared old [])))))))
+
+(defn golden-union! []
+  (let [{:keys [form initial expected steps]}
+        (edn/read-string (slurp "test/reference/compiler-plans/scenarios.edn"))]
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (d/transact! conn initial)
+      (let [original (d/db conn) operation (d/prepare-q original form)
+            verify (fn [phase db rows]
+                     (doseq [actual [(d/q form db) (d/execute-prepared operation db [])]]
+                       (when-not (= (set rows) actual)
+                         (throw (ex-info "Golden union scenario failed"
+                                  {:scenario :golden-union :phase phase
+                                   :expected rows :actual actual})))))]
+        (verify :initial original expected)
+        (loop [remaining steps previous-rows expected]
+          (when-let [{:keys [edit expected]} (first remaining)]
+            (let [previous (d/db conn)]
+              (verify :simulated (d/db-with previous [edit]) expected)
+              (d/transact! conn [edit])
+              (verify :current (d/db conn) expected)
+              (verify :retained previous previous-rows)
+              (recur (next remaining) expected))))
+        (verify :original original expected)))))
+
+(defn replay-sample [path]
+  (let [{:keys [format case]} (edn/read-string (slurp path))]
+    (when-not (and (= format :compiler-scenarios/v1)
+                   (map? (:model case)) (map? (:people (:model case)))
+                   (map? (:posts (:model case))) (vector? (:edits case))
+                   (vector? (:queries case)) (seq (:queries case))
+                   (every? #(and (some? (:id %)) (some? (:form %))
+                                 (contains? #{:projection :groups :with :count} (:mode %)))
+                           (:queries case)))
+      (throw (ex-info "Invalid compiler scenario replay" {:path path})))
+    case))
+
+(defn self-check! [root]
+  (let [model {:people {1 {:kind "x" :active 1}}
+               :posts {10 {:owner 1 :score 4 :tags #{"x" "y"}}
+                       11 {:owner 1 :score 2 :tags #{"x"}}}}
+        queries (filterv #(and (= :all (:filter %)) (= :tag (:branch %)))
+                         (binding [*full-cross* true] (specs 1701)))
+        sample {:seed 1701 :model model :edits [] :queries queries}]
+    (assert (= 4 (count queries)))
+    (doseq [q queries]
+      (let [answer (expected-rows model q)]
+        (assert (if (= :count (:mode q)) (some? answer) (seq answer)))))
+    (let [dir (io/create-staging! (str root "/scenario-self-check"))]
+      (try
+        (let [failure (binding [*inject-failure* true] (failure-of sample))
+              _ (assert (= :prepared (get-in failure [:data :path])))
+              small (binding [*inject-failure* true] (shrink-failure sample failure))
+              _ (assert (= 1 (count (:queries small))))
+              path (save-failure! dir "replay" small failure)
+              restored (replay-sample path)
+              replayed (binding [*inject-failure* true] (failure-of restored))]
+          (assert (= small restored))
+          (assert (= (failure-signature failure) (failure-signature replayed)))
+          (assert (nil? (failure-of restored))))
+        (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path dir)))))))
+
+(defn main! [[root mode count-text]]
+  (assert root)
+  (with-multivalue!)
+  (golden-union!)
+  (self-check! root)
+  (if (contains? #{"replay" "--replay"} mode)
+    (run-case! (replay-sample count-text))
+    (let [seed (if mode (parse-long mode) 1701)
+          n (if count-text (parse-long count-text) 2)
+          coverage (atom #{})]
+      (assert (and (some? seed) (some? n) (pos? n)))
+      (doseq [s (range seed (+ seed n))]
+        (let [sample (binding [*full-cross* (>= n 10)] (make-case s))]
+          (doseq [q (:queries sample)] (swap! coverage conj (:id q)))
+          (run-sample! root sample)))
+      (let [pairs (fn [select] (set (map select @coverage)))]
+        (doseq [select [(fn [[f b _]] [f b]) (fn [[f _ m]] [f m]) (fn [[_ b m]] [b m])]]
+          (assert (= 16 (count (pairs select))))))
+      (assert (= (if (>= n 10) 64 16) (count @coverage)))
+      (println "Compiler scenario coverage" {:seed seed :cases n :families (count @coverage)})))
+  (println :compiler-scenarios-passed))
+
+(defn -main [& args] (main! args))
