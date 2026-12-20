@@ -1,0 +1,56 @@
+(ns subscription-rebuild-pull
+  "Compare repeated nested lookups with ordinary pull across several revisions."
+  (:require [javelin.core :as d]
+            [javelin.subscription :as subscription]))
+
+(def schema
+  {:track/composer {:db/valueType :db.type/ref}
+   :track/producer {:db/valueType :db.type/ref}
+   :track/plays {:db/valueType :db.type/long}
+   :person/name {:db/valueType :db.type/string}
+   :person/alias {:db/valueType :db.type/string}})
+(def credits
+  '[:find ?track (pull ?track [{:track/composer [:person/name]}
+                               {:track/producer [:person/alias {:track/_producer [:db/id]}]}])
+    :where [?track :track/composer ?artist]
+    :order-by [?track]])
+
+;; Each person appears in both roles and on two nonadjacent tracks.
+;; Reaching the same ID through different selectors must give different maps.
+(def artists (range 1 266))
+(def rows
+  (vec (concat (for [id artists] {:db/id id :person/name (str "Artist " id)})
+               (for [offset [1000 2000] id artists]
+                 {:db/id (+ offset id) :track/composer id :track/producer id}))))
+
+(defn refresh! [conn sub txs reason]
+  (let [old @sub from (:revision (d/db conn))]
+    (doseq [tx txs] (d/transact! conn tx))
+    (let [db (d/db conn) answer (d/q credits db)]
+      (assert (= old @sub))
+      (assert (= {:from from :to (:revision db) :changed? (not= old answer) :result answer}
+                 (d/refresh! sub)))
+      (assert (= answer @sub))
+      (assert (= reason (:reason (subscription/status sub)))))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn rows)
+  (let [before (d/db conn) sub (d/subscribe credits conn) initial @sub]
+    (try
+      (assert (= initial (d/q credits before)))
+      (assert (= [1001 {:track/composer {:person/name "Artist 1"}
+                        :track/producer {:track/_producer [{:db/id 1001} {:db/id 2001}]}}]
+                 (first initial)))
+      (refresh! conn sub [(mapv #(vector :db/add % :person/alias (str "Alias " %)) artists)] :dense)
+      ;; The first transaction changes both forward and reverse projections.
+      (refresh! conn sub (into [[[:db/add 1001 :track/producer 2]
+                                 [:db/retract 1 :person/name "Artist 1"]]]
+                               (map (fn [i] [[:db/add 1001 :track/plays i]]) (range 32)))
+                :coverage)
+      (assert (nil? (get-in @sub [0 1 :track/composer])))
+      (refresh! conn sub [[[:db/add 1 :person/name "Restored"]
+                           [:db/retract 2 :person/alias "Alias 2"]]] :sparse)
+      (finally (d/close sub)))
+    (assert (= initial (d/q credits before)))))
+
+(println :subscription-rebuild-pull-passed)

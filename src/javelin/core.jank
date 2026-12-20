@@ -589,7 +589,11 @@
    up explicitly and close it to release retained state."
   [form conn & inputs]
   (subscription/subscribe conn form inputs (fn [db] (apply q form db inputs))
-                          (fn [db pattern id] (pull db pattern id))))
+                          (fn [db pattern id] (pull db pattern id))
+                          (fn [db pattern]
+                            (let [project (pull-engine/prepare-projector (:schema db) (partial entity db)
+                                            (fn [a target] (map first (triples db nil a target))) pattern)]
+                              (fn [id] (project (entid db id)))))))
 
 (defn refresh!
   "Catch a subscription up to the latest committed snapshot."

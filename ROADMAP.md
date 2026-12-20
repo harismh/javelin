@@ -126,6 +126,7 @@ M61 [limits memory use during packed comparisons](#m61-limit-memory-use-during-p
 M62 [refreshes a subscribed query on demand](#m62-pull-based-subscriptions) across committed revisions.
 M63 [updates nested pull results](#m63-incremental-pull-projections) when a related entity changes.
 M64 [rebuilds subscription state in one pass](#m64-rebuild-subscription-state-in-one-pass) over the matches of each eligible branch.
+M65 [uses indexed joins during rebuilds](#m65-indexed-joins-for-subscription-rebuilds) and collects the rows that enter or leave a result.
 
 ## M0 Measure contention
 
@@ -1436,6 +1437,21 @@ reader can publish a complete immutable answer. The
 distinctness rules. The [measurements](benchmarks/subscriptions/M64/README.md)
 include the next small edit, the cost of writes and the memory left
 after closing readers.
+
+## M65 Indexed joins for subscription rebuilds
+
+When an edit changes most rows or a subscriber falls behind, the
+reader may have to rebuild its answer. In the 8,192-post
+[M64 workload](benchmarks/subscriptions/M64/README.md), these rebuilds
+accounted for 97.8% of the time spent refreshing four subscriptions.
+
+Use the planner’s lookup order to read the snapshot’s entity and value
+indexes directly. Count every match, including matches that support the
+same row. Compare the new answer with that reader’s last answer to
+report which rows appeared or disappeared. The
+[decision record](doc/adr/0078-subscription-probes.md) describes when
+the indexes suffice. The [measurements](benchmarks/subscriptions/M65/README.md)
+cover setup, refreshes, writes and memory.
 
 ## How to evaluate a change
 

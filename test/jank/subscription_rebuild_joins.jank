@@ -1,0 +1,84 @@
+(ns subscription-rebuild-joins
+  "Check complete support and visible changes when the same join starts at different attributes."
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.subscription :as subscription]))
+
+(def many {:db/cardinality :db.cardinality/many})
+(def schema
+  {:track/artists (assoc many :db/valueType :db.type/ref)
+   :track/genres (assoc many :db/valueType :db.type/string)
+   :artist/genres (assoc many :db/valueType :db.type/string)
+   :artist/archived {:db/valueType :db.type/boolean}
+   :track/plays {:db/valueType :db.type/long}})
+
+;; Two artists may support the same track/genre. The shared genre variable
+;; filters each pair, and false must survive both lookup and projection.
+(def patterns '[[?track :track/artists ?artist]
+                [?track :track/genres ?genre]
+                [?artist :artist/genres ?genre]
+                [?artist :artist/archived ?archived]])
+(def form {:find '[?track ?genre ?archived] :in '[$ ?archived] :where patterns})
+(def tracks {10 [#{1 2} #{"jazz" "folk"}] 11 [#{1 3} #{"jazz"}]
+             12 [#{2 3} #{"folk"}] 13 [#{3} #{"rock"}]})
+(def genres {1 #{"jazz" "folk"} 2 #{"jazz"} 3 #{"folk" "rock"}})
+
+(defn matches [archived flag]
+  (frequencies
+    (for [[track [artists tags]] tracks artist artists
+          :when (= flag (contains? archived artist))
+          tag (get genres artist) :when (contains? tags tag)]
+      [track tag flag])))
+
+(defn check-orders! [db archived]
+  (doseq [order [[0 1 2 3] [3 2 1 0] [2 0 3 1] [1 0 3 2]]
+          flag [false true]]
+    (let [q (assoc form :where (mapv #(nth patterns %) order))
+          counts (matches archived flag)
+          state (maintenance/prepare db q [flag])
+          by-root (reduce-kv (fn [out k n] (assoc-in out [(first k) k] n)) {} counts)]
+      (assert (= counts (:support state)) {:order order :flag flag})
+      (assert (= by-root (:by-root state)))
+      (assert (= (set (keys counts)) (:result state) (d/q q db flag))))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn
+    (vec (concat (for [[a tags] genres]
+                   {:db/id a :artist/genres (vec tags) :artist/archived false})
+                 (for [[t [artists tags]] tracks]
+                   {:db/id t :track/artists (vec artists) :track/genres (vec tags)}))))
+  (let [initial (d/db conn)
+        sub (d/subscribe form conn false)
+        saved @sub]
+    (try
+      (check-orders! initial #{})
+      ;; The input unifier can eliminate a row before the first index lookup.
+      (let [q (assoc form :in '[$ ?archived ?archived])]
+        (doseq [inputs [[false false] [true false] [nil nil]]]
+          (let [expected (if (= inputs [false false]) saved #{})]
+            (assert (= expected (apply d/q q initial inputs)
+                       (:result (maintenance/prepare initial q inputs)))))))
+      (loop [prior #{} intervals [[#{2} 32] [#{1 2} 0] [#{3} 0] [#{} 32]]]
+        (when-let [[archived noise] (first intervals)]
+          (let [before (set (keys (matches prior false)))
+                after (set (keys (matches archived false)))
+                from (:revision (d/db conn))]
+            (d/transact! conn (vec (for [a (keys genres)
+                                        :when (not= (contains? prior a) (contains? archived a))]
+                                    [:db/add a :artist/archived (contains? archived a)])))
+            (dotimes [i noise] (d/transact! conn [[:db/add 10 :track/plays i]]))
+            (let [db (d/db conn)]
+              (assert (= before @sub))
+              (assert (= {:from from :to (:revision db) :changed? (not= before after)
+                          :result after :added (set/difference after before)
+                          :removed (set/difference before after)}
+                         (d/refresh! sub)))
+              (when (pos? noise) (assert (= :coverage (:reason (subscription/status sub)))))
+              (assert (= after @sub (d/q form db false)))
+              (check-orders! db archived))
+            (recur archived (next intervals)))))
+      (finally (d/close sub)))
+    (assert (= saved (d/q form initial false) (set (keys (matches #{} false)))))))
+
+(println :subscription-rebuild-joins-passed)

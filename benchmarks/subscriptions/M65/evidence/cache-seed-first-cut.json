@@ -1,0 +1,330 @@
+{
+  "changed": [
+    "javelin.query",
+    "javelin.query.maintenance",
+    "javelin.subscription"
+  ],
+  "invalidated": [
+    "javelin.auth",
+    "javelin.auth.projection",
+    "javelin.checkpoint",
+    "javelin.core",
+    "javelin.filter.policy",
+    "javelin.query",
+    "javelin.query.aggregate",
+    "javelin.query.candidate-relation",
+    "javelin.query.cyclic",
+    "javelin.query.filtered-sum",
+    "javelin.query.forward-gather",
+    "javelin.query.fused-aggregate",
+    "javelin.query.fused-projection",
+    "javelin.query.fused-rows",
+    "javelin.query.fusion",
+    "javelin.query.group-count",
+    "javelin.query.group-plan",
+    "javelin.query.hybrid",
+    "javelin.query.maintenance",
+    "javelin.query.pipeline",
+    "javelin.query.planner",
+    "javelin.query.project-rows",
+    "javelin.query.projection",
+    "javelin.query.provenance",
+    "javelin.query.provenance-aggregate",
+    "javelin.query.provenance-diff",
+    "javelin.query.provenance-native",
+    "javelin.query.provenance-storage",
+    "javelin.query.row-extension",
+    "javelin.query.row-source",
+    "javelin.replica",
+    "javelin.search",
+    "javelin.search.fulltext",
+    "javelin.search.generation",
+    "javelin.search.idoc",
+    "javelin.search.lexical",
+    "javelin.search.snapshot",
+    "javelin.search.vector-index",
+    "javelin.server",
+    "javelin.store",
+    "javelin.subscription",
+    "javelin.subscription-projection",
+    "javelin.wal-segment"
+  ],
+  "reused": {
+    "javelin.checkpoint-file": {
+      "object-sha256": "4950305ee3db5660abd62667c18df5128a4abfbb5ab475837cbac5b8a5e0c019",
+      "source-sha256": "1514f690b99ae1eefccf15f1e1c34a4087c769fd7cac9746fe01f3a8a76f592d"
+    },
+    "javelin.columns": {
+      "object-sha256": "fb9c3a1f2ba9ad42b3127cacce98561bf3c2082971cdfaacec8fc9c0ae870425",
+      "source-sha256": "d3e0afa59ed83f1c7a9882d507d74e9ed43a9f4c934bddfa9630d1c7d74233f5"
+    },
+    "javelin.columns.compact": {
+      "object-sha256": "9848340fbb71f402f4620acc0c8bd7f0b3a233a64ae48abe594cfe91e558517f",
+      "source-sha256": "c4cb99d763396c2e197c31c6ceeadb1145afa93317c0a688e55204365c0fd552"
+    },
+    "javelin.columns.delta": {
+      "object-sha256": "5a791ea644feb1918e550b1047f08ff893d11471726ffe26fc86f546d6edbeaf",
+      "source-sha256": "14064eaf38d2b2cbeeb62c2fccd5193e7285aa8d2ee2f99fb3a03a59b4394954"
+    },
+    "javelin.columns.ingest": {
+      "object-sha256": "dd10d39450c1df9a2703a3e92bbb5b169e532c338468919a2d9441f41f9663dd",
+      "source-sha256": "5fb44b28e8922aa226779b44d723bf11eebbb7e2a0aecbef085c772342161fe9"
+    },
+    "javelin.columns.integer-codec": {
+      "object-sha256": "844cccb0697303bc3e84849621d102fe287c7c7566a36561da26924358a08769",
+      "source-sha256": "ab2350fa60ffb75f4043890214fa398f6ec29cc784a297a809ac4809e7923a42"
+    },
+    "javelin.columns.io": {
+      "object-sha256": "2f7d463a23e28ef9a3ae74342a204217d07ae40ba64f01e6fac8dfd2d15e3b70",
+      "source-sha256": "6743744a699fe2aa85548382edd920ad6e115a986704c622e45732e23859c9eb"
+    },
+    "javelin.columns.overlay": {
+      "object-sha256": "ddb1f7a20ac702e4b5104b57700dc05eced50cb6ea95bb3e137cd6abe378b203",
+      "source-sha256": "5e2fc671a7e84a8e0a479d5995fad1f5da1e3bbbb2f8850a95df979794c36556"
+    },
+    "javelin.columns.source": {
+      "object-sha256": "79ec0b2b95b2604fbbb42592e669e70e9ae311b0d0dc369eee2351c1f843a92b",
+      "source-sha256": "60223d9d6312475b9d6fc8bcdbfbba3163734649407717e55ed7edba2d2a4fae"
+    },
+    "javelin.columns.stats": {
+      "object-sha256": "397d9cf30d227cff461601c3ecb63664f1db9c0acd997d05ed56a4045b18e4d4",
+      "source-sha256": "1baca2b12d84e0bb6c96804aaa58888b95077667d5eb0617af538dc52194e6e7"
+    },
+    "javelin.columns.transactional": {
+      "object-sha256": "279a3452eb1aea29b23410ceea99118d908cf2520a9a53410b5f1afacebad8fc",
+      "source-sha256": "fdcffa302468aee788faa1b3a418b012665a751d9e0a9fa47c2b23c80b5e61df"
+    },
+    "javelin.edn": {
+      "object-sha256": "767bfbde4db798aca91e6f6a49c8d5da51b068bbd968d25dfa9b9e83e7db2ac3",
+      "source-sha256": "8ba6572c13e29cf4db720d80d844a0a58e103e6a535e7c182ed4908fefddd4c5"
+    },
+    "javelin.filter.cache": {
+      "object-sha256": "ac71ed3afd964fb653a2198e2eea224cb2730afa8c70e46a9ae2bbb8f675d99f",
+      "source-sha256": "4728d11d69ba152fae5ead284933cb85db4143f7b2ee5da3bff9e1014959add2"
+    },
+    "javelin.filter.schema": {
+      "object-sha256": "bce30550f8287862dc636f22ce73053d59cfa2a41261a5a9930b560455405490",
+      "source-sha256": "261d4a1514a21c3374734fe977f738afb598993b7a1a5742284aba95debb8bef"
+    },
+    "javelin.generation": {
+      "object-sha256": "1d8385e2e8b973c605056f3088c5ddd6bad570d19b63c96dbba94b55898faedd",
+      "source-sha256": "15d592794a9b44d53ef4f6541567dc40f7388aaeeafe31577d4454275dafedbb"
+    },
+    "javelin.idoc": {
+      "object-sha256": "205e9e136a658f7a05ca77687221a5d72d9ab7c14663eddb6d9d436637e70a08",
+      "source-sha256": "d13233840d86312c4f682aec7a51abbcb186592ec94b5c9914a082ca62d23dba"
+    },
+    "javelin.index": {
+      "object-sha256": "6946b0d0a46aeb61121a2d19a5d5df3cc3ea8b3e7ab08645f3e3db011fcb3bba",
+      "source-sha256": "36cb4964d834e9264efa8f4f436c111beab780812bead834b3ab40b7908ef885"
+    },
+    "javelin.int64": {
+      "object-sha256": "0f27e876cf162629f4d84a22ee6aac1b63f044a221c4f4f7900338a4c7f42355",
+      "source-sha256": "cc0f4035a00aae58000543a8bd7ff75b58e7a056a821d27666f6eee6b81567eb"
+    },
+    "javelin.kv": {
+      "object-sha256": "fff8cd80c1bc66ae3c71fffdcdfb223815019dcc5cd29801579cebf64cc0a1d7",
+      "source-sha256": "2e27b483cf5e2018c95a71ae9221317e568733b3a2d8d064355e8d473c2c75cb"
+    },
+    "javelin.kv-codec": {
+      "object-sha256": "d3ce50d6ee35b55041c0e3f56e54a857128ddfeb5d9093fd30fdc418d8af2bd7",
+      "source-sha256": "c1ba5ba5439cb168deb11c878eec4d1090ea8c1111181b06acd7736dc0538beb"
+    },
+    "javelin.lmdb": {
+      "object-sha256": "55462a6a28ffbd6a3b24d2e575750fb4597db04b00a9ea148460fbb08fb4d731",
+      "source-sha256": "432e22e0fc66947733efd25878bcade195dcc9ae5f73a5507fde8420e6993416"
+    },
+    "javelin.native-string": {
+      "object-sha256": "da4246a77f8942e65f980651fa86b18733aea6a4d58f5fe0c50f30f25f64ec58",
+      "source-sha256": "a292f7e7ad43c8c218fdb79294a66a5231216575a2572929070a635968993c46"
+    },
+    "javelin.pull": {
+      "object-sha256": "26c1f211433a909bdf9f67c04de1ba8e0694b936b04b1c2b0a22f47e740b3fe5",
+      "source-sha256": "df6f7c4407ae8c58e7e66899fee41ffed7c6e5fdad2c6f9a1553dfec931537fc"
+    },
+    "javelin.query.access-cost": {
+      "object-sha256": "4863f763cc1a691036e50d025792d81fa7b0ff2705906e906e95f6dba83af30e",
+      "source-sha256": "567c2383ac1b34cc21ec530d62b2037bbfd2fec91040d606f79ca6713df0830c"
+    },
+    "javelin.query.anti-join": {
+      "object-sha256": "1babca06c49591b24596d642e345ad5e1d9e752453b3ed6b20952553ee422bc0",
+      "source-sha256": "7f51228a320412697510c9c8468089dd289fee7436a225bdd573bbf8c42b0e94"
+    },
+    "javelin.query.block-branch": {
+      "object-sha256": "ec16f8c378c92e036dec5f2f5f0ca14396465ff6e6d30fe60d830f9e217ec845",
+      "source-sha256": "392b0514f7bfdf4b7ae11d6294e5000be7eda9b5b1e7e520a24fea10ca67f5ab"
+    },
+    "javelin.query.block-counts": {
+      "object-sha256": "78055c30906f24b0d7c4112868f877b88f34d8297ff672f70503e14a682737b5",
+      "source-sha256": "9c6f5c8c8b16dc3c6caeabab2947a282ca14abde918f7d66339a76e07a5aded4"
+    },
+    "javelin.query.branch": {
+      "object-sha256": "4bd3d15d12e2f4db0c0b5c3704ac1bcc9141820c3a720cc7b2173dd806347f5e",
+      "source-sha256": "b981a31ffae518bde99d9400ccd74d3bd87dcb0947b64bfe04d53edb17b03fcf"
+    },
+    "javelin.query.count-kernel": {
+      "object-sha256": "a67d270de301a2f3a60cc67e5e0aae3af94613fa72498da64ddfd11bc291d206",
+      "source-sha256": "df5eef3b4c40ccd57bb2c26ceeb82f6f97cc3145cc2fc0a6cea172ec583f48ce"
+    },
+    "javelin.query.count-tree": {
+      "object-sha256": "0c62def9c5e591c24a54aa237138181d06f2a644290345ef2342a7d9cfc9e671",
+      "source-sha256": "ef02312763c77bd59c485c33d198725e533fde652fb821f3e4d4ce1009f16e47"
+    },
+    "javelin.query.dense-group": {
+      "object-sha256": "47ccf667eb4f686699e85225d4d6d378a0710b79e5272c15cc5dce7e21de2d0a",
+      "source-sha256": "86869645ae370de445a02bede66154413f4a694e9ca011b1595076740e5ec5d7"
+    },
+    "javelin.query.expression": {
+      "object-sha256": "ac7293bba5776806680cd3433fd522a4bcac6aeb6955b996011b9bb2d96a028b",
+      "source-sha256": "476a24375e0a3f7d19dc38cb556b1f948e389fbceecaf0755fde7d26008a6264"
+    },
+    "javelin.query.external-sort": {
+      "object-sha256": "3c1e7963f032b4f1448c4bef0f2e1f7586ded1e2117eeeabd5d62fbb693abcbd",
+      "source-sha256": "813b5f07c8cc17ef3cae4b6759b9d2207d4040b820d85191fb51f49180b66ca1"
+    },
+    "javelin.query.group-access": {
+      "object-sha256": "5f089ba9159916846c1ca1b3972bb8ba17d597528f099d6c02b1809156c3e493",
+      "source-sha256": "7ac93913fa0cdb0869964b2c917fd1eb730b14bd5fd7d7d44d27cad4d0eafb64"
+    },
+    "javelin.query.group-exists": {
+      "object-sha256": "42c17374664457ea9c8d536ba3585dee50910df0a5011a7135665de1a9f959bc",
+      "source-sha256": "c32ae56524744435692e49900bf00c9cbc2aff87439ccf03ea01c4bdd6aaf800"
+    },
+    "javelin.query.grouped": {
+      "object-sha256": "4a25908bf1ec26f883bd070ee2fd01bc614641c3cd05b57f7d92030c32a53964",
+      "source-sha256": "8e94c5dc6aa618855c1f4fb237b915d437d5724a3cce7a94cb3bb130fe0351b8"
+    },
+    "javelin.query.join-spill": {
+      "object-sha256": "4daef2c76cd8ef69150c84a1b2c2f57b37bf8a263edc4c371e08f3b5e8694d67",
+      "source-sha256": "ba55c26796b76903ff24fcaf7abf4a14fa30afa070879451c9021981962b8138"
+    },
+    "javelin.query.local-join": {
+      "object-sha256": "b859506d5b2e8024a5454918b170e38eac2beb7a3c6ed7c542abdec42815e304",
+      "source-sha256": "d15d32147f1fc8f96588824b37166f5869f804cf718e428627b0d98faf346959"
+    },
+    "javelin.query.many-count": {
+      "object-sha256": "1e67edbbb909cca1062ff3d7018e79e19776f8195f85427e3710e27b7c774be8",
+      "source-sha256": "1ddaef242209850a69a9b7277bcfb9818fbda1a8576b354e39459551fd75451c"
+    },
+    "javelin.query.masks": {
+      "object-sha256": "d860a7bf1d7fefda622b910c669f535dd66cd93e7651d556fee31fdbe3d64550",
+      "source-sha256": "c9e314e2373351d43da7f8c0144c6c13de1e6019d6f75bb48935eed5b175f207"
+    },
+    "javelin.query.measurement": {
+      "object-sha256": "65f564edbd4dabe9c227fce61ce59acc8cc97bc632254cbd03f2bd9de359ad1e",
+      "source-sha256": "27c413cce11b86b7b31a6fe4281f5801515d5893ef42e634832780ed0c55ba16"
+    },
+    "javelin.query.minimum": {
+      "object-sha256": "a9f0b9c9cdf89593ab8277a98381e9cf90cd7df4f1e31662943f7fd5e5ba3466",
+      "source-sha256": "188fb0cd7f78263cac8cafd91f23b6397a8c1f0f3685ff9890c8881cf3df1f93"
+    },
+    "javelin.query.parallel-scan": {
+      "object-sha256": "c28c7b9420f514965b55a66492e8c7ed28e10ee7b2fef9e204b71a121ae60bec",
+      "source-sha256": "1dd7dc0ce6075c9e2b0788461b73b3b40a60b69fb641fa0ef74d011f0502a5de"
+    },
+    "javelin.query.postings": {
+      "object-sha256": "a0a1c4a0f6a824e50a57c976b468311f054d2e62399079b55e320ebefcd26579",
+      "source-sha256": "3c72c6a9b5aa0fee31e1cd0ee746ced50f958669a51392a059df7f4b05b8ed2f"
+    },
+    "javelin.query.probe-leaf": {
+      "object-sha256": "0ef6d021a5d3a044656b37cb0d728b7bd0ed971d63f21136364bb04558f0dca5",
+      "source-sha256": "56b7b98ff33472cbefbceeef4aa2dd820105314c52d5fe3bfdb06c4387c0b7b6"
+    },
+    "javelin.query.provenance-strategy": {
+      "object-sha256": "8037d26d632b67efbbd21d04f47e35094a36a4658b1b3275cb881b2d1dd7d12e",
+      "source-sha256": "e4b9ec1d3e12629e12635715a05d06c0440c1a30c35b6d1e354e53263cc9a927"
+    },
+    "javelin.query.reduce-tree": {
+      "object-sha256": "555518f81232cab3d99b0914bf5e47f3c94bed091cf2154fb1fbf4f587308d85",
+      "source-sha256": "b2c652534d2cb77bef6e65b7aa1184abe450cbf4643bdf1ef94cab9ba4125c22"
+    },
+    "javelin.query.scan-access": {
+      "object-sha256": "e434620c07381048aca9efce7692fb5369bb070e9cb11ca0c367641290bc4cf8",
+      "source-sha256": "73062cbefb3c7c869951ad9b16212c7091a2acc01285e3b168dae7a04e664ef3"
+    },
+    "javelin.query.selection": {
+      "object-sha256": "93cccda27645f95a5ab6ef78dae0cd7e31891d818ccc04510606ef4ea66cba0d",
+      "source-sha256": "40583e73953fc56fb25937490bf568e062fcb28894ca370ffa296773ff6668cb"
+    },
+    "javelin.query.semijoin": {
+      "object-sha256": "fabe7792a97305bce636cdc444fb04a523d91696aed44c379407ed6824337d80",
+      "source-sha256": "a58993a5b94634223a1c4a7c3a50fd822ff95f6b639f8781fe0b11bd8a2650b2"
+    },
+    "javelin.query.spill": {
+      "object-sha256": "bb92066cae6380f934c02f3aa58ffa229a49ca9daec36d5b95740538153e3b15",
+      "source-sha256": "986468d0ef1772542f9fb5b456918b580074a7ff86e6f887ae579e8441d48e5e"
+    },
+    "javelin.query.spill-io": {
+      "object-sha256": "5577f3b6ae0be64b522f6292aad288cec77bedae4af5b53cabadc9dc39739fae",
+      "source-sha256": "bacf79fcbfad4d2bc2cc51c9cdb7c961f1f61db01fdf3a0cc1028d7154f9330d"
+    },
+    "javelin.query.text-scan": {
+      "object-sha256": "be5f92f4c2286ab2324586c43c63531ae557e78168f95070e2743dde9b094142",
+      "source-sha256": "06c3d5563241ee2b52fc25f4808502a87e5ee6fbf3bd42525780f0c2cdaf601c"
+    },
+    "javelin.query.top-k": {
+      "object-sha256": "1c32adbdd4123dadd7941d22e623c4c1e3db96254f885753c0baa0e61376035d",
+      "source-sha256": "4d08d1b4f436eb7339e174f857957f8f2b8b734c23dda795e0577fa9b17154c1"
+    },
+    "javelin.query.triangle": {
+      "object-sha256": "50d616e85bf63f0db2212c2c5caf7a91a435cb2f130c7e4567229c35824601f9",
+      "source-sha256": "c72a99f2d3f9da8a8302934d98ccb624b7ee24532345bb9a1d89c0600cc65e8b"
+    },
+    "javelin.query.typed-spill": {
+      "object-sha256": "7dc08e01a51eac87c5a6e1d7606a13cc023266b23321ef216c0bdf61794a50f0",
+      "source-sha256": "8bc5820cb54edf12c1a67721414539b4530e6ed7bfb6ba3183b6d4279152c8fe"
+    },
+    "javelin.remote-client": {
+      "object-sha256": "7b8a2381c633281cb44a307bc50516cd9c5d2f43b55820cfe031880503bc3654",
+      "source-sha256": "8e936b487e1973f1a0ea5bb76f76f778484e5052d0e76bd1f16ee180b1381c4b"
+    },
+    "javelin.remote-wire": {
+      "object-sha256": "eda8db0ba24d3df01f1c65f33c23f28513acccc3fb9cc8db6bf8e5e32df29e89",
+      "source-sha256": "95256cc7bdf425fbcbef12d31cf5d811605ecb80b96e4732bf0177ac4a19725d"
+    },
+    "javelin.row-index": {
+      "object-sha256": "fba8fe352ab8db0a0857e2e63379de4e88aa652f66aed28b6abd550638a7beed",
+      "source-sha256": "32184f2902086fa8c4a58f254da394f58bf7c463c7a65660d26b60dd84a0e7b5"
+    },
+    "javelin.search.analyzer": {
+      "object-sha256": "3880d0693bb559e33a557ec492db3f7eb1359a245385bf84728f3e282d1e5f02",
+      "source-sha256": "ea19d659ab3546bad2c19b5ab16e9e1cc68760d6712521b67c2e00bd45f30b74"
+    },
+    "javelin.search.ranked-text": {
+      "object-sha256": "79867ab984bfde97527fc743530ec6e7a16ac8603e7a8f2f0e24a05406ea655f",
+      "source-sha256": "c74ef3b23474aca9d205f6d652ef2f623e77708d882e8c62865e52c83b75b881"
+    },
+    "javelin.sparse": {
+      "object-sha256": "5276213e7478e2553e6c2a8335862ee3a7715ecb0c0dc704cbfc8d4bc6a3b6cd",
+      "source-sha256": "bc6f8774b703306ab28c286a1e382ee7ab2c4ab84d4d2a76a49c33dfa6a8ec9b"
+    },
+    "javelin.subscription-projection-result": {
+      "object-sha256": "190b0841bc67884769e1e9fe97827677c26c5be977733bd2a511d93084028848",
+      "source-sha256": "4bf4b9ea8b1c6903ce13b51298f48ba57484a36a5c29f6396b2981e9c9c74897"
+    },
+    "javelin.transaction": {
+      "object-sha256": "a97d425d7c9301baeaf61e33bda3d96937cd62d204562294285e1bc702a14e6a",
+      "source-sha256": "302c913c5ee5f3c001042cedc1ded4971c99cfd183632e79701325c0124146d1"
+    },
+    "javelin.wal": {
+      "object-sha256": "2b19ca85c56d7883fcb7288279d42fba90c117240f2d2facc191e756ac940209",
+      "source-sha256": "1000915bbfaf67ada5ab3e863933042b2330b82837272aee602a1e20c6479344"
+    },
+    "javelin.wal-file": {
+      "object-sha256": "d2b32f74b760ef38b9ca77e6dbe6f84cb84dbeee14c03abbe42eab64a516627a",
+      "source-sha256": "b81bfb0ce16e7b63d4131f3d05b04576636656646fff3691a3a745a832d3c281"
+    },
+    "javelin.wal-frame": {
+      "object-sha256": "3bed425478242b4c1dd9ca23896f1dfac8c75adee51d31f929a3614625ed4ec1",
+      "source-sha256": "22b83e80bd13441ab0cc2e2901043ead62531ab62e39973d0b7106f7d0c05a3b"
+    },
+    "javelin.wal-log": {
+      "object-sha256": "74888c238694cc78540ec4843b12af3c8dee5e421e02dc68afaac236c0d3b0e0",
+      "source-sha256": "610b121b36c468902ba024a9cb74d2ef39f1560f4e07d74c850834e633255e98"
+    },
+    "javelin.writer": {
+      "object-sha256": "22ed3636810b22086a93d833d87e5e7b37d73e1e96bef0943aa2278ef1a76e76",
+      "source-sha256": "3c931734f76532f36c20671c5922f202e822fe445ebb239d975af66b19c7a220"
+    }
+  }
+}

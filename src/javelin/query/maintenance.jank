@@ -66,15 +66,29 @@
                                (assoc m v (conj (get m e) a))) known ready)]
             (recur next (filterv #(not (contains? (set ready) %)) remaining))))))))
 
-(defn- branch-plan [db root patterns bindings basis]
+(defn- probe-plan [db form vars slots inputs]
+  ;; Reuse the query planner's connected probe order. Slots contain only the
+  ;; variables needed to join or project, and nil denotes an unbound slot.
+  (when (and (map? (:ave db)) (every? some? inputs)
+             (every? #(not= '_ (nth % 2)) (:where form)))
+    (let [{:keys [clauses context]} (query/prepare form (cons db inputs) true)
+          initial (when-let [row (first (:rows context))] (mapv row vars))
+          steps (mapv (fn [{:keys [terms]}]
+                        (let [[e a v] terms]
+                          [(get slots e) a (when (expr/variable? v) (get slots v)) v]))
+                      (query/binding-order context clauses))]
+      {:initial initial :steps steps})))
+
+(defn- branch-plan [db root patterns bindings inputs basis]
   (when-not (some #(= root (first %)) patterns) (unsupported :root))
   (let [paths (paths db root patterns)
         vars (vec (sort (expr/variables patterns)))
-        slots (zipmap vars (range))]
+        slots (zipmap vars (range))
+        all-form {:find vars :in (vec bindings) :where patterns}]
     {:paths paths :patterns patterns :vars vars :root-slot (get slots root)
      :basis-slots (mapv slots basis)
-     :streamable? (not-any? #(= '_ (nth % 2)) patterns)
-     :all-form {:find vars :in (vec bindings) :where patterns}
+     :probe (probe-plan db all-form vars slots inputs)
+     :all-form all-form
      :many-form {:find vars :in (conj (vec bindings) [root '...]) :where patterns}
      :form {:find vars :in (conj (vec bindings) root)
             :where patterns}}))
@@ -115,37 +129,64 @@
      :result (result plan support) :mode :build :builder :projected
      :revisited (count by-root)}))
 
+(defn- reduce-probe
+  "Fold complete assignments through local indexed EAV probes."
+  [db {:keys [initial steps]} rf init]
+  (let [entities (:entities db)
+        ave (:ave db)]
+    (letfn [(visit [out row i]
+              (if (= i (count steps)) (rf out row)
+                (let [[es a vs literal] (nth steps i)
+                      e (nth row es)
+                      v (if (some? vs) (nth row vs) literal)
+                      emit (fn [out id value]
+                             (let [row (if (nil? e) (assoc row es id) row)
+                                   bound (when (some? vs) (nth row vs))]
+                               (cond
+                                 (and (some? vs) (nil? bound)) (visit out (assoc row vs value) (inc i))
+                                 (= (if (some? vs) bound literal) value) (visit out row (inc i))
+                                 :else out)))]
+                  (cond
+                    (some? e)
+                    (let [values (get-in entities [e a] #{})]
+                      (if (some? v)
+                        (if (contains? values v) (emit out e v) out)
+                        (reduce (fn [out value] (emit out e value)) out values)))
+
+                    (some? v)
+                    (reduce (fn [out id] (emit out id v)) out (get-in ave [a v] #{}))
+
+                    :else
+                    (reduce-kv (fn [out value ids]
+                                 (reduce (fn [out id] (emit out id value)) out ids))
+                               out (get ave a {}))))))]
+      (if initial (visit init initial 0) init))))
+
 (defn- rebuild [plan db]
-  (if-not (every? :streamable? (:branches plan))
+  (if-not (every? :probe (:branches plan))
     (projected-rebuild plan db)
     (let [roots (volatile! (transient {}))
-          support (volatile! (transient {}))
-          root-var (:root plan)
-          basis (:basis plan)
-          add-binding
+          support (volatile! (transient {}))]
+      ;; Each complete binding determines every EAV match. Branches are
+      ;; independent, so overlapping alternatives retain their own support.
+      (doseq [{:keys [probe root-slot basis-slots]} (:branches plan)]
+        (reduce-probe db probe
           (fn [_ row]
-            (let [root (get row root-var)
-                  key (mapv row basis)
+            (let [root (nth row root-slot)
+                  key (mapv #(nth row %) basis-slots)
                   rs @roots
                   part (get rs root {})
                   total @support]
               (vreset! roots (assoc! rs root (assoc part key (inc' (get part key 0)))))
               (vreset! support (assoc! total key (inc' (get total key 0))))
-              nil))]
-      ;; Without wildcards, a complete binding determines every EAV match.
-      ;; Each branch therefore emits each full assignment once, just as its
-      ;; distinct :all-form projection does. Overlapping branches still add
-      ;; their independent support.
-      (doseq [branch (:branches plan)]
-        (let [prepared (query/prepare (:all-form branch) (cons db (:inputs plan)) true)]
-          (query/reduce-bindings prepared add-binding nil)))
+              nil)) nil))
       (let [by-root (persistent! @roots)
             support (persistent! @support)
             answer (if (:count? plan) (count support)
                      (persistent!
                        (reduce-kv (fn [out key _] (conj! out key)) (transient #{}) support)))]
         {:plan plan :db db :by-root by-root :support support :result answer
-         :mode :build :builder :stream :revisited (count by-root)}))))
+         :mode :build :builder :probe :revisited (count by-root)}))))
 
 (defn- routes [branches]
   (reduce (fn [out {:keys [patterns paths]}]
@@ -180,7 +221,7 @@
     ;; Validate original scoping before expanding alternatives.
     (query/prepare form (cons db inputs))
     (let [branches (expand-body where (set (rest bindings)))
-          plans (mapv #(branch-plan db root % bindings basis) branches)
+          plans (mapv #(branch-plan db root % bindings inputs basis) branches)
           _ (when-not (every? (fn [b] (set/subset? (set basis) (set (:vars b)))) plans)
               (unsupported :projection))
           plan {:root root :basis basis :count? count? :inputs (vec inputs)

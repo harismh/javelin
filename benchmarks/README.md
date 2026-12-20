@@ -595,6 +595,48 @@ also had a lower 99th percentile for individual reads, 70 ms versus
 257 ms. The frequency of refreshes matters when choosing between
 maintaining a result and querying again.
 
+### Indexed joins during rebuilds
+
+[M65](subscriptions/M65/README.md) reran the M64 build alongside
+the new build. Both used the same driver and change window. When
+the reader has to rebuild, it [looks up matches directly](../doc/adr/0078-subscription-probes.md)
+in the snapshot’s indexes and collects the rows that entered or left
+the result. Posts with the same owner can reuse that owner’s nested
+projection during the refresh.
+
+| Posts | Subscribed queries | M64 rerun | M65 | Time saved |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Nested pull | 203 ms | 147 ms | 27.4% |
+| 1,024 | Two unions, a count and a pull | 1,004 ms | 586 ms | **41.6%** |
+| 8,192 | Nested pull | 705 ms | 269 ms | 61.9% |
+| 8,192 | Two unions, a count and a pull | 2,291 ms | 1,231 ms | **46.3%** |
+
+Each time is the median of three runs in fresh processes. The clock
+includes writes and refreshes and excludes setup. On 8,192 posts
+with four readers, the median time to change every owner’s category
+and refresh all four answers fell from 582 to 300 ms. A step with
+a 33-commit gap fell from 531 to 261 ms. Single-reader times varied
+more, ranging from 423 to 740 ms for M64 and 259 to 396 ms for M65.
+
+On 1,024 posts the median union refresh after a small edit that
+changed the answer rose from 0.401 to 0.528 ms. The 99th percentile
+for those 288 refreshes per build rose from 0.81 to 4.43 ms. Across
+all four readers and all edits, it fell from 20.07 to 10.62 ms.
+
+At 8,192 posts a union refresh after a dense edit allocated 137 MiB
+at the median, down from 333 MiB. The peak footprint of the entire
+four-reader process fell from 607 to 538 MiB in one large pair.
+In both pairs at 1,024 posts it rose from 103 to 120 MiB. M64 had
+already shown peaks near both values in the earlier study.
+
+One 8,192-post disk replay with four readers took 2.41 s on M64
+and 1.39 s on M65. Including setup, M65 took 1.92 s against 3.72 s
+for [the earlier Datalevin run](subscriptions/M64/README.md#file-backed-comparison-with-original-datalevin)
+using fresh queries. Datalevin had the lower read p99 at 70 ms
+versus 127 ms. Write p99 rose from 21 ms on M64 to 39 ms on M65.
+In each Javelin run, the three transactions that changed every
+owner’s category were the three slowest of 118 writes.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

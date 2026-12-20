@@ -1,6 +1,6 @@
 (ns subscription-rebuild-checks
   (:require [javelin.core :as d]
-            [javelin.query :as query]
+            [javelin.pull :as pull]
             [javelin.query.maintenance :as maintenance]
             [javelin.subscription-projection :as projection]
             [javelin.store :as store]))
@@ -27,7 +27,7 @@
         c (maintenance/prepare before count-bound ["x"])
         w (maintenance/prepare before wildcard [])]
     (try
-      (assert (= :stream (:builder u) (:builder c)))
+      (assert (= :probe (:builder u) (:builder c)))
       (assert (= :projected (:builder w)))
       (assert (= #{[10 "x"] [10 "y"] [11 "x"]} (:result u) (d/q union before)))
       ;; The outer owner join contributes one assignment per owner. The
@@ -51,22 +51,23 @@
         (assert (= #{[10] [11]} (:result w))))
       (finally (lease)))))
 
-;; The internal fold preserves binding constraints, repeated variables,
-;; input values and early termination.
-(let [db {:schema {:a {:db/valueType :db.type/long}}
-          :entities {1 {:a #{2}} 2 {:a #{2}}}
-          :ave {:a {2 #{1 2}}}}
-      prepared (query/prepare '[:find ?e :in $ ?v :where [?e :a ?v] [?e :a ?e]] [db 2] true)
-      rows (query/reduce-bindings prepared (fn [out row] (conj out [(:unused row) (get row '?e)])) [])
-      first-row (query/reduce-bindings prepared (fn [_ row] (reduced (get row '?e))) nil)]
-  (assert (= [[nil 2]] rows))
-  (assert (= 2 first-row))
-  (let [both (query/prepare '[:find ?e :where [?e :a 2]] [db] true)
-        calls (atom 0)
-        found (query/reduce-bindings both
-                (fn [_ row] (swap! calls inc) (reduced (get row '?e))) nil)]
-    (assert (contains? #{1 2} found))
-    (assert (= 1 @calls))))
+;; Slot probes distinguish false from unbound and unify a variable used
+;; in both entity and value positions. Nil inputs use the projected fallback.
+(d/with-conn [conn (d/create-conn nil {:a {:db/valueType :db.type/long}
+                                     :flag {:db/valueType :db.type/boolean}})]
+  (d/transact! conn [[:db/add 1 :a 2] [:db/add 2 :a 2]
+                     [:db/add 1 :flag false] [:db/add 2 :flag true]])
+  (let [db (d/db conn)
+        repeated '[:find ?e :where [?e :a ?e]]
+        flagged '[:find ?e :in $ ?flag :where [?e :flag ?flag]]
+        a (maintenance/prepare db repeated [])
+        b (maintenance/prepare db flagged [false])
+        n (maintenance/prepare db flagged [nil])]
+    (assert (= :probe (:builder a) (:builder b)))
+    (assert (= :projected (:builder n)))
+    (assert (= #{[2]} (:result a) (d/q repeated db)))
+    (assert (= #{[1]} (:result b) (d/q flagged db false)))
+    (assert (= (:result n) (d/q flagged db nil)))))
 
 ;; Dense projection changes preserve the base index and row ordinals. A later
 ;; membership edit still uses the refreshed projection and leaves old readers.
@@ -92,5 +93,26 @@
           (assert (= (d/q form db) (get-in dense [:rows :result])))
           (assert (= (d/q form (get-in before [:base :db])) (get-in before [:rows :result])))))
       (finally (lease)))))
+
+;; The prepared renderer shares nested projections within one pass, including
+;; absent projections, but never across passes or distinct literal patterns.
+(let [entities {1 {:friend #{3 2}} 4 {:friend #{2 3}}
+                2 {:name "two"} 3 {:name "three"}}
+      schema {:friend {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}}
+      calls (atom {})
+      fields (fn [id] (swap! calls update id (fnil inc 0)) (get entities id))
+      reverse-ids (fn [_ id] (when (= id 2) #{4 1}))
+      pattern [:db/id {:friend [:db/id :name]}]
+      project (pull/prepare-projector schema fields reverse-ids pattern)]
+  (assert (= {:db/id 1 :friend [{:db/id 2 :name "two"} {:db/id 3 :name "three"}]} (project 1)))
+  (assert (= {:db/id 4 :friend [{:db/id 2 :name "two"} {:db/id 3 :name "three"}]} (project 4)))
+  (assert (= 1 (get @calls 2) (get @calls 3)))
+  (let [again (pull/prepare-projector schema fields reverse-ids pattern)]
+    (assert (= (project 1) (again 1)))
+    (assert (= 2 (get @calls 2) (get @calls 3))))
+  (let [pattern [:db/id {:_friend [:db/id :name]} :missing]
+        prepared (pull/prepare-projector schema fields reverse-ids pattern)]
+    (doseq [id [1 2 3 4 99]]
+      (assert (= (pull/project schema fields reverse-ids pattern id) (prepared id))))))
 
 (println :subscription-rebuild-passed)

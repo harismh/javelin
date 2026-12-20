@@ -1,0 +1,116 @@
+(ns rebuild-profile
+  "Diagnostic attribution inside the actual M64 subscription refresh."
+  (:include "gc/gc.h")
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.subscription :as sub]
+            [javelin.subscription-projection :as projection]
+            [javelin.subscription-projection-result :as projected]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]))
+
+(defn measured [f]
+  (let [before (long (cpp/GC_get_total_bytes))
+        [value elapsed] (base/timed f)
+        after (long (cpp/GC_get_total_bytes))]
+    [value elapsed (-' after before)]))
+
+(defn observe [events label f]
+  (fn [& args]
+    (let [[value elapsed bytes] (measured #(apply f args))]
+      (vswap! events conj {:component label :elapsed-ns elapsed :allocated-bytes bytes})
+      value)))
+
+(defn control [operation] @(get (meta operation) :javelin.subscription/control))
+
+(defn traversal! [step phase kind reader db state]
+  ;; Independent count-only fold on the same prepared branch and target. This
+  ;; is a lower-work comparison, not subtracted from the inclusive timer.
+  (when-let [plan (:plan state)]
+    (doseq [[idx branch] (map-indexed vector (:branches plan))]
+      (when (:streamable? branch)
+        (let [prepared (query/prepare (:all-form branch) (cons db (:inputs plan)) true)
+              [bindings elapsed bytes] (measured #(query/reduce-bindings prepared (fn [n _] (inc' n)) 0))]
+          (base/emit! {:stage :traversal :step step :phase phase :kind kind :reader reader :branch idx
+                       :bindings bindings :elapsed-ns elapsed :allocated-bytes bytes}))))))
+
+(defn profile-reader! [db reader expected from to step phase]
+  (let [{:keys [operation kind previous]} reader index (:reader reader)
+        events (volatile! [])
+        old (control operation)
+        _ (base/check! previous @operation [:prior step index])
+        redefs {#'sub/next-state (observe events :next-state (deref #'sub/next-state))
+                #'sub/response (observe events :response (deref #'sub/response))
+                #'maintenance/affected-roots (observe events :discovery (deref #'maintenance/affected-roots))
+                #'maintenance/rebuild (observe events :maintenance-rebuild (deref #'maintenance/rebuild))
+                #'query/prepare (observe events :query-prepare query/prepare)
+                #'query/reduce-bindings (observe events :binding-fold query/reduce-bindings)
+                #'projection/advance (observe events :projection-advance projection/advance)
+                #'projection/reuse-base (observe events :reuse-base (deref #'projection/reuse-base))
+                #'projected/reproject (observe events :reproject projected/reproject)}
+        [report elapsed bytes] (with-redefs-fn redefs #(measured (fn [] (d/refresh! operation))))
+        next (control operation)
+        want (m62/answer-report kind previous expected from to)]
+    (base/check! want report [:profile-report step index])
+    (base/check! expected @operation [:profile-cache step index])
+    (base/check! to (:revision (sub/status operation)) [:profile-revision step index])
+    (assert (some #(= :next-state (:component %)) @events))
+    (assert (some #(= :response (:component %)) @events))
+    (base/emit! {:stage :profile :step step :phase phase :kind kind :reader index
+                 :elapsed-ns elapsed :allocated-bytes bytes :mode (:mode next) :reason (:reason next)
+                 :from from :to to :revisited (:revisited next)})
+    (doseq [e @events] (base/emit! (merge {:stage :component :step step :phase phase :kind kind :reader index} e)))
+    (when (= kind :union)
+      (let [a (:result old) b (:result next)
+            [same elapsed bytes] (measured #(= a b))
+            _ (base/check! (not (:changed? report)) same [:equal-result step index])
+            [added add-ns add-bytes] (measured #(set/difference b a))
+            [removed remove-ns remove-bytes] (measured #(set/difference a b))]
+        (base/check! (:added report) added [:added step index])
+        (base/check! (:removed report) removed [:removed step index])
+        (base/emit! {:stage :endpoint :step step :phase phase :reader index :kind kind
+                     :equal-ns elapsed :equal-bytes bytes :add-ns add-ns :add-bytes add-bytes
+                     :remove-ns remove-ns :remove-bytes remove-bytes :rows (count b)
+                     :added-count (count added) :removed-count (count removed)})))
+    ;; Only the first duplicate union reader runs the extra traversal probe.
+    (when (zero? index) (traversal! step phase kind index db (:maintenance next)))
+    (assoc reader :previous expected :expected expected)))
+
+(defn duplicate! [step phase readers]
+  (let [a (:maintenance (control (:operation (first readers))))
+        b (:maintenance (control (:operation (last readers))))]
+    (base/check! (:support a) (:support b) :duplicate-support)
+    (base/check! (:by-root a) (:by-root b) :duplicate-roots)
+    (base/check! (:result a) (:result b) :duplicate-answer)
+    (base/emit! {:stage :duplicates :step step :phase phase :support (count (:support a))
+                 :roots (count (:by-root a))
+                 :shared-support? (identical? (:support a) (:support b))
+                 :shared-roots? (identical? (:by-root a) (:by-root b))
+                 :shared-result? (identical? (:result a) (:result b))})))
+
+(defn -main [size cycle-count]
+  (let [n (parse-long size) cycles (parse-long cycle-count)
+        initial (base/initial-model n) kinds (m62/reader-kinds :mixed)]
+    (d/with-conn [conn (d/create-conn nil base/schema)]
+      (doseq [tx (partition-all 512 (base/initial-tx initial))] (d/transact! conn (vec tx)))
+      (let [wanted (m62/refs initial kinds)
+            readers (mapv (fn [index k] (m62/start-reader! :sub conn k index (nth wanted index))) (range) kinds)]
+        (loop [i 0 model initial readers readers]
+          (if (= i (* 15 cycles))
+            (do (m62/close-readers! {:mode :sub :conn conn :protocol :timing} readers)
+                (base/emit! {:stage :done :posts n :steps i :readers (count readers)}))
+            (let [[phase batches] (m62/trace-step model i n)
+                  from (:revision (d/db conn))
+                  [model _] (m62/commit-batches conn model batches i)
+                  db (d/db conn) to (:revision db) expected (m62/refs model kinds)
+                  profile? (contains? #{:dense :gap-33} phase)
+                  next (mapv (fn [reader]
+                               (let [want (nth expected (:reader reader))]
+                                 (if profile?
+                                   (profile-reader! db reader want from to i phase)
+                                   (first (m62/refresh-reader! {:mode :sub :conn conn :step i :phase phase :from from :to to}
+                                              reader want))))) readers)]
+              (when profile? (duplicate! i phase next))
+              (recur (inc i) model next))))))))

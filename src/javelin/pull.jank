@@ -8,7 +8,7 @@
 
 (declare project)
 
-(defn- select-field [schema fields reverse-ids eid entity attr nested]
+(defn- select-field [schema fields reverse-ids eid entity attr nested project-child]
   (when-not (keyword? attr) (throw (ex-info "Invalid pull attribute" {:attribute attr})))
   (if (= attr :db/id) eid
     (let [forward (reverse-attr attr)
@@ -21,10 +21,19 @@
         (throw (ex-info "Nested pull requires a reference attribute" {:attribute attr})))
       (when (seq values)
         (let [out (if ref?
-                    (if nested (keep #(project schema fields reverse-ids nested %) values)
+                    (if nested (keep #(if project-child
+                                        (project-child nested %)
+                                        (project schema fields reverse-ids nested %)) values)
                         (map #(hash-map :db/id %) values))
                     values)]
           (if many? (when (seq out) (vec out)) (first out)))))))
+
+(defn- project-entries [schema fields reverse-ids entries eid entity project-child]
+  (when (some? eid)
+    (let [result (reduce (fn [out [a nested]]
+                           (let [v (select-field schema fields reverse-ids eid entity a nested project-child)]
+                             (if (some? v) (assoc out a v) out))) {} entries)]
+      (when (seq result) result))))
 
 (defn project [schema fields reverse-ids pattern eid]
   (when-not (vector? pattern)
@@ -37,8 +46,38 @@
                               (keyword? selector) [[selector nil]]
                               (map? selector) (seq selector)
                               :else (throw (ex-info "Unsupported pull selector" {:selector selector}))))
-                          pattern)
-          result (reduce (fn [out [a nested]]
-                           (let [v (select-field schema fields reverse-ids eid entity a nested)]
-                             (if (some? v) (assoc out a v) out))) {} entries)]
-      (when (seq result) result))))
+                          pattern)]
+      (project-entries schema fields reverse-ids entries eid entity nil))))
+
+(defn- compile-pattern [out pattern]
+  (let [entries (vec (mapcat (fn [selector]
+                               (cond (keyword? selector) [[selector nil]]
+                                     (map? selector) (seq selector)
+                                     :else (throw (ex-info "Unsupported pull selector" {:selector selector}))))
+                             pattern))]
+    (reduce (fn [out [_ nested]]
+              (if nested (compile-pattern out nested) out))
+            (assoc out pattern entries) entries)))
+
+(declare cached-projection)
+
+(defn- prepared-projection [{:keys [schema fields reverse-ids patterns] :as context} pattern eid]
+  (when (some? eid)
+    (project-entries schema fields reverse-ids (get patterns pattern) eid (fields eid)
+                     (fn [p id] (cached-projection context p id)))))
+
+(defn- cached-projection [{:keys [cache] :as context} pattern eid]
+  (let [key [pattern eid] entries @cache]
+    (if (contains? entries key) (get entries key)
+      (let [value (prepared-projection context pattern eid)
+            entries @cache]
+        (vreset! cache (assoc (if (< (count entries) 256) entries {}) key value))
+        value))))
+
+(defn ^:no-doc prepare-projector
+  "Prepare a literal pull pattern for one immutable view. The bounded nested
+   cache belongs to this rendering pass and must not outlive it."
+  [schema fields reverse-ids pattern]
+  (let [context {:schema schema :fields fields :reverse-ids reverse-ids
+                 :patterns (compile-pattern {} pattern) :cache (volatile! {})}]
+    (fn [eid] (prepared-projection context pattern eid))))

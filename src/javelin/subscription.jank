@@ -73,8 +73,8 @@
   (if (and (get-in state [:plan :count?]) (empty? (:support state)))
     nil (:result state)))
 
-(defn- initial [db form inputs execute pull]
-  (if-let [p (projection/prepare db form inputs pull)]
+(defn- initial [db form inputs execute pull prepare-pull]
+  (if-let [p (projection/prepare db form inputs pull prepare-pull)]
     {:projection p :result (get-in p [:rows :result]) :mode (:mode p)
      :reason (:reason p) :revisited (:revisited p)}
     (if-let [state (try-maintain db form inputs)]
@@ -82,12 +82,12 @@
        :reason :initial :revisited (:revisited state)}
       {:result (execute db) :mode :query :reason :unsupported :revisited 0})))
 
-(defn subscribe [conn form inputs execute pull]
+(defn subscribe [conn form inputs execute pull prepare-pull]
   (when-not (store/primary-connection? conn)
     (throw (ex-info "Subscriptions require a local connection" {:error :subscription/source})))
   (let [shape (shape form inputs)
         db (store/db conn)
-        first-state (initial db form inputs execute pull)
+        first-state (initial db form inputs execute pull prepare-pull)
         release (when (:maintenance first-state) (store/track-changes! conn))]
     (try
       (let [state (atom (merge first-state {:phase :open :revision (:revision db)
@@ -145,11 +145,23 @@
 
       :else (maintained-next old db))))
 
+(defn- set-crossings [before after]
+  ;; Build only the differences instead of copying either complete result.
+  (let [added (persistent!
+                (reduce (fn [out row] (if (contains? before row) out (conj! out row)))
+                        (transient #{}) after))
+        removed (persistent!
+                  (reduce (fn [out row] (if (contains? after row) out (conj! out row)))
+                          (transient #{}) before))]
+    {:added added :removed removed}))
+
 (defn- response [old new]
   (let [a (:result old) b (:result new)
         {:keys [delta? unordered?]} (:shape old)
         crossings (when (and delta? (not= (:revision old) (:revision new)))
-                    (get-in new [:maintenance :result-delta]))
+                    (or (get-in new [:maintenance :result-delta])
+                        (when (and (not (identical? a b)) (set? a) (set? b))
+                          (set-crossings a b))))
         projection-change (when (and (= :incremental (:mode new)) (:projection new))
                             (get-in new [:projection :rows :changed?]))
         changed? (cond

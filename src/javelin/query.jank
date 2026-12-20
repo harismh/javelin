@@ -555,7 +555,7 @@
     (let [ctx (assoc context :relations (derive-rules context program levels) :rule-indexes (atom {}))]
       (expand-rows #(solve ctx % clauses) (:rows context)))))
 
-(defn- binding-order [ctx clauses]
+(defn ^:no-doc binding-order [ctx clauses]
   ;; Plan connected probes once for the positive-pattern fold. Every pattern
   ;; remains valid in any order, including when an input is already bound.
   (let [sample (or (first (:rows ctx)) {})]
@@ -573,41 +573,6 @@
           (recur (set/union bound (:binds clause))
                  (into (subvec pending 0 index) (subvec pending (inc index)))
                  (conj ordered clause)))))))
-
-(defn- reduce-pattern-bindings [ctx clauses rf init]
-  (let [steps (mapv (fn [{:keys [terms source]}]
-                      (let [{:keys [scan schema]} (get-in ctx [:sources source])]
-                        [terms scan schema]))
-                    (binding-order ctx clauses))]
-    (letfn [(visit [out row i]
-              (if (= i (count steps)) (rf out row)
-                (let [[terms scan schema] (nth steps i)
-                      [e a v] (probe-terms row terms)]
-                  (when (and (nil? e) (get-in schema [a :db/noindex]))
-                    (throw (ex-info "Bind the entity before reading a :db/noindex attribute" {:attribute a})))
-                  (reduce
-                    (fn [out [id attr value]]
-                      (if-let [r (bind-value row (nth terms 0) id)]
-                        (if-let [r (bind-value r (nth terms 1) attr)]
-                          (if-let [r (bind-value r (nth terms 2) value)]
-                            (let [next (visit out r (inc i))]
-                              (if (reduced? next) (reduced next) next))
-                            out)
-                          out)
-                        out))
-                    out (scan e a v)))))]
-      (let [out (reduce (fn [out row]
-                          (let [next (visit out row 0)]
-                            (if (reduced? next) (reduced next) next)))
-                        init (:rows ctx))]
-        (if (reduced? out) @out out)))))
-
-(defn ^:no-doc reduce-bindings
-  "Fold positive EAV bindings synchronously. The caller owns projection distinctness."
-  [{:keys [clauses context]} rf init]
-  (when-not (every? #(= :pattern (:kind %)) clauses)
-    (throw (ex-info "Expected positive EAV patterns" {:error :query/unsupported})))
-  (reduce-pattern-bindings context clauses rf init))
 
 (defn- find-shape [query]
   (let [raw (vec (:find query))]
