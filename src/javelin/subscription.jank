@@ -5,7 +5,8 @@
             [javelin.query.expression :as expr]
             [javelin.query.maintenance :as maintenance]
             [javelin.subscription-projection :as projection]
-            [javelin.store :as store]))
+            [javelin.store :as store]
+            [javelin.subscription-cache :as cache]))
 
 (def ^:private marker (atom nil))
 (def ^:dynamic ^:private *refreshing* #{})
@@ -26,7 +27,8 @@
 
 (defn- cleanup! [state]
   (when-let [unregister (:unregister state)] (unregister))
-  (when-let [release (:release state)] (release)))
+  (when-let [release (:release state)] (release))
+  (when-let [release (:cache-release state)] (release)))
 
 (defn close! [sub]
   (let [state (control sub)]
@@ -82,30 +84,113 @@
        :reason :initial :revisited (:revisited state)}
       {:result (execute db) :mode :query :reason :unsupported :revisited 0})))
 
-(defn subscribe [conn form inputs execute pull prepare-pull]
+(defn- positive-clause? [clause]
+  (cond
+    (vector? clause) (and (= 3 (count clause)) (keyword? (second clause))
+                          (or (expr/variable? (first clause)) (integer? (first clause)))
+                          (not (seq? (nth clause 2))))
+    (seq? clause) (and (contains? #{'and 'or-join} (first clause))
+                       (every? positive-clause? (if (= 'or-join (first clause))
+                                                  (drop 2 clause) (rest clause))))
+    :else false))
+
+(defn- positive-form? [form]
+  (let [q (query/sections form)]
+    (and (every? #{:find :where :in :with :order-by :limit :offset} (keys q))
+         (or (nil? (:in q))
+             (and (= '$ (first (:in q))) (every? expr/variable? (rest (:in q)))))
+         (every? positive-clause? (:where q))
+         (every? (fn [x] (or (expr/variable? x) (= '. x)
+                             (and (seq? x)
+                                  (or (= 'pull (first x))
+                                      (and (= 2 (count x)) (expr/variable? (second x))
+                                           (contains? #{'count 'count-distinct 'sum 'avg 'min 'max 'distinct}
+                                                      (first x)))))))
+                 (:find q)))))
+
+(defn- payload [state]
+  (cond-> (select-keys state [:maintenance :projection :result :mode :reason :revisited :endpoint-token])
+    (:maintenance state) (update :maintenance dissoc :result-delta)))
+
+(defn- relation-endpoint [state shape]
+  ;; Tokens identify one immutable endpoint without retaining its database or
+  ;; answer. Only maintained set relations can publish reusable crossings.
+  (if (and (:delta? shape) (:maintenance state))
+    (assoc state :endpoint-token (atom nil))
+    (dissoc state :endpoint-token)))
+
+(defn- transition [old next]
+  (let [delta (get-in next [:maintenance :result-delta])]
+    (when (and (:endpoint-token old) (:endpoint-token next)
+               (= :incremental (:mode next)) delta
+               (<= (+ (count (:added delta)) (count (:removed delta))) 1024))
+      {:from-token (:endpoint-token old) :from-revision (:revision old) :delta delta})))
+
+(defn- matching-crossings [old shared]
+  (let [{:keys [from-token from-revision delta]} (:transition shared)]
+    (when (and (:endpoint-token old) (identical? (:endpoint-token old) from-token)
+               (= (:revision old) from-revision))
+      delta)))
+
+(defn- reusable? [state filtered? positive?]
+  (if filtered? positive? (or (:maintenance state) (:projection state))))
+
+(defn- shared-state [value]
+  ;; A shared endpoint can have a different preceding cursor. Transition
+  ;; deltas are used only after matching its start token and revision.
+  (assoc (dissoc value :transition) :mode :shared :reason :shared :revisited 0 :shared? true))
+
+(defn subscribe [conn form inputs execute pull prepare-pull resolve-view register-policy-close]
   (when-not (store/primary-connection? conn)
     (throw (ex-info "Subscriptions require a local connection" {:error :subscription/source})))
   (let [shape (shape form inputs)
-        db (store/db conn)
-        first-state (initial db form inputs execute pull prepare-pull)
-        release (when (:maintenance first-state) (store/track-changes! conn))]
+        filtered? (some? resolve-view)
+        source (if filtered? (resolve-view)
+                 (let [db (store/db conn)] {:db db :source-revision (:revision db)}))
+        db (:db source)
+        cache (store/subscription-cache conn)
+        key (cache/key-for (if filtered? :policy :local) form inputs)
+        positive? (and filtered? key (positive-form? form))
+        cache-release (cache/acquire! cache)]
     (try
-      (let [state (atom (merge first-state {:phase :open :revision (:revision db)
-                                            :release release :shape shape :execute execute}))
-            sub (atom (:result first-state) :meta {::marker marker ::control state})]
+      (let [shared (when (and key (or (not filtered?) positive?))
+                     (cache/lookup cache (:source-revision source) db key))
+            first-state (if shared (shared-state shared)
+                          (relation-endpoint
+                            (if filtered?
+                              {:result (execute db) :mode :query :reason :authorized :revisited 0}
+                              (initial db form inputs execute pull prepare-pull))
+                            shape))
+            _ (when (and (not shared) key (reusable? first-state filtered? positive?))
+                (cache/remember! cache (:source-revision source) db key (payload first-state)))
+            release (when (:maintenance first-state) (store/track-changes! conn))]
         (try
-          (let [unregister (store/on-connection-close! conn #(close! sub))]
-            (loop []
-              (let [old @state]
-                (if (= :closed (:phase old))
-                  (do (unregister) (throw (closed-error)))
-                  (if (compare-and-set! state old (assoc old :conn conn :unregister unregister))
-                    sub (recur))))))
+          (let [state (atom (merge first-state
+                              {:phase :open :shared? (boolean shared) :revision (if filtered? 0 (:revision db))
+                               :release release :cache-release cache-release :cache cache :cache-key key
+                               :positive? positive? :resolve-view resolve-view :filtered? filtered?
+                               :filtered-view (when filtered? db)
+                               :shape (if filtered? (assoc shape :delta? false) shape) :execute execute}))
+                sub (atom (:result first-state) :meta {::marker marker ::control state})]
+            (try
+              (let [unregister-conn (store/on-connection-close! conn #(close! sub))
+                    unregister-policy (try (when register-policy-close (register-policy-close #(close! sub)))
+                                           (catch cpp/jank.runtime.object_ref e (unregister-conn) (throw e)))
+                    unregister (fn [] (unregister-conn) (when unregister-policy (unregister-policy)))]
+                (loop []
+                  (let [old @state]
+                    (if (= :closed (:phase old))
+                      (do (unregister) (throw (closed-error)))
+                      (if (compare-and-set! state old (assoc old :conn conn :unregister unregister))
+                        sub (recur))))))
+              (catch cpp/jank.runtime.object_ref e
+                (close! sub)
+                (throw e))))
           (catch cpp/jank.runtime.object_ref e
-            (close! sub)
+            (when release (release))
             (throw e))))
       (catch cpp/jank.runtime.object_ref e
-        (when release (release))
+        (cache-release)
         (throw e)))))
 
 (defn- ordinary-next [old db]
@@ -130,20 +215,58 @@
                  :reason (:reason maintained) :revisited (:revisited maintained))
       (ordinary-next old db))))
 
+(defn- next-local [old db]
+  (cond
+    (:projection old)
+    (if-let [next (projection/advance (:projection old) db)]
+      (assoc old :revision (:revision db) :projection next
+                 :result (get-in next [:rows :result]) :mode (:mode next)
+                 :reason (:reason next) :revisited (:revisited next))
+      (ordinary-next old db))
+
+    :else (maintained-next old db)))
+
+(defn- same-answer? [shape a b]
+  (if (and (:unordered? shape) (not (and (set? a) (set? b))))
+    (= (frequencies a) (frequencies b))
+    (= a b)))
+
 (defn- next-state [old]
-  (let [db (store/db (:conn old))]
-    (cond
-      (= (:revision old) (:revision db))
-      (assoc old :mode :same-revision :reason :same-revision :revisited 0)
-
-      (:projection old)
-      (if-let [next (projection/advance (:projection old) db)]
-        (assoc old :revision (:revision db) :projection next
-                   :result (get-in next [:rows :result]) :mode (:mode next)
-                   :reason (:reason next) :revisited (:revisited next))
-        (ordinary-next old db))
-
-      :else (maintained-next old db))))
+  (let [filtered? (:filtered? old)
+        source (if filtered? ((:resolve-view old))
+                 (let [db (store/db (:conn old))] {:db db :source-revision (:revision db)}))
+        db (:db source)
+        key (:cache-key old)
+        cache (:cache old)
+        same? (if filtered? (identical? db (:filtered-view old)) (= (:revision old) (:revision db)))]
+    (if same?
+      (assoc old :mode :same-revision :reason :same-revision :revisited 0
+                 :shared? false :shared-delta? false)
+      (let [eligible? (and key (if filtered? (:positive? old)
+                                 (or (:maintenance old) (:projection old))))
+            shared (when eligible? (cache/lookup cache (:source-revision source) db key))]
+        (if filtered?
+          (let [value (if shared (:result shared) ((:execute old) db))
+                changed? (not (same-answer? (:shape old) (:result old) value))
+                next (assoc old :filtered-view db :result (if changed? value (:result old))
+                                :revision (if changed? (inc (:revision old)) (:revision old))
+                                :mode (if shared :shared :query) :reason (if shared :shared :authorized)
+                                :revisited 0 :shared? (boolean shared))]
+            (when (and eligible? (not shared))
+              (cache/remember! cache (:source-revision source) db key {:result value}))
+            next)
+          (let [crossings (when shared (matching-crossings old shared))
+                next (if shared
+                       (cond-> (merge (dissoc old :maintenance :projection) (shared-state shared)
+                                      {:revision (:revision db) :shared-delta? (boolean crossings)})
+                         crossings (assoc :shared-crossings crossings))
+                       (assoc (relation-endpoint (next-local old db) (:shape old))
+                              :shared? false :shared-delta? false))]
+            (when (and eligible? (not shared) (reusable? next false false))
+              (let [change (transition old next)
+                    value (cond-> (payload next) change (assoc :transition change))]
+                (cache/remember! cache (:source-revision source) db key value)))
+            next))))))
 
 (defn- set-crossings [before after]
   ;; Build only the differences instead of copying either complete result.
@@ -159,7 +282,8 @@
   (let [a (:result old) b (:result new)
         {:keys [delta? unordered?]} (:shape old)
         crossings (when (and delta? (not= (:revision old) (:revision new)))
-                    (or (get-in new [:maintenance :result-delta])
+                    (or (:shared-crossings new)
+                        (get-in new [:maintenance :result-delta])
                         (when (and (not (identical? a b)) (set? a) (set? b))
                           (set-crossings a b))))
         projection-change (when (and (= :incremental (:mode new)) (:projection new))
@@ -192,8 +316,8 @@
               (try
                 (let [new (binding [*refreshing* (conj *refreshing* sub)] (next-state old))
                       report (response old new)
-                      new (if (:maintenance new)
-                            (update new :maintenance dissoc :result-delta) new)]
+                      new (cond-> (dissoc new :shared-crossings)
+                            (:maintenance new) (update :maintenance dissoc :result-delta))]
                   ;; A concurrent close may revoke this refresh at any point.
                   (if (and (identical? @state busy)
                            (compare-and-set! sub (:result old) (:result new)))
@@ -202,7 +326,9 @@
                       (do (reset! sub nil) (throw (closed-error))))
                     (do (close! sub) (throw (closed-error)))))
                 (catch cpp/jank.runtime.object_ref e
-                  (compare-and-set! state busy old)
+                  (if (and (:filtered? old) (= :auth/denied (:error (ex-data e))))
+                    (close! sub)
+                    (compare-and-set! state busy old))
                   (throw e))
                 (finally (deliver done true)))))
           (throw (closed-error)))))))
@@ -212,4 +338,4 @@
   [sub]
   (let [s @(control sub)
         s (if (= :busy (:phase s)) (:previous s) s)]
-    (select-keys s [:phase :revision :mode :reason :revisited])))
+    (select-keys s [:phase :revision :mode :reason :revisited :shared? :shared-delta?])))

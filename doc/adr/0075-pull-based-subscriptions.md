@@ -75,11 +75,11 @@ query leaves the previous answer available for retry. Closing a handle
 is idempotent and prevents an unfinished query from republishing its
 answer. Results already returned remain ordinary immutable values.
 
-The initial implementation accepts one local, unfiltered primary
-connection. A transaction may abort and a filtered reader can lose
-permission between reads. Following either would need a separate
-lifetime contract. Delivery callbacks, durable offsets and replay of
-every intermediate event are outside this API.
+M62 accepted one local, unfiltered primary connection.
+[M66](0079-shared-subscriptions.md) adds live policy filters and
+specifies how to refresh when a reader loses access. Transactions
+may abort and remain ineligible. Delivery callbacks, durable offsets
+and replay of every intermediate event are outside this API.
 
 ## Evidence
 

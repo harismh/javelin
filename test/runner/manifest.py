@@ -133,6 +133,8 @@ CASES = (
     Case('subscription_rebuild_traces', 'batch', ':subscription-rebuild-traces-passed'),
     Case('subscription_rebuild_joins', 'batch', ':subscription-rebuild-joins-passed'),
     Case('subscription_rebuild_pull', 'batch', ':subscription-rebuild-pull-passed'),
+    Case('subscription_sharing', 'batch', ':subscription-sharing-passed'),
+    Case('subscription_filters', 'batch', ':subscription-filters-passed'),
     Case('project_rows', 'directory', ':jank-project-rows-passed'),
     Case('anti_join', 'directory', 'anti-join checks passed'),
     Case('logical_branches', 'directory', 'logical branches checks passed'),

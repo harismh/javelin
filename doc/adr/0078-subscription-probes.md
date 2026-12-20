@@ -118,4 +118,5 @@ The two identical union readers alone spent 2.55 s rebuilding.
 Both readers can reach the same snapshot by different routes.
 Sharing an immutable answer at that snapshot could save work, but
 each subscriber would still have to compare the answer with its own
-last revision. The current implementation keeps both independent.
+last revision. [M66](0079-shared-subscriptions.md) shares that work
+and keeps the two readers' positions independent.

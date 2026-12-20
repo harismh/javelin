@@ -637,6 +637,60 @@ versus 127 ms. Write p99 rose from 21 ms on M64 to 39 ms on M65.
 In each Javelin run, the three transactions that changed every
 owner’s category were the three slowest of 118 writes.
 
+### Sharing a subscription result
+
+[M66](subscriptions/M66/README.md) lets the two union readers in the
+mixed workload [reuse one immutable answer](../doc/adr/0079-shared-subscriptions.md).
+The count and nested pull still run separately. Each row below shows
+the median time spent writing and refreshing, excluding setup, over
+three pairs of fresh processes. The 1,024-post case runs 12 cycles
+and the 8,192-post case runs three.
+
+| Posts | Readers | M65 rerun | M66 | Change in time |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Two unions, a count and a pull | 572 ms | 450 ms | **−21.4%** |
+| 8,192 | Two unions, a count and a pull | 1,242 ms | 886 ms | **−28.7%** |
+| 1,024 | One nested pull | 140 ms | 142 ms | +0.9% |
+| 8,192 | One nested pull | 393 ms | 434 ms | +10.5% |
+
+All six mixed pairs improved. At 8,192 posts the second union reader
+took 17.8 ms at the median after a dense edit, down from 106.5 ms.
+After a 33-commit gap it took 20.8 ms, down from 100.0 ms. Comparing
+whole answers after a small edit proved expensive in the first version.
+Readers that started from the same answer at the same revision now
+reuse small sets of changes. For edits that changed the answer, the
+second reader’s median sparse refresh fell from 486 to 40 µs. The
+first reader’s rose from 516 to 542 µs.
+
+One pull reader has nobody to share with. Its large runs varied from
+267 to 472 ms for M65 and 259 to 481 ms for M66. The 99th percentile
+of write latency in that control rose from 30.7 to 36.2 ms.
+
+In a separate trace, every reader followed the same union. These are
+medians from two pairs per case, with readers refreshed in sequence.
+On the staggered schedule, half the readers skipped selected polls
+and caught up on a later revision.
+
+| Posts | Readers | M65 | M66 | Time saved |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | 4 in step | 201 ms | 80 ms | 60.2% |
+| 1,024 | 8 in step | 437 ms | 113 ms | 74.1% |
+| 8,192 | 4 in step | 807 ms | 339 ms | 58.0% |
+| 8,192 | 4 staggered | 898 ms | 338 ms | 62.4% |
+
+In one separate memory run with four readers in step at 8,192 posts,
+peak physical footprint fell from 514 to 376 MiB. The
+[full report](subscriptions/M66/README.md) includes allocation counts,
+heap after close and the earlier version that slowed down small edits.
+
+With four [live filters](../examples/jank/README.md#authorized-reads)
+on 1,024 posts, the readers shared 60 of 120 refreshes across two runs.
+The trace changes both assignments and data. Median time for writes,
+reads and replacement reports was 205 ms with M66 subscriptions,
+289 ms with fresh M66 queries and 283 ms with fresh M65 queries.
+M65 supported filtered queries but could only subscribe to a primary
+connection.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

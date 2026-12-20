@@ -98,6 +98,26 @@
       (assert (every? #(= (:result %) #{[3 "Starmie"]} @sub) reports)))
     (d/close sub)))
 
+;; Different readers can refresh concurrently. Both observe the transition,
+;; even if one reuses the answer the other just published.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c roster)
+  (let [a (d/subscribe team c 1) b (d/subscribe team c 1)
+        start (promise)
+        read! (fn [s] (await! start) (d/refresh! s))
+        first-read (future (read! a))
+        second-read (future (read! b))]
+    (d/transact! c [[:db/add 3 :pokemon/name "Starmie"]])
+    (deliver start true)
+    (let [report (await! first-read)]
+      (assert (= report (await! second-read)))
+      (assert (= #{[3 "Staryu"]} (:removed report)))
+      (assert (= #{[3 "Starmie"]} (:added report) @a @b)))
+    (d/close a)
+    (d/transact! c [[:db/add 3 :pokemon/name "Psyduck"]])
+    (assert (= #{[3 "Psyduck"]} (:result (d/refresh! b))))
+    (assert (nil? @a))))
+
 ;; Stop an ordinary query inside the input function, after choosing a
 ;; snapshot. Neither a failed run nor a late return may replace the cache.
 (def transform '[:find ?id ?value :in $ ?f
@@ -139,5 +159,36 @@
       (assert (d/closed? sub))
       (assert (nil? @sub))
       (assert (= #{[3 "Staryu"]} original)))))
+
+;; Retiring a principal must also cancel an in-flight refresh. Another
+;; session on the same primary keeps its own lifetime.
+(d/with-conn [c (d/create-conn nil
+                  (assoc schema :db/policies
+                         '{:names {:read [?p :pokemon/name _] :in [$ ?t]
+                                   :where [[?p :pokemon/trainer ?t]]}}))]
+  (d/transact! c roster)
+  (let [handle (d/filter c {:principal 1})
+        peer (d/filter c {:principal 1})
+        entered (promise) resume (promise)
+        pause (fn [name]
+                (when (= "Starmie" name)
+                  (deliver entered true)
+                  (await! resume))
+                name)
+        reading (d/subscribe transform handle pause)
+        other (d/subscribe '[:find ?p ?name :where [?p :pokemon/name ?name]] peer)]
+    (assert (= #{[3 "Staryu"]} @reading @other))
+    (d/transact! c [[:db/add 3 :pokemon/name "Starmie"]])
+    (let [pending (future (fails? #(d/refresh! reading)))]
+      (try
+        (await! entered)
+        (d/close handle)
+        (assert (and (d/closed? reading) (nil? @reading)))
+        (finally (deliver resume true)))
+      (assert (await! pending))
+      (assert (nil? @reading))
+      (assert (= #{[3 "Starmie"]} (:result (d/refresh! other))))
+      (d/close peer)
+      (assert (d/closed? other)))))
 
 (println :subscription-lifecycle-passed)

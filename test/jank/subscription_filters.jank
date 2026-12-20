@@ -1,0 +1,114 @@
+(ns subscription-filter-checks
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
+
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/branch {:db/valueType :db.type/string}
+   :user/limit {:db/valueType :db.type/long}
+   :order/branch {:db/valueType :db.type/string}
+   :order/total {:db/valueType :db.type/long}
+   :db/policies
+   '{:totals {:read [?order :order/total ?amount] :in [$ ?who]
+              :where [[?who :user/branch ?branch] [?who :user/limit ?limit]
+                      [?order :order/branch ?branch] [?order :order/total ?amount]
+                      [(<= ?amount ?limit)]]}}})
+(def data
+  [{:db/id 1 :user/id "Jo" :user/branch "East" :user/limit 100}
+   {:db/id 2 :user/id "Kai" :user/branch "East" :user/limit 100}
+   {:db/id 3 :user/id "Sam" :user/branch "West" :user/limit 100}
+   {:db/id 4 :user/id "Lee" :user/branch "East" :user/limit 50}
+   {:db/id 11 :order/branch "East" :order/total 42}
+   {:db/id 12 :order/branch "East" :order/total 75}
+   {:db/id 13 :order/branch "West" :order/total 37}])
+(def totals '[:find ?order ?total :where [?order :order/total ?total]])
+(def sales '[:find (sum ?total) . :with ?order :where [?order :order/total ?total]])
+(def cards '[:find ?order (pull ?order [:order/total :order/branch])
+             :where [?order :order/total ?v] :order-by [?order]])
+(defn- reader [c name] (d/filter c {:principal [:user/id name]}))
+(defn- denied? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref e
+                   (= :auth/denied (:error (ex-data e))))))
+
+;; A filtered refresh is a replacement. Even a relation must never send
+;; the previous permission scope's rows back as removals.
+(defn- check! [sub handle expected]
+  (let [prior @sub
+        report (d/refresh! sub)]
+    (assert (= expected (d/q totals handle) (:result report) @sub))
+    (assert (= (not= prior expected) (:changed? report)))
+    (assert (not (contains? report :removed)))
+    (assert (not (contains? report :added)))
+    report))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c data)
+  (let [jo (reader c "Jo") kai (reader c "Kai")
+        sam (reader c "Sam") lee (reader c "Lee")
+        raw (d/subscribe totals c)
+        a (d/subscribe totals jo) w (d/subscribe totals sam)
+        limited (d/subscribe totals lee) b (d/subscribe totals kai)
+        sum (d/subscribe sales jo) peer-sum (d/subscribe sales kai)
+        pull (d/subscribe cards jo)
+        initial @a]
+    (assert (= #{[11 42] [12 75] [13 37]} @raw))
+    (assert (= #{[11 42] [12 75]} initial))
+    (assert (identical? @a @b))
+    (assert (= #{[13 37]} @w))
+    (assert (= #{[11 42]} @limited))
+    (assert (= 117 @sum @peer-sum))
+    (assert (:shared? (subscription/status peer-sum)))
+    (assert (= [[11 {:order/total 42}] [12 {:order/total 75}]] @pull))
+    ;; Validating the source and all inputs must precede lookup.
+    (let [q '[:find ?o :in $ ?amount :where [?o :order/total ?amount]]]
+      (assert (denied? #(d/subscribe q jo {:hidden [(d/db c)]})))
+      (assert (denied? #(d/subscribe q jo [kai]))))
+    (let [idle (check! a jo initial)]
+      (d/transact! c [[:db/add 13 :order/total 39]])
+      (assert (= idle (check! a jo initial))))
+    ;; Reassignment and the edits it authorizes are one transaction.
+    ;; Kai sees the new East price. Jo now shares Sam's West result.
+    (d/transact! c [[:db/add 1 :user/branch "West"]
+                    [:db/add 11 :order/total 55] [:db/add 13 :order/total 41]])
+    (check! w sam #{[13 41]})
+    (assert (= {:from 0 :to 1 :changed? true :result #{[13 41]}}
+               (check! a jo #{[13 41]})))
+    (assert (identical? @w @a))
+    (check! b kai #{[11 55] [12 75]})
+    (check! limited lee #{})
+    (assert (= 41 (:result (d/refresh! sum))))
+    (assert (= 130 (:result (d/refresh! peer-sum))))
+    (assert (= [[13 {:order/total 41}]] (:result (d/refresh! pull))))
+    ;; Grant-only changes can invalidate a whole answer.
+    (d/transact! c [[:db/retract 1 :user/branch "West"]])
+    (assert (= {:from 1 :to 2 :changed? true :result #{}}
+               (check! a jo #{})))
+    (check! w sam #{[13 41]})
+    (assert (= #{[11 42] [12 75]} initial))
+    (d/close jo)
+    (doseq [s [a sum pull]]
+      (assert (d/closed? s))
+      (assert (nil? @s)))
+    (check! b kai #{[11 55] [12 75]})
+    (d/close c)
+    (doseq [s [raw b w limited peer-sum]] (assert (and (d/closed? s) (nil? @s))))
+    (doseq [h [kai sam lee]] (d/close h))))
+
+;; Reusing the same lookup ref for someone else must fail even if another
+;; reader has already warmed an equivalent selection at this revision.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c data)
+  (let [jo (reader c "Jo") kai (reader c "Kai")
+        a (d/subscribe totals jo) b (d/subscribe totals kai)]
+    (d/transact! c [[:db/retract 1 :user/id "Jo"] [:db/add 5 :user/id "Jo"]
+                    [:db/add 5 :user/branch "East"] [:db/add 5 :user/limit 100]])
+    (check! b kai #{[11 42] [12 75]})
+    (assert (denied? #(d/refresh! a)))
+    (assert (and (d/closed? a) (nil? @a)))
+    (assert (denied? #(d/subscribe totals jo)))
+    (assert (zero? (:bytes (store/change-status (d/db c) 1))))
+    (d/close jo)
+    (d/close kai)))
+
+(println :subscription-filters-passed)

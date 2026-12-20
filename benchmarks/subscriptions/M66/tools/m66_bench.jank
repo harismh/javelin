@@ -1,0 +1,187 @@
+(ns m66-bench
+  "Matched fan-out and policy-scope traces with independent endpoint oracles."
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m64-bench :as m64]))
+
+(def union-form (get m62/forms :union))
+(def scope-form '[:find ?p ?v :where [?p :post/value ?v]])
+(def scope-schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/group {:db/valueType :db.type/long}
+   :post/group {:db/valueType :db.type/long}
+   :post/value {:db/valueType :db.type/long}
+   :db/policies '{:visible-value {:read [?p :post/value ?v] :in [$ ?u]
+                                :where [[?u :user/group ?g] [?p :post/group ?g]]}}})
+(def scope-principals [1 1 2 3])
+(def scope-names {1 "a" 2 "b" 3 "c"})
+
+(defn scope-model [n]
+  (merge {1 {:user/id "a" :user/group 1}
+          2 {:user/id "b" :user/group 1}
+          3 {:user/id "c" :user/group 2}}
+         (into {} (map (fn [i] [(+ 10000 i) {:post/group (inc (mod i 2)) :post/value i}])) (range n))))
+
+(defn scope-reference [model principal]
+  (let [group (get-in model [principal :user/group])]
+    (into #{} (keep (fn [[e attrs]]
+                      (when (= group (:post/group attrs)) [e (:post/value attrs)]))) model)))
+
+(defn expected [model reader]
+  (if-let [principal (:principal reader)]
+    (scope-reference model principal)
+    (m62/reference model :union)))
+
+(defn scope-key [model reader]
+  (if-let [principal (:principal reader)]
+    (get-in model [principal :user/group])
+    :union))
+
+(defn start! [ctx model descriptor seen]
+  (let [{:keys [conn mode]} ctx {:keys [reader principal]} descriptor
+        source (:revision (d/db conn)) revision (if principal 0 source)
+        [handle bind-ns] (if principal (base/timed #(d/filter conn {:principal [:user/id (get scope-names principal)]})) [conn 0])
+        form (if principal scope-form union-form)
+        [operation setup bytes] (if (= mode :sub)
+                                  (m64/allocated #(d/subscribe form handle)) [nil 0 0])
+        [value first-ns query-bytes] (if operation
+                                      (m64/allocated #(deref operation))
+                                      (m64/allocated #(d/q form handle)))
+        key (scope-key model descriptor) want (expected model descriptor)
+        st (when operation (sub/status operation))]
+    (base/check! want value [:initial reader])
+    (when (and operation (not principal)) (base/check! revision (:revision st) [:initial-revision reader]))
+    (base/emit! {:stage :startup :reader reader :principal principal :scope key :revision revision :source source
+                 :bind-ns bind-ns :setup-ns setup :first-ns first-ns :allocated-bytes (+ bytes query-bytes)
+                 :shared-result? (and (contains? seen key) (identical? value (get seen key)))
+                 :mode (:mode st) :reason (:reason st) :revisited (:revisited st) :shared? (:shared? st)
+                 :shared-delta? (:shared-delta? st)})
+    [(assoc descriptor :operation operation :handle handle :form form :previous value
+                       :expected want :initial value :initial-want want :revision revision)
+     (assoc seen key value)]))
+
+(defn report-for [reader want source]
+  (let [from (:revision reader) changed? (not= (:expected reader) want)]
+    (if (:principal reader)
+      {:from from :to (if changed? (inc from) from) :changed? changed? :result want}
+      (m62/answer-report :union (:expected reader) want from source))))
+
+(defn poll! [ctx model reader step phase seen]
+  (let [{:keys [operation handle form previous]} reader source (:revision (d/db (:conn ctx)))
+        want (expected model reader) key (scope-key model reader)
+        expected-report (report-for reader want source)
+        _ (when operation (base/check! (:expected reader) @operation [:stale step (:reader reader)]))
+        [raw poll-ns allocated] (if operation
+                                  (m64/allocated #(d/refresh! operation))
+                                  (m64/allocated #(d/q form handle)))
+        actual (if operation (:result raw) raw)
+        [report report-ns report-bytes] (if operation [raw 0 0]
+                                         (m64/allocated #(let [changed? (not= previous actual)
+                                                               from (:revision reader)]
+                                                           {:from from :to (if changed? (inc from) from)
+                                                            :changed? changed? :result actual})))
+        st (when operation (sub/status operation))]
+    (base/check! (:expected reader) previous [:previous step (:reader reader)])
+    (base/check! want actual [:answer step (:reader reader)])
+    (base/check! expected-report report [:report step (:reader reader)])
+    (when operation
+      (base/check! want @operation [:cache step (:reader reader)])
+      (when-not (:principal reader) (base/check! source (:revision st) [:revision step (:reader reader)])))
+    (base/emit! {:stage :poll :step step :phase phase :reader (:reader reader) :principal (:principal reader)
+                 :scope key :from (:from report) :to (:to report) :source source :poll-ns poll-ns :report-ns report-ns
+                 :allocated-bytes (+ allocated report-bytes) :changed? (:changed? expected-report)
+                 :rows (count want) :added-count (count (:added expected-report)) :removed-count (count (:removed expected-report))
+                 :shared-result? (and (contains? seen key) (identical? actual (get seen key)))
+                 :mode (:mode st) :reason (:reason st) :revisited (:revisited st) :shared? (:shared? st)
+                 :shared-delta? (:shared-delta? st)})
+    [(assoc reader :previous actual :expected want :revision (:to report)) (assoc seen key actual) (+ poll-ns report-ns)]))
+
+(defn fanout-step [model n step]
+  (let [cycle (quot step 5) owner (inc (mod cycle (base/person-count n)))]
+    (case (mod step 5)
+      0 [:category [[(base/change-owner-kind model owner)]]]
+      1 (m62/trace-step model 11 n)
+      2 [:idle []]
+      3 [:category [[(base/change-owner-kind model owner)]]]
+      4 [:gap-33 (m62/gap model (+ 14 (* cycle 15)) n 33)])))
+
+(defn filtered-step [model n step]
+  (case (mod step 5)
+    0 [:value [[[:db/add 10000 :post/value (+ 100000 step)]]]]
+    1 [:dense [(mapv (fn [i] [:db/add (+ 10000 i) :post/value (+ (* 100000 (inc step)) i)]) (range n))]]
+    2 [:grant-change [[[:db/add 2 :user/group (if (= 1 (get-in model [2 :user/group])) 2 1)]]]]
+    3 [:row-transfer [[[:db/add 10000 :post/group (if (= 1 (get-in model [10000 :post/group])) 2 1)]]]]
+    4 [:restore-scope [[[:db/add 2 :user/group 1]]]]))
+
+(defn poll-step! [ctx model readers step]
+  (let [{:keys [conn n workload stagger?]} ctx
+        [phase batches] (if (= workload :filter) (filtered-step model n step) (fanout-step model n step))
+        before (:revision (d/db conn))
+        [model write-ns] (m62/commit-batches conn model batches step)
+        after (:revision (d/db conn))
+        [readers _ read-total polls]
+        (reduce (fn [[out seen total count-polls] reader]
+                  (if (and stagger? (= phase :category) (odd? (:reader reader)))
+                    (do (base/check! (:expected reader) @(:operation reader) [:skipped step (:reader reader)])
+                        [(conj out reader) seen total count-polls])
+                    (let [[r seen elapsed] (poll! ctx model reader step phase seen)]
+                      [(conj out r) seen (+ total elapsed) (inc count-polls)])))
+                [[] {} 0 0] readers)]
+    (when (= phase :gap-33)
+      (let [s (m62/history! conn phase before)]
+        (base/check! 33 (- after before) :expired-width)
+        (base/check! false (:covered? s) :expired-coverage)))
+    (base/emit! {:stage :step :step step :phase phase :from before :to after :commits (count batches)
+                 :polls polls :write-ns write-ns :read-ns read-total :service-ns (+ write-ns read-total)})
+    [model readers]))
+
+(defn active! [ctx model descriptors]
+  (let [{:keys [conn cycles protocol workload]} ctx
+        original (d/db conn)
+        [readers _] (reduce (fn [[rs seen] descriptor]
+                              (let [[r seen] (start! ctx model descriptor seen)] [(conj rs r) seen]))
+                            [[] {}] descriptors)]
+    (m62/checkpoint! protocol :active :active-gc)
+    (let [[model final] (loop [step 0 model model readers readers]
+                          (if (= step (* 5 cycles)) [model readers]
+                            (let [[after next-readers] (poll-step! ctx model readers step)]
+                              (recur (inc step) after next-readers))))]
+      (doseq [r final]
+        (base/check! (:initial-want r) (:initial r) [:original-answer (:reader r)])
+        (base/check! (expected model r) (d/q (:form r) (if (:principal r) (:handle r) (d/db conn))) [:final-direct (:reader r)]))
+      (when (= workload :fanout)
+        (base/check! (m62/reference (base/initial-model (:n ctx)) :union) (d/q union-form original) :original-db))
+      (m62/checkpoint! protocol :final :final-gc)
+      (doseq [r final]
+        (when-let [op (:operation r)]
+          (d/close op)
+          (base/check! true (d/closed? op) [:closed (:reader r)])
+          (base/check! nil @op [:cleared (:reader r)]))
+        (when (:principal r) (d/close (:handle r))))
+      (let [status (m62/history! conn :closed (dec (:revision (d/db conn))))]
+        (base/check! 0 (:bytes status) :released-history)
+        (base/check! false (:exact? status) :released-exact))
+      (m62/checkpoint! protocol :closed :closed-gc)
+      (base/emit! {:stage :close :readers (count final)})
+      model)))
+
+(defn -main [workload n count-readers cycles schedule mode protocol]
+  (let [workload (keyword workload) mode (keyword mode) protocol (keyword protocol)
+        n (parse-long n) count-readers (parse-long count-readers) cycles (parse-long cycles)
+        model (if (= workload :filter) (scope-model n) (base/initial-model n))
+        descriptors (if (= workload :filter)
+                      (mapv (fn [reader principal] {:reader reader :principal principal}) (range) scope-principals)
+                      (mapv (fn [reader] {:reader reader}) (range count-readers)))]
+    (base/check! count-readers (count descriptors) :reader-count)
+    (d/with-conn [conn (d/create-conn nil (if (= workload :filter) scope-schema base/schema))]
+      (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+      (m62/checkpoint! protocol :loaded :loaded-gc)
+      (let [start (:revision (d/db conn))]
+        (active! {:conn conn :workload workload :n n :cycles cycles :mode mode :protocol protocol
+                  :stagger? (= schedule "stagger")} model descriptors)
+        (m62/checkpoint! protocol :released :released-gc)
+        (base/emit! {:stage :done :workload workload :posts n :readers count-readers :cycles cycles
+                     :schedule (keyword schedule) :mode mode :protocol protocol
+                     :initial-revision start :final-revision (:revision (d/db conn))})))))

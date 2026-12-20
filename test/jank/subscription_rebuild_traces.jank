@@ -82,7 +82,9 @@
         (dotimes [i 32] (d/transact! c [[:db/add 1 :seller/revision i]]))
         (let [expected (answers "local" second-cut)
               rebuilt (check! c subs retained expected :coverage)]
-          (check! c [slow] saved expected :coverage)
+          ;; The fast reader rebuilt after coverage expired. The slow reader
+          ;; can reuse that endpoint but must compare against its own start.
+          (check! c [slow] saved expected :shared)
           ;; Losing the last support removes a row after a rebuild.
           (let [later (step rebuilt [[:db/retract 10 :listing/badge "sale"]]
                             "local" (assoc second-cut 10 #{}) :sparse)

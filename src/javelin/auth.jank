@@ -37,7 +37,12 @@
       (let [before @state]
         (when before
           (if (compare-and-set! state before nil)
-            (when-let [cache (:policy-cache before)] (policy-cache/release! cache))
+            (do
+              (when-let [hooks (:close-hooks before)]
+                (let [pending @hooks]
+                  (reset! hooks {})
+                  (doseq [close (vals pending)] (close))))
+              (when-let [cache (:policy-cache before)] (policy-cache/release! cache)))
             (recur))))))
   nil)
 
@@ -68,6 +73,26 @@
               (when (contains? (:entities db) principal) principal))
         state (atom {:protected protected :principal principal :identity identity
                      :policy? true :principal-eid eid :selection (atom nil)
-                     :policy-cache (store/policy-cache conn)})]
+                     :policy-cache (store/policy-cache conn) :close-hooks (atom {})})]
     (policy-cache/acquire! (store/policy-cache conn))
     (with-meta {::id (atom nil)} {::marker handle-marker ::access (fn [] state)})))
+
+(defn ^:no-doc policy-connection
+  "Return the underlying connection for lifecycle registration only."
+  [handle]
+  (when-not (handle? handle) (deny!))
+  (let [{:keys [protected policy?]} @((::access (meta handle)))]
+    (when-not (and protected policy?) (deny!))
+    (:conn protected)))
+
+(defn ^:no-doc on-policy-close! [handle cleanup]
+  (let [state ((::access (meta handle)))
+        before @state
+        hooks (:close-hooks before)
+        token (gensym "policy-close")]
+    (when-not hooks (deny!))
+    (swap! hooks assoc token cleanup)
+    (when-not (identical? before @state)
+      (swap! hooks dissoc token)
+      (deny!))
+    (fn [] (swap! hooks dissoc token))))

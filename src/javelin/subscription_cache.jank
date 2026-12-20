@@ -1,0 +1,62 @@
+(ns javelin.subscription-cache
+  "Bounded connection-local sharing of immutable subscription work.")
+
+(def ^:private capacity 32)
+
+(defn create [] (atom {:readers 0 :entries [] :revision nil :closed? false}))
+
+(defn acquire! [cache]
+  (swap! cache (fn [s]
+                 (when (:closed? s) (throw (ex-info "Connection is closed" {})))
+                 (update s :readers inc)))
+  (let [released (atom false)]
+    (fn []
+      (when (compare-and-set! released false true)
+        (swap! cache (fn [s]
+                       (let [n (max 0 (dec (:readers s)))]
+                         (if (pos? n) (assoc s :readers n)
+                           (assoc s :readers 0 :entries [] :revision nil)))))))))
+
+(defn close! [cache]
+  (reset! cache {:readers 0 :entries [] :revision nil :closed? true}))
+
+(defn- immutable-key [x depth budget]
+  (when (and (< depth 32) (pos? @budget))
+    (vswap! budget dec)
+    (cond
+      (or (nil? x) (boolean? x) (number? x) (keyword? x) (symbol? x) (char? x)
+          (and (string? x) (<= (count x) 4096))) [:scalar x]
+      (and (or (vector? x) (list? x) (set? x) (map? x)) (<= (count x) 1024))
+      (let [encode #(immutable-key % (inc depth) budget)]
+        (if (map? x)
+          (let [pairs (mapv (fn [[k v]] [(encode k) (encode v)]) x)]
+            (when (every? (fn [[k v]] (and k v)) pairs) [:map (set pairs)]))
+          (let [items (mapv encode x)]
+            (when (every? some? items)
+              [(cond (vector? x) :vector (set? x) :set :else :list)
+               (if (set? x) (set items) items)])))))))
+
+(defn key-for [kind form inputs]
+  (when-let [key (immutable-key [form (vec inputs)] 0 (volatile! 4096))] [kind key]))
+
+(defn lookup [cache revision view key]
+  (when key
+    (let [s @cache]
+      (when (= revision (:revision s))
+        (some (fn [entry]
+                (when (and (= key (:key entry)) (identical? view (:view entry)))
+                  (:value entry))) (:entries s))))))
+
+(defn remember! [cache revision view key value]
+  (when key
+    (swap! cache
+      (fn [s]
+        (let [prior (:revision s)]
+          (if (or (:closed? s) (zero? (:readers s)) (and prior (> prior revision))) s
+            (let [entries (if (= prior revision) (:entries s) [])
+                  present? (some #(and (= key (:key %)) (identical? view (:view %))) entries)]
+              (if present? s
+                (let [entries (if (>= (count entries) capacity) (into [] (rest entries)) entries)]
+                  (assoc s :revision revision
+                           :entries (conj entries {:key key :view view :value value}))))))))))
+  value)

@@ -222,11 +222,10 @@
 (defn- auth-denied! []
   (throw (ex-info "Authorization denied" {:error :auth/denied})))
 
-(defn- authorized-view [handle]
+(defn- authorized-view-at [handle database]
   (let [{:keys [protected principal resolver policy? identity principal-eid selection] :as state} @((:javelin.auth/access (meta handle)))]
     (when-not protected (auth-denied!))
-    (let [database (store/db (:conn protected))]
-      (if policy?
+    (if policy?
         (do
           (when-not (and (= principal identity)
                          principal-eid
@@ -261,7 +260,12 @@
                 (reset! selection entry)
                 (:view entry)))))
         (let [grant (auth-projection/grant resolver principal)]
-          (auth-projection/project (:cache protected) database grant))))))
+          (auth-projection/project (:cache protected) database grant)))))
+
+(defn- authorized-view [handle]
+  (let [{:keys [protected]} @((:javelin.auth/access (meta handle)))]
+    (when-not protected (auth-denied!))
+    (authorized-view-at handle (store/db (:conn protected)))))
 
 (declare db? readable)
 
@@ -583,17 +587,26 @@
       rows)
     (plan-query :execute false form inputs :auto)))
 
+(defn- policy-subscription-view [handle conn]
+  (let [db (store/db conn)]
+    {:db (authorized-view-at handle db) :source-revision (:revision db)}))
+
 (defn subscribe
-  "Run a query on a local connection and retain its immutable result.
-   Dereference the subscription for the cached result. Call refresh! to catch
-   up explicitly and close it to release retained state."
+  "Run a query on a local connection or policy handle and retain its immutable
+   result. Dereference returns the last delivered value. Call refresh! to
+   reauthorize and catch up before serving a new request."
   [form conn & inputs]
-  (subscription/subscribe conn form inputs (fn [db] (apply q form db inputs))
-                          (fn [db pattern id] (pull db pattern id))
-                          (fn [db pattern]
-                            (let [project (pull-engine/prepare-projector (:schema db) (partial entity db)
-                                            (fn [a target] (map first (triples db nil a target))) pattern)]
-                              (fn [id] (project (entid db id)))))))
+  (let [filtered? (auth/handle? conn)
+        _ (when filtered? (auth-inputs! form (cons conn inputs)))
+        source (if filtered? (auth/policy-connection conn) conn)
+        resolve-view (when filtered? (fn [] (policy-subscription-view conn source)))]
+    (subscription/subscribe source form inputs (fn [db] (apply q form db inputs))
+      (fn [db pattern id] (pull db pattern id))
+      (fn [db pattern]
+        (let [project (pull-engine/prepare-projector (:schema db) (partial entity db)
+                        (fn [a target] (map first (triples db nil a target))) pattern)]
+          (fn [id] (project (entid db id)))))
+      resolve-view (when filtered? (fn [cleanup] (auth/on-policy-close! conn cleanup))))))
 
 (defn refresh!
   "Catch a subscription up to the latest committed snapshot."

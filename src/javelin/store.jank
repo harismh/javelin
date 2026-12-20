@@ -17,6 +17,7 @@
             [javelin.search.snapshot :as search]
             [javelin.search.vector-index :as vectors]
             [javelin.sparse :as sparse]
+            [javelin.subscription-cache :as subscription-cache]
             [javelin.wal :as wal]
             [javelin.writer :as async-writer]
             [javelin.transaction :as tx]))
@@ -652,6 +653,8 @@
        :covered? (some? (covered database parent))
        :exact? (some? (committed-changes database parent))})))
 
+(defn ^:no-doc subscription-cache [conn] (::subscription-cache (meta conn)))
+
 (defn policy-cache [conn] (::policy-cache (meta conn)))
 
 (defn connection [database] (::conn (meta database)))
@@ -791,7 +794,8 @@
   (let [conn (atom nil :meta {::store store ::closed (atom false) ::tail (atom nil)
                               ::close-hooks (atom {})
                               ::replica? (:replica? (:handle store))
-                              ::projection-cache (atom nil) ::policy-cache (policy-cache/create)})]
+                              ::projection-cache (atom nil) ::policy-cache (policy-cache/create)
+                              ::subscription-cache (subscription-cache/create)})]
     (reset! conn (view conn current))
     (swap! (:members store) conj conn)
     conn))
@@ -934,6 +938,7 @@
                     (reset! hooks {})
                     (doseq [cleanup (vals pending)] (cleanup)))
                   (policy-cache/close! (::policy-cache (meta conn)))
+                  (subscription-cache/close! (::subscription-cache (meta conn)))
                   (reset! conn nil)
                   (swap! members #(filterv (fn [c] (not (identical? c conn))) %))
                   (when (empty? @members)

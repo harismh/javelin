@@ -127,6 +127,7 @@ M62 [refreshes a subscribed query on demand](#m62-pull-based-subscriptions) acro
 M63 [updates nested pull results](#m63-incremental-pull-projections) when a related entity changes.
 M64 [rebuilds subscription state in one pass](#m64-rebuild-subscription-state-in-one-pass) over the matches of each eligible branch.
 M65 [uses indexed joins during rebuilds](#m65-indexed-joins-for-subscription-rebuilds) and collects the rows that enter or leave a result.
+M66 [shares immutable subscription results](#m66-share-immutable-subscription-results) across readers of the same authorized snapshot.
 
 ## M0 Measure contention
 
@@ -1452,6 +1453,20 @@ report which rows appeared or disappeared. The
 [decision record](doc/adr/0078-subscription-probes.md) describes when
 the indexes suffice. The [measurements](benchmarks/subscriptions/M65/README.md)
 cover setup, refreshes, writes and memory.
+
+## M66 Share immutable subscription results
+
+Two subscribers can reach the same answer after seeing different
+commits. [M65](benchmarks/subscriptions/M65/README.md) spent 2.55 s
+rebuilding the same union for two readers across three large runs.
+
+Reuse the matching rows and their supporting state when the query,
+inputs and snapshot agree. Compute each report from the answer that
+reader last saw. For a live [policy filter](#m49-policy-construction-and-reuse),
+resolve the principal's access before looking for shared work. The
+[decision record](doc/adr/0079-shared-subscriptions.md) covers reader
+lifetimes and permission changes. The [benchmarks](benchmarks/subscriptions/M66/README.md)
+compare one reader with several readers following the same query.
 
 ## How to evaluate a change
 

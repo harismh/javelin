@@ -166,10 +166,13 @@ Reading `@team` returns the cached answer. Only `d/refresh!` advances it.
     @team))            ;; (["Psyduck"] ["Staryu"])
 ```
 
-The ordered query returns the full roster. For a plain set of tuples,
-the [refresh report](examples/jank/README.md#query-subscriptions) also
-includes `:added` and `:removed`. Closing the connection closes its
-subscriptions. Use `(d/close team)` to stop following the team sooner.
+The ordered query returns the full roster. For a plain set of tuples
+on a primary connection, the [refresh report](examples/jank/README.md#query-subscriptions)
+also includes `:added` and `:removed`. Two readers following the same
+query and inputs can [share the answer](doc/adr/0079-shared-subscriptions.md)
+at a snapshot. Each sees changes since their own last refresh. Closing
+the connection closes its subscriptions. Use `(d/close team)` to stop
+following the team sooner.
 
 The same API can follow a [nested `pull`](examples/jank/README.md#query-subscriptions).
 When a Pokémon moves between trainers, both trainers’ cards can change.
@@ -473,6 +476,11 @@ receives an [ordinary indexed snapshot](doc/adr/0060-filtered-databases.md)
 of those facts, so it can sum the visible totals before returning a
 single number. A trusted application authenticates Jo, [selects the
 tenant store](examples/jank/README.md#tenant-access) and controls writes.
+
+Use `(d/subscribe sales jo)` to follow the report. Refresh it before
+serving a new request. `d/refresh!` checks Jo's current access and
+returns a complete replacement. Dereferencing the subscription reads
+the [last delivered answer](examples/jank/README.md#authorized-reads).
 
 ### Typed column importer
 

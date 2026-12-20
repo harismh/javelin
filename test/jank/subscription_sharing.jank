@@ -1,0 +1,135 @@
+(ns subscription-sharing-checks
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
+
+(def schema
+  {:shop/name {:db/valueType :db.type/string}
+   :order/shop {:db/valueType :db.type/ref}
+   :order/total {:db/valueType :db.type/long}
+   :order/note {:db/valueType :db.type/string}})
+(def totals '[:find ?order ?total :in $ ?shop
+              :where [?order :order/shop ?shop] [?order :order/total ?total]])
+(def cards '[:find ?order (pull ?order [:order/total {:order/shop [:shop/name]}])
+             :in $ ?shop :where [?order :order/shop ?shop] :order-by [?order]])
+(def orders (into [{:db/id 1 :shop/name "East"} {:db/id 2 :shop/name "West"}
+                   {:db/id 3 :order/shop 2 :order/total 50}]
+                  (for [i (range 10 50)] {:db/id i :order/shop 1 :order/total i})))
+
+(defn- check! [sub query before after]
+  (let [old (d/q query before 1)
+        new (d/q query after 1)
+        expected (cond-> {:from (:revision before) :to (:revision after)
+                          :changed? (not= old new) :result new}
+                   (set? old) (assoc :added (set/difference new old)
+                                     :removed (set/difference old new)))]
+    (assert (= old @sub))
+    (assert (= expected (d/refresh! sub)) {:query query :status (subscription/status sub)})
+    (assert (= new @sub))
+    after))
+
+;; Two readers arrive at the same answer from different revisions. In the
+;; first round the fast reader sees a change and the slow one sees none.
+;; The next round reverses that. This also exercises the pull change flag.
+(doseq [query [totals cards]]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c orders)
+    (let [a (d/db c)
+          fast (d/subscribe query c 1)
+          slow (d/subscribe (into [] query) c 1)
+          west (d/subscribe query c 2)
+          original @slow
+          step! (fn [before edit]
+                  (d/transact! c [edit])
+                  (check! fast query before (d/db c)))]
+      (assert (identical? @fast @slow))
+      (assert (= (d/q query a 2) @west))
+      (let [b (step! a [:db/add 10 :order/total 60])
+            r (step! b [:db/add 10 :order/total 10])]
+        (assert (identical? original @slow))
+        (check! slow query a r)
+        (assert (identical? @fast @slow))
+        (assert (not (:shared-delta? (subscription/status slow))))
+        (let [s (step! r [:db/add 11 :order/total 61])
+              t (step! s [:db/add 10 :order/note "unchanged totals"])
+              joined (d/subscribe query c 1)]
+          (check! slow query r t)
+          (assert (not (:shared-delta? (subscription/status slow))))
+          (assert (identical? @fast @slow))
+          (assert (identical? @joined @slow))
+          (d/close fast)
+          (d/close slow)
+          (d/transact! c [[:db/add 10 :order/shop 2]])
+          (check! joined query t (d/db c))
+          (assert (= (d/q query (d/db c) 2) (:result (d/refresh! west))))
+          (d/close joined)))
+      (assert (= original (d/q query a 1)))
+      (d/close west)
+      (assert (zero? (:bytes (store/change-status (d/db c) (:revision a))))))))
+
+;; Same schema, inputs, entity IDs and revision, independent stores.
+(d/with-conn [a (d/create-conn nil schema)]
+  (d/with-conn [b (d/create-conn nil schema)]
+    (d/transact! a [{:db/id 10 :order/shop 1 :order/total 21}])
+    (d/transact! b [{:db/id 10 :order/shop 1 :order/total 35}])
+    (let [left (d/subscribe totals a 1) right (d/subscribe totals b 1)]
+      (assert (= #{[10 21]} @left))
+      (assert (= #{[10 35]} @right))
+      (d/close a)
+      (assert (d/closed? left))
+      (assert (= #{[10 35]} (:result (d/refresh! right)))))))
+
+;; Eviction drops only the opportunity to share. Existing handles can
+;; advance even after the connection forgets their old entries.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c orders)
+  (let [cache (store/subscription-cache c)
+        original (d/subscribe totals c 1)
+        readers (mapv #(d/subscribe totals c %) (range 1 41))
+        peer (first readers)
+        later (d/subscribe totals c 1)
+        initial (d/db c)]
+    (assert (= 32 (count (:entries @cache))))
+    (assert (identical? @original @peer))
+    (assert (= @original @later))
+    (assert (not (identical? @original @later)))
+    (d/transact! c [[:db/add 10 :order/total 62]])
+    (let [after (d/db c)]
+      (check! original totals initial after)
+      (check! peer totals initial after)
+      (check! later totals initial after)
+      ;; The evicted reader and its peer started together. The late reader
+      ;; rebuilt at that revision, so it must make its own comparison.
+      (assert (:shared-delta? (subscription/status peer)))
+      (assert (not (:shared-delta? (subscription/status later))))
+      (assert (identical? @peer @later))
+      (d/transact! c [[:db/add 10 :order/total 63]])
+      (check! later totals after (d/db c))
+      (check! original totals after (d/db c))
+      (assert (:shared-delta? (subscription/status original)))
+      (assert (not (:changed? (d/refresh! original))))
+      (assert (not (:shared-delta? (subscription/status original)))))
+    (assert (= 1 (count (:entries @cache))))
+    (doseq [s (conj readers original later)] (d/close s))
+    (assert (empty? (:entries @cache)))
+    (assert (zero? (:readers @cache)))))
+
+;; Identical function arguments can read mutable state. Neither the
+;; initial evaluation nor a later refresh can reuse another call's result.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 10 :order/total 42}])
+  (let [form '[:find ?o ?t :in $ ?f :where [?o :order/total ?v] [(?f ?v) ?t]]
+        extra (atom 0)
+        adjust (fn [x] (+ x @extra))
+        a (d/subscribe form c adjust)]
+    (reset! extra 1)
+    (let [b (d/subscribe form c adjust)]
+      (assert (= #{[10 42]} @a))
+      (assert (= #{[10 43]} @b))
+      (d/transact! c [[:db/add 10 :order/total 70]])
+      (assert (= #{[10 71]} (:result (d/refresh! a))))
+      (reset! extra 2)
+      (assert (= #{[10 72]} (:result (d/refresh! b)))))))
+
+(println :subscription-sharing-passed)

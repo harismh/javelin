@@ -136,18 +136,23 @@ This example uses the customer and order schema from [Build and run](#build-and-
 The first answer is ready when `d/subscribe` returns. Treat the handle
 as read-only. Dereferencing it reads the cache without checking the store.
 A successful `d/refresh!` replaces the cache and returns a report.
-Previously returned answers stay valid. If evaluation throws, the next
-refresh retries from the last successful revision.
+Previously returned answers stay valid. After an ordinary query error,
+the next refresh retries from the last successful revision. A failed
+identity check closes a [filtered subscription](#authorized-reads).
 
-* `:from` and `:to` identify the two committed revisions. A second refresh
-  without a commit returns the same revision for both.
+* On a primary connection, `:from` and `:to` identify the two committed
+  revisions. A second refresh without a commit returns the same revision
+  for both.
 * `:result` has the shape of a fresh `d/q` at the target revision.
-  `:changed?` compares the answers. Changing 42 to 50 and back to 42
-  would advance `:to` with `:changed? false`.
-* For a plain unordered set of variable tuples, `:added` and `:removed`
-  give the net difference. Other shapes, including `pull`, `:with`,
-  aggregates and ordered results, use the full answer. A change in the
-  number of identical rows still counts as a change.
+  `:changed?` compares the answers. If the total went from 42 to 50 and
+  back to 42 between polls on the primary, `:to` would advance with
+  `:changed? false`.
+* For a plain unordered set of variable tuples on that connection,
+  `:added` and `:removed` give the net difference. Other shapes,
+  including `pull`, `:with`, aggregates and ordered results, use the
+  full answer. Changing the number of identical rows still counts as
+  a change. For a collection returned as a vector, use `:order-by` to
+  make the order predictable between refreshes.
 
 To follow an entity and its incoming references, put `pull` in the
 query. For example, a change to order 2 changes Jo’s card even though
@@ -189,8 +194,13 @@ its connection also closes it. A closed handle dereferences to `nil`
 and rejects refresh. Use `d/closed?` to distinguish a closed handle
 from a live query whose answer is `nil`.
 
-This version supports one local, unfiltered primary connection. Keep
-using ordinary queries for filtered views, transactions and remote sources.
+Two subscriptions to the same query with the same inputs on one
+connection can [share an immutable answer](../../doc/adr/0079-shared-subscriptions.md).
+If one reader saw 50 and another last saw 42, a refresh to 60 reports
+different removals. Closing one leaves the other free to keep reading.
+
+Use one local primary connection or a [live policy filter](#authorized-reads).
+Use ordinary queries for fixed snapshots, transactions and remote sources.
 The [design record](../../doc/adr/0075-pull-based-subscriptions.md)
 explains what the reader retains and when it recomputes an answer.
 
@@ -240,15 +250,18 @@ she moves to West. A separate copy of the original totals stays fixed.
                      {:db/id 23 :order/branch 11 :order/level 1 :order/total 75}])
   (let [totals (d/filter (d/db conn) (fn [_ fact] (= :order/total (:a fact))))
         jo     (d/filter conn {:principal [:user/id "u17"]})
-        report (d/prepare-q jo sales)]
+        report (d/prepare-q jo sales)
+        updates (d/subscribe sales jo)]
     (try
       (assert (= 42 (d/q sales jo)))
       (d/transact! conn [[:db/retract 10 :branch/manager 1]
                          [:db/add 11 :branch/manager 1]  ;; West
                          [:db/add 23 :order/total 80]])
       (assert (= 80 (report [])))
+      (assert (= 80 (:result (d/refresh! updates))))
       (d/transact! conn [[:db/add 1 :user/active? false]])
       (assert (empty? (d/datoms jo :eav)))
+      (assert (= (d/q sales jo) (:result (d/refresh! updates))))
       (assert (= 207 (d/q sales totals)))
       (finally (d/close jo)))))
 ```
@@ -264,6 +277,17 @@ input snapshot. Here it selects **all three** initial order totals.
 Keep that snapshot and the base connection in the application. Give the
 report only the live source. Closing it also retires prepared reads
 through it and leaves the base connection open.
+
+Keep the subscription in trusted code. Call `d/refresh!` before serving
+each request so the reader checks Jo's identity and permissions against
+the same snapshot as the orders. `@updates` is the last delivered value.
+It performs no authorization check. Closing `jo` closes `updates` too.
+
+For a live filter, use the full `:result` to replace what the user sees.
+Even a plain relation omits `:added` and `:removed` because a removed
+row could contain information the reader can no longer see. The report's
+`:from` and `:to` count changes to this subscription's answer, starting
+at zero. Writes that leave the answer unchanged leave that count alone.
 
 Live reads use a single local database with in-memory row indexes.
 The data can live on disk. Keep a live handle across repeated reads
