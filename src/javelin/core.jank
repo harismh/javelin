@@ -1,9 +1,10 @@
 (ns javelin.core
   "Javelin on jank. Embedded databases, read-only column snapshots and loopback clients."
-  (:refer-clojure :exclude [sync])
+  (:refer-clojure :exclude [sync filter])
   (:require [javelin.checkpoint :as checkpoint]
             [javelin.auth :as auth]
             [javelin.auth.projection :as auth-projection]
+            [javelin.filter.policy :as policy]
             [javelin.wal-segment :as segment]
             [javelin.columns :as columns]
             [javelin.columns.ingest :as ingest]
@@ -103,10 +104,14 @@
        (store/connect dir schema opts true))))
 
 (defn close [conn]
-  (if (remote/handle? conn) (remote/close! conn) (store/close conn)))
+  (cond (auth/handle? conn) (auth/unbind! conn)
+        (remote/handle? conn) (remote/close! conn)
+        :else (store/close conn)))
 
 (defn closed? [conn]
-  (if (remote/handle? conn) (remote/closed? conn) (store/closed? conn)))
+  (cond (auth/handle? conn) (nil? @((:javelin.auth/access (meta conn))))
+        (remote/handle? conn) (remote/closed? conn)
+        :else (store/closed? conn)))
 
 (defn conn? [conn]
   (if (remote/datalog? conn) (and (not (remote/tx? conn)) (not (closed? conn)))
@@ -214,11 +219,52 @@
   (throw (ex-info "Authorization denied" {:error :auth/denied})))
 
 (defn- authorized-view [handle]
-  (let [{:keys [protected principal resolver]} @((:javelin.auth/access (meta handle)))]
+  (let [{:keys [protected principal resolver policy? identity principal-eid selection]} @((:javelin.auth/access (meta handle)))]
     (when-not protected (auth-denied!))
-    (let [grant (auth-projection/grant resolver principal)
-          database (store/db (:conn protected))]
-      (auth-projection/project (:cache protected) database grant))))
+    (let [database (store/db (:conn protected))]
+      (if policy?
+        (do
+          (when-not (and (= principal identity)
+                         principal-eid
+                         (= principal-eid (if (vector? principal)
+                                            (get (:identity-index database) principal)
+                                            (when (contains? (:entities database) principal) principal))))
+            (auth-denied!))
+          (let [prior @selection]
+            (if (and prior (= (:source-revision prior) (:revision database))
+                     (= (:source-schema prior) (:schema database))
+                     (= (get-in prior [:grants :policies]) (:policies database)))
+              (:view prior)
+              (let [ids (when prior (store/changed-rows database (:source-revision prior)))
+                    attrs (when prior (store/changed-attributes database (:source-revision prior)))
+                    grants (policy/refresh database principal-eid (when prior (assoc (:grants prior) :source-schema (:source-schema prior))) ids attrs)
+                    entry (if (and prior (contains? grants :changed))
+                            (auth-projection/selected-advance database (:rows grants) prior (:changed grants))
+                            (auth-projection/selected database (:rows grants)))
+                    entry (assoc entry :grants grants)]
+                (reset! selection entry)
+                (:view entry)))))
+        (let [grant (auth-projection/grant resolver principal)]
+          (auth-projection/project (:cache protected) database grant))))))
+
+(declare db? readable)
+
+(defn filter
+  "Filter a local immutable snapshot by (pred db datom), or bind a local
+   connection to its schema policies with {:principal identity}. The latter
+   returns a live read-only handle that can be retired with close."
+  [database predicate-or-options]
+  (cond
+    (and (db? database) (ifn? predicate-or-options) (not (map? predicate-or-options)))
+    (let [database (readable database)]
+      (when-not (and (map? (:entities database)) (map? (:ave database))
+                     (not-any? #(contains? database %) [:row-root :columns :scan :transactional-base :sparse-base]))
+        (throw (ex-info "Filtering requires a local row snapshot" {:error :auth/unsupported})))
+      (:view (auth-projection/selected database (policy/predicate-rows database predicate-or-options))))
+    (and (store/conn? database) (map? predicate-or-options)
+         (= #{:principal} (set (keys predicate-or-options))))
+    (auth/bind-policy database (:principal predicate-or-options))
+    :else (throw (ex-info "Expected a local row snapshot and predicate or connection and principal" {}))))
 
 (defn- read-view [database]
   (if (auth/handle? database) (authorized-view database) database))
@@ -266,7 +312,9 @@
 (defmacro with-transaction [[name conn options] & body]
   `(call-with-transaction ~conn ~options (fn [~name] ~@body)))
 
-(defn schema [conn] (:schema (db conn)))
+(defn schema [conn] (let [database (db conn)]
+                      (cond-> (:schema database)
+                        (contains? database :policies) (assoc :db/policies (:policies database)))))
 (defn opts [conn] (:opts (db conn)))
 
 (defn open-column-db [path]

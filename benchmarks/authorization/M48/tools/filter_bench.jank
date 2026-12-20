@@ -1,0 +1,260 @@
+(ns filter-bench
+  "Matched exact-store reads and revision checks for d/filter."
+  (:include "gc/gc.h")
+  (:require [authorization-fixture :as fixture]
+            [clojure.string :as str]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.store :as store]))
+
+(defn- memory! [phase collect?]
+  (when collect? (cpp/GC_gcollect))
+  (let [heap (long (cpp/GC_get_heap_size))
+        free (long (cpp/GC_get_free_bytes))]
+    (fixture/emit! {:stage :memory :phase phase :collected? collect?
+                    :heap-in-use-bytes (-' heap free)
+                    :heap-bytes heap :free-bytes free
+                    :allocated-total-bytes (long (cpp/GC_get_total_bytes))
+                    :collections (long (cpp/GC_get_gc_no))})))
+
+(defn- scope-predicate [role]
+  (let [groups (if (= role :wide) (set (range 1 129)) #{1})
+        attributes #{:access/group :tenant/key :person/key :person/weight :person/private
+                     :item/key :item/amount :item/private :item/owner :item/reviewer :item/tag}
+        allowed (if (= role :granular) (disj attributes :person/private :item/private) attributes)]
+    (fn [db {:keys [e a v]}]
+      (and (contains? allowed a)
+           (contains? groups (:access/group (d/entity db e)))
+           (or (not (contains? #{:item/owner :item/reviewer} a))
+               (contains? groups (:access/group (d/entity db v))))
+           (or (not= role :granular) (not= a :item/tag) (<= v 2))))))
+
+(defn- bind! [conn arm role]
+  (case arm
+    :live (d/filter conn {:principal [:user/id (name role)]})
+    :predicate (d/filter (d/db conn) (scope-predicate role))
+    :physical (d/db conn)))
+
+(defn- timed-bind! [conn arm role phase]
+  (let [start (fixture/nanos)
+        db (bind! conn arm role)
+        elapsed (-' (fixture/nanos) start)]
+    (fixture/emit! {:stage :bind :phase phase :elapsed-ns elapsed})
+    db))
+
+(defn- probe! [db query expected phase round]
+  (let [result (fixture/query! db query (get expected (:id query)) true)]
+    (fixture/emit! (assoc result :stage :query :phase phase :round round))))
+
+(defn- query-id [queries id]
+  (first (filter #(= id (:id %)) queries)))
+
+(defn- first-point! [db queries expected phase id]
+  (probe! db (query-id queries id) expected phase 0))
+
+(defn- suite! [db queries expected phase round]
+  (doseq [query queries] (probe! db query expected phase round)))
+
+(defn- selection-entry [handle]
+  ;; Trusted diagnostic only. The measured public read path never uses it.
+  (when-let [state-fn (:javelin.auth/access (meta handle))]
+    (let [state @(state-fn)]
+      (when-let [selection (:selection state)] @selection))))
+
+(defn- diagnostic! [handle phase]
+  (when-let [entry (selection-entry handle)]
+    (fixture/emit! {:stage :diagnostic :phase phase :mode (:mode entry)
+                    :reprojected (:reprojected entry)
+                    :grant-delta? (contains? (:grants entry) :changed)
+                    :grant-changed (count (get-in entry [:grants :changed]))})))
+
+(defn- sharing! [left right eid phase]
+  (let [same-view? (and left right (identical? left right))
+        same-row? (and left right (get-in left [:entities eid])
+                       (get-in right [:entities eid])
+                       (identical? (get-in left [:entities eid]) (get-in right [:entities eid])))]
+    (fixture/emit! {:stage :sharing :phase phase :eid eid
+                    :tested? (boolean (and left right))
+                    :same-view? (boolean same-view?) :same-row? (boolean same-row?)
+                    :same-value-set? (boolean (and left right (get-in left [:entities eid :item/key])
+                                                   (identical? (get-in left [:entities eid :item/key])
+                                                               (get-in right [:entities eid :item/key]))))})))
+
+(defn- read! [conn queries exact arm role repeats]
+  (let [expected (get-in exact [:initial role])
+        eid (first (:args (query-id queries :point-allowed)))]
+    (memory! :opened true)
+    (let [db (timed-bind! conn arm role :initial)]
+      (first-point! db queries expected :first :point-allowed)
+      (when (= arm :live) (diagnostic! db :first))
+      (memory! :after-first false)
+      (let [before (:view (selection-entry db))]
+        (suite! db queries expected :prime 0)
+        (dotimes [i repeats] (suite! db queries expected :score i))
+        (when (= arm :live) (sharing! before (:view (selection-entry db)) eid :same-handle)))
+      (memory! :retained true)
+      (case arm
+        :live (do
+                (let [same (timed-bind! conn arm role :same-principal)]
+                  (first-point! same queries expected :same-principal :point-allowed)
+                  (sharing! (:view (selection-entry db)) (:view (selection-entry same)) eid :same-principal)
+                  (d/close same))
+                (let [second (timed-bind! conn arm (keyword (str (name role) "2")) :same-grant)]
+                (first-point! second queries expected :same-grant :point-allowed)
+                (sharing! (:view (selection-entry db)) (:view (selection-entry second)) eid :same-grant)
+                (memory! :two-principals true)
+                (d/close second)
+                (d/close db)))
+        :predicate (sharing! (d/db conn) db eid :source)
+        nil)
+      (fixture/emit! {:stage :done :mode :read :arm arm :role role :queries (count queries) :repeats repeats}))))
+
+(defn- load! [input store]
+  (let [schema (fixture/read-edn input "policy-schema")
+        expected (get-in (fixture/read-edn input "manifest") [:stores :initial-full :facts])]
+    (d/with-conn [conn (d/create-conn store schema)]
+      (doseq [lines (partition-all 1024 (str/split-lines (slurp (str input "/initial-full/rows.ednl"))))]
+        (d/transact! conn (mapv edn/read-string lines)))
+      (fixture/check! expected (d/count-datoms (d/db conn) nil nil nil) {:stage :load})
+      (fixture/emit! {:stage :loaded :facts expected :revision (:revision (d/db conn))}))))
+
+(defn- prepared! [op db query expected phase]
+  (let [start (fixture/nanos)
+        result (d/execute-prepared op db (:args query))
+        elapsed (-' (fixture/nanos) start)
+        actual (fixture/exact-form (:shape query) result)]
+    (fixture/check! (get expected (:id query)) actual {:stage :prepared :phase phase})
+    (fixture/emit! {:stage :prepared :phase phase :query (:id query) :elapsed-ns elapsed :value actual})))
+
+(defn- denied! [f label]
+  (let [error (try (f) nil (catch cpp/jank.runtime.object_ref e (:error (ex-data e))))]
+    (fixture/check! :auth/denied error {:stage :denied :label label})
+    (fixture/emit! {:stage :denied :label label :error error})))
+
+(defn- commit! [conn data phase]
+  (let [start (fixture/nanos)
+        receipt (d/transact! conn data)
+        elapsed (-' (fixture/nanos) start)]
+    (fixture/emit! {:stage :commit :phase phase :elapsed-ns elapsed :revision (:revision (:db-after receipt))})))
+
+(defn- maintenance! [conn input queries exact role]
+  (let [updates (fixture/read-edn input "updates")
+        point (query-id queries :point-allowed)
+        cross (query-id queries :owner-ref)
+        eid (first (:args point))
+        initial (get-in exact [:initial role])
+        immutable (bind! conn :predicate role)
+        bound (timed-bind! conn :live role :initial)]
+    (first-point! bound queries initial :initial :point-allowed)
+    (diagnostic! bound :initial)
+    (let [start (fixture/nanos)
+          prepared (d/prepare-q bound (:form point))
+          elapsed (-' (fixture/nanos) start)
+          prepared-owner (d/prepare-q bound (:form cross))]
+      (fixture/emit! {:stage :prepare :elapsed-ns elapsed})
+      (prepared! prepared bound point initial :initial)
+      (doseq [[phase probe] [[:hidden :point-other] [:edited :point-allowed] [:moved :owner-ref]]]
+        (let [before (:view (selection-entry bound))
+              expected (get-in exact [(if (= :hidden phase) :initial phase) role])]
+          (commit! conn (get updates phase) phase)
+          (first-point! bound queries expected phase probe)
+          (diagnostic! bound phase)
+          (sharing! before (:view (selection-entry bound)) (+ eid 4) phase)
+          (prepared! prepared bound point expected phase)
+          (prepared! prepared-owner bound cross expected phase)
+          (suite! bound queries expected phase 0)
+          (let [fresh (timed-bind! conn :live role :fresh)]
+            (first-point! fresh queries expected :fresh probe)
+            (d/close fresh))))
+      (let [edit (first (:hidden updates))
+            changed (assoc edit 3 (dec (nth edit 3)))
+            expected (get-in exact [:moved role])]
+        (commit! conn [changed] :gap-1)
+        (commit! conn [edit] :gap-2)
+        (first-point! bound queries expected :gap :owner-ref)
+        (diagnostic! bound :gap)
+        (suite! bound queries expected :gap 0)
+        (prepared! prepared-owner bound cross expected :gap))
+      (let [principal (get-in updates [:user role])
+            original-modes (if (= role :granular) ["granular" "tag-extra"] ["standard"])]
+        (fixture/check! (d/entid (d/db conn) [:user/id (name role)]) principal {:stage :principal})
+        (commit! conn (mapv #(vector :db/retract principal :user/mode %) original-modes) :revoked)
+        (let [empty (get-in exact [:initial :empty])]
+          (try
+            (first-point! bound queries empty :revoked :point-allowed)
+            (catch cpp/jank.runtime.object_ref e
+              (let [source (d/db conn)
+                    fresh (bind! conn :live role)]
+                (fixture/emit! {:stage :revocation-debug :principal principal
+                                :entity (d/entity source principal)
+                                :source-mode-count (d/count-datoms source principal :user/mode nil)
+                                :changed-rows (store/changed-rows source (dec (:revision source)))
+                                :changed-attributes (store/changed-attributes source (dec (:revision source)))
+                                :retained (apply d/q (:form point) bound (:args point))
+                                :fresh (apply d/q (:form point) fresh (:args point))})
+                (d/close fresh))
+              (throw e)))
+          (let [mode-count (d/count-datoms (d/db conn) principal :user/mode nil)]
+            (fixture/check! 0 mode-count {:stage :source-revoked})
+            (fixture/emit! {:stage :source-revoked :principal principal :mode-count mode-count}))
+          (diagnostic! bound :revoked)
+          (let [fresh (timed-bind! conn :live role :fresh-revoked)]
+            (first-point! fresh queries empty :fresh-revoked :point-allowed)
+            (d/close fresh))
+          (suite! bound queries empty :revoked 0)
+          (prepared! prepared bound point empty :revoked)
+          (prepared! prepared-owner bound cross empty :revoked)
+          (fixture/check! (get empty (:id point)) (d/execute-prepared prepared (:args point)) {:stage :prepared :phase :revoked-implicit})
+          (fixture/emit! {:stage :prepared :phase :revoked-implicit :query (:id point)}))
+        (when (= role :narrow)
+          (commit! conn [[:db/retract principal :user/groups 1]
+                         [:db/add principal :user/groups 2]
+                         [:db/add principal :user/mode "standard"]] :next)
+          (let [next (get-in exact [:moved :next])]
+            (first-point! bound queries next :next :point-allowed)
+            (diagnostic! bound :next)
+            (suite! bound queries next :next 0)
+            (prepared! prepared bound point next :next)
+            (prepared! prepared-owner bound cross next :next)))
+        (d/close bound)
+        (commit! conn (mapv #(vector :db/add principal :user/mode %) original-modes) :restore)
+        (denied! #(apply d/q (:form point) bound (:args point)) :closed-query)
+        (denied! #(d/execute-prepared prepared bound (:args point)) :closed-prepared)
+        (denied! #(d/execute-prepared prepared (:args point)) :closed-prepared-implicit)
+        (suite! immutable queries initial :immutable-retained 0))
+      (fixture/emit! {:stage :done :mode :maintenance :role role :queries (count queries)}))))
+
+(defn- fact-tuples [facts] (into #{} (map (juxt :e :a :v)) facts))
+
+(defn- sides! [db reference queries arm role]
+  (let [allowed (first (:args (query-id queries :point-allowed)))
+        other (first (:args (query-id queries :point-other)))]
+    (doseq [eid [allowed other]]
+      (fixture/check! (d/entity reference eid) (d/entity db eid) {:side :entity :eid eid}))
+    (let [pattern [:item/key :item/private :item/tag {:item/owner [:person/key :person/private]}]]
+      (fixture/check! (d/pull reference pattern allowed) (d/pull db pattern allowed) {:side :pull}))
+    (fixture/check! (d/count-datoms reference nil nil nil) (d/count-datoms db nil nil nil) {:side :count-datoms})
+    (doseq [[idx args] [[:eav []] [:ave [:access/group 1]] [:vae [1 :item/owner]]]]
+      (fixture/check! (fact-tuples (apply d/datoms reference idx args))
+                      (fact-tuples (apply d/datoms db idx args)) {:side :datoms :index idx}))
+    (fixture/check! (fact-tuples (d/index-range reference :item/amount 0 200))
+                    (fact-tuples (d/index-range db :item/amount 0 200)) {:side :index-range})
+    (fixture/emit! {:stage :side-reads :arm arm :role role :status :checked :checks 8})))
+
+(defn -main [mode input store & [exact-path arm-text role-text repeat-text]]
+  (case mode
+    "load" (load! input store)
+    (let [queries (fixture/read-edn input "queries")
+          exact (edn/read-string (slurp exact-path))
+          arm (keyword arm-text)
+          role (keyword role-text)
+          start (fixture/nanos)]
+      (d/with-conn [conn (d/get-conn store)]
+        (fixture/emit! {:stage :opened :elapsed-ns (-' (fixture/nanos) start) :revision (:revision (d/db conn))})
+        (case mode
+          "read" (read! conn queries exact arm role (parse-long repeat-text))
+          "maintenance" (maintenance! conn input queries exact role)
+          "sides" (d/with-conn [physical (d/get-conn repeat-text)]
+                    (let [bound (bind! conn arm role)]
+                      (sides! bound (d/db physical) queries arm role)
+                      (when (= :live arm) (d/close bound)))))))))

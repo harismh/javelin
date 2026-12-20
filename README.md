@@ -431,16 +431,22 @@ for the oldest reader and remaining map capacity.
 
 ### Authorized reads
 
-A trusted application can [bind a reader](examples/jank/README.md#authorized-reads)
-to one tenant connection and a live permissions check. For example,
-a branch manager can run the same sales query as the regional manager.
-Javelin selects the visible orders and attributes **before** computing
-the total. Each call checks the current grant, even for a prepared query.
+[`d/filter`](examples/jank/README.md#authorized-reads) follows the lifetime
+of its input. Filter a snapshot to keep a fixed set of facts. Filter a
+local connection by principal to follow changes in access.
 
-The first version supports read-only access to ordinary local row stores.
-It [maintains visible rows and indexes](doc/adr/0059-authorized-reads.md)
-across small edits. The [authorization study](benchmarks/authorization/README.md)
-measures the first read, repeated queries and changes in membership.
+```clojure
+(def jo (d/filter conn {:principal [:user/id "u17"]}))
+(d/q sales jo)
+```
+
+When Jo moves to another branch, the same report sees the new branch's
+orders on its next run. A policy in `:db/policies` selects individual
+facts from the same revision as the branch assignments. The planner
+receives an [ordinary indexed snapshot](doc/adr/0060-filtered-databases.md)
+of those facts, so it can sum the visible totals before returning a
+single number. A trusted application authenticates Jo, [selects the
+tenant store](examples/jank/README.md#tenant-access) and controls writes.
 
 ### Typed column importer
 

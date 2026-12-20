@@ -44,3 +44,21 @@
           db (store/db (:conn protected))]
       (projection/project (:cache protected) db g)
       (projection/status (:cache protected) g))))
+
+(defn bind-policy
+  "Bind a stable application-authenticated principal to a local connection."
+  [conn principal]
+  (when-not (or (integer? principal)
+                (and (vector? principal) (= 2 (count principal))
+                     (keyword? (first principal)))) (deny!))
+  (let [protected (protect conn)
+        identity (if (vector? principal) (vec principal) principal)
+        db (store/db conn)
+        _ (when-not (and (map? (:entities db)) (map? (:ave db))
+                         (not-any? #(contains? db %) [:row-root :columns :scan :transactional-base :sparse-base]))
+            (deny!))
+        eid (if (vector? principal) (get (:identity-index db) principal)
+              (when (contains? (:entities db) principal) principal))
+        state (atom {:protected protected :principal principal :identity identity
+                     :policy? true :principal-eid eid :selection (atom nil)})]
+    (with-meta {::id (atom nil)} {::marker handle-marker ::access (fn [] state)})))

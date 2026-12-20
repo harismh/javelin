@@ -1,0 +1,39 @@
+(ns role-probe
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.filter.policy :as policy]))
+
+(defn probe [conn handle label]
+  (let [db (d/db conn)
+        principal (d/entid db [:user/id "narrow"])
+        form '[:find ?e :in $ ?principal :where
+               [?principal :user/mode "standard"] [?principal :user/groups ?group]
+               [?e :access/group ?group]]
+        q '[:find ?v . :in $ ?e :where [?e :item/amount ?v]]
+        exact-policy '[:find ?e ?value :in $ ?principal :where
+                       [?e :item/amount ?value] [?principal :user/mode "standard"]
+                       [?principal :user/groups ?group] [?e :access/group ?group]]]
+    (prn {:label label :revision (:revision db) :principal principal
+          :entity (d/entity db principal) :modes (d/count-datoms db principal :user/mode nil)
+          :role-rows (d/q form db principal)
+          :exact-policy (d/q exact-policy db principal)
+          :policy-rows (count (policy/raw-rows db principal nil))
+          :point (d/q q handle 1025)})))
+
+(defn -main [path]
+  (d/with-conn [conn (d/get-conn path)]
+    (let [view (d/filter conn {:principal [:user/id "narrow"]})
+          principal (d/entid (d/db conn) [:user/id "narrow"])]
+      (probe conn view :before)
+      (d/transact! conn [[:db/add principal :user/mode "unrelated"]])
+      (probe conn view :after-unrelated-add)
+      (let [receipt (d/transact! conn [[:db/retract principal :user/mode "standard"]])
+            db (:db-after receipt)]
+        (prn {:tx-data (:tx-data receipt)
+              :changed-rows (store/changed-rows db (dec (:revision db)))
+              :changed-attributes (store/changed-attributes db (dec (:revision db)))}))
+      (probe conn view :retained)
+      (let [fresh (d/filter conn {:principal [:user/id "narrow"]})]
+        (probe conn fresh :fresh)
+        (d/close fresh))
+      (d/close view))))

@@ -109,6 +109,7 @@ M44 [compresses immutable columns](#m44-adaptive-column-compression).
 M45 [divides a query among workers](#m45-parallel-query-execution).
 M46 [checks mixed workloads during compaction](#m46-mixed-transactional-and-analytical-workloads).
 M47 [authorizes reads within one tenant store](#m47-authorized-reads).
+M48 [filters snapshots and live connections](#m48-filtered-databases).
 
 ## M0 Measure contention
 
@@ -1149,6 +1150,32 @@ revision without retaining old snapshots.
 
 See [ADR-0059](doc/adr/0059-authorized-reads.md) and the
 [M47 study](benchmarks/authorization/README.md).
+
+## M48 Filtered databases
+
+Use [`d/filter`](examples/jank/README.md#authorized-reads) to select
+facts from a fixed database value or to bind a live connection to a
+principal. A snapshot predicate runs once per fact. The live source
+checks its principal and resolves one revision for each operation,
+including prepared reads.
+
+The schema pairs each `:read` pattern with a local `:in` binding and
+`:where` clauses. This lets a manager see one branch's totals and
+another branch's audit notes without granting all four combinations.
+The resulting database has its own indexes. Ordinary queries, reverse
+lookups and search all see the same facts.
+
+On 46,360 source facts, binding a live filter for 22,784 visible facts
+and making the first point lookup took 896 ms. A warm pass over 14 queries took
+104 ms, essentially level with a separate store of visible facts.
+One visible edit cost 8.73 ms on the next lookup. Two commits between
+reads forced an 843 ms rebuild. The next optimization is to reuse work
+across revisions and equivalent grants while checking the principal
+on every read.
+
+See [ADR-0060](doc/adr/0060-filtered-databases.md), the
+[tenant access example](examples/jank/README.md#tenant-access) and the
+[M48 measurements](benchmarks/authorization/M48/README.md).
 
 ## How to evaluate a change
 

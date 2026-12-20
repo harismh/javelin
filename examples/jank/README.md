@@ -103,57 +103,119 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
 
 ### Authorized reads
 
-Choose the tenant connection in trusted application code and keep one
-`auth/protect` value per connection. Bind the authenticated principal
-to it. The resolver returns the principal's current permissions in
-that store. In this example the manager can see order totals for one
-branch. The same prepared query follows a change of assignment.
+`d/filter` takes its lifetime from the first argument.
+
+| Source | Second argument | What the next query sees |
+| --- | --- | --- |
+| `(d/db conn)` | A function of the snapshot and a datom | The selected facts at that revision, even after the connection closes |
+| `conn` | A map containing a principal lookup ref | The facts allowed by the policies and assignments at the start of that read |
+
+Jo manages the East branch. Each order has a sensitivity level and Jo
+can read totals up to her clearance. The report below follows Jo when
+she moves to West. A separate copy of the original totals stays fixed.
 
 ```clojure
-(require '[javelin.core :as d] '[javelin.auth :as auth])
+(require '[javelin.core :as d])
+
+(def sales-schema
+  {:user/id        {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/active?   {:db/valueType :db.type/boolean}
+   :user/clearance {:db/valueType :db.type/long}
+   :branch/manager {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :order/branch   {:db/valueType :db.type/ref}
+   :order/level    {:db/valueType :db.type/long}
+   :order/total    {:db/valueType :db.type/long}
+   :db/policies
+   '{:order/read-total
+     {:read [?order :order/total ?amount]
+      :in [$ ?manager]
+      :where [[?manager :user/active? true]
+              [?branch :branch/manager ?manager]
+              [?order :order/branch ?branch]
+              [?manager :user/clearance ?clearance]
+              [?order :order/level ?level]
+              [(>= ?clearance ?level)]]}}})
 
 (def sales '[:find (sum ?amount) . :with ?order
              :where [?order :order/total ?amount]])
 
-(d/with-conn [conn (d/create-conn nil {:order/total  {:db/valueType :db.type/long}
-                                       :order/branch {:db/valueType :db.type/string}})]
-  (d/transact! conn [{:db/id 1 :order/branch "East" :order/total 42}
-                     {:db/id 2 :order/branch "West" :order/total 75}])
-  (let [tenant (auth/protect conn)
-        grants (atom {:jo {:attributes #{:order/total}
-                           :scope {:attribute :order/branch :values #{"East"}}}})
-        reader (auth/bind tenant :jo #(get @grants %))
-        report (d/prepare-q reader sales)]
+(d/with-conn [conn (d/create-conn nil sales-schema)]
+  (d/transact! conn [{:db/id 1 :user/id "u17" :user/active? true :user/clearance 1}
+                     [:db/add 10 :branch/manager 1]  ;; East
+                     {:db/id 21 :order/branch 10 :order/level 1 :order/total 42}
+                     {:db/id 22 :order/branch 10 :order/level 2 :order/total 90}
+                     {:db/id 23 :order/branch 11 :order/level 1 :order/total 75}])
+  (let [totals (d/filter (d/db conn) (fn [_ fact] (= :order/total (:a fact))))
+        jo     (d/filter conn {:principal [:user/id "u17"]})
+        report (d/prepare-q jo sales)]
     (try
-      (assert (= 42 (d/q sales reader)))
-      (swap! grants assoc-in [:jo :scope :values] #{"West"})
-      (assert (= 75 (d/execute-prepared report [])))
-      (finally (auth/unbind! reader)))))
+      (assert (= 42 (d/q sales jo)))
+      (d/transact! conn [[:db/retract 10 :branch/manager 1]
+                         [:db/add 11 :branch/manager 1]  ;; West
+                         [:db/add 23 :order/total 80]])
+      (assert (= 80 (report [])))
+      (d/transact! conn [[:db/add 1 :user/active? false]])
+      (assert (empty? (d/datoms jo :eav)))
+      (assert (= 207 (d/q sales totals)))
+      (finally (d/close jo)))))
 ```
 
-An entity qualifies when at least one value of the indexed scope
-attribute matches the grant. The manager can read `:order/total`
-without seeing `:order/branch`. References to entities outside the
-scope disappear in both directions.
+The host supplies the database and Jo's entity ID to `:in`. The name
+`?manager` is local to this policy. Only facts matching `:read` become
+visible. Jo can use the report without seeing the assignments, levels
+or clearance that the policy uses. Each policy grants its own matching
+facts. An order outside every grant contributes nothing to the sum.
 
-- Omit `:scope` to allow the listed attributes across all entities.
-  Use `{:all? true}` for unrestricted reads within this store.
-- Return `nil` to deny access. Each operation checks the current
-  grant, including execution of an existing prepared query. Call
-  `auth/unbind!` to retire a handle permanently.
-- Identical grants share a cache inside the protected store. An
-  optional `:revision` on a grant separates versions of a policy.
+The snapshot predicate runs in trusted code with access to the entire
+input snapshot. Here it selects **all three** initial order totals.
+Keep that snapshot and the base connection in the application. Give the
+report only the live source. Closing it also retires prepared reads
+through it and leaves the base connection open.
 
-Pass the read-only handle directly to `d/q`. Queries must use a
-single database source and cannot take rules as inputs. Restricted
-grants cannot expose tuple attributes.
+Live reads use a single local database with in-memory row indexes.
+The data can live on disk. See the [design record](../../doc/adr/0060-filtered-databases.md)
+for policy syntax, supported sources and limits.
 
-Use an ordinary local connection with in-memory row indexes. The
-data can live on disk. Column stores and disk-backed row snapshots
-are unsupported. Keep connections, handles and resolvers inside
-trusted code. Supply only application data as query parameters.
-See the [design record](../../doc/adr/0059-authorized-reads.md)
-for the limits and maintenance costs.
+#### Tenant access
+
+For a store per tenant, authenticate the user and check their membership
+before selecting the connection from a trusted registry. Bind the stable
+local user ID on that connection. Two stores can use the same user and
+order IDs. A tenant switch requires a new handle and new prepared queries.
+In the example, `:user/active?` is local to the tenant. Clearing it removes
+access on the next operation, even when the branch assignment remains.
+Every policy granting access must check membership. Only trusted writers
+should be able to change these facts.
+
+If tenants share a store, a user who belongs to two tenants needs a way
+to select one of them. Bind a **membership** as the principal. Give each
+user–tenant pair its own immutable, unique `:membership/id`. The host
+verifies that the membership belongs to the signed-in user and the
+requested tenant before passing it to `d/filter`. Here the manager
+relation points to a membership. A branch belongs to one tenant
+and an order belongs to one branch. The order inherits its tenant
+through that branch.
+
+```clojure
+(def tenant-policies
+  '{:order/read-total
+    {:read [?order :order/total ?total]
+     :in [$ ?membership]
+     :where [[?membership :membership/active? true]
+             [?membership :membership/tenant ?tenant]
+             [?branch :branch/manager ?membership]
+             [?branch :branch/tenant ?tenant]
+             [?order :order/branch ?branch]]}})
+```
+
+Use this map as `:db/policies` and bind the membership with
+`(d/filter conn {:principal [:membership/id "m17"]})`. Sharing
+`?tenant` between the membership and the branch excludes orders on
+another tenant's branch, even if the manager link is wrong. The writer
+must enforce a single ownership path and authorize branch transfers.
+Moving a branch changes the tenant of every order it owns. Javelin
+does not insert tenant clauses into other grants or check the identity
+of the caller.
 
 ### Saving search indexes
 

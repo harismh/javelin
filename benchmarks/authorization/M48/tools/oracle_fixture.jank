@@ -1,0 +1,15 @@
+(ns oracle-fixture
+  "Reuse the M47 oracle driver, including a truly empty physical store."
+  (:require [authorization-fixture :as fixture]
+            [javelin.core :as d]))
+
+(defn -main [mode input path & [name style]]
+  (if (= "load" mode)
+    (let [expected (get-in (fixture/read-edn input "manifest") [:stores (keyword name) :facts])]
+      (if (zero? expected)
+        (d/with-conn [conn (d/create-conn path (fixture/read-edn input "schema"))]
+          (let [db (d/db conn)]
+            (fixture/check! 0 (d/count-datoms db nil nil nil) {:stage :load :store name})
+            (fixture/emit! {:stage :loaded :store name :style style :revision (:revision db) :facts 0})))
+        (fixture/load! input path name style expected)))
+    (fixture/physical! input path name)))

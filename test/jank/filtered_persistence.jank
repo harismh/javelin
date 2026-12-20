@@ -1,0 +1,39 @@
+(ns filtered-persistence (:require [javelin.core :as d]))
+(def root (first *command-line-args*))
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :item/owner {:db/valueType :db.type/ref}
+   :item/name {:db/valueType :db.type/string}
+   :db/policies
+   '{:item/read {:read [?e :item/name ?n] :in [$ ?p]
+                 :where [[?e :item/owner ?p]]}}})
+(def form '[:find ?e ?n :where [?e :item/name ?n]])
+(defn denied? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref e
+                   (= :auth/denied (:error (ex-data e))))))
+(defn seed [path name]
+  (let [c (d/create-conn path schema)]
+    (d/transact! c [{:db/id 1 :user/id "same"}
+                    {:db/id 2 :item/owner 1 :item/name name}])
+    (d/close c)))
+(seed (str root "/left") "Left")
+(seed (str root "/right") "Right")
+(let [left (d/get-conn (str root "/left"))
+      right (d/get-conn (str root "/right") schema)
+      l (d/filter left {:principal [:user/id "same"]})
+      r (d/filter right {:principal [:user/id "same"]})
+      p (d/prepare-q l form)
+      snapshot (d/filter @left (fn [_ datom] (= :item/name (:a datom))))]
+  (assert (= schema (d/schema left)))
+  (assert (= #{[2 "Left"]} (p [])))
+  (assert (= #{[2 "Right"]} (d/q form r)))
+  (assert (denied? #(p r [])))
+  (assert (denied? #(p @right [])))
+  (d/close l)
+  (assert (denied? #(p [])))
+  (assert (= #{[2 "Left"]} (d/q form snapshot)))
+  (d/close r)
+  (d/close left)
+  (d/close right))
+
+(println :filtered-persistence-passed)

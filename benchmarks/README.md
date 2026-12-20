@@ -160,9 +160,30 @@ also measures waiting time from each write's scheduled arrival.
 
 ## Authorized reads
 
-The [authorization study](authorization/README.md) runs the same
-queries with full access, selected attributes and two different sets
-of visible entities. It checks results against separate stores that
+The [filtered database study](authorization/M48/README.md) compares
+the two forms of [`d/filter`](../examples/jank/README.md#authorized-reads).
+Filtering a snapshot pays for selection when the predicate runs. A
+live connection builds visible indexes on first use, then checks for
+changes at each read.
+
+All 20,282 answers matched the reference stores. On 46,360 source
+facts, the main cost was building the live filter. The first two
+timings below include binding and the first point lookup after the
+store opened. The last two cover a warm pass over 14 queries. All
+times are medians in milliseconds.
+
+| Visible facts | M47 first | M48 live first | M48 live warm | Separate store warm |
+| ---: | ---: | ---: | ---: | ---: |
+| 172 | 0.46 | 129.95 | 1.43 | 1.28 |
+| 22,784 | 33.39 | 896.25 | 104.37 | 103.97 |
+
+A second live handle with the same permissions rebuilt its indexes.
+On the wider scope its first lookup took 844 ms. Reusing the original
+handle after one visible edit brought that lookup down to 8.73 ms.
+
+The earlier [M47 authorization study](authorization/README.md) runs 12
+queries on a larger fixture with full access, selected attributes and
+two different sets of visible entities. It checks results against separate stores that
 contain only the allowed facts. The study measures the first read,
 reuse by another reader with the same grant, and the first read after
 a transaction changes membership.

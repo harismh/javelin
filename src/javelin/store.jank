@@ -7,6 +7,7 @@
             [javelin.columns.transactional :as transactional]
             [javelin.edn :as edn]
             [javelin.generation :as generation]
+            [javelin.filter.schema :as policy-schema]
             [javelin.index :as index]
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]
@@ -41,6 +42,7 @@
 (defn- header [txn]
   (when-let [text (lmdb/lookup txn header-key)]
     (let [h (edn/read-string text)]
+      (policy-schema/validate! (:schema h) (:policies h))
       (when-not (supported-header? h)
         (throw (ex-info "Unrecognized database header" {})))
       (when-let [{:keys [id started]} (:remote-history h)]
@@ -282,7 +284,8 @@
     (materialize txn h)))
 
 (defn- validate-schema! [schema h]
-  (when (and schema (not= schema (:schema h)))
+  (when (and schema (or (not= (dissoc schema :db/policies) (:schema h))
+                        (not= (:db/policies schema) (:policies h))))
     (throw (ex-info "Stored schema differs from supplied schema" {:schema schema}))))
 
 (defn- rebuild-ave! [txn h]
@@ -317,8 +320,9 @@
     (do
       (when (lmdb/populated? txn)
         (throw (ex-info "Directory contains another database format" {})))
-      (write-header! txn {:javelin/format format-version :schema (or schema {}) :opts opts
-                          :revision 0 :high-id 0 :ave-overflow {}}))))
+      (write-header! txn (cond-> {:javelin/format format-version :schema (dissoc (or schema {}) :db/policies)
+                                 :opts opts :revision 0 :high-id 0 :ave-overflow {}}
+                           (contains? schema :db/policies) (assoc :policies (:db/policies schema)))))))
 
 (defn- validate-options! [opts]
   (let [kv (:kv-opts opts {})]
@@ -506,6 +510,12 @@
   (let [{:keys [parent revision ids]} (::changed-rows (meta database))]
     (when (and (= parent parent-revision) (= revision (:revision database))) ids)))
 
+(defn changed-attributes
+  "Attributes touched by the immediately preceding transaction, when known."
+  [database parent-revision]
+  (let [{:keys [parent revision attributes]} (::changed-rows (meta database))]
+    (when (and (= parent parent-revision) (= revision (:revision database))) attributes)))
+
 (defn connection [database] (::conn (meta database)))
 (defn projection-cache [database]
   (when-let [conn (connection database)] (::projection-cache (meta conn))))
@@ -620,7 +630,9 @@
     conn))
 
 (defn connect [dir schema opts reuse?]
-  (when (some? schema) (tx/check-schema schema))
+  (when (some? schema)
+    (tx/check-schema (dissoc schema :db/policies))
+    (policy-schema/validate! (dissoc schema :db/policies) (:db/policies schema)))
   (let [opts (or opts {})
         _ (validate-options! opts)
         storage (:snapshot-storage opts)
@@ -953,8 +965,10 @@
                 (assoc after :entities entities))
         ;; Retain only bounded IDs, never a previous snapshot.
         after (with-meta after (when (<= (count changed) 4096)
-                                 {::changed-rows {:parent (:revision before)
-                                                  :revision revision :ids changed}}))]
+                                 {::changed-rows (cond-> {:parent (:revision before)
+                                                         :revision revision :ids changed}
+                                                  (seq (:policies before))
+                                                  (assoc :attributes (into #{} (map :a) updates)))}))]
     (assoc result :updates updates
            :after (if (:search-indexes before) (search/advance before after updates) after))))
 

@@ -1,0 +1,205 @@
+(ns filtered-views-checks (:require [javelin.core :as d]))
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/clearance {:db/valueType :db.type/long}
+   :order/owner {:db/valueType :db.type/ref}
+   :order/total {:db/valueType :db.type/long}
+   :db/policies '{:order/read {:read [?order :order/total ?amount]
+                              :in [$ ?manager]
+                              :where [[?order :order/owner ?manager]]}}})
+(let [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :user/id "u1"} {:db/id 2 :user/id "u2"}
+                  {:db/id 3 :order/owner 1 :order/total 10}
+                  {:db/id 4 :order/owner 2 :order/total 20}])
+  (let [h (d/filter c {:principal [:user/id "u1"]})
+        p (d/prepare-q h '[:find ?e ?v :where [?e :order/total ?v]])
+        snap (d/filter @c (fn [_ datom] (= :order/total (:a datom))))]
+    (assert (= #{[3 10]} (p [])))
+    (assert (= #{[3 10] [4 20]} (d/q '[:find ?e ?v :where [?e :order/total ?v]] snap)))
+    (d/transact! c [[:db/add 3 :order/owner 2] [:db/add 4 :order/owner 1]])
+    (assert (= #{[4 20]} (p [])))
+    (d/close h)
+    (assert (d/closed? h)))
+  (d/close c))
+
+(def policy-schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/clearance {:db/valueType :db.type/long}
+   :branch/manager {:db/valueType :db.type/ref}
+   :order/branch {:db/valueType :db.type/ref}
+   :order/tag {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+   :order/name {:db/valueType :db.type/string}
+   :db/policies
+   '{:order/name {:read [?o :order/name ?n] :in [$ ?p]
+                  :where [[?b :branch/manager ?p] [?o :order/branch ?b]]}
+     :order/tag {:read [?o :order/tag ?v] :in [$ ?p]
+                 :where [[?b :branch/manager ?p] [?o :order/branch ?b]
+                         [?p :user/clearance ?cap] [(<= ?v ?cap)]]}
+     :branch/self {:read [?b :branch/manager ?p] :in [$ ?p]
+                   :where [[?b :branch/manager ?p]]}}})
+
+(let [c (d/create-conn nil policy-schema)]
+  (d/transact! c [{:db/id 1 :user/id "manager" :user/clearance 2}
+                  {:db/id 2 :user/id "other" :user/clearance 5}
+                  {:db/id 3 :branch/manager 1}
+                  {:db/id 4 :order/branch 3 :order/name "A" :order/tag [1 2 3]}])
+  (let [h (d/filter c {:principal [:user/id "manager"]})
+        p (d/prepare-q h '[:find ?e ?v :where [?e :order/tag ?v]])]
+    (assert (= #{[4 1] [4 2]} (p [])))
+    (d/transact! c [[:db/add 4 :order/tag 0]])
+    (assert (= #{[4 0] [4 1] [4 2]} (p [])))
+    (d/transact! c [[:db/add 1 :user/clearance 3]])
+    (assert (= #{[4 0] [4 1] [4 2] [4 3]} (p [])))
+    (d/transact! c [[:db/add 3 :branch/manager 2]])
+    (assert (empty? (p [])))
+    (assert (empty? (d/datoms h :vae 3)))
+    (d/close h))
+  (d/close c))
+
+(let [schema {:item/name {:db/valueType :db.type/string}
+              :item/vector {:db/valueType :db.type/vec}
+              :user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+              :db/policies
+              '{:name {:read [?e :item/name _] :in [$ ?p] :where [[?e :item/name _]]}
+                :vector {:read [?e :item/vector _] :in [$ ?p] :where [[?e :item/name _]]}}}
+      c (d/create-conn nil schema {:vector-opts {:dimensions 2}})
+      form '[:find ?e :in $ ?v :where [(vec-neighbors $ :item/vector ?v {:top 1}) [[?e _ _]]]]]
+  (d/transact! c [{:db/id 1 :user/id "u"} {:db/id 2 :item/name "a" :item/vector [0.0 1.0]}
+                  {:db/id 3 :item/name "b" :item/vector [5.0 5.0]}])
+  (let [h (d/filter c {:principal [:user/id "u"]})]
+    (assert (= #{[2]} (d/q form h [0.0 1.0])))
+    (d/transact! c [[:db/add 3 :item/vector [0.0 0.0]]])
+    (assert (= #{[3]} (d/q form h [0.0 0.0])))
+    (d/close h))
+  (d/close c))
+
+(defn denied? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref e
+                   (= :auth/denied (:error (ex-data e))))))
+(assert (denied? #(d/create-conn nil (assoc schema :db/policies
+                           '{:bad {:read [?e :order/total ?v] :in [$ ?p]
+                                   :where [[(eval ?p)]]}}))))
+(assert (denied? #(d/create-conn nil {:x {:db/valueType :db.type/tuple
+                                          :db/tupleTypes [:db.type/long :db.type/long]}
+                                      :db/policies
+                                      '{:bad {:read [?e :x ?v] :in [$ ?p] :where []}}})))
+
+(let [s (-> policy-schema
+            (assoc :branch/auditor {:db/valueType :db.type/ref}
+                   :order/note {:db/valueType :db.type/string})
+            (update :db/policies assoc :audit
+                    '{:read [?o :order/note ?n] :in [$ ?p]
+                      :where [[?b :branch/auditor ?p] [?o :order/branch ?b]]}))
+      c (d/create-conn nil s)
+      totals '[:find ?e ?v :where [?e :order/name ?v]]]
+  (d/transact! c [{:db/id 1 :user/id "m" :user/clearance 1}
+                  {:db/id 2 :user/id "other" :user/clearance 2}
+                  {:db/id 3 :branch/manager 1}
+                  {:db/id 4 :branch/manager 2 :branch/auditor 1}
+                  {:db/id 5 :order/branch 3 :order/name "managed" :order/tag [1 2]}
+                  {:db/id 6 :order/branch 4 :order/name "audited" :order/note "note"}])
+  (let [h (d/filter c {:principal [:user/id "m"]})
+        p (d/prepare-q h totals)
+        names (d/filter @c (fn [_ dat] (= :order/name (:a dat))))
+        fixed (d/filter names (fn [_ dat] (= "managed" (:v dat))))
+        prepared-fixed (d/prepare-q fixed totals)]
+    (assert (= #{[5 "managed"]} (p [])))
+    (assert (= "note" (:order/note (d/entity h 6))))
+    (assert (= #{[5 "managed"]} (prepared-fixed [])))
+    (d/transact! c [[:db/retract 1 :user/id "m"] [:db/add 2 :user/id "m"]])
+    (assert (denied? #(p [])))
+    (d/close h)
+    (assert (denied? #(p [])))
+    (assert (= #{[5 "managed"]} (prepared-fixed []))))
+  (d/close c))
+
+;; Each membership manages both branches. An order inherits its tenant
+;; exclusively through its branch. An incorrect manager link grants nothing
+;; across tenants, even when an existing prepared query follows a transfer.
+(def tenant-schema
+  {:membership/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :membership/active? {:db/valueType :db.type/boolean}
+   :membership/tenant {:db/valueType :db.type/ref}
+   :branch/manager {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :branch/tenant {:db/valueType :db.type/ref}
+   :order/branch {:db/valueType :db.type/ref}
+   :order/total {:db/valueType :db.type/long}
+   :db/policies
+   '{:order/read-total
+     {:read [?order :order/total ?total]
+      :in [$ ?membership]
+      :where [[?membership :membership/active? true]
+              [?membership :membership/tenant ?tenant]
+              [?branch :branch/manager ?membership]
+              [?branch :branch/tenant ?tenant]
+              [?order :order/branch ?branch]]}}})
+
+(d/with-conn [c (d/create-conn nil tenant-schema)]
+  (d/transact! c [{:db/id 1 :membership/id "m17" :membership/active? true :membership/tenant 100}
+                  {:db/id 2 :membership/id "m18" :membership/active? true :membership/tenant 200}
+                  {:db/id 10 :branch/manager [1 2] :branch/tenant 100}
+                  {:db/id 11 :branch/manager [1 2] :branch/tenant 200}
+                  {:db/id 21 :order/branch 10 :order/total 90}
+                  {:db/id 22 :order/branch 11 :order/total 21}])
+  (let [a (d/filter c {:principal [:membership/id "m17"]})
+        b (d/filter c {:principal [:membership/id "m18"]})
+        sales '[:find (sum ?amount) . :with ?order :where [?order :order/total ?amount]]
+        ap (d/prepare-q a sales)
+        bp (d/prepare-q b sales)]
+    (assert (= [90 21] [(ap []) (bp [])]))
+    (d/transact! c [[:db/add 10 :branch/tenant 200]])
+    (assert (empty? (d/datoms a :eav)))
+    (assert (= 111 (bp [])))
+    (d/transact! c [[:db/add 2 :membership/active? false]])
+    (assert (empty? (d/datoms b :eav)))
+    (d/close a)
+    (d/close b)))
+
+;; Revoke a cardinality-many role after adjacent updates and a skipped revision.
+(let [s {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+         :user/mode {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+         :user/groups {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+         :access/group {:db/valueType :db.type/ref}
+         :item/amount {:db/valueType :db.type/long}
+         :db/policies
+         '{:amount {:read [?e :item/amount _] :in [$ ?principal]
+                    :where [[?principal :user/mode "standard"]
+                            [?principal :user/groups ?group]
+                            [?e :access/group ?group]]}}}
+      c (d/create-conn nil s)
+      form '[:find ?v . :in $ ?e :where [?e :item/amount ?v]]]
+  (d/transact! c [{:db/id 1 :user/id "u" :user/mode ["standard"] :user/groups [10]}
+                  {:db/id 2 :access/group 10 :item/amount 42}
+                  {:db/id 3 :access/group 20 :item/amount 70}])
+  (let [h (d/filter c {:principal [:user/id "u"]})
+        p (d/prepare-q h form)]
+    (assert (= 42 (p [2])))
+    (d/transact! c [[:db/add 3 :item/amount 71]])
+    (assert (= 42 (p [2])))
+    (d/transact! c [[:db/add 2 :item/amount 9001]])
+    (assert (= 9001 (p [2])))
+    (d/transact! c [[:db/add 3 :access/group 10]])
+    (assert (= 71 (p [3])))
+    (d/transact! c [[:db/add 3 :item/amount 72]])
+    (d/transact! c [[:db/add 3 :item/amount 71]])
+    (assert (= 9001 (p [2])))
+    (d/transact! c [[:db/add 1 :user/mode "revoked"]])
+    (assert (= #{"standard" "revoked"} (:user/mode (d/entity @c 1))))
+    (assert (= 9001 (d/q form h 2)))
+    (assert (= 9001 (p [2])))
+    (d/transact! c [[:db/retract 1 :user/mode "standard"]])
+    (assert (= #{"revoked"} (:user/mode (d/entity @c 1))))
+    (assert (nil? (d/q form h 2)))
+    (assert (nil? (p [2])))
+    (assert (nil? (p h [3])))
+    (let [fresh (d/filter c {:principal [:user/id "u"]})]
+      (assert (empty? (d/datoms fresh :eav)))
+      (d/close fresh))
+    (d/transact! c [[:db/add 1 :user/mode "standard"]
+                    [:db/retract 1 :user/groups 10] [:db/add 1 :user/groups 20]
+                    [:db/add 2 :access/group 20]])
+    (assert (= 9001 (p [2])))
+    (d/close h))
+  (d/close c))
+
+(println :filtered-views-passed)

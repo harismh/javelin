@@ -1,0 +1,35 @@
+(ns javelin.filter.schema)
+
+(defn variable? [x] (and (symbol? x) (= "?" (subs (str x) 0 1))))
+(defn- deny [] (throw (ex-info "Invalid read policy" {:error :auth/denied})))
+(defn validate!
+  "Validate the supported policy language before a store is opened."
+  [schema policies]
+  (when-not (or (nil? policies) (map? policies)) (deny))
+  (doseq [[name policy] policies]
+    (when-not (and (keyword? name) (map? policy) (= #{:read :in :where} (set (keys policy)))
+                   (vector? (:in policy)) (= 2 (count (:in policy)))
+                   (= '$ (first (:in policy))) (variable? (second (:in policy)))
+                   (vector? (:read policy)) (= 3 (count (:read policy)))
+                   (variable? (first (:read policy))) (keyword? (second (:read policy)))
+                   (not= :db.type/tuple (get-in schema [(second (:read policy)) :db/valueType]))
+                   (not= (first (:read policy)) (second (:in policy)))
+                   (not= (first (:read policy)) (nth (:read policy) 2))
+                   (every? #(or (variable? %) (= '_ %) (keyword? %) (string? %) (number? %) (boolean? %))
+                           (rest (:read policy)))
+                   (vector? (:where policy))) (deny))
+    (doseq [form (cons (:read policy) (:where policy))]
+      (when-not (every? #(or (variable? %) (= '_ %) (keyword? %) (string? %) (number? %) (boolean? %))
+                        (if (and (vector? form) (= 1 (count form)) (seq? (first form)))
+                          (rest (first form)) form)) (deny))
+      (cond
+        (and (vector? form) (= 3 (count form)) (keyword? (second form)))
+        (when-not (and (contains? schema (second form))
+                       (not (get-in schema [(second form) :db/noindex])))
+          (deny))
+        (and (vector? form) (= 1 (count form)) (seq? (first form)))
+        (when-not (and (= 3 (count (first form)))
+                       (contains? '#{= < <= > >=} (ffirst form))) (deny))
+        :else (deny))))
+  policies)
+

@@ -1,0 +1,110 @@
+(ns javelin.filter.policy
+  (:require [javelin.query :as query]
+            [javelin.filter.schema :as schema]))
+
+(defn- variable? [x] (schema/variable? x))
+(defn- vars-in [x] (into #{} (filter variable?) (tree-seq coll? seq x)))
+
+(defn- fresh-value [policy]
+  (let [used (vars-in policy)]
+    (loop [n 0]
+      (let [v (symbol (str "?__javelin_read_" n))]
+        (if (contains? used v) (recur (inc n)) v)))))
+
+(defn- allowed [db principal policy candidate]
+  (let [[_ p] (:in policy)
+        [e a v] (:read policy)
+        out-v (if (= v '_) (fresh-value policy) v)
+        read [e a out-v]
+        found? (variable? out-v)
+        inputs (cond-> ['$ p] (some? candidate) (conj e))
+        form (into (into (into [:find e] (when found? [out-v])) (concat [:in] inputs))
+                   (concat [:where] [read] (:where policy)))
+        rows (apply query/q form db principal (if (some? candidate) [candidate] []))
+        ]
+    (into #{} (map (fn [row] [(first row) a (if found? (second row) v)])) rows)))
+
+(defn- principal-id [db principal]
+  (if (vector? principal)
+    (get (:identity-index db) principal)
+    (when (contains? (:entities db) principal) principal)))
+
+(defn raw-rows [db principal candidate]
+  (let [id (principal-id db principal)]
+    (if-not id {}
+      (reduce (fn [out [_ policy]]
+                (reduce (fn [m [e a v]] (update-in m [e a] (fnil conj #{}) v))
+                        out (allowed db id policy candidate)))
+              {} (:policies db)))))
+
+(defn prune-row [db raw eid]
+  (let [row (reduce-kv
+              (fn [m a vs]
+                (let [vs (if (= :db.type/ref (get-in db [:schema a :db/valueType]))
+                           (into #{} (filter #(contains? raw %)) vs) vs)]
+                  (if (seq vs) (assoc m a vs) m))) {} (get raw eid {}))]
+    (when (seq row) row)))
+
+(defn prune [db raw]
+  (reduce (fn [out eid] (if-let [row (prune-row db raw eid)] (assoc out eid row) out))
+          {} (keys raw)))
+
+(defn dependencies
+  "Return attributes whose changes may affect other heads, or nil for a
+   rule requiring full evaluation."
+  [policies]
+  (reduce
+    (fn [attrs [_ policy]]
+      (let [head (first (:read policy))]
+        (reduce
+          (fn [attrs form]
+            (when (some? attrs)
+              (cond
+                (and (= 3 (count form)) (keyword? (second form)))
+                (let [[e a v] form]
+                  (cond
+                    (= head v) nil
+                    (= head e) attrs
+                    :else (conj attrs a)))
+                (and (= 1 (count form)) (seq? (first form)))
+                (if (contains? (vars-in form) head) nil attrs)
+                :else nil)))
+          (when (some? attrs)
+            (let [[e _ v] (:read policy)]
+              (when-not (= e v) attrs)))
+          (:where policy))))
+    #{} policies))
+
+(defn predicate-rows [db pred]
+  (reduce-kv
+    (fn [out e row]
+      (reduce-kv (fn [out a vs]
+                   (reduce (fn [out v]
+                             (if (pred db {:e e :a a :v v :tx 1 :added true})
+                               (update-in out [e a] (fnil conj #{}) v) out)) out vs))
+                 out row)) {} (:entities db)))
+
+(defn refresh
+  "Refresh raw grants and reference-pruned rows. ids and attrs must describe
+   the complete immediately preceding transaction, or be nil."
+  [db principal prior ids attrs]
+  (let [deps (when (and prior (some? ids) (some? attrs)) (dependencies (:policies db)))
+        incremental? (and prior (some? ids) (some? attrs) (some? deps)
+                          (= (:source-schema prior) (:schema db))
+                          (not-any? deps attrs)
+                          (= (:policies prior) (:policies db)))]
+    (if-not incremental?
+      (let [raw (raw-rows db principal nil)]
+        {:raw raw :rows (prune db raw) :policies (:policies db)})
+      (let [before (:raw prior)
+            raw (reduce (fn [m eid]
+                          (let [row (get (raw-rows db principal eid) eid)]
+                            (if row (assoc m eid row) (dissoc m eid)))) before ids)
+            moved (filter #(not= (contains? before %) (contains? raw %)) ids)
+            affected (reduce (fn [out target]
+                               (reduce into out (vals (get (:vae db) target {}))))
+                             (set ids) moved)
+            rows (reduce (fn [m eid]
+                           (if-let [row (prune-row db raw eid)]
+                             (assoc m eid row) (dissoc m eid))) (:rows prior) affected)]
+        {:raw raw :rows rows :policies (:policies db) :changed affected}))))
