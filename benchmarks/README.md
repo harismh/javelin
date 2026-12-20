@@ -447,6 +447,29 @@ the process used 245 MiB, up from 229 MiB without the index and
 197 MiB on M59. When every invoice moved or the change window
 expired, rebuilding the index made comparisons slower.
 
+### Memory during packed comparisons
+
+[M61](provenance/M61/README.md) repeated the eight-invoice change
+on a report with 4,096 invoices. The [reader](../doc/adr/0074-packed-proof-memory.md)
+can now read contributing facts from unchanged packages without
+rebuilding the expressions.
+
+| Packed proofs | M60 time | M61 time | M60 footprint | M61 footprint |
+| --- | ---: | ---: | ---: | ---: |
+| Compare independent snapshots | 930 ms | 478 ms | 232 MiB | 146 MiB |
+| Compare and rebuild the target index | 1,146 ms | 678 ms | 250 MiB | 180 MiB |
+| Refresh and compare without an index | 424 ms | 221 ms | 145 MiB | 128 MiB |
+| Refresh and compare with an index | 1.26 ms | 1.43 ms | 110 MiB | 128 MiB |
+
+Times are medians of four runs with the initial state available.
+Footprints are whole-process medians from three separate runs sampled
+after comparison, before building the reference answers. For the
+indexed refresh the difference was already present after setup. Both
+versions saw zero median footprint growth during the comparison.
+
+Including planning and initial preparation, the unindexed refresh
+fell from 541 to 381 ms. The indexed refresh rose from 352 to 361 ms.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

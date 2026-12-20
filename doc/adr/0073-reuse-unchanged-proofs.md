@@ -91,7 +91,8 @@ from 1.21 to 13.37 ms. Preparation includes planning,
 building the original proof state and, when requested, indexing it.
 Footprint comes from three separate processes per case, each holding
 both snapshots and the reference data. The packed comparison used
-more memory even with indexing off. The cause remains open.
+more memory even with indexing off. [M61](0074-packed-proof-memory.md)
+investigates the increase.
 
 The packed index alone cost 203 ms to build. A one-off fresh
 explanation took about 307 ms on the default M60 build, less than

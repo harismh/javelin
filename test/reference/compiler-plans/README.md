@@ -208,6 +208,12 @@ comparison using only the two database values. One reader sees an
 intermediate tie. Another reader skips it. Both must identify the
 same winners and supporting facts at the final revision.
 
+The witness test also compares retained proofs after the connection
+closes. Changing the owner of a post with 32 tags preserves both the
+answer and its support count. The proof must show the new owner. Both
+directions of comparison cover compressed and uncompressed packages,
+mixed formats, and an independently rebuilt target.
+
 From the repository root, use a writable scratch directory.
 
 ```sh

@@ -122,6 +122,7 @@ M57 [maintains aggregates](#m57-maintain-aggregates) when a transaction changes 
 M58 [builds aggregate indexes in one pass](#m58-build-aggregate-indexes-in-one-pass) and measures how much work falls on the writer.
 M59 [explains changes in a query result](#m59-explain-how-a-query-result-changed) using two available snapshots.
 M60 [reuses unchanged proofs](#m60-reuse-unchanged-proofs-across-snapshots) when a reader asks for explanations repeatedly.
+M61 [limits memory use during packed comparisons](#m61-limit-memory-use-during-packed-comparisons) and measures each stage of the read.
 
 ## M0 Measure contention
 
@@ -1374,6 +1375,17 @@ using a fact, the reader checks whether the fact still exists. The
 [comparison](benchmarks/provenance/M60/README.md) measures the extra
 time and memory to build those counts, how much work they save on
 small edits and what happens when the reader needs to rebuild.
+
+## M61 Limit memory use during packed comparisons
+
+Packing proofs saves space between reads. Comparing two snapshots can
+bring those proofs back into memory. [M60](#m60-reuse-unchanged-proofs-across-snapshots)
+recorded a higher process footprint even with the reader index off.
+
+The [investigation](doc/adr/0074-packed-proof-memory.md) separates
+memory held by the reader from temporary work during comparison. The
+[benchmarks](benchmarks/provenance/M61/README.md) follow a reader
+through a small edit and compare two independently prepared snapshots.
 
 ## How to evaluate a change
 

@@ -140,6 +140,13 @@
           initial (retained/prepare plan (d/db c) {:representation representation :strategy :incremental})
           index (diff/reader initial)]
       (try
+        (let [fact [1 :customer/region "east"]
+              copies (vec (filter #(= fact %) (mapcat val (:root-facts index))))]
+          (assert (= 2 (count copies)))
+          (assert (= 2 (get (:fact-counts index) fact))))
+        (assert (= 0 (get-in index [:work :decoded-roots])))
+        (assert (= (if (= representation :packed) 2 0)
+                   (get-in index [:work :packed-fact-reads])))
         (d/transact! c [[:db/add 10 :invoice/customer 2]])
         (let [one (retained/advance initial (d/db c))
               step (diff/advance-reader index one)
@@ -148,6 +155,7 @@
           (assert (= :indexed (get-in out [:work :route])))
           (assert (= 1 (get-in out [:work :visited-roots])))
           (assert (= (if (= representation :packed) 2 0) (get-in out [:work :decoded-roots])))
+          (assert (= 0 (get-in out [:work :packed-fact-reads])))
           (assert (not (contains? (get-in out [:contributing :left]) [1 :customer/region "east"])))
           (assert (= 0 (get-in out [:work :groups-summarized])))
           (d/transact! c [[:db/add 11 :invoice/customer 2]])
@@ -160,6 +168,13 @@
             (same-explanation! independent skipped)
             (assert (= :indexed (get-in out2 [:work :route])))
             (assert (= :full (get-in skipped [:work :route]) (get-in independent [:work :route])))
+            ;; Both roots changed. The full comparison decodes each endpoint
+            ;; once, separately from the graph-free next-reader build.
+            (assert (= (if (= representation :packed) 4 0)
+                       (get-in skipped [:work :decoded-roots])))
+            (assert (= 0 (get-in skipped [:work :packed-fact-reads])))
+            (assert (= (if (= representation :packed) 2 0)
+                       (get-in skipped [:work :reader-build-work :packed-fact-reads])))
             (assert (contains? (get-in out2 [:contributing :left]) [1 :customer/region "east"]))
             ;; The old region still exists even after its last use.
             (assert (= #{[11 :invoice/customer 1]} (get-in out2 [:facts :retracted])))

@@ -90,6 +90,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M58 | [0070 · Build aggregate indexes in one pass](0070-aggregate-builders.md) | 0063, 0065, 0069 |
 | M59 | [0072 · Explain how a query result changed](0072-differential-provenance.md) | 0063, 0065, 0068–0071 |
 | M60 | [0073 · Reuse unchanged proofs across snapshots](0073-reuse-unchanged-proofs.md) | 0063, 0069, 0071, 0072 |
+| M61 | [0074 · Limit memory use during packed comparisons](0074-packed-proof-memory.md) | 0065, 0072, 0073 |
 
 ## Reviewing a proposal
 

@@ -13,6 +13,8 @@ explanation on the default M60 build (307 ms). Keeping the index is
 most useful for repeated small edits. Large changes and gaps in change
 tracking required a rebuild, which cost more with the index. We also
 observed a higher process footprint for packed proofs with indexing off.
+[M61](../M61/README.md) measures memory before and after comparison
+and separates the cost of checking the answers.
 
 [ADR-0073](../../../doc/adr/0073-reuse-unchanged-proofs.md) describes
 the optional reader. For each root entity it records which facts
@@ -383,8 +385,8 @@ The small version-specific [adapters](tools) merely expose the
 reader functions on M60, so the M59 build never references an index
 API it lacks.
 
-Use an empty scratch destination and the final M60 source. The
-baseline is reconstructed from the pinned M59 commit. The fixture
+Use an empty scratch destination. Extract both versions from their
+commits to preserve the reader layout used in this study. The fixture
 is generated locally by the driver. It needs the repository's
 DLMDB native library, as described in the prior
 [M59 reproduction](../M59/README.md#reproduction-and-evidence).
@@ -395,7 +397,7 @@ scratch=target/jank/m60/reproduce
 tools=benchmarks/provenance/M60/tools
 mkdir -p "$scratch/m59-source" "$scratch/source"
 git archive 563c8630 src | tar -x -C "$scratch/m59-source"
-cp -R src "$scratch/source/"
+git archive a86bb681 src | tar -x -C "$scratch/source"
 sh "$tools/build.sh" "$scratch/m59-source/src" "$scratch/m59-build" m59
 sh "$tools/build.sh" "$scratch/source/src" "$scratch/build" m60
 python3 -B "$tools/score.py" "$scratch/m59-build/m60-bench" "$scratch/build/m60-bench" "$scratch/timings"

@@ -111,8 +111,9 @@
 ;; has the two database values, so a stale index cannot affect it.
 (defn check-reader! [reader before after]
   (let [step (diff/advance-reader reader after)
-        fresh (diff/compare (:plan before) (:db before) (:db after))]
-    (assert (= (dissoc fresh :work) (dissoc (:diff step) :work)))
+        fresh (diff/compare (:plan before) (:db before) (:db after))
+        full (diff/compare-states before after)]
+    (assert (= (dissoc fresh :work) (dissoc full :work) (dissoc (:diff step) :work)))
     (:reader step)))
 
 (d/with-conn [conn (d/create-conn nil schema)]
@@ -136,6 +137,46 @@
               (recur (dec mask) next-states (mapv check-reader! readers states next-states)))))
         (check-revision! plan db 127 initial))
       (finally (release)))))
+
+;; Changing the owner of a post with 32 tags replaces its proof but
+;; preserves its support. Only the second move removes the last use of
+;; person 1's kind. Keep the snapshots and release all other resources
+;; before opening any of the packed proofs for comparison.
+(let [form '[:find ?p :where [?p :post/owner ?who] [?p :post/tag ?tag]
+                             [?who :person/kind "x"]]
+      [a b c direct]
+      (d/with-conn [conn (d/create-conn nil schema)]
+        (d/transact! conn [{:db/id 1 :person/kind "x"} {:db/id 2 :person/kind "x"}
+                           {:db/id 3 :person/kind "y"}
+                           {:db/id 10 :post/owner 1 :post/tag (mapv #(str "tag-" %) (range 32))}
+                           {:db/id 11 :post/owner 1 :post/tag ["a"]}
+                           {:db/id 12 :post/owner 2 :post/tag ["b"]}])
+        (let [db (d/db conn) plan (p/compile-plan (:schema db) form)
+              a (storage/prepare plan db)
+              release (store/track-changes! conn)]
+          (try
+            (d/transact! conn [[:db/add 10 :post/owner 2]])
+            (let [b (storage/advance a (d/db conn))]
+              (d/transact! conn [[:db/add 11 :post/owner 3]])
+              [a b (storage/advance b (d/db conn)) (storage/advance a (d/db conn))])
+            (finally (release)))))
+      first-move (diff/compare-states a b)
+      last-move (diff/compare-states b c)
+      reader (diff/reader a)]
+  (assert (= :zlib (get-in a [:roots 10 :packed :codec])))
+  (assert (= 32 (get-in a [:support [10]]) (get-in b [:support [10]])))
+  (assert (= {} (:basis first-move)))
+  (assert (= #{10} (set (keys (:roots first-move)))))
+  (assert (= #{[10 :post/owner 1]} (get-in first-move [:contributing :left])))
+  (assert (= #{[11 :post/owner 1] [11 :post/tag "a"] [1 :person/kind "x"]}
+             (get-in last-move [:contributing :left])))
+  (assert (= #{[11 :post/owner 1]} (get-in last-move [:facts :retracted])))
+  (check-reader! (check-reader! reader a b) b c)
+  (doseq [target [direct c
+                  (storage/prepare (:plan a) (:db c) {:compress? false})
+                  (storage/prepare (:plan a) (:db c) {:representation :dag})]]
+    (check-reader! reader a target)
+    (check-reader! (diff/reader target) target a)))
 
 ;; Independent choices must stay factored. Expanding a pair at a time
 ;; would store 400 fact occurrences to explain one visible film.

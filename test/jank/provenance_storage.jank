@@ -25,6 +25,24 @@
   (assert (= {[1 text] 2 [2 text] 1 [3 1700000000000] 1}
              (proof/support {1 decoded}))))
 
+;; The fact-only reader must honor graph reachability and validate even
+;; unreachable records. Small raw graphs use single-byte indices.
+(let [a [:fact [1 :a 10]] b [:fact [2 :a 20]]
+      package (retained/pack-root {[0] [:times a b]} false)
+      raw (:data package)
+      n (count raw)
+      replace-byte (fn [s i v] (str (subs s 0 i) (char v) (subs s (inc i))))
+      fails? (fn [f] (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+      unreachable (assoc package :data (replace-byte raw (dec n) 0))
+      corrupt (assoc unreachable :data (replace-byte (:data unreachable) (- n 3) 127))
+      trailing (assoc package :data (str raw "x") :raw-bytes (inc n) :bytes (inc n))]
+  (assert (= #{[1 :a 10] [2 :a 20]} (retained/packed-facts package)))
+  (assert (= #{(second (get (retained/unpack-root unreachable) [0]))}
+             (retained/packed-facts unreachable)))
+  (doseq [bad [corrupt trailing (assoc package :raw-bytes (dec n))]]
+    (assert (fails? #(retained/unpack-root bad)))
+    (assert (fails? #(retained/packed-facts bad)))))
+
 ;; Exercise both sides of the small root cutoff. Symbolic and numeric
 ;; contributions from separate roots can support the same combinations.
 (doseq [width [0 1 32 33 128]]

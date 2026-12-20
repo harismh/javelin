@@ -1,0 +1,238 @@
+(ns m61-bench
+  "Phase-aligned process footprint for packed and indexed endpoint comparisons."
+  (:include "unistd.h" "libproc.h" "sys/resource.h" "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.query.provenance-diff :as diff]
+            [maintenance-bench :as base]
+            [m59-fixture :as fixture]
+            [m59-bench :as m59]
+            [m60-bench :as m60]
+            [m60-adapter :as adapter]))
+
+(cpp/raw "
+namespace m61_memory {
+struct snapshot {
+  int status;
+  uint64_t physical, resident, pageins, heap, free, unmapped, allocated, gc_cycles;
+};
+inline snapshot read() {
+  rusage_info_v2 usage{};
+  auto status = proc_pid_rusage(getpid(), RUSAGE_INFO_V2,
+      reinterpret_cast<rusage_info_t *>(&usage));
+  GC_prof_stats_s gc{};
+  GC_get_prof_stats(&gc, sizeof(gc));
+  return {status, usage.ri_phys_footprint, usage.ri_resident_size,
+          usage.ri_pageins, gc.heapsize_full - gc.unmapped_bytes,
+          gc.free_bytes_full - gc.unmapped_bytes, gc.unmapped_bytes,
+          gc.allocd_bytes_before_gc + gc.bytes_allocd_since_gc, gc.gc_no};
+}
+}
+")
+
+(defn mark! [protocol phase]
+  (when (not= protocol :timing)
+    (let [sample (cpp/m61_memory.read)
+          stamp (base/nanos)]
+      (assert (= 0 (.-status sample)))
+      (base/emit! {:stage :phase :phase phase :clock-ns stamp
+                   :physical-bytes (long (.-physical sample))
+                   :resident-bytes (long (.-resident sample))
+                   :pageins (long (.-pageins sample))
+                   :heap-size (long (.-heap sample)) :heap-free (long (.-free sample))
+                   :heap-in-use (-' (long (.-heap sample)) (long (.-free sample)))
+                   :heap-unmapped (long (.-unmapped sample))
+                   :allocated-total (long (.-allocated sample))
+                   :gc-cycles (long (.-gc_cycles sample))}))))
+
+(defn checkpoint! [protocol before after]
+  (mark! protocol before)
+  (when (= protocol :matched-gc)
+    (cpp/GC_gcollect)
+    (mark! protocol after)
+    (cpp/usleep (cpp/uint32_t 200000))))
+
+(defn run-arm! [context arm config protocol]
+  (let [{:keys [form before after representation]} context
+        indexed? (and (= config :indexed) (contains? #{:retained :advance} arm))]
+    (if (= arm :answer-only)
+      (do
+        (checkpoint! protocol :after-setup :after-setup-gc)
+        (let [[answer elapsed] (base/timed #(vector (d/q form before) (d/q form after)))]
+          (mark! protocol :after-comparison)
+          {:answer answer :clocks {:explain-ns elapsed :comparison-ns elapsed :total-ns elapsed}}))
+      (let [[plan compile-ns] (base/timed #(proof/compile-plan (:schema before) form))]
+        (assert plan)
+        (mark! protocol :after-plan)
+        (if (= arm :fresh)
+          (do
+            (checkpoint! protocol :after-setup :after-setup-gc)
+            (let [[answer elapsed] (base/timed #(diff/compare plan before after))]
+              (mark! protocol :after-comparison)
+              {:answer answer :plan plan
+               :clocks {:compile-ns compile-ns :explain-ns elapsed :comparison-ns elapsed
+                        :total-ns (+' compile-ns elapsed)}}))
+          (let [[old old-ns] (m59/setup-state plan before representation)
+                _ (mark! protocol :after-old-build)
+                [reader reader-ns] (if indexed? (base/timed #(adapter/make-reader old)) [nil 0])
+                _ (when indexed? (mark! protocol :after-reader-build))
+                [new new-ns] (if (= arm :retained) (m59/setup-state plan after representation) [nil 0])
+                _ (when new (mark! protocol :after-target-build))
+                _ (checkpoint! protocol :after-setup :after-setup-gc)
+                [new advance-ns] (if (= arm :advance) (base/timed #(retained/advance old after)) [new 0])
+                _ (when (= arm :advance) (mark! protocol :after-refresh))
+                [out elapsed] (if indexed?
+                                (base/timed #(adapter/advance-reader reader new))
+                                (base/timed #(diff/compare-states old new)))
+                _ (mark! protocol :after-comparison)
+                clocks (cond-> {:compile-ns compile-ns :old-prepare-ns old-ns
+                                 :explain-ns elapsed :comparison-ns (+' advance-ns elapsed)
+                                 :total-ns (+' compile-ns old-ns reader-ns new-ns advance-ns elapsed)}
+                         indexed? (assoc :reader-prepare-ns reader-ns)
+                         (= arm :retained) (assoc :new-prepare-ns new-ns)
+                         (= arm :advance) (assoc :advance-ns advance-ns))]
+            (cond-> {:answer (if indexed? (:diff out) out) :old old :new new :clocks clocks}
+              indexed? (assoc :reader reader :next-reader (:reader out) :reader-route (:route out)))))))))
+
+(defn reader-fact-sets [reader]
+  (let [roots (:root-facts reader)]
+    (if (every? set? (vals roots)) roots
+      (into {} (map (fn [[root facts]] [root (set facts)])) roots))))
+
+(defn verify-reader! [expected state reader label]
+  (assert (identical? state (:state reader)))
+  (base/check! (:root-facts expected) (reader-fact-sets reader) [label :root-facts])
+  (doseq [key [:fact-counts :group-counts]]
+    (base/check! (get expected key) (get reader key) [label key])))
+
+(defn diagnostic! [context arm config value]
+  (let [work (get-in value [:answer :work])
+        prefix {:stage :diagnostic :arm arm :config config
+                :reader? (boolean (:reader value)) :next-reader? (boolean (:next-reader value))}]
+    (if (= arm :answer-only)
+      (base/emit! prefix)
+      (let [instrumented? (contains? work :visited-roots)
+            packed? (and (= :packed (:representation context)) (not= arm :fresh))
+            m61? (= :m61 (:engine context))
+            base-work (m60/baseline-work context arm work)
+            ;; For M61's uninstrumented full comparator, changed packages
+            ;; are unpacked once and shared packed packages undergo one
+            ;; validated fact scan shared across the two endpoints.
+            actual (cond
+                     instrumented? work
+                     (and m61? packed?)
+                     (assoc base-work
+                            :decoded-roots (-' (+ (count (get-in context [:old-ref :roots]))
+                                                  (count (get-in context [:new-ref :roots])))
+                                               (* 2 (:shared-roots work)))
+                            :packed-fact-reads (:shared-roots work))
+                     :else base-work)]
+        (base/emit! (merge prefix
+                           {:counter-source (if instrumented? :instrumented :full-source)
+                            :route (or (:route work) (get-in value [:answer :route]) (:reader-route value) :legacy)
+                            :visited-roots (:visited-roots actual) :decoded-roots (:decoded-roots actual)
+                            :packed-fact-reads (get actual :packed-fact-reads 0)
+                            :proof-nodes (:proof-nodes actual) :groups-summarized (:groups-summarized actual)
+                            :reader-packed-fact-reads (get-in value [:reader :work :packed-fact-reads])
+                            :next-reader-packed-fact-reads (get-in value [:next-reader :work :packed-fact-reads])}
+                           (m60/reader-work value)))))))
+
+(defn verify! [context arm config value]
+  (m59/verify-arm! context arm value)
+  (when (and (= config :indexed) (contains? #{:retained :advance} arm))
+    (verify-reader! (:old-reader-ref context) (:old value) (:reader value) :old-reader)
+    (verify-reader! (:new-reader-ref context) (:new value) (:next-reader value) :next-reader))
+  (diagnostic! context arm config value))
+
+(defn complete-oracle [context]
+  (let [{:keys [shape data final-data]} context
+        old (fixture/reference shape data)
+        new (fixture/reference shape final-data)]
+    (assoc context :old-ref old :new-ref new :expected (fixture/difference old new)
+                   :old-reader-ref (m60/reader-reference old) :new-reader-ref (m60/reader-reference new))))
+
+(defn expected! [context]
+  (let [{:keys [scenario shape size history representation old-ref new-ref expected batches]} context]
+    (m59/scenario-check! scenario expected)
+    (base/emit! (merge {:stage :expected :scenario scenario :shape shape :size size
+                       :history history :representation representation :commits (count batches)
+                       :roots-before (count (:roots old-ref)) :roots-after (count (:roots new-ref))
+                       :basis-before (count (:support old-ref)) :basis-after (count (:support new-ref))}
+                      (m59/stats expected)))))
+
+(defn check-snapshots! [context]
+  (base/check! (get-in context [:old-ref :all-facts]) (m59/snapshot-facts (:before context)) :historical-db)
+  (base/check! (get-in context [:new-ref :all-facts]) (m59/snapshot-facts (:after context)) :current-db))
+
+(defn run-one! [context arm config protocol oracle]
+  (let [value (run-arm! context arm config protocol)
+        context (if (= oracle :late)
+                  (let [ready (complete-oracle context)]
+                    (mark! protocol :after-oracle)
+                    (expected! ready)
+                    ready) context)]
+    (verify! context arm config value)
+    (when (= arm :advance)
+      (m59/route-check! (:history context) (:scenario context) value))
+    (when (not= protocol :timing)
+      (check-snapshots! context)
+      (checkpoint! protocol :after-validation :after-validation-gc)
+      (mark! protocol :retained-plateau)
+      (if (= arm :answer-only)
+        (base/check! (get-in context [:old-ref :result]) (first (:answer value)) :live-answer)
+        (base/check! (get-in context [:old-ref :result]) (:before-result (:answer value)) :live-explanation))
+      (when-let [old (:old value)]
+        (base/check! (get-in context [:old-ref :support]) (:support old) :live-old)
+        (base/check! (get-in context [:new-ref :support]) (:support (:new value)) :live-new))
+      (when (:reader value)
+        (assert (map? (:reader value)))
+        (assert (map? (:next-reader value)))))
+    nil))
+
+(defn study! [conn scenario n history round representation mode config options]
+  (let [{:keys [protocol oracle engine]} options
+        shape (get fixture/scenarios scenario)
+        _ (mark! protocol :before-fixture)
+        data (fixture/fixture n shape)
+        _ (mark! protocol :after-model)
+        _ (m59/load! conn data)
+        _ (mark! protocol :after-load)
+        before (d/db conn)
+        release (when (= history :tracked) (store/track-changes! conn))]
+    (try
+      (let [batches (fixture/batches scenario n)
+            final-data (reduce (fn [m tx] (d/transact! conn tx) (reduce fixture/apply-form m tx)) data batches)
+            after (d/db conn)
+            _ (mark! protocol :after-edits)
+            context {:scenario scenario :shape shape :size n :history history :representation representation :engine engine
+                     :form (fixture/forms shape) :before before :after after :data data
+                     :final-data final-data :batches batches}
+            context (if (= oracle :early) (complete-oracle context) context)
+            order (if (= mode :timing) (m59/rotate m59/arms round) [mode])]
+        (assert (or (not= oracle :late) (not= mode :timing)))
+        (base/check! (count batches) (-' (:revision after) (:revision before)) :revision-gap)
+        (m59/history-check! context history scenario)
+        (when (= oracle :early) (expected! context))
+        (checkpoint! protocol :pre-work :pre-work-gc)
+        (doseq [arm order] (run-one! context arm config protocol oracle))
+        (when (= protocol :timing) (check-snapshots! context))
+        (when (not= protocol :timing)
+          ;; The timed outcome and any late oracle have left run-one!'s scope.
+          ;; Both DB endpoints and the initial fixture model remain pinned.
+          (mark! protocol :after-release)
+          (cpp/GC_gcollect)
+          (mark! protocol :after-release-gc))
+        (let [status (m59/history-check! context history scenario)]
+          (base/emit! {:stage :done :scenario scenario :size n :history history :representation representation
+                       :mode mode :round round :config config :protocol protocol :oracle oracle :engine engine
+                       :exact? (:exact? status) :history-bytes (:bytes status)
+                       :commits (count batches) :arms (count order)})))
+      (finally (when release (release))))))
+
+(defn -main [scenario size history round representation mode config protocol oracle engine]
+  (d/with-conn [conn (d/create-conn nil fixture/schema)]
+    (study! conn (keyword scenario) (parse-long size) (keyword history) (parse-long round)
+            (keyword representation) (keyword mode) (keyword config)
+            {:protocol (keyword protocol) :oracle (keyword oracle) :engine (keyword engine)})))

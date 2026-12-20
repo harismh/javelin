@@ -1,6 +1,6 @@
 (ns javelin.query.provenance-storage
   "Opt-in immutable retention of positive logical fact witnesses."
-  (:include "string" "cstdint" "cstddef" "zlib.h" "jtl/immutable_string.hpp")
+  (:include "string" "vector" "limits" "cstdint" "cstddef" "zlib.h" "jtl/immutable_string.hpp")
   (:require [javelin.edn :as edn]
             [javelin.native-string :as bytes]
             [javelin.query.provenance :as provenance]
@@ -37,6 +37,68 @@ struct reader {
     auto p = data + at; at += n; return p;
   }
 };
+// Validate the same topological records as unpack-root, then visit only
+// reachable fact leaves. No expression objects are constructed.
+inline std::string reachable_facts(reader *r, size_t facts, size_t roots) {
+  // Payloads are capped at 64 MiB, so offsets and indices fit in 32 bits.
+  constexpr uint32_t no_fact = std::numeric_limits<uint32_t>::max();
+  struct node { uint32_t first, count; };
+  auto number = [&]() -> uint64_t {
+    auto n = r->number();
+    if(n > uint64_t(std::numeric_limits<int64_t>::max())) r->good = false;
+    return n;
+  };
+  auto count = [&]() -> uint64_t {
+    auto n = number();
+    if(n > r->remaining()) r->good = false;
+    return n;
+  };
+  auto n = count();
+  if(!r->good) return {};
+  std::vector<node> nodes;
+  std::vector<uint32_t> edges;
+  for(uint64_t i = 0; i < n && r->good; ++i) {
+    auto tag = number();
+    if(tag == 0) {
+      auto fact = number();
+      if(fact >= facts) r->good = false;
+      nodes.push_back({uint32_t(fact), 0});
+    } else if(tag == 1 || tag == 2) {
+      auto k = count();
+      size_t start = edges.size();
+      for(uint64_t j = 0; j < k && r->good; ++j) {
+        auto child = number();
+        if(child >= i) r->good = false;
+        edges.push_back(uint32_t(child));
+      }
+      nodes.push_back({k ? uint32_t(start) : no_fact, uint32_t(k)});
+    } else if(tag == 3) {
+      nodes.push_back({no_fact, 0});
+    } else {
+      r->good = false;
+    }
+  }
+  if(!r->good) return {};
+  std::vector<uint8_t> live(nodes.size(), 0);
+  for(size_t i = 0; i < roots && r->good; ++i) {
+    auto root = number();
+    if(root >= n) r->good = false;
+    else live[root] = 1;
+  }
+  if(!r->good || r->remaining() != 0) { r->good = false; return {}; }
+  std::string out(facts, '\\0');
+  for(size_t i = nodes.size(); i > 0; --i) {
+    if(!live[i - 1]) continue;
+    auto v = nodes[i - 1];
+    if(!v.count && v.first != no_fact) out[v.first] = 1;
+    else if(v.count)
+      for(uint64_t j = 0; j < v.count; ++j) live[edges[v.first + j]] = 1;
+  }
+  return out;
+}
+inline bool fact_reachable(const std::string &flags, size_t i) {
+  return i < flags.size() && flags[i] != 0;
+}
 inline std::string zip(const char *data, size_t n) {
   uLongf size = compressBound(uLong(n));
   std::string out(size, '\\0');
@@ -174,6 +236,34 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
       3 [:one]
       (invalid! :tag))))
 
+(defn- read-dictionary! [cursor]
+  (let [dict (edn/read-string (read-field! cursor))
+        [facts basis] dict]
+    (when-not (and (vector? dict) (= 2 (count dict)) (vector? facts) (vector? basis)
+                   (every? #(and (vector? %) (= 3 (count %))) facts)
+                   (every? vector? basis) (= (count basis) (count (set basis))))
+      (invalid! :dictionary))
+    [facts basis]))
+
+(defn packed-facts
+  "Read the reachable logical facts without constructing expression graphs.
+   All records, including unreachable ones, are validated."
+  [package]
+  (let [raw (decode-payload package)
+        data (cpp/cast cpp/jtl.immutable_string raw)
+        r (cpp/javelin_provenance_storage.reader (.data data) (.size data))
+        cursor (cpp/box (cpp/& r))]
+    (when-not (= version (read-number! cursor)) (invalid! :version))
+    (let [[facts basis] (read-dictionary! cursor)
+          flags (cpp/javelin_provenance_storage.reachable_facts
+                  (cpp/& r) (cpp/size_t (count facts)) (cpp/size_t (count basis)))]
+      (when-not (.-good r) (invalid! :packed-graph))
+      (loop [i 0 out (transient #{})]
+        (if (= i (count facts)) (persistent! out)
+          (recur (inc i)
+                 (if (cpp/javelin_provenance_storage.fact_reachable flags (cpp/size_t i))
+                   (conj! out (nth facts i)) out)))))))
+
 (defn unpack-root
   "Reconstruct the exact symbolic graph, sharing repeated node references."
   [package]
@@ -182,10 +272,7 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
         r (cpp/javelin_provenance_storage.reader (.data data) (.size data))
         cursor (cpp/box (cpp/& r))]
     (when-not (= version (read-number! cursor)) (invalid! :version))
-    (let [[facts basis :as dict] (edn/read-string (read-field! cursor))]
-      (when-not (and (vector? dict) (= 2 (count dict)) (vector? facts) (vector? basis)
-                     (every? #(and (vector? %) (= 3 (count %))) facts) (every? vector? basis))
-        (invalid! :dictionary))
+    (let [[facts basis] (read-dictionary! cursor)]
       (let [n (read-count! cursor)
             nodes (loop [i 0 nodes []]
                     (if (= i n) nodes (recur (inc i) (conj nodes (read-node! cursor nodes facts)))))
