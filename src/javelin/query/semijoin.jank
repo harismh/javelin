@@ -240,6 +240,27 @@
                (recur (conj visited node) (into (pop pending) (get adjacency node))))
              (= (count nodes) (count visited)))))))
 
+(defn reference-graph
+  "Analyze logical reference joins with the typed planner's edge rules.
+   Shared reference values become synthetic nodes. Return nil for unsupported
+   or disconnected graphs."
+  [schema patterns]
+  (try
+    (let [indexed
+          (reduce (fn [out [e a v]]
+                    (let [out (update-in out [:attrs e] (fnil conj #{}) a)]
+                      (if (expr/variable? v)
+                        (update-in out [:fields v] (fnil conj #{})
+                                   [e a (when (= :db.type/ref (get-in schema [a :db/valueType])) "r")])
+                        out)))
+                  {:attrs {} :fields {}} patterns)
+          {:keys [edges synthetic]} (make-edges indexed)
+          nodes (merge (:attrs indexed) (zipmap synthetic (repeat #{})))]
+      (when (and (seq nodes) (connected-tree? nodes edges))
+        {:nodes (set (keys nodes)) :edges edges :synthetic synthetic}))
+    (catch cpp/jank.runtime.object_ref e
+      (when-not (::unsupported (ex-data e)) (throw e)))))
+
 (defn- compile-plan [form columns operation]
   (let [{:keys [find where]} (query-sections-of form operation)
         patterns (filterv positive-pattern? where)

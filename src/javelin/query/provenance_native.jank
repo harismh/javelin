@@ -1,0 +1,20 @@
+(ns javelin.query.provenance-native
+  "Checked typed physical lowering for accepted provenance plans."
+  (:require [javelin.query.pipeline :as pipeline]
+            [javelin.store :as store]))
+
+(defn prepare
+  "Compile the logical typed pipeline template; no snapshot is borrowed."
+  [form]
+  (pipeline/prepare form))
+
+(defn answer
+  "Return an answer and its physical lowering, or nil if the native typed
+   pipeline declines. The logical plan owns no borrowed column resources."
+  [plan database]
+  (when (and plan (:columns database) (:state database)
+             (= (:schema plan) (:schema database)))
+    (store/check-view database)
+    (let [[status result] (pipeline/dispatch :native false (:form plan)
+                                             (cons database (:inputs plan)) (:native-template plan))]
+      (when (= :result status) result))))

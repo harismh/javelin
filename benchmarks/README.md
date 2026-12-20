@@ -261,13 +261,38 @@ estimated extra heap in use after collection from **22.60 to 12.90 MiB**.
 Peak physical footprint rose from **90.97 to 107.44 MiB** across the
 isolated runs. Both representations keep their state in memory.
 
-Only five of the 146 STATS-CEB counts compiled. All five reused the
+In M53 only five of the 146 STATS-CEB counts compiled. All five reused the
 existing weighted tree and stayed within 5% of ordinary and prepared
 execution. The four accepted [M24](relations/composition.md) and
 [M27](relations/distinct-aggregation.md) queries used the prototype's
 row evaluator and took **72–115 times** as long as ordinary `d/q`. The
 compiler declined all 113 original JOB queries. The separate example
 on the small JOB fixture measures one join from that workload.
+
+### Sharing the join graph
+
+[M54](provenance/M54/README.md) reused the planner's reference joins
+and typed operators. All **146 STATS-CEB counts** compiled and returned
+the expected answers through the weighted tree. The four previously slow
+M24 and M27 queries ran as fused projections or grouped aggregates.
+
+| Warm answer time | Ordinary `d/q` | Prepared | M54 |
+| --- | ---: | ---: | ---: |
+| STATS-CEB, 146 counts | 488.60 ms | 483.89 ms | 479.52 ms |
+| M24, one projection | 3.69 ms | 3.76 ms | 3.97 ms |
+| M27, three grouped queries | 11.88 ms | 11.79 ms | 11.70 ms |
+
+Each cell is the median of 18 sums of individual query times. Calls
+were interleaved and verified. Plan construction and explanation
+retention are separate. **149 of 150** accepted queries took at most
+5% longer than either baseline. The M24 projection missed that target
+in the main run and met it in all five follow-up runs.
+
+Preparing all 146 STATS queries cost **96–100 ms** for the experimental
+plans and **5.7–6.1 ms** for ordinary `d/prepare-q`. The experiment builds
+the graph and checks the distinct basis up front, even for a caller that
+only needs the answer. The prototype still declined all 113 JOB minima,
+two M24 queries with negation and one M27 query with an arithmetic binding.
 
 ## Analytics and graphs
 

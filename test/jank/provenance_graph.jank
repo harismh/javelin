@@ -1,0 +1,66 @@
+(ns provenance-graph-checks
+  (:require [javelin.core :as d]
+            [javelin.query.provenance :as p]
+            [javelin.query.semijoin :as graph]))
+
+(def schema {:link {:db/valueType :db.type/ref}
+             :other {:db/valueType :db.type/ref}
+             :kind {:db/valueType :db.type/string}
+             :name {:db/valueType :db.type/string}})
+(def shared '[:find ?a ?b :where [?a :link ?key] [?b :other ?key]])
+(def alias-form '[:find ?a ?b ?kind :where [?a :link ?key] [?b :other ?key] [?key :kind ?kind]])
+(def reverse-order '[:find ?a ?b :where [?b :other ?key] [?a :link ?key]])
+(def count-form '[:find (count ?a) . :with ?b
+                  :where [?a :link ?key] [?b :other ?key]])
+(defn check! [form db]
+  (let [plan (p/compile-plan schema form)
+        boolean (p/evaluate plan db :boolean)
+        weight (p/evaluate plan db :support)
+        symbolic (p/evaluate plan db :symbolic)]
+    (assert (some? plan))
+    (assert (= (d/q form db) (:answer boolean) (:answer weight) (:answer symbolic)))
+    (assert (= (:support weight) (p/support (:roots symbolic))))
+    plan))
+
+(let [partial (p/compile-plan schema
+                '[:find (count ?key) . :where [?a :link ?key] [?b :other ?key]])
+      complete (p/compile-plan schema
+                 '[:find (count ?key) . :with ?a ?b :where [?a :link ?key] [?b :other ?key]])
+      unique-schema (assoc schema :unique-link {:db/valueType :db.type/ref :db/unique :db.unique/identity})
+      reverse (p/compile-plan unique-schema
+                '[:find (count ?key) . :where [?a :unique-link ?key] [?a :name ?name]])]
+  (assert (false? (:unique-basis? partial)))
+  (assert (true? (:unique-basis? complete)))
+  (assert (true? (:unique-basis? reverse)))
+  (assert (nil? (p/compile-plan schema
+                  '[:find ?a ?b :where [?a :name ?name] [?b :name ?name]])))
+  (assert (nil? (p/compile-plan schema
+                  '[:find ?a ?b :where [?a :link ?b] [?b :other ?a]]))))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :kind "x"} {:db/id 2 :kind "y"}
+                  {:db/id 10 :link 1 :name "a"} {:db/id 11 :link 2 :name "b"}
+                  {:db/id 20 :other 1} {:db/id 21 :other 1} {:db/id 22 :other 2}])
+  (let [old (d/db c)
+        forms [shared alias-form reverse-order count-form]
+        plans (mapv #(check! % old) forms)
+        synthetic (get-in (first plans) [:branches 0 :graph :synthetic])]
+    (assert (= #{'?key} synthetic))
+    (assert (= 2 (count (:edges (graph/reference-graph schema
+                                   '[[?a :link ?key] [?b :other ?key]])))))
+    (d/transact! c [[:db/add 20 :other 2] [:db/add 1 :kind "z"]
+                    [:db/retract 10 :link 1] [:db/add 12 :link 1]])
+    (let [new (d/db c)
+          changes [{:e 20 :a :other} {:e 1 :a :kind}
+                   {:e 10 :a :link} {:e 12 :a :link}]]
+      (doseq [[form plan] (map vector forms plans)]
+        (let [affected (p/affected-roots plan old new changes)
+              before (p/contributions plan old nil :symbolic)
+              delta (p/contributions plan new affected :symbolic)
+              updated (merge (reduce dissoc before affected) delta)
+              full (p/contributions plan new nil :symbolic)]
+          (assert (= (p/support full) (p/support updated)))
+          (assert (= (d/q form new) (p/answer plan updated)))
+          (check! form new)
+          (assert (= (d/q form old) (p/answer plan before))))))))
+(println :provenance-graph-passed)

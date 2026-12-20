@@ -115,6 +115,7 @@ M50 [checks compiler changes across revisions](#m50-check-compiler-changes-acros
 M51 [tracks committed changes](#m51-track-committed-changes) so readers can catch up across transactions.
 M52 [maintains positive query results](#m52-maintain-positive-query-results) as the supporting facts change.
 M53 [tests a shared provenance compiler](#m53-test-a-shared-provenance-compiler) for answers, support counts and explanations.
+M54 [shares the join graph and native operators](#m54-share-the-join-graph-and-native-operators) with the provenance compiler.
 
 ## M0 Measure contention
 
@@ -1270,6 +1271,20 @@ continue to use the existing planner and store no provenance.
 [ADR-0065](doc/adr/0065-factorized-provenance.md) describes the experiment.
 The [measurements](benchmarks/provenance/M53/README.md) separate the
 cost of answering a query from the cost of keeping its explanation.
+
+## M54 Share the join graph and native operators
+
+Two posts can share an author even when the query asks for no author
+attributes. The [join planner](src/javelin/query/semijoin.jank) represents
+the shared author ID as a join key. The provenance compiler can use
+that same graph to follow a reference in either direction and still
+record the original fact in each explanation.
+
+When a caller needs only the answer, eligible plans can reuse weighted
+counts, fused projections and grouped reductions. The [design](doc/adr/0066-shared-join-graph.md)
+describes how these routes preserve distinct results. The
+[comparison](benchmarks/provenance/M54/README.md) tests both coverage
+and execution time against ordinary and prepared queries.
 
 ## How to evaluate a change
 

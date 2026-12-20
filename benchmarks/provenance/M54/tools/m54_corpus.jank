@@ -1,0 +1,72 @@
+(ns m54-corpus
+  "Inventory and exact-oracle timings of unchanged M53 corpus queries."
+  (:require [corpus-bench :as corpus]
+            [maintenance-bench :as base]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as proof]))
+
+(def arms [:ordinary :prepared :answer])
+
+(defn score! [suite db case plan expected compile-ns repeats round]
+  (let [{:keys [id form args]} case
+        args (or args [])
+        expected (corpus/expected-answer case expected)
+        [ordinary ordinary-ns] (base/timed #(apply d/q form db args))
+        [prepared prepare-ns] (base/timed #(d/prepare-q db form))
+        [reused prepared-ns] (base/timed #(d/execute-prepared prepared db args))
+        [answer answer-ns] (base/timed #(proof/evaluate plan db :answer))]
+    (base/check! expected ordinary [suite id :ordinary])
+    (base/check! expected reused [suite id :prepared])
+    (base/check! expected (:answer answer) [suite id :answer])
+    (base/emit! {:stage :startup :suite suite :id id :ordinary-ns ordinary-ns
+                 :prepare-ns prepare-ns :prepared-ns prepared-ns :compile-ns compile-ns
+                 :answer-ns answer-ns :lowering (:lowering answer)})
+    (let [ops {:ordinary #(apply d/q form db args)
+               :prepared #(d/execute-prepared prepared db args)
+               :answer #(proof/evaluate plan db :answer)}]
+      (dotimes [i repeats]
+        (let [offset (mod (+ i round) (count arms))]
+          (doseq [arm (into (subvec arms offset) (subvec arms 0 offset))]
+            (let [[value elapsed] (base/timed (get ops arm))]
+              (base/check! expected (if (= :answer arm) (:answer value) value) [suite id arm i])
+              (base/emit! {:stage :warm :suite suite :id id :arm arm :sample i :elapsed-ns elapsed
+                           :lowering (when (= :answer arm) (:lowering value))}))))))
+    (base/emit! {:stage :verified :suite suite :id id :checks (+ 3 (* 3 repeats))})))
+
+(defn suite! [suite db cases repeats round selected]
+  ;; Native STATS queries can have millions/billions of full witnesses.
+  ;; Any accepted plan without a physical lowering is scored separately under
+  ;; a process timeout, so it cannot block the remaining exact corpus sweep.
+  (let [ordered (if (odd? round) (reverse cases) cases)]
+    (doseq [case ordered :when (or (= selected "all") (= selected (str (:id case))))]
+      (let [[result compile-ns] (base/timed #(corpus/compile-case (:schema db) case))
+            {:keys [plan reason]} result
+            id (:id case)]
+        (base/emit! {:stage :coverage :suite suite :id id :accepted? (some? plan)
+                     :reason reason})
+        (when plan
+          (let [expected (:expected case)
+                native (when (and (= suite :stats) (= selected "all")) (proof/native-answer plan db))]
+            (if (and (= suite :stats) (= selected "all") (nil? native))
+              (base/emit! {:stage :deferred :suite suite :id id :reason :no-native-lowering})
+              (do
+                (when native
+                  (base/check! (corpus/expected-answer case expected) (:answer native) [suite id :native-preflight]))
+                (score! suite db case plan expected compile-ns repeats round))))))))
+  (base/emit! {:stage :done :suite suite}))
+
+(defn -main [suite dir workload selected repeats round]
+  (let [repeats (parse-long repeats) round (parse-long round)]
+    (if (= suite "job")
+      (let [{:keys [schema items]} (edn/read-string (slurp workload))]
+        (corpus/inventory! :job schema (mapv (fn [[id form]] {:id (keyword (name id)) :form form}) items)))
+      (let [suite (keyword suite) db (d/open-column-db (str dir "/columns"))]
+        (try
+          (let [cases (if (= suite :stats)
+                        (corpus/stats-cases dir)
+                        (mapv (fn [case]
+                                (assoc case :expected (edn/read-string (slurp (str dir "/" (name (:id case)) ".edn")))))
+                              (edn/read-string (slurp workload))))]
+            (suite! suite db cases repeats round selected))
+          (finally (d/close-db db)))))))

@@ -34,23 +34,23 @@
 
 ;; Expand only these tiny test expressions. Comparing multisets catches
 ;; duplicated alternatives and missing factors even when all inputs are true.
-(defn expand [[op & args]]
+(defn expand [ids [op & args]]
   (case op
     :one [[]]
-    :fact (let [i (get tokens (first args))]
+    :fact (let [i (get ids (first args))]
             (assert (some? i))
             [[i]])
-    :plus (reduce into [] (map expand args))
+    :plus (reduce into [] (map #(expand ids %) args))
     :times (reduce (fn [left right]
                      (vec (for [x left y right] (vec (sort (into x y))))))
-                   [[]] (map expand args))))
+                   [[]] (map #(expand ids %) args))))
 
 (defn verify-proofs! [want roots]
   (let [per-post (reduce-kv (fn [m row terms] (assoc-in m [(first row) row] terms)) {} want)]
     (assert (= (set (keys per-post)) (set (keys roots))))
     (doseq [[post entries] roots]
       (assert (= (get per-post post)
-                 (reduce-kv (fn [m row expr] (assoc m row (frequencies (expand expr))))
+                 (reduce-kv (fn [m row expr] (assoc m row (frequencies (expand tokens expr))))
                             {} entries))))))
 
 (defn check-revision! [plan db mask states]
@@ -119,5 +119,68 @@
       (assert (= 20 (d/q by-actor db) (:result actors)))
       (assert (= 20 (count (:support actors))))
       (assert (every? #(= 10 %) (vals (:support actors)))))))
+
+;; A depot is only a shared reference value. A driver is also a subject.
+;; Changing the starting clause can reverse either edge in the traversal.
+(def delivery-patterns
+  '[[?parcel :parcel/depot ?depot] [?route :route/depot ?depot]
+    [?route :route/driver ?driver] [?shift :shift/driver ?driver]
+    [?driver :driver/rating ?rating]])
+
+(defn delivery-case [mask]
+  (let [pick (fn [bit x y] (if (present? mask bit) y x))
+        depot (pick 0 80 81) driver (pick 1 40 41) shift (pick 2 40 41)
+        ratings {40 (pick 3 2 0) 41 (pick 4 3 0)}
+        triples [[10 :parcel/depot 80] [11 :parcel/depot 81]
+                 [20 :route/depot 80] [20 :route/driver 40]
+                 [21 :route/depot depot] [21 :route/driver driver]
+                 [30 :shift/driver 40] [31 :shift/driver shift]
+                 [40 :driver/rating (ratings 40)] [41 :driver/rating (ratings 41)]]
+        ;; Enumerate routes independently, identifying the original EAV
+        ;; facts by their positions above. Never depend on plan orientation.
+        terms (for [[r place who] [[2 80 40] [4 depot driver]]
+                    [s working] [[6 40] [7 shift]]
+                    :when (and (= who working) (pos? (ratings who)))
+                    :let [p (if (= place 80) 0 1)
+                          rating (if (= who 40) 8 9)]]
+                [[(first (triples p)) (first (triples s))] [p r (inc r) s rating]])]
+    {:tx (mapv #(into [:db/add] %) triples)
+     :ids (zipmap triples (range (count triples)))
+     :proofs (frequencies terms) :support (frequencies (map first terms))}))
+
+(defn verify-delivery! [db {:keys [ids proofs support]} states]
+  (doseq [{:keys [plan] :as state} states]
+    (let [visible (set (keys support))
+          symbolic (p/evaluate plan db :symbolic)]
+      (assert (= visible (d/q (:form plan) db) (:result state)
+                 (:answer symbolic) (:answer (p/evaluate plan db :boolean))))
+      (assert (= support (:support state) (:support (p/evaluate plan db :support))))
+      (doseq [graph [(:roots symbolic) (storage/contributions state)]]
+        (assert (= proofs (frequencies (for [rows (vals graph) [key node] rows
+                                             term (expand ids node)]
+                                         [key term]))))))))
+
+(let [ref-type {:db/valueType :db.type/ref}
+      schema (assoc (zipmap (map second delivery-patterns) (repeat ref-type))
+                    :driver/rating {:db/valueType :db.type/long})]
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (d/transact! conn (:tx (delivery-case 0)))
+    (let [db (d/db conn) release (store/track-changes! conn)]
+      (try
+        (let [initial (mapv (fn [patterns]
+                              (let [form {:find '[?parcel ?shift]
+                                          :where (conj (vec patterns) '[(>= ?rating 1)])}]
+                                (storage/prepare (p/compile-plan (:schema db) form) db)))
+                            [delivery-patterns (reverse delivery-patterns)])]
+          (verify-delivery! db (delivery-case 0) initial)
+          (reduce (fn [states mask]
+                    (let [fixture (delivery-case mask)]
+                      (d/transact! conn (:tx fixture))
+                      (let [target (d/db conn) advanced (mapv #(storage/advance % target) states)]
+                        (assert (every? #(= :incremental (:mode %)) advanced))
+                        (verify-delivery! target fixture advanced)
+                        advanced))) initial (range 1 32))
+          (verify-delivery! db (delivery-case 0) initial))
+        (finally (release))))))
 
 (println :provenance-witnesses-passed)

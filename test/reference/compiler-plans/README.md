@@ -155,6 +155,12 @@ decoded packed form must agree with the independent model. A separate
 film example checks that 30 credits stay factored when they support
 200 actor and director pairs.
 
+The delivery example in the same test joins parcels to routes through a
+shared depot ID and routes to shifts through a driver. It changes the
+references and the driver ratings across 32 states. Both clause orders
+must yield the same rows, counts and original facts, even after a
+retained result advances to a new revision.
+
 From the repository root, use a writable scratch directory.
 
 ```sh
@@ -162,6 +168,7 @@ work=$(mktemp -d)
 script/test-jank --focus compiler_scenarios
 script/test-jank --focus query_maintenance --focus incremental_witnesses
 script/test-jank --focus provenance --focus provenance_storage --focus provenance_witnesses
+script/test-jank --focus provenance_graph --focus provenance_native
 script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
 script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
 

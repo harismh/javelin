@@ -2,6 +2,9 @@
 
 **Experiment · [M53](../../ROADMAP.md#m53-test-a-shared-provenance-compiler)** · [Decision records](README.md)
 
+[M54](0066-shared-join-graph.md) follows up on the coverage and
+execution costs measured here.
+
 ## What can a plan share?
 
 A film has 20 actors and 10 directors. Consider this projection.

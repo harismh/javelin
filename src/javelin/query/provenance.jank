@@ -1,9 +1,14 @@
 (ns javelin.query.provenance
   "Experimental positive factorized queries. Plans contain logical facts only."
   (:require [clojure.set :as set]
+            [javelin.columns.source :as column-source]
             [javelin.query :as query]
             [javelin.query.expression :as expr]
             [javelin.query.group-count :as group-count]
+            [javelin.query.group-plan :as group-plan]
+            [javelin.query.semijoin :as semijoin]
+            [javelin.query.provenance-native :as native]
+            [javelin.store :as store]
             [javelin.query.count-tree :as count-tree]))
 
 (def ^:private arm-limit 64)
@@ -65,34 +70,39 @@
         predicates (filterv #(= 1 (count %)) clauses)
         tests (mapv #(numeric-test schema patterns %) predicates)
         _ (when-not (= (count patterns) (count (set patterns))) (decline :repeated-pattern))
-        patterns (vec patterns)
-        entities (set (map first patterns))
-        uses (frequencies (filter expr/variable? (map #(nth % 2) patterns)))
-        edges (filter (fn [[_ _ v]] (contains? entities v)) patterns)
-        incoming (frequencies (map #(nth % 2) edges))
-        roots (set/difference entities (set (keys incoming)))]
-    (when-not (and (= 1 (count roots))
-                   (every? #(= 1 %) (vals incoming))
-                   (every? #(= 1 %) (vals uses))
-                   (every? (fn [[_ a _]] (and (contains? schema a)
-                                                (not (get-in schema [a :db/noindex])))) patterns)
-                   (every? (fn [[_ a _]] (= :db.type/ref (get-in schema [a :db/valueType]))) edges))
-      (decline :tree))
-    (let [root (first roots)
-          grouped (group-by first patterns)]
-      (letfn [(build [e seen]
-                (when (contains? seen e) (decline :cycle))
-                {:entity e
-                 :factors (mapv (fn [[_ a v]]
-                                  {:attr a :term v
-                                   :tests (mapv second (filter #(= v (first %)) tests))
-                                   :child (when (contains? entities v) (build v (conj seen e)))})
-                                (get grouped e))})]
-        (let [node (build root #{})
-              reachable (tree-seq #(some :child (:factors %))
-                                  #(keep :child (:factors %)) node)]
-          (when-not (= (count entities) (count reachable)) (decline :disconnected))
-          {:root root :node node :patterns patterns :where clauses})))))
+        _ (when-not (every? (fn [[_ a _]] (and (contains? schema a)
+                                                 (not (get-in schema [a :db/noindex])))) patterns)
+            (decline :schema))
+        graph (or (semijoin/reference-graph schema patterns) (decline :tree))
+        edges (:edges graph)
+        aliases (set (map first patterns))
+        natural (set/difference aliases (set (map #(nth % 2) edges)))
+        root (if (= 1 (count natural)) (first natural) (ffirst patterns))
+        edge-set (set edges)
+        local (group-by first (remove edge-set patterns))
+        adjacency (reduce (fn [out [e a v]]
+                            (-> out
+                                (update e (fnil conj []) {:attr a :to v :direction :out})
+                                (update v (fnil conj []) {:attr a :to e :direction :in})))
+                          {} edges)]
+    (when-not (and (seq patterns) (contains? aliases root)) (decline :root))
+    (letfn [(build [e parent path]
+              (let [local-factors
+                    (mapv (fn [[_ a v]]
+                            {:attr a :term v :direction :out
+                             :tests (mapv second (filter #(= v (first %)) tests))})
+                          (get local e))
+                    children
+                    (mapv (fn [{:keys [attr to direction]}]
+                            {:attr attr :term to :direction direction
+                             :child (build to e (conj path [direction attr]))})
+                          (remove #(= parent (:to %)) (get adjacency e)))]
+                {:entity e :path path :factors (into local-factors children)}))]
+      (let [node (build root nil [])
+            nodes (tree-seq #(some :child (:factors %)) #(keep :child (:factors %)) node)
+            paths (into {} (map (juxt :entity :path)) nodes)
+            routes (reduce (fn [m [e a _]] (update m a (fnil conj #{}) (get paths e))) {} patterns)]
+        {:root root :node node :patterns patterns :where clauses :graph graph :routes routes}))))
 
 (defn- aggregates [find with]
   (let [scalar? (= '. (peek (vec find)))
@@ -109,6 +119,8 @@
       (decline :find))
     {:find find :scalar? scalar? :groups groups :aggregates aggs
      :basis (vec (distinct (concat groups (map second aggs) with)))}))
+
+(declare unique-basis?)
 
 (defn- compile* [schema form inputs]
   (let [{:keys [find where in with] :as q} (query/sections form)
@@ -150,8 +162,11 @@
           (decline :sum-type)))
       (when (and (:order-by q) (:scalar? projection)) (decline :order))
       (when (:order-by q) (query/window-order q (:find projection)))
-      (assoc projection :schema schema :form form :query q :inputs (vec inputs)
-             :root root :branches branches :arm-limit arm-limit))))
+      (let [plan (assoc projection :schema schema :form form :query q :inputs (vec inputs)
+                        :root root :branches branches :arm-limit arm-limit
+                        :group-template (group-plan/prepare form)
+                        :native-template (native/prepare form))]
+        (assoc plan :unique-basis? (boolean (unique-basis? plan)))))))
 
 (defn compile-result
   "Inspect the experimental plan or its guarded decline reason."
@@ -172,6 +187,19 @@
     (:scan source) ((:scan source) e a v)
     (or (map? (:entities source)) (:row-root source)) (query/facts source e a v)
     :else (throw (ex-info "Provenance source requires a logical fact scan" {}))))
+
+(defn- check-source! [plan source]
+  (store/check-view source)
+  (when (and (:schema source) (not= (:schema plan) (:schema source)))
+    (throw (ex-info "Provenance schema differs from the compiled plan" {}))))
+
+(defn- logical-source [source]
+  (if (and (:columns source) (nil? (:scan source)))
+    (do
+      (when-not (:state source)
+        (throw (ex-info "Provenance source requires a live column view" {})))
+      (column-source/source source))
+    source))
 
 (defn- plus-node [a b]
   (if (= :plus (first a)) (conj a b) [:plus a b]))
@@ -211,6 +239,7 @@
                        (let [attr# (:attr factor-spec#)
                              term# (:term factor-spec#)
                              child# (:child factor-spec#)
+                             incoming?# (= :in (:direction factor-spec#))
                              tests# (:tests factor-spec#)
                              constant# (when-not (expr/variable? term#) term#)
                              factor#
@@ -218,12 +247,13 @@
                                        (if-not (every? #(% fv#) tests#) out#
                                         (let [w# (~fact fe# fa# fv#)
                                              part# (if child#
-                                                     (product# {{} w#} (walk# child# fv#))
+                                                     (product# {{} w#} (walk# child# (if incoming?# fe# fv#)))
                                                      {(if (and (expr/variable? term#)
                                                                (contains? projected# term#))
                                                         {term# fv#} {}) w#})]
                                          (merge-rel# out# part#))))
-                                     {} (scan source# e# attr# constant#))]
+                                     {} (if incoming?# (scan source# nil attr# e#)
+                                            (scan source# e# attr# constant#)))]
                          (product# acc# factor#))))
                    initial# (:factors n#))))]
        (walk# node# eid#))))
@@ -233,8 +263,10 @@
 (emit-walker symbolic-walk plus-node times-node fact-node [:one])
 
 (defn- branch-roots [source {:keys [root node]}]
-  (let [{:keys [attr term]} (first (:factors node))]
-    (into #{} (map first) (scan source nil attr (when-not (expr/variable? term) term)))))
+  (let [{:keys [attr term direction]} (first (:factors node))]
+    (if (= :in direction)
+      (into #{} (map #(nth % 2)) (scan source nil attr nil))
+      (into #{} (map first) (scan source nil attr (when-not (expr/variable? term) term))))))
 
 (defn- collect-roots [plan source roots walker add]
   (let [basis (:basis plan)
@@ -263,11 +295,13 @@
   "Return root -> basis vector -> factorized value. nil roots means all roots.
    Modes are :symbolic, :support and :boolean."
   [plan source roots mode]
-  (case mode
-    :symbolic (collect-roots plan source roots symbolic-walk plus-node)
-    :support (collect-roots plan source roots weight-walk weight-plus)
-    :boolean (collect-roots plan source roots boolean-walk bool-plus)
-    (throw (ex-info "Unknown provenance interpretation" {:mode mode}))))
+  (check-source! plan source)
+  (let [source (logical-source source)]
+    (case mode
+      :symbolic (collect-roots plan source roots symbolic-walk plus-node)
+      :support (collect-roots plan source roots weight-walk weight-plus)
+      :boolean (collect-roots plan source roots boolean-walk bool-plus)
+      (throw (ex-info "Unknown provenance interpretation" {:mode mode})))))
 
 (defn- node-weight [node]
   (case (first node)
@@ -322,17 +356,19 @@
 (defn affected-roots
   "Find roots affected by logical EAV changes, using both endpoint snapshots."
   [plan old target changes]
-  (let [routes (reduce (fn [out {:keys [node]}]
-                         (letfn [(visit [out node path]
-                                   (reduce (fn [out {:keys [attr child]}]
-                                             (let [out (update out attr (fnil conj #{}) path)]
-                                               (if child (visit out child (conj path attr)) out)))
-                                           out (:factors node)))]
-                           (visit out node []))) {} (:branches plan))
+  (check-source! plan old)
+  (check-source! plan target)
+  (let [old (logical-source old)
+        target (logical-source target)
+        routes (reduce (fn [out branch] (merge-with set/union out (:routes branch)))
+                       {} (:branches plan))
         reverse-path (fn [source path eid]
-                       (reduce (fn [ids a]
-                                 (reduce (fn [out v] (into out (map first (scan source nil a v))))
-                                         #{} ids)) #{eid} (reverse path)))]
+                         (reduce (fn [ids [direction a]]
+                                   (reduce (fn [out v]
+                                             (if (= :out direction)
+                                               (into out (map first (scan source nil a v)))
+                                               (into out (map #(nth % 2) (scan source v a nil)))))
+                                           #{} ids)) #{eid} (reverse path)))]
     (reduce (fn [out [e a]]
               (reduce (fn [out path]
                         (into (into out (reverse-path old path e))
@@ -346,31 +382,35 @@
           schema (:schema plan)]
       (loop [known (set (:basis plan))]
         (let [next (reduce (fn [s [e a v]]
-                             (if (and (contains? s e)
-                                      (not= :db.cardinality/many (get-in schema [a :db/cardinality]))
-                                      (expr/variable? v))
-                               (conj s v) s)) known patterns)]
+                             (cond-> s
+                               (and (contains? s e)
+                                    (not= :db.cardinality/many (get-in schema [a :db/cardinality]))
+                                    (expr/variable? v)) (conj v)
+                               (and (contains? s v) (get-in schema [a :db/unique])) (conj e)))
+                           known patterns)]
           (if (= next known)
             (set/subset? (expr/variables patterns) known)
             (recur next)))))))
 
 (defn native-answer
-  "Reuse the checked typed weighted-tree kernel for a proven unique scalar
-   count. Return nil when the physical kernel or logical proof declines."
+  "Reuse checked typed weighted-tree, grouped and fused physical kernels.
+   Return nil when the logical proof or physical kernel declines."
   [plan db]
-  (when (:columns db)
+  (when (and (:columns db) (:state db) (= (:schema plan) (:schema db)))
+    (check-source! plan db)
     (or
       (when (and (:scalar? plan) (= 1 (count (:find plan)))
                  (= 'count (ffirst (:find plan))) (empty? (:inputs plan))
-                 (unique-basis? plan))
+                 (:unique-basis? plan))
         (let [where (:where (first (:branches plan)))
               ;; Full bindings equal distinct basis only after the FD proof.
               n (count-tree/run {:where where} db)]
           (when (some? n) {:answer (when (pos? n) n) :lowering :weighted-tree})))
-      (when (and (seq (:groups plan)) (seq (:aggregates plan)))
+      (when (and (:group-template plan) (seq (:groups plan)) (seq (:aggregates plan)))
         (let [[status value] (group-count/dispatch :execute false (:form plan)
-                                                  (cons db (:inputs plan)) :auto identity)]
-          (when (= :result status) {:answer value :lowering :grouped-typed}))))))
+                                                  (cons db (:inputs plan)) (:group-template plan) identity)]
+          (when (= :result status) {:answer value :lowering :grouped-typed})))
+      (native/answer plan db))))
 
 (defn evaluate
   "Evaluate a plan with :boolean, :support, :symbolic or :answer.

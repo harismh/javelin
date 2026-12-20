@@ -132,7 +132,22 @@
       (let [projection? (contains? sink :project)
             batch (when-not projection? (fusion/plan db source sink))
             projected-batch (when projection? (fused-project/plan source sink))]
-        (if (= :explain mode)
+        (cond
+          ;; Provenance may reuse a checked typed consumer without claiming an
+          ;; answer from the boxed retry. Nil must propagate on kernel decline.
+          (= :native mode)
+          (if projection?
+            (when projected-batch
+              (when-some [answer (fused-project/execute db projected-batch)]
+                [:result {:answer answer :lowering :fused-projection}]))
+            (when batch
+              (when-some [answer (fusion/execute db batch count?)]
+                [:result {:answer (cond basis-count? (or (ffirst answer) 0)
+                                        (and scalar? (not count?)) (ffirst answer)
+                                        :else answer)
+                          :lowering :fused-batch}])))
+
+          (= :explain mode)
           (let [window (if projection? (project/window-report sink)
                            (query/describe-window query {}))
                 report (cond-> (assoc (if projection? (project/describe sink) (aggregate/describe sink))
@@ -149,6 +164,7 @@
                                           (if (:top? projected-batch) :top-k :bounded-sort))))]
             [:result {:access-path-selected? true
                       :preferred-access-plan report :selected-plan-alternative report}])
+          :else
           (if projection?
             [:result (or (when projected-batch (fused-project/execute db projected-batch))
                          (project/execute sink false #(rows/produce! db source %)))]

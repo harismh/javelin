@@ -1,0 +1,92 @@
+(ns shared-bench
+  "A shared foreign-key self-join with a partial distinct basis."
+  (:require [maintenance-bench :as base]
+            [javelin.core :as d]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
+
+(def form '[:find (count ?post) . :with ?tag
+            :where [?post :post/owner ?owner]
+                   [?peer :post/owner ?owner]
+                   [?peer :post/tag ?tag]])
+
+(defn reference [model]
+  ;; The peer variable is existential for the answer, but every matching
+  ;; peer/tag contributes one proof of the post/tag basis.
+  (let [posts (filter (fn [[_ attrs]] (:post/owner attrs)) model)
+        by-owner (group-by (fn [[_ attrs]] (:post/owner attrs)) posts)]
+    (reduce (fn [out [post attrs]]
+              (reduce (fn [m [_ peer]]
+                        (reduce (fn [acc tag] (update acc [post tag] (fnil inc 0)))
+                                m (:post/tag peer)))
+                      out (get by-owner (:post/owner attrs))))
+            {} posts)))
+
+(defn check-state! [support state phase]
+  (base/check! support (:support state) [phase :support])
+  (base/check! (count support) (:result state) [phase :result]))
+
+(defn emit-state! [phase state elapsed before]
+  (assert (>= (retained/shared-roots before state) (- (count (:roots before)) (:revisited state))))
+  (base/emit! {:stage :retained :phase phase :elapsed-ns elapsed
+               :representation (:representation state) :mode (:mode state)
+               :revisited (:revisited state) :shared (retained/shared-roots before state)}))
+
+(defn -main [size-text repeats-text]
+  (let [n (parse-long size-text) repeats (parse-long repeats-text)
+        model (base/initial-model n)]
+    (d/with-conn [c (d/create-conn nil base/schema)]
+      (d/transact! c (base/initial-tx model))
+      (let [release (store/track-changes! c)]
+        (try
+          (let [db (d/db c)
+                plan (proof/compile-plan (:schema db) form)
+                expected (reference model)
+                prepared (d/prepare-q db form)
+                dag (retained/prepare plan db {:representation :dag})
+                packed (retained/prepare plan db)]
+            (assert (some? plan))
+            (check-state! expected dag :initial)
+            (check-state! expected packed :initial)
+            (base/emit! {:stage :initial :keys (count expected) :proofs (reduce + (vals expected))})
+            (let [arms [:ordinary :prepared :answer :support]
+                  ops {:ordinary #(d/q form db) :prepared #(d/execute-prepared prepared db [])
+                       :answer #(proof/evaluate plan db :answer) :support #(proof/evaluate plan db :support)}]
+              (dotimes [i repeats]
+                (let [offset (mod i (count arms))]
+                  (doseq [arm (into (subvec arms offset) (subvec arms 0 offset))]
+                    (let [[v elapsed] (base/timed (get ops arm))]
+                      (case arm
+                        :support (do (base/check! expected (:support v) arm)
+                                     (base/check! (count expected) (:answer v) arm))
+                        :answer (base/check! (count expected) (:answer v) arm)
+                        (base/check! (count expected) v arm))
+                      (base/emit! {:stage :warm :arm arm :sample i :elapsed-ns elapsed}))))))
+            (loop [model model old-dag dag old-packed packed
+                   remaining [[:move [[:db/add 10000 :post/owner 2]]]
+                              [:remove-tag [[:db/retract 10000 :post/tag "x"]]]
+                              [:unrelated [[:db/add 10000 :post/noise 1]]]]]
+              (when-let [[phase tx] (first remaining)]
+                (d/transact! c tx)
+                (let [model (reduce base/apply-form model tx)
+                      target (d/db c) support (reference model)
+                      [d1 da-ns] (base/timed #(retained/advance old-dag target))
+                      [p1 pa-ns] (base/timed #(retained/advance old-packed target))
+                      [d2 db-ns] (base/timed #(retained/prepare plan target {:representation :dag}))
+                      [p2 pb-ns] (base/timed #(retained/prepare plan target))]
+                  (doseq [s [d1 p1 d2 p2]] (check-state! support s phase))
+                  (base/check! (count support) (d/q form target) phase)
+                  (base/check! (retained/contributions d1) (retained/contributions d2) phase)
+                  (base/check! (retained/contributions p1) (retained/contributions p2) phase)
+                  (base/check! (retained/contributions d1) (retained/contributions p1) phase)
+                  (assert (= :incremental (:mode d1) (:mode p1)))
+                  (base/emit! {:stage :step :phase phase :keys (count support) :proofs (reduce + (vals support))
+                               :dag-build-ns db-ns :packed-build-ns pb-ns})
+                  (emit-state! phase d1 da-ns old-dag)
+                  (emit-state! phase p1 pa-ns old-packed)
+                  (recur model d1 p1 (next remaining)))))
+            (check-state! expected dag :retained)
+            (check-state! expected packed :retained)
+            (base/emit! {:stage :done :size n :checks :passed}))
+          (finally (release)))))))

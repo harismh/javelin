@@ -115,6 +115,8 @@ CASES = (
     Case('provenance', 'jit', ':provenance-passed'),
     Case('provenance_storage', 'jit', ':provenance-storage-passed'),
     Case('provenance_witnesses', 'jit', ':provenance-witnesses-passed'),
+    Case('provenance_graph', 'jit', ':provenance-graph-passed'),
+    Case('provenance_native', 'jit', ':provenance-native-passed'),
     Case('project_rows', 'directory', ':jank-project-rows-passed'),
     Case('anti_join', 'directory', 'anti-join checks passed'),
     Case('logical_branches', 'directory', 'logical branches checks passed'),

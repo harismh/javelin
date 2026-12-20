@@ -1,0 +1,62 @@
+(ns provenance-native-checks
+  (:include "filesystem" "string")
+  (:require [javelin.core :as d]
+            [javelin.columns.io :as io]
+            [javelin.query.fused-projection :as project]
+            [javelin.query.fusion :as fusion]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-native :as native]
+            [javelin.query.row-source :as rows]))
+
+(def schema {:rank {:db/valueType :db.type/long}
+             :units {:db/valueType :db.type/long}
+             :owner {:db/valueType :db.type/ref}
+             :tag {:db/valueType :db.type/string}})
+
+(def projection '[:find ?r ?v :in $ ?cap
+                  :where [?r :rank ?rank] [(<= ?rank ?cap)]
+                         (or [?r :rank ?v] [?r :units ?v])])
+(def aggregate '[:find ?tag (sum ?rank) (count ?units) :with ?owner
+                 :where [?e :rank ?rank] [?e :units ?units] [?e :owner ?owner] [?e :tag ?tag]
+                 :order-by ?tag])
+
+(defn checked-plan [db form inputs]
+  (or (proof/compile-plan (:schema db) form inputs)
+      (throw (ex-info "Expected accepted provenance plan" {:form form}))))
+
+(let [path (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-provenance-native"))
+      snapshot (str path "/store")]
+  (try
+    (d/with-conn [c (d/create-conn nil schema)]
+      (d/transact! c [{:db/id 10 :rank 1 :units 1 :owner 1 :tag "a"}
+                      {:db/id 11 :rank 2 :units 3 :owner 1 :tag "a"}
+                      {:db/id 12 :rank 2 :units 3 :owner 1 :tag "a"}
+                      {:db/id 13 :rank 2 :units 3 :owner 2 :tag "a"}
+                      {:db/id 14 :rank 7 :units 5 :owner 2 :tag "b"}])
+      (let [ref (d/db c)]
+        (d/export-columns! ref snapshot)
+        (let [db (d/open-column-db snapshot)]
+          (try
+            (let [p (checked-plan db projection [2])
+                  g (checked-plan db aggregate [])
+                  empty-p (checked-plan db projection [0])
+                  expected-p #{[10 1] [11 2] [11 3] [12 2] [12 3] [13 2] [13 3]}
+                  expected-g [["a" 5 3] ["b" 7 1]]]
+              (assert (= expected-p (d/q projection ref 2)))
+              (assert (= expected-g (d/q aggregate ref)))
+              (with-redefs [rows/produce! (fn [& _] (throw (ex-info "Boxed retry is forbidden" {})))]
+                (assert (= {:answer expected-p :lowering :fused-projection} (native/answer p db)))
+                (assert (= {:answer expected-g :lowering :fused-batch} (native/answer g db)))
+                (assert (= {:answer #{} :lowering :fused-projection} (native/answer empty-p db)))
+                ;; A physical decline must be observable; even a subsequent
+                ;; ordinary projection retry must never acquire a native label.
+                (with-redefs [project/execute (constantly nil)]
+                  (assert (nil? (native/answer p db))))
+                (with-redefs [fusion/execute (constantly nil)]
+                  (assert (nil? (native/answer g db)))))
+              (assert (nil? (native/answer p ref)))
+              (assert (nil? (native/answer p (dissoc db :state))))
+              (assert (nil? (native/answer (assoc p :schema {}) db))))
+            (finally (d/close-db db))))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string path))))))
+(println :provenance-native-passed)

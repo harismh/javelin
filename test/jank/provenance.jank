@@ -73,7 +73,6 @@
     bytes))
 (let [path (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-provenance"))
       facts (str path "/facts") schema-file (str path "/schema") snapshot (str path "/store")
-      typed {:a {:db/valueType :db.type/long} :b {:db/valueType :db.type/long}}
       form '[:find (count ?e) . :where [?e :a 1] [?e :b ?v]]]
   (try
     (io/write-text! schema-file ":a l\n:b l\n")
@@ -82,17 +81,20 @@
     (columns/import! facts schema-file snapshot)
     (let [db (d/open-column-db snapshot)]
       (try
-        (let [plan (p/compile-plan typed form)
+        (let [plan (p/compile-plan (:schema db) form)
               native (p/native-answer plan db)]
           (assert (= :weighted-tree (:lowering native)))
-          (assert (= 2 (:answer native))))
+          (assert (= 2 (:answer native)))
+          (assert (nil? (p/native-answer
+                          (p/compile-plan (assoc-in (:schema db) [:a :db/cardinality] :db.cardinality/many) form)
+                          db))))
         (let [form '[:find ?v (count ?e) :where [?e :a 1] [?e :b ?v]]
-              plan (p/compile-plan typed form)
+              plan (p/compile-plan (:schema db) form)
               native (p/native-answer plan db)]
           (assert (= :grouped-typed (:lowering native)))
           (assert (= (d/q form db) (:answer native))))
         (let [form '[:find (count ?e) . :where [?e :a 1] [?e :b ?v] [(>= ?v 8)]]
-              plan (p/compile-plan typed form)]
+              plan (p/compile-plan (:schema db) form)]
           (assert (= 1 (:answer (p/native-answer plan db)))))
         (finally (d/close-db db))))
     (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string path))))))
