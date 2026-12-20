@@ -97,11 +97,22 @@
   (let [db (:db base)
         by-root (root-rows (:result base))]
     (when by-root
-      (let [rendered (into {} (map (fn [[root tuple]] [root (render plan db pull tuple)])) by-root)
-            result (rows/prepare (:shape plan) rendered)]
+      (let [result (rows/prepare-roots (:shape plan) (keys by-root)
+                     (fn [root] (render plan db pull (get by-root root))))]
         (when result
           {:plan plan :base (dissoc base :result-delta) :by-root by-root :rows result :pull pull
            :inputs (vec inputs) :mode :build :reason reason :revisited (count by-root)})))))
+
+(defn- reuse-base [state plan base inputs pull reason]
+  (let [old-base (:base state)]
+    (when (or (identical? (:result old-base) (:result base))
+              (= (:result old-base) (:result base)))
+      (let [by-root (:by-root state)
+            result (rows/reproject (:rows state)
+                     (fn [root] (render plan (:db base) pull (get by-root root))))]
+        {:plan plan :base (dissoc base :result-delta) :by-root by-root :rows result
+         :pull pull :inputs (vec inputs) :mode :build :reason reason
+         :revisited (:revisited result)}))))
 
 (defn- prepared [plan db inputs pull reason]
   (from-base plan (maintenance/prepare db (:base-form plan) inputs) inputs pull reason))
@@ -183,7 +194,9 @@
 (defn- rebuild [state db reason]
   (try
     (let [plan (compile-projection db (get-in state [:plan :form]))]
-      (prepared plan db (:inputs state) (:pull state) reason))
+      (let [base (maintenance/prepare db (:base-form plan) (:inputs state))]
+        (or (reuse-base state plan base (:inputs state) (:pull state) reason)
+            (from-base plan base (:inputs state) (:pull state) reason))))
     (catch cpp/jank.runtime.object_ref e
       (if (or (::decline (ex-data e)) (:maintenance/reason (ex-data e))) nil (throw e)))))
 
@@ -194,7 +207,8 @@
         base (maintenance/advance-summary-with-deltas (:base state) db
                (relevant-entries entries base-attrs))]
     (if (not= :incremental (:mode base))
-      (from-base plan base (:inputs state) (:pull state) (:reason base))
+      (or (reuse-base state plan base (:inputs state) (:pull state) (:reason base))
+          (from-base plan base (:inputs state) (:pull state) (:reason base)))
       (let [delta (:result-delta base)
             by-root (patch-base (:by-root state) delta)
             limit (max 16 (quot (* 2 (max 1 (count (:by-root state)))) 3))
@@ -204,7 +218,8 @@
                       (concat (map first (:added delta)) (map first (:removed delta))) limit))]
         (cond
           (nil? by-root) nil
-          (nil? roots) (from-base plan base (:inputs state) (:pull state) :dense)
+          (nil? roots) (or (reuse-base state plan base (:inputs state) (:pull state) :dense)
+                           (from-base plan base (:inputs state) (:pull state) :dense))
           :else
           (when-let [result (rows/advance (:rows state) roots
                                (fn [root] (render plan db (:pull state) (get by-root root))))]

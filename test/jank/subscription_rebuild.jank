@@ -1,0 +1,96 @@
+(ns subscription-rebuild-checks
+  (:require [javelin.core :as d]
+            [javelin.query :as query]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.subscription-projection :as projection]
+            [javelin.store :as store]))
+
+(def schema {:post/owners {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+             :post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :person/kind {:db/valueType :db.type/string}})
+(def union
+  '[:find ?p ?label :where [?p :post/owners ?owner]
+    (or-join [?p ?label] [?p :post/tag ?label]
+      (and [?p :post/owners ?who] [?who :person/kind ?label]))])
+(def count-bound
+  '[:find (count ?owner) . :with ?p :in $ ?kind
+    :where [?p :post/owners ?owner] [?owner :person/kind ?kind]])
+(def wildcard '[:find ?p :where [?p :post/tag _]])
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn [[:db/add 1 :person/kind "x"] [:db/add 2 :person/kind "x"]
+                     [:db/add 10 :post/owners 1] [:db/add 10 :post/owners 2]
+                     [:db/add 10 :post/tag "x"] [:db/add 10 :post/tag "y"]
+                     [:db/add 11 :post/owners 1] [:db/add 11 :post/tag "x"]])
+  (let [before (d/db conn) lease (store/track-changes! conn)
+        u (maintenance/prepare before union [])
+        c (maintenance/prepare before count-bound ["x"])
+        w (maintenance/prepare before wildcard [])]
+    (try
+      (assert (= :stream (:builder u) (:builder c)))
+      (assert (= :projected (:builder w)))
+      (assert (= #{[10 "x"] [10 "y"] [11 "x"]} (:result u) (d/q union before)))
+      ;; The outer owner join contributes one assignment per owner. The
+      ;; independent tag and owner-kind arms retain overlapping support.
+      (assert (= {[10 "x"] 6 [10 "y"] 2 [11 "x"] 2} (:support u)))
+      (assert (= {[1 10] 1 [2 10] 1 [1 11] 1} (:support c)))
+      (assert (= 3 (:result c) (d/q count-bound before "x")))
+      (assert (= #{[10] [11]} (:result w)))
+      (d/transact! conn [[:db/retract 10 :post/owners 2] [:db/retract 10 :post/tag "x"]])
+      (let [after (d/db conn)
+            next-u (maintenance/advance u after)
+            next-c (maintenance/advance c after)
+            fresh-u (maintenance/prepare after union [])
+            fresh-c (maintenance/prepare after count-bound ["x"])]
+        (assert (= (:support next-u) (:support fresh-u)))
+        (assert (= (:by-root next-u) (:by-root fresh-u)))
+        (assert (= (:result next-u) (d/q union after)))
+        (assert (= (:support next-c) (:support fresh-c)))
+        (assert (= (:result next-c) 2 (d/q count-bound after "x")))
+        (assert (= {[10 "x"] 1 [10 "y"] 1 [11 "x"] 2} (:support next-u)))
+        (assert (= #{[10] [11]} (:result w))))
+      (finally (lease)))))
+
+;; The internal fold preserves binding constraints, repeated variables,
+;; input values and early termination.
+(let [db {:schema {:a {:db/valueType :db.type/long}}
+          :entities {1 {:a #{2}} 2 {:a #{2}}}
+          :ave {:a {2 #{1 2}}}}
+      prepared (query/prepare '[:find ?e :in $ ?v :where [?e :a ?v] [?e :a ?e]] [db 2] true)
+      rows (query/reduce-bindings prepared (fn [out row] (conj out [(:unused row) (get row '?e)])) [])
+      first-row (query/reduce-bindings prepared (fn [_ row] (reduced (get row '?e))) nil)]
+  (assert (= [[nil 2]] rows))
+  (assert (= 2 first-row))
+  (let [both (query/prepare '[:find ?e :where [?e :a 2]] [db] true)
+        calls (atom 0)
+        found (query/reduce-bindings both
+                (fn [_ row] (swap! calls inc) (reduced (get row '?e))) nil)]
+    (assert (contains? #{1 2} found))
+    (assert (= 1 @calls))))
+
+;; Dense projection changes preserve the base index and row ordinals. A later
+;; membership edit still uses the refreshed projection and leaves old readers.
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn (into [[:db/add 1 :person/kind "x"]]
+                          (map (fn [p] [:db/add p :post/owners 1]) (range 100 140))))
+  (let [lease (store/track-changes! conn)
+        form '[:find ?p (pull ?p [{:post/owners [:db/id :person/kind]}])
+               :where [?p :post/owners ?o] :order-by [?p :desc]]
+        before (projection/prepare (d/db conn) form [] d/pull)]
+    (try
+      (d/transact! conn [[:db/add 1 :person/kind "y"]])
+      (let [db (d/db conn)
+            dense (projection/advance before db)]
+        (assert (= :dense (:reason dense)))
+        (assert (identical? (:by-root before) (:by-root dense)))
+        (assert (identical? (get-in before [:rows :roots]) (get-in dense [:rows :roots])))
+        (assert (identical? (get-in before [:rows :positions]) (get-in dense [:rows :positions])))
+        (assert (= (d/q form db) (get-in dense [:rows :result])))
+        (d/transact! conn [[:db/retract 139 :post/owners 1] [:db/add 150 :post/owners 1]])
+        (let [next (projection/advance dense (d/db conn))]
+          (assert (= (d/q form (d/db conn)) (get-in next [:rows :result])))
+          (assert (= (d/q form db) (get-in dense [:rows :result])))
+          (assert (= (d/q form (get-in before [:base :db])) (get-in before [:rows :result])))))
+      (finally (lease)))))
+
+(println :subscription-rebuild-passed)

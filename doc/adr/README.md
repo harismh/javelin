@@ -93,6 +93,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M61 | [0074 · Limit memory use during packed comparisons](0074-packed-proof-memory.md) | 0065, 0072, 0073 |
 | M62 | [0075 · Refresh a subscribed query on demand](0075-pull-based-subscriptions.md) | 0063, 0064, 0071, 0074 |
 | M63 | [0076 · Update nested pull results across revisions](0076-incremental-pull-projections.md) | 0003, 0063, 0064, 0075 |
+| M64 | [0077 · Rebuild subscription state in one pass](0077-subscription-rebuilds.md) | 0064, 0065, 0070, 0075, 0076 |
 
 ## Reviewing a proposal
 

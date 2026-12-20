@@ -1,0 +1,97 @@
+(ns subscription-rebuild-traces
+  "Check visible answers and later retractions against an independent model."
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
+
+(def schema {:listing/seller {:db/valueType :db.type/ref}
+             :listing/badge {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :seller/badge {:db/valueType :db.type/string}
+             :seller/revision {:db/valueType :db.type/long}})
+
+;; A badge comes from the listing, its seller or both.
+(def badges
+  '{:find [?listing ?badge]
+    :where [[?listing :listing/seller ?seller]
+            (or-join [?listing ?badge]
+              [?listing :listing/badge ?badge]
+              (and [?listing :listing/seller ?s] [?s :seller/badge ?badge]))]})
+(def total (assoc badges :find '[(count ?badge) .]))
+(def cards
+  '[:find ?listing (pull ?listing [{:listing/seller [:seller/badge]}])
+    :in $ ?wanted
+    :where [?listing :listing/seller ?seller]
+           (or-join [?listing]
+             [?listing :listing/badge ?wanted]
+             (and [?listing :listing/seller ?s] [?s :seller/badge ?wanted]))
+    :order-by [?listing]])
+(def queries [[badges] [total] [(assoc total :with '[?listing])] [cards "local"]])
+
+(defn answers [seller listings]
+  (let [rows (set (for [[e own] listings b (conj own seller)] [e b]))]
+    [rows
+     (when (seq rows) (count (set (map second rows))))
+     (when (seq rows) (count rows))
+     (vec (for [e (sort (keys listings)) :when (contains? rows [e "local"])]
+            [e {:listing/seller {:seller/badge seller}}]))]))
+
+(defn report [from to old new]
+  (cond-> {:from from :to to :result new :changed? (not= old new)}
+    (set? old) (assoc :added (set/difference new old) :removed (set/difference old new))))
+
+(defn check! [conn subs previous expected reason]
+  (let [db (d/db conn) rev (:revision db)]
+    (doseq [i (range (count subs))]
+      (let [[form & inputs] (nth queries i)
+            sub (nth subs i)
+            old (nth (:answers previous) i)
+            new (nth expected i)]
+        (assert (= old @sub))
+        (assert (= new (apply d/q form db inputs)) {:form form :revision rev})
+        (assert (= (report (:rev previous) rev old new) (d/refresh! sub))
+                {:form form :revision rev :expected new})
+        (assert (= new @sub))
+        (assert (= reason (:reason (subscription/status sub)))
+                {:form form :status (subscription/status sub)})))
+    {:rev rev :answers expected}))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (let [all (zipmap (range 10 34) (repeat #{"local" "sale"}))
+        first-cut (update all 10 disj "local")
+        second-cut (update first-cut 11 disj "sale")]
+    (d/transact! c (into [{:db/id 1 :seller/badge "local"}]
+                         (for [e (keys all)]
+                           {:db/id e :listing/seller 1 :listing/badge ["local" "sale"]})))
+    (let [initial (d/db c)
+          subs (mapv (fn [[form & inputs]] (apply d/subscribe form c inputs)) queries)
+          slow (d/subscribe badges c)
+          saved {:rev (:revision initial) :answers (mapv deref subs)}
+          step (fn [prior tx seller listings reason]
+                 (d/transact! c tx)
+                 (check! c subs prior (answers seller listings) reason))]
+      (assert (= (:answers saved) (answers "local" all)))
+      ;; Every listing changes support. Both counts and the badge
+      ;; relation stay equal, while every nested seller card changes.
+      (let [switched (step saved [[:db/add 1 :seller/badge "sale"]] "sale" all :dense)
+            lost (step switched [[:db/retract 10 :listing/badge "local"]] "sale" first-cut :sparse)
+            retained (step lost [[:db/retract 11 :listing/badge "sale"]] "sale" second-cut :sparse)]
+        ;; The first transaction in this interval matters. It falls off
+        ;; the window before either reader catches up.
+        (d/transact! c [[:db/add 1 :seller/badge "local"]])
+        (dotimes [i 32] (d/transact! c [[:db/add 1 :seller/revision i]]))
+        (let [expected (answers "local" second-cut)
+              rebuilt (check! c subs retained expected :coverage)]
+          (check! c [slow] saved expected :coverage)
+          ;; Losing the last support removes a row after a rebuild.
+          (let [later (step rebuilt [[:db/retract 10 :listing/badge "sale"]]
+                            "local" (assoc second-cut 10 #{}) :sparse)
+                empty-result (step later (mapv #(vector :db/retract % :listing/seller 1) (keys all))
+                                   "local" {} :dense)]
+            (step empty-result [[:db/add 10 :listing/seller 1]] "local" {10 #{}} :sparse))))
+      (doseq [s (conj subs slow)] (d/close s))
+      (assert (zero? (:bytes (store/change-status (d/db c) (:rev saved)))))
+      (assert (= (:answers saved) (answers "local" all)))
+      (assert (= (first (:answers saved)) (d/q badges initial))))))
+
+(println :subscription-rebuild-traces-passed)

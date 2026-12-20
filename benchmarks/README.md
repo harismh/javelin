@@ -552,6 +552,49 @@ original Datalevin and 17.60 ms in Javelin at the median. Refreshing
 Javelin’s existing subscription took 0.127 ms. Its 99th percentile
 was 19.10 ms, compared with 11.59 ms for Datalevin’s fresh query.
 
+### Rebuilding a subscription
+
+[M64](subscriptions/M64/README.md) tested what happens when many rows
+change at once or the reader misses more than 32 commits. In M63,
+these rebuilds accounted for 9% of polls and 92% of refresh time
+with four readers. M64 [counts matches as the query runs](../doc/adr/0077-subscription-rebuilds.md).
+When a nested query returns the same base rows, the reader can keep
+their positions and render the cards in that order.
+
+| Posts | Subscribed queries | M63 | M64 | Time saved |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Nested pull | 355 ms | 228 ms | 36% |
+| 1,024 | Two unions, a count and a pull | 2.946 s | 1.134 s | **61.5%** |
+| 8,192 | Nested pull | 1.575 s | 0.504 s | 68% |
+| 8,192 | Two unions, a count and a pull | 7.136 s | 2.689 s | **62.3%** |
+
+The table shows median time spent on writes and refreshes in three
+in-memory runs per build, excluding setup. Both builds ran the same
+driver. Compare across each row. The smaller dataset used 472 writes
+and 180 polls per reader. The larger one used 118 writes and 45 polls
+per reader.
+
+For the single reader, a small edit that changed the answer took
+0.307 ms to refresh at the median on 1,024 posts and 1.72 ms on
+8,192. On the larger mixed workload, the median step after 33
+commits fell from 1,658 to 633 ms. The 99th percentile for an
+individual write rose from 20.34 to 21.61 ms.
+
+All four workloads allocated fewer bytes over the trace. At 1,024
+posts, median peak footprint fell from 85 to 68 MiB for one reader
+and rose from 103 to 120 MiB for four readers across three paired
+runs. At 8,192 posts the four-reader peak fell from 556 to 539 MiB
+in a single pair of runs.
+
+In one disk replay with 8,192 posts and four readers, Javelin took
+2.70 s for writes and subscription refreshes. Datalevin took 3.58 s
+for the same writes and fresh queries, excluding the separate cost
+of computing changes between answers. Including preparation and the
+first answers narrowed the gap to 3.55 s versus 3.72 s. Datalevin
+also had a lower 99th percentile for individual reads, 70 ms versus
+257 ms. The frequency of refreshes matters when choosing between
+maintaining a result and querying again.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

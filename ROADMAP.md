@@ -125,6 +125,7 @@ M60 [reuses unchanged proofs](#m60-reuse-unchanged-proofs-across-snapshots) when
 M61 [limits memory use during packed comparisons](#m61-limit-memory-use-during-packed-comparisons) and measures each stage of the read.
 M62 [refreshes a subscribed query on demand](#m62-pull-based-subscriptions) across committed revisions.
 M63 [updates nested pull results](#m63-incremental-pull-projections) when a related entity changes.
+M64 [rebuilds subscription state in one pass](#m64-rebuild-subscription-state-in-one-pass) over the matches of each eligible branch.
 
 ## M0 Measure contention
 
@@ -1419,6 +1420,22 @@ of a fresh query. The [design](doc/adr/0076-incremental-pull-projections.md)
 describes when the reader can reuse work. The
 [benchmarks](benchmarks/subscriptions/M63/README.md) compare refresh
 with M62 and measure the cost of retaining the result.
+
+## M64 Rebuild subscription state in one pass
+
+A listing can keep its badge even when the seller stops supplying it.
+The next edit may remove the listing’s own badge. A reader catching
+up after a long pause must know whether that was the last match.
+
+In [M63](benchmarks/subscriptions/M63/README.md), rebuilds accounted
+for 9% of polls and 92% of refresh time in the four-reader workload.
+Build the contributions of each entity and the totals for each output
+key as the query runs. Keep temporary collections private until the
+reader can publish a complete immutable answer. The
+[decision record](doc/adr/0077-subscription-rebuilds.md) covers the
+distinctness rules. The [measurements](benchmarks/subscriptions/M64/README.md)
+include the next small edit, the cost of writes and the memory left
+after closing readers.
 
 ## How to evaluate a change
 

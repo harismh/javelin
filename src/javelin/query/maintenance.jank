@@ -66,24 +66,23 @@
                                (assoc m v (conj (get m e) a))) known ready)]
             (recur next (filterv #(not (contains? (set ready) %)) remaining))))))))
 
-(defn- branch-plan [db root patterns bindings]
+(defn- branch-plan [db root patterns bindings basis]
   (when-not (some #(= root (first %)) patterns) (unsupported :root))
   (let [paths (paths db root patterns)
-        vars (vec (sort (expr/variables patterns)))]
-    {:paths paths :patterns patterns :vars vars :root-slot (get (zipmap vars (range)) root)
+        vars (vec (sort (expr/variables patterns)))
+        slots (zipmap vars (range))]
+    {:paths paths :patterns patterns :vars vars :root-slot (get slots root)
+     :basis-slots (mapv slots basis)
+     :streamable? (not-any? #(= '_ (nth % 2)) patterns)
      :all-form {:find vars :in (vec bindings) :where patterns}
      :many-form {:find vars :in (conj (vec bindings) [root '...]) :where patterns}
      :form {:find vars :in (conj (vec bindings) root)
             :where patterns}}))
 
-(defn- basis-key [row vars basis]
-  (let [slots (zipmap vars row)]
-    (mapv slots basis)))
-
 (defn- root-support [plan db inputs root]
-  (reduce (fn [out {:keys [form vars]}]
+  (reduce (fn [out {:keys [form basis-slots]}]
             (reduce (fn [m row]
-                      (update m (basis-key row vars (:basis plan)) (fnil inc 0)))
+                      (update m (mapv #(nth row %) basis-slots) (fnil inc' 0)))
                     out
                     (apply query/q form (concat [db] inputs [root]))))
           {} (:branches plan)))
@@ -101,19 +100,52 @@
 
 (defn- group-roots [plan db form-key inputs]
   (reduce
-    (fn [out {:keys [vars root-slot] :as branch}]
+    (fn [out {:keys [basis-slots root-slot] :as branch}]
       (reduce (fn [out row]
                 (let [root (nth row root-slot)
-                      k (basis-key row vars (:basis plan))]
-                  (update-in out [root k] (fnil inc 0))))
+                      k (mapv #(nth row %) basis-slots)]
+                  (update-in out [root k] (fnil inc' 0))))
               out (apply query/q (get branch form-key) (cons db inputs))))
     {} (:branches plan)))
 
-(defn- rebuild [plan db]
+(defn- projected-rebuild [plan db]
   (let [by-root (group-roots plan db :all-form (:inputs plan))
         support (reduce #(merge-support %1 %2 1) {} (vals by-root))]
     {:plan plan :db db :by-root by-root :support support
-     :result (result plan support) :mode :build :revisited (count by-root)}))
+     :result (result plan support) :mode :build :builder :projected
+     :revisited (count by-root)}))
+
+(defn- rebuild [plan db]
+  (if-not (every? :streamable? (:branches plan))
+    (projected-rebuild plan db)
+    (let [roots (volatile! (transient {}))
+          support (volatile! (transient {}))
+          root-var (:root plan)
+          basis (:basis plan)
+          add-binding
+          (fn [_ row]
+            (let [root (get row root-var)
+                  key (mapv row basis)
+                  rs @roots
+                  part (get rs root {})
+                  total @support]
+              (vreset! roots (assoc! rs root (assoc part key (inc' (get part key 0)))))
+              (vreset! support (assoc! total key (inc' (get total key 0))))
+              nil))]
+      ;; Without wildcards, a complete binding determines every EAV match.
+      ;; Each branch therefore emits each full assignment once, just as its
+      ;; distinct :all-form projection does. Overlapping branches still add
+      ;; their independent support.
+      (doseq [branch (:branches plan)]
+        (let [prepared (query/prepare (:all-form branch) (cons db (:inputs plan)) true)]
+          (query/reduce-bindings prepared add-binding nil)))
+      (let [by-root (persistent! @roots)
+            support (persistent! @support)
+            answer (if (:count? plan) (count support)
+                     (persistent!
+                       (reduce-kv (fn [out key _] (conj! out key)) (transient #{}) support)))]
+        {:plan plan :db db :by-root by-root :support support :result answer
+         :mode :build :builder :stream :revisited (count by-root)}))))
 
 (defn- routes [branches]
   (reduce (fn [out {:keys [patterns paths]}]
@@ -148,7 +180,7 @@
     ;; Validate original scoping before expanding alternatives.
     (query/prepare form (cons db inputs))
     (let [branches (expand-body where (set (rest bindings)))
-          plans (mapv #(branch-plan db root % bindings) branches)
+          plans (mapv #(branch-plan db root % bindings basis) branches)
           _ (when-not (every? (fn [b] (set/subset? (set basis) (set (:vars b)))) plans)
               (unsupported :projection))
           plan {:root root :basis basis :count? count? :inputs (vec inputs)

@@ -1,0 +1,67 @@
+{
+  "commit": "cf77b26ea5c80812fe46612b1606043a3749dd71",
+  "replay": "replay-smoke.ednl",
+  "records": [
+    {
+      "mode": "default",
+      "posts": 128,
+      "readers": [
+        "union",
+        "count",
+        "pull",
+        "union"
+      ],
+      "phase": "support-only",
+      "step": 0,
+      "reader": 0,
+      "expected_count": 256,
+      "actual_count": 0,
+      "outcome": "pre-fix benchmark endpoint report mutated query result through SpillableSet disjoin; answer comparison followed report construction",
+      "validation": "benchmark-driver defect, not an engine result mismatch"
+    },
+    {
+      "mode": "fresh-result-cache-disabled",
+      "posts": 128,
+      "readers": [
+        "union",
+        "count",
+        "pull",
+        "union"
+      ],
+      "phase": "support-only",
+      "step": 0,
+      "reader": 0,
+      "expected_count": 256,
+      "actual_count": 0,
+      "outcome": "pre-fix benchmark endpoint report mutated query result through SpillableSet disjoin; answer comparison followed report construction",
+      "validation": "benchmark-driver defect, not an engine result mismatch"
+    },
+    {
+      "mode": "fresh-with-per-reader-plan-cache",
+      "posts": 128,
+      "readers": [
+        "union",
+        "count",
+        "pull",
+        "union"
+      ],
+      "phase": "support-only",
+      "step": 0,
+      "reader": 0,
+      "expected_count": 256,
+      "actual_count": 0,
+      "outcome": "pre-fix benchmark endpoint report mutated query result through SpillableSet disjoin; answer comparison followed report construction",
+      "validation": "benchmark-driver defect, not an engine result mismatch"
+    }
+  ],
+  "old_union_only_control": "90/90 polls verified using archived M62 replay and driver",
+  "corrected_default_smoke": {
+    "posts": 128,
+    "steps": 15,
+    "readers": 4,
+    "polls": 60,
+    "writes": 80,
+    "result": "verified raw answer before and after report, exact endpoints and receipts"
+  },
+  "fix": "Copy union endpoints into immutable Clojure sets before set/difference; validate actual before and after report."
+}

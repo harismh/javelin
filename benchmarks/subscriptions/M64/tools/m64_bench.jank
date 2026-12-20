@@ -1,0 +1,104 @@
+(ns m64-bench
+  "Run the unchanged M63 service trace, plus repeated subscription release and matched JVM replay."
+  (:include "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m63-bench :as m63]))
+
+(defn receipt-step [model tx]
+  (reduce (fn [[m facts] form]
+            (let [next (base/apply-form m form)]
+              [next (into facts (m62/receipt-delta m next [form]))]))
+          [model #{}] tx))
+
+(defn replay! [n kind cycles]
+  (let [model (base/initial-model n)
+        kinds (m62/reader-kinds kind)
+        initial-tx (base/initial-tx model)]
+    (base/emit! {:stage :fixture :schema base/schema :initial-tx initial-tx
+                 :kinds kinds :forms (mapv #(get m62/forms %) kinds) :initial (m62/refs model kinds)})
+    (loop [i 0 model model]
+      (when (< i (* 15 cycles))
+        (let [[phase batches] (m62/trace-step model i n)
+              [after receipts] (reduce (fn [[m out] tx]
+                                         (let [[m facts] (receipt-step m tx)]
+                                           [m (conj out facts)])) [model []] batches)]
+          (base/emit! {:stage :replay :i i :phase phase :batches batches :receipts receipts
+                       :answers (m62/refs after kinds)})
+          (recur (inc i) after))))))
+
+(defn allocated [f]
+  (let [before (long (cpp/GC_get_total_bytes))
+        [value elapsed] (base/timed f)
+        after (long (cpp/GC_get_total_bytes))]
+    [value elapsed (-' after before)]))
+
+(defn start-allocated! [conn kind reader expected]
+  (let [[operation elapsed bytes] (allocated #(d/subscribe (get m62/forms kind) conn))
+        actual @operation]
+    (base/check! expected actual [:initial kind reader])
+    (base/emit! {:stage :startup :reader reader :kind kind :setup-ns elapsed :allocated-bytes bytes})
+    {:operation operation :kind kind :previous actual :expected expected :reader reader}))
+
+(defn refresh-allocated! [reader expected from to phase]
+  (let [{:keys [operation kind previous]} reader]
+    (base/check! previous @operation [:previous (:reader reader)])
+    (let [[report elapsed bytes] (allocated #(d/refresh! operation))
+          want (m62/answer-report kind previous expected from to)
+          status (sub/status operation)]
+      (base/check! want report [:report (:reader reader)])
+      (base/check! expected @operation [:cached (:reader reader)])
+      (base/check! to (:revision status) [:revision (:reader reader)])
+      (base/emit! {:stage :poll :reader (:reader reader) :kind kind :phase phase
+                   :from from :to to :poll-ns elapsed :allocated-bytes bytes
+                   :mode (:mode status) :reason (:reason status) :revisited (:revisited status)
+                   :changed? (:changed? want)})
+      (assoc reader :previous expected :expected expected))))
+
+(defn lifecycle-cycle! [ctx model cycle]
+  ;; Scope each reader, prior answer and report to this call. The caller keeps
+  ;; only the independent model and open connection across cycles.
+  (let [{:keys [conn kind protocol]} ctx
+        kinds (m62/reader-kinds kind)
+        expected (m62/refs model kinds)
+        readers (mapv (fn [i k] (start-allocated! conn k i (nth expected i))) (range) kinds)
+        step (+ (* 45 cycle) (nth [1 11 14] (mod cycle 3)))]
+    (m62/checkpoint! protocol :active :active-gc)
+    (let [[phase batches] (m62/trace-step model step (:n ctx))
+          from (:revision (d/db conn))
+          [next-model _] (m62/commit-batches conn model batches step)
+          to (:revision (d/db conn))
+          wanted (m62/refs next-model kinds)
+          final (mapv #(refresh-allocated! % (nth wanted (:reader %)) from to phase) readers)]
+      (when (= phase :gap-33)
+        (let [status (m62/history! conn phase from)]
+          (base/check! 33 (- to from) :gap-width)
+          (base/check! false (:covered? status) :expired-coverage)))
+      (m62/checkpoint! protocol :final :final-gc)
+      (m62/close-readers! ctx final)
+      next-model)))
+
+(defn lifecycle! [n kind cycles]
+  (d/with-conn [conn (d/create-conn nil base/schema)]
+    (let [initial (base/initial-model n)
+          ctx {:conn conn :n n :kind kind :mode :sub :protocol :memory}]
+      (m62/checkpoint! :memory :before-load :before-load-gc)
+      (doseq [tx (partition-all 512 (base/initial-tx initial))] (d/transact! conn (vec tx)))
+      (m62/checkpoint! :memory :loaded :loaded-gc)
+      (loop [i 0 model initial]
+        (when (< i cycles)
+          (base/emit! {:stage :cycle-start :cycle i :revision (:revision (d/db conn))})
+          (let [next-model (lifecycle-cycle! ctx model i)]
+            (m62/checkpoint! :memory :cycle-released :cycle-released-gc)
+            (base/emit! {:stage :cycle-done :cycle i :revision (:revision (d/db conn))})
+            (recur (inc i) next-model))))
+      (base/emit! {:stage :done :kind kind :posts n :cycles cycles
+                   :readers (count (m62/reader-kinds kind)) :protocol :lifecycle}))))
+
+(defn -main [mode kind n cycles protocol directory]
+  (case mode
+    "replay" (replay! (parse-long n) (keyword kind) (parse-long cycles))
+    "lifecycle" (lifecycle! (parse-long n) (keyword kind) (parse-long cycles))
+    (m63/-main mode kind n cycles protocol directory)))

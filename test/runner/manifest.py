@@ -129,6 +129,8 @@ CASES = (
     Case('subscription_projection_result', 'batch', ':subscription-projection-result-passed'),
     Case('subscription_projections', 'batch', ':subscription-projections-passed'),
     Case('subscription_projection_traces', 'batch', ':subscription-projection-traces-passed'),
+    Case('subscription_rebuild', 'batch', ':subscription-rebuild-passed'),
+    Case('subscription_rebuild_traces', 'batch', ':subscription-rebuild-traces-passed'),
     Case('project_rows', 'directory', ':jank-project-rows-passed'),
     Case('anti_join', 'directory', 'anti-join checks passed'),
     Case('logical_branches', 'directory', 'logical branches checks passed'),

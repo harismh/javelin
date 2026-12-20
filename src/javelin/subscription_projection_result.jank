@@ -14,17 +14,22 @@
 (defn- admissible? [shape n]
   (or (not (:scalar? shape)) (<= n 1)))
 
+(defn prepare-roots
+  "Build rows directly from distinct roots, without a projected-row map."
+  [shape roots row-at]
+  (when (admissible? shape (count roots))
+    (let [roots (ordered-roots shape roots)
+          rows (mapv row-at roots)]
+      {:shape shape :roots roots :positions (positions roots) :rows rows
+       :result (result shape rows) :changed? false
+       :revisited (count roots) :membership-changed? false})))
+
 (defn prepare
   "Each root has one projected tuple, including tuples with nil values.
    Equal tuples on different roots remain separate rows. Returns nil if a
    scalar projection has more than one candidate root."
   [shape rows-by-root]
-  (when (admissible? shape (count rows-by-root))
-    (let [roots (ordered-roots shape (keys rows-by-root))
-          rows (mapv #(get rows-by-root %) roots)]
-      {:shape shape :roots roots :positions (positions roots) :rows rows
-       :result (result shape rows) :changed? false
-       :revisited (count roots) :membership-changed? false})))
+  (prepare-roots shape (keys rows-by-root) #(get rows-by-root %)))
 
 (defn- changed-rows [state affected row-at]
   (let [{:keys [positions rows]} state]
@@ -36,21 +41,51 @@
                   (conj out [root ordinal before after]))))
             [] affected)))
 
+(defn reproject
+  "Render a new view over an unchanged root index."
+  [state row-at]
+  (let [rows (mapv row-at (:roots state))
+        shape (:shape state)
+        result (result shape rows)
+        same-rows? (= rows (:rows state))
+        changed? (if (and (not (:scalar? shape)) (not (:ordered? shape)) (not same-rows?))
+                   (not= (frequencies rows) (frequencies (:rows state)))
+                   (not= (:result state) result))]
+    (assoc state :rows (if same-rows? (:rows state) rows)
+                 :result (if (or same-rows? (and (:scalar? shape) (not changed?)))
+                           (:result state) result)
+                 :changed? changed? :revisited (count rows)
+                 :membership-changed? false)))
+
 (defn- patch-membership [state changes]
-  ;; Ordinals shift when a root enters or leaves. Reorder references to the
-  ;; existing tuples without rendering any unaffected projection.
-  (let [roots (reduce (fn [roots [root _ _ after]]
-                        (if (some? after) (conj roots root) (disj roots root)))
-                      (set (:roots state)) changes)
-        roots (ordered-roots (:shape state) roots)
-        replacements (into {} (map (fn [[root _ _ after]] [root after])) changes)
-        old-positions (:positions state)
+  ;; Merge the sorted roots with sorted changes. Untouched tuples are carried
+  ;; forward directly; no full root set or full sort is needed.
+  (let [descending? (get-in state [:shape :descending?])
+        changes (vec (cond-> (sort-by first changes) descending? reverse))
+        old-roots (:roots state)
         old-rows (:rows state)
-        rows (mapv (fn [root]
-                     (if (contains? replacements root)
-                       (get replacements root)
-                       (nth old-rows (get old-positions root)))) roots)]
-    [roots (positions roots) rows]))
+        n (count old-roots)
+        m (count changes)]
+    (loop [i 0 j 0 roots (transient []) positions (transient {}) rows (transient [])]
+      (if (and (= i n) (= j m))
+        [(persistent! roots) (persistent! positions) (persistent! rows)]
+        (let [old-root (when (< i n) (nth old-roots i))
+              change (when (< j m) (nth changes j))
+              root (first change)
+              cmp (cond
+                    (= i n) 1
+                    (= j m) -1
+                    :else (let [c (compare old-root root)]
+                            (if descending? (- c) c)))
+              chosen (if (neg? cmp) old-root root)
+              row (if (neg? cmp) (nth old-rows i) (nth change 3))
+              next-i (if (pos? cmp) i (inc i))
+              next-j (if (neg? cmp) j (inc j))]
+          (if (nil? row)
+            (recur next-i next-j roots positions rows)
+            (let [ordinal (count roots)]
+              (recur next-i next-j (conj! roots chosen)
+                     (assoc! positions chosen ordinal) (conj! rows row)))))))))
 
 (defn- adjust-weight [counts row sign]
   (if (nil? row) counts
