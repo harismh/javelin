@@ -161,6 +161,27 @@ test used the ordinary row store on each engine. Write acknowledgment
 at p99 took 16.00 ms on Javelin and 0.55 ms on Datalevin. The report
 also measures waiting time from each write's scheduled arrival.
 
+### Single writes and batches
+
+The [M58 write study](provenance/M58/README.md#longer-back-to-back-disk-follow-up)
+uses one writer, 1,024 posts and synchronous disk commits with the
+optional journal off. Each `d/transact!` returns a receipt. The drivers
+checked 30,720 receipts across three pairs of runs per batch size. The
+table uses the second half of each run to reduce the influence of JVM
+warm-up.
+
+| Score updates per transaction | Javelin updates/s | Datalevin updates/s | Javelin p99 per transaction | Datalevin p99 per transaction |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4,733 | 4,106 | 1.268 ms | 1.308 ms |
+| 32 | 41,858 | 67,075 | 4.976 ms | 1.265 ms |
+
+Single updates cycled over 128 posts. Batches cycled over all 1,024.
+The full runs gave the same ranking. The [separate tracking test](provenance/M58/README.md#write-study-results)
+also times the work of a reader that refreshes a grouped report after
+each commit. On Javelin, the median disk time for a 32-update batch
+was 677 µs with ordinary row summaries and 833 µs with exact history.
+Writing and refreshing the report together took 1,524 µs at the median.
+
 ## Authorized reads
 
 The [M51 refresh study](authorization/M51/README.md) checks a live
@@ -365,6 +386,26 @@ For queries that only return answers, the compiler still ran **263 of
 target against both ordinary and prepared execution. STATS-CEB query 23
 missed it, then met it in all six follow-up runs with nine warm samples
 per path in each run.
+
+### Building aggregate indexes in one pass
+
+[M58](provenance/M58/README.md#retained-construction-and-refresh)
+builds group totals directly from the proof counts. The table shows
+median times for complete sequences of updates on 1,024 posts. Each
+sequence includes a rebuild after a gap in the change history. The
+comparison reran M57 and M58 in three matched pairs.
+
+| Retained query | M57 | M58 | Time saved |
+| --- | ---: | ---: | ---: |
+| Grouped count and sum, varying batch sizes | 87.515 ms | 67.969 ms | 22.3% |
+| Grouped count and sum, many values on one entity | 56.531 ms | 38.218 ms | 32.4% |
+| Minima with ties and retractions, proof graph | 28.756 ms | 24.476 ms | 14.9% |
+
+For grouped counts and sums at 16,384 posts, median process footprint
+fell from **276 to 242 MiB**. Small edits could still cost more.
+Changing one score took 111 µs against 101 µs on M57. The
+[design record](../doc/adr/0070-aggregate-builders.md) explains which
+work a reader can skip and which work a writer must do.
 
 ## Analytics and graphs
 

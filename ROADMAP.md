@@ -119,6 +119,7 @@ M54 [shares the join graph and native operators](#m54-share-the-join-graph-and-n
 M55 [defers explanation planning](#m55-defer-explanation-planning) until a query needs to visit individual facts.
 M56 [explains minima](#m56-explain-minima) when several matches tie or a transaction removes a winner.
 M57 [maintains aggregates](#m57-maintain-aggregates) when a transaction changes the facts behind a result.
+M58 [builds aggregate indexes in one pass](#m58-build-aggregate-indexes-in-one-pass) and measures how much work falls on the writer.
 
 ## M0 Measure contention
 
@@ -1330,6 +1331,19 @@ can change when a combination gains its first proof or loses its last.
 Removing the last proof of a minimum promotes the next candidate. The
 [comparison](benchmarks/provenance/M57/README.md) measures the cost of
 updating these results and rebuilding them after larger edits.
+
+## M58 Build aggregate indexes in one pass
+
+A change to one store can move thousands of sales between groups.
+[M57](#m57-maintain-aggregates) sometimes spent more time rebuilding
+the index than the previous version spent recomputing the answer.
+
+The [new builder](doc/adr/0070-aggregate-builders.md) takes each
+distinct combination directly from the proof counts. It accumulates
+changes in private working memory and publishes an immutable result.
+The [comparison](benchmarks/provenance/M58/README.md) also measures
+the time to commit a write, record the exact changes and refresh a
+reader against the new revision.
 
 ## How to evaluate a change
 

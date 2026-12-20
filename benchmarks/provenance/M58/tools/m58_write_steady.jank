@@ -1,0 +1,68 @@
+(ns m58-write-steady
+  "Back-to-back default disk writes with post-loop receipt validation."
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [maintenance-bench :as base]
+            [m57-fixture :as fixture]
+            [m57-bench :as m57]
+            [m58-write :as write]))
+
+(defn prepare-input [data batch samples]
+  (loop [i 0 data data txs (transient []) facts (transient [])]
+    (if (= i samples)
+      {:data data :txs (persistent! txs) :facts (persistent! facts)}
+      (let [tx (write/edit batch (+ i write/warmup))]
+        (recur (inc i) (reduce base/apply-form data tx)
+               (conj! txs tx) (conj! facts (write/expected-facts data tx)))))))
+
+(defn timed-loop [conn txs]
+  (let [start (base/nanos)
+        recorded
+        (loop [i 0 out (transient [])]
+          (if (= i (count txs)) (persistent! out)
+            (let [tx (nth txs i)
+                  t (base/nanos)
+                  report (d/transact! conn tx)
+                  elapsed (-' (base/nanos) t)]
+              ;; Keep receipt datoms and revision numbers, not old DB views.
+              (recur (inc i) (conj! out [elapsed (-' t start) (:tx-data report)
+                                         (:revision (:db-before report))
+                                         (:revision (:db-after report))])))))
+        wall (-' (base/nanos) start)]
+    {:recorded recorded :wall-ns wall}))
+
+(defn study! [conn batch samples]
+  (let [data (fixture/fixture :density write/posts)
+        _ (m57/load! conn data)
+        original (d/db conn)
+        original-want (fixture/reference :density data)
+        warm (loop [i 0 data data want original-want]
+               (if (= i write/warmup) {:data data :want want}
+                 (let [next (write/run-write! {:conn conn :mode :plain :batch batch} i data want nil)]
+                   (recur (inc i) (:data next) (:want next)))))
+        {:keys [txs facts data]} (prepare-input (:data warm) batch samples)
+        initial-revision (:revision (d/db conn))
+        {:keys [recorded wall-ns]} (timed-loop conn txs)
+        final (d/db conn)
+        expected (fixture/reference :density data)]
+    (base/check! samples (count recorded) :sample-count)
+    (doseq [i (range samples)]
+      (let [[elapsed offset receipt parent revision] (nth recorded i)]
+        (base/check! (+ initial-revision i) parent :receipt-parent)
+        (base/check! (inc parent) revision :receipt-revision)
+        (base/check! (* 2 batch) (count receipt) :receipt-count)
+        (base/check! (nth facts i) (write/receipt-facts receipt) :receipt-facts)
+        (base/emit! {:stage :sample :i i :batch batch :facts (* 2 batch)
+                     :write-ns elapsed :wall-offset-ns offset :parent parent :revision revision})))
+    (base/check! (+ initial-revision samples) (:revision final) :final-revision)
+    (base/check! (:result expected) (d/q write/form final) :final-answer)
+    (base/check! (:result original-want) (d/q write/form original) :original-answer)
+    (base/check! nil (store/committed-changes final (dec (:revision final))) :no-exact-history)
+    (base/emit! {:stage :done :mode :plain :storage :disk :posts write/posts
+                 :batch batch :warmup write/warmup :samples samples
+                 :changed-facts (* 2 batch samples) :wall-ns wall-ns
+                 :revision (:revision final)})))
+
+(defn -main [directory batch samples]
+  (d/with-conn [conn (d/create-conn directory fixture/schema)]
+    (study! conn (parse-long batch) (parse-long samples))))

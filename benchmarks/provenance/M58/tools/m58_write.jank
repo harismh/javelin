@@ -1,0 +1,113 @@
+(ns m58-write
+  "Receipt-bearing writes with no exact history, an exact tracker, or a refreshed reader."
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [maintenance-bench :as base]
+            [m57-fixture :as fixture]
+            [m57-bench :as m57]))
+
+(def posts 1024)
+(def warmup 64)
+(def form fixture/density-form)
+
+(defn edit [batch i]
+  (mapv (fn [j]
+          [:db/add (+ 10000 (mod (+ (* i batch) j) (if (= batch 1) 128 posts)))
+           :post/score (+ 1000000 (* i batch) j)])
+        (range batch)))
+
+(defn expected-facts [data tx]
+  (into #{} (mapcat (fn [[_ e a v]]
+                     [{:e e :a a :v (get-in data [e a]) :added false}
+                      {:e e :a a :v v :added true}])) tx))
+
+(defn receipt-facts [facts]
+  (into #{} (map #(select-keys % [:e :a :v :added])) facts))
+
+(defn update-model [data want tx]
+  (let [[support additions]
+        (reduce (fn [[s additions] [_ e a v]]
+                  (let [before (get-in data [e a])
+                        kind (get-in data [(get-in data [e :post/owner]) :person/kind])]
+                    [(assoc (dissoc s [kind before e]) [kind v e] 1)
+                     (update additions kind (fnil +' 0) (-' v before))]))
+                [(:support want) {}] tx)]
+    {:support support
+     :result (mapv (fn [[kind n sum]] [kind n (+' sum (get additions kind 0))]) (:result want))}))
+
+(defn run-write! [context i data want state]
+  (let [{:keys [conn mode batch]} context
+        tx (edit batch i)
+        facts (expected-facts data tx)
+        expected (update-model data want tx)
+        next-data (reduce base/apply-form data tx)
+        start (base/nanos)
+        report (d/transact! conn tx)
+        published (base/nanos)
+        db (:db-after report)
+        next-state (when state (retained/advance state db))
+        finished (base/nanos)
+        parent (:revision (:db-before report))
+        exact (store/committed-changes db parent)]
+    (base/check! (inc parent) (:revision db) :revision)
+    (base/check! (* 2 batch) (count (:tx-data report)) :receipt-count)
+    (base/check! facts (receipt-facts (:tx-data report)) :receipt-facts)
+    (if (= mode :plain)
+      (base/check! nil exact :exact-disabled)
+      (do (base/check! (* 2 batch) (count (:changes exact)) :exact-count)
+          (base/check! facts (receipt-facts (:changes exact)) :exact-facts)))
+    (when next-state
+      (base/check! :incremental (:mode next-state) :reader-route)
+      (base/check! (:support expected) (:support next-state) :reader-support)
+      (base/check! (:result expected) (:result next-state) :reader-result))
+    (when (zero? (mod i 32))
+      (base/check! (fixture/reference :density next-data) expected :model-checkpoint)
+      (base/check! (:result expected) (d/q form db) :checkpoint-answer))
+    (when (>= i warmup)
+      (base/emit! {:stage :sample :i i :batch batch :parent parent :revision (:revision db)
+                   :facts (* 2 batch) :write-ns (-' published start)
+                   :refresh-ns (when next-state (-' finished published))
+                   :end-to-end-ns (if next-state (-' finished start) (-' published start))
+                   :mode (when next-state (:mode next-state))
+                   :aggregate-mode (when next-state (:aggregate-mode next-state))}))
+    {:data next-data :want expected :state next-state}))
+
+(defn study! [conn mode batch samples storage]
+  (let [data (fixture/fixture :density posts)
+        _ (m57/load! conn data)
+        original (d/db conn)
+        want (fixture/reference :density data)
+        release (when (not= mode :plain) (store/track-changes! conn))]
+    (try
+      (let [plan (when (= mode :reader) (proof/compile-plan (:schema original) form))
+            state (when plan (retained/prepare plan original {:representation :dag}))
+            initial-state state
+            context {:conn conn :batch batch :mode mode}
+            last (loop [i 0 data data want want state state]
+                   (if (= i (+ warmup samples))
+                     {:data data :want want :state state}
+                     (let [next (run-write! context i data want state)]
+                       (recur (inc i) (:data next) (:want next) (:state next)))))
+            target (d/db conn)
+            expected (fixture/reference :density (:data last))
+            history (store/change-status target (-' (:revision target) 32))]
+        (base/check! (+ (:revision original) warmup samples) (:revision target) :final-revision)
+        (base/check! expected (:want last) :final-model)
+        (base/check! (:result expected) (d/q form target) :final-answer)
+        (base/check! (:result want) (d/q form original) :old-reader)
+        (when state
+          (base/check! (:support want) (:support initial-state) :retained-old-support)
+          (base/check! (:result want) (:result initial-state) :retained-old-result)
+          (base/check! (:support expected) (proof/support (retained/contributions (:state last))) :retained-graph))
+        (base/check! (not= mode :plain) (:exact? history) :history-mode)
+        (base/emit! {:stage :done :mode mode :storage storage :posts posts :batch batch :warmup warmup
+                     :samples samples :history history :revision (:revision target)
+                     :changed-facts (* 2 batch samples) :retained? (boolean state)}))
+      (finally (when release (release))))))
+
+(defn -main [storage directory mode batch sample-count]
+  (let [storage (keyword storage)]
+    (d/with-conn [conn (d/create-conn (when (= storage :disk) directory) fixture/schema)]
+      (study! conn (keyword mode) (parse-long batch) (parse-long sample-count) storage))))

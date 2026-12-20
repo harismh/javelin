@@ -185,6 +185,13 @@ Each query has an independent rule for counting its supporting rows.
 The [strategy tests](../../jank/provenance_strategy.jank) check when
 the engine can reuse an answer, update it or rebuild it.
 
+The [storage tests](../../jank/provenance_storage.jank) move 96 sales
+between stores in two batches. The first changes the number of proofs
+for each amount. The second removes one group. A reader that skips the
+first batch must recover the same facts and totals as one that reads
+both revisions. A separate check combines symbolic, numeric and Boolean
+proofs on both sides of the small root cutoff.
+
 From the repository root, use a writable scratch directory.
 
 ```sh

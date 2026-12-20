@@ -23,6 +23,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | [0010](0010-query-planning.md) | Shared planner | Execution and explanation use the same eligibility checks. |
 | [0011](0011-indexes-and-search.md) | Ordered keys and snapshot search | Search can use the supplied snapshot even without a persistent index. |
 | [0012](0012-loopback-service.md) | Session-scoped remote handles | Handles expire with the session. Traffic stays local. |
+| [0071](0071-history-policy.md) | Keep durable history optional | Readers can retain immutable values and request provenance. Applications decide which events to preserve. |
 
 ## Proposed changes
 
@@ -86,6 +87,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M55 | [0067 · Defer explanation planning](0067-deferred-provenance-planning.md) | 0063, 0065, 0066 |
 | M56 | [0068 · Explain minima and ties](0068-minimum-witnesses.md) | 0008, 0063, 0065, 0066, 0067 |
 | M57 | [0069 · Maintain aggregates across revisions](0069-incremental-aggregates.md) | 0063, 0064, 0065, 0068 |
+| M58 | [0070 · Build aggregate indexes in one pass](0070-aggregate-builders.md) | 0063, 0065, 0069 |
 
 ## Reviewing a proposal
 

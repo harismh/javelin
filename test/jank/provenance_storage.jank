@@ -25,6 +25,14 @@
   (assert (= {[1 text] 2 [2 text] 1 [3 1700000000000] 1}
              (proof/support {1 decoded}))))
 
+;; Exercise both sides of the small root cutoff. Symbolic and numeric
+;; contributions from separate roots can support the same combinations.
+(doseq [width [0 1 32 33 128]]
+  (let [rows (fn [v] (into {} (map #(vector [%] v)) (range width)))
+        graph (rows [:plus [:one] [:one]])]
+    (assert (= (rows 2) (proof/root-support graph) (proof/support {1 graph})))
+    (assert (= (rows 6) (proof/support {1 graph 2 (rows 3) 3 (rows true)})))))
+
 (def schema {:post/owner {:db/valueType :db.type/ref}
              :post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
              :person/kind {:db/valueType :db.type/string}
@@ -97,4 +105,51 @@
         state (retained/prepare plan (d/db c))]
     (assert (nil? (:result state)))
     (assert (= {} (:support state)))))
+
+;; Each amount has three proofs. The first batch changes their distribution
+;; without changing the result. The second removes an entire group. A reader
+;; that skips the first batch must see exactly the same remaining proofs.
+(let [schema {:sale/store {:db/valueType :db.type/string}
+              :sale/amount {:db/valueType :db.type/long}}
+      query '[:find ?store (count ?amount) (sum ?amount)
+              :where [?s :sale/store ?store] [?s :sale/amount ?amount]
+              :order-by ?store]
+      plan (proof/compile-plan schema query)
+      amounts (range 1 49)
+      sales (vec (for [offset [0 48 96] amount amounts]
+                   {:db/id (+ offset amount) :sale/amount amount
+                    :sale/store (if (= offset 96) "West" "East")}))
+      move (fn [offset] (mapv #(vector :db/add (+ offset %) :sale/store "West") amounts))
+      check (fn [state east]
+              (let [copies [["East" east] ["West" (- 3 east)]]
+                    rows (vec (for [[store n] copies :when (pos? n)]
+                                [store (count amounts) (reduce + amounts)]))
+                    support (into {} (for [[store n] copies :when (pos? n) amount amounts]
+                                       [[store amount] n]))]
+                (assert (= rows (:result state) (d/q query (:db state))))
+                (assert (= support (:support state) (proof/support (retained/contributions state))))))]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c sales)
+    (let [release (store/track-changes! c)]
+      (try
+        (let [before (d/db c)
+              middle (:db-after (d/transact! c (move 0)))
+              after (:db-after (d/transact! c (move 48)))]
+          (doseq [opts [{:representation :packed}
+                        {:representation :dag :strategy :incremental :aggregate-strategy :incremental}
+                        {:representation :dag :strategy :incremental :aggregate-strategy :rebuild}
+                        {:representation :dag :strategy :rebuild}]]
+            (let [initial (retained/prepare plan before opts)
+                  first-batch (retained/advance initial middle)
+                  stepped (retained/advance first-batch after)
+                  direct (retained/advance initial after)]
+              (when (= :incremental (:strategy opts))
+                (assert (identical? (:aggregate-state initial) (:aggregate-state first-batch))))
+              (assert (= (proof/contributions plan after nil :symbolic)
+                         (retained/contributions stepped) (retained/contributions direct)))
+              (check direct 0)
+              (check stepped 0)
+              (check first-batch 1)
+              (check initial 2))))
+        (finally (release))))))
 (println :provenance-storage-passed)

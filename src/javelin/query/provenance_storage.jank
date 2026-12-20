@@ -196,8 +196,8 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
         (when-not (cpp/== (.remaining r) (cpp/size_t 0)) (invalid! :trailing))
         graph))))
 
-(defn- root-package [root graph {:keys [representation compress?]}]
-  (let [support (provenance/support {root graph})]
+(defn- root-package [graph {:keys [representation compress?]}]
+  (let [support (provenance/root-support graph)]
     (case representation
       :dag {:graph graph :support support}
       :packed {:packed (pack-root graph compress?) :support support}
@@ -210,26 +210,29 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
 (defn contributions [state]
   (into {} (map (fn [root] [root (unpack state root)])) (keys (:roots state))))
 
-(defn- merge-support [total part sign]
+(defn- merge-support! [total part]
+  ;; Every root package contains positive symbolic weights.
   (reduce-kv (fn [out key n]
-               (let [v (+' (get out key 0) (*' sign n))]
-                 (when (neg? v) (invalid! :negative-support))
-                 (if (pos? v) (assoc out key v) (dissoc out key)))) total part))
+               (assoc! out key (+' (get out key 0) n))) total part))
 
-(defn- add-delta [delta part sign]
+(defn- add-delta! [delta part sign]
   (reduce-kv (fn [out key n]
                (let [v (+' (get out key 0) (*' sign n))]
-                 (if (zero? v) (dissoc out key) (assoc out key v))))
+                 (if (zero? v) (dissoc! out key) (assoc! out key v))))
              delta part))
 
 (defn- apply-delta [support delta]
-  (reduce-kv (fn [[support crossings] key n]
-               (let [before (get support key 0) after (+' before n)]
-                 (when (neg? after) (invalid! :negative-support))
-                 [(if (zero? after) (dissoc support key) (assoc support key after))
-                  (if (= (zero? before) (zero? after)) crossings
-                    (conj crossings [key (pos? after)]))]))
-             [support []] delta))
+  (if (empty? delta) [support []]
+    (let [crossings (volatile! (transient []))
+          next-support
+          (reduce-kv (fn [out key n]
+                       (let [before (get out key 0) after (+' before n)]
+                         (when (neg? after) (invalid! :negative-support))
+                         (when (not= (zero? before) (zero? after))
+                           (vswap! crossings conj! [key (pos? after)]))
+                         (if (zero? after) (dissoc! out key) (assoc! out key after))))
+                     (transient support) delta)]
+      [(persistent! next-support) (persistent! @crossings)])))
 
 (defn- source-schema [source] (:schema source))
 (defn- source-token [db] (:javelin.store/change-token (meta db)))
@@ -245,8 +248,14 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
 (defn- rebuild [plan db options reason]
   (let [plan (provenance/upgrade plan)
         symbolic (provenance/contributions plan db nil :symbolic)
-        roots (into {} (map (fn [[root graph]] [root (root-package root graph options)])) symbolic)
-        support (reduce #(merge-support %1 (:support %2) 1) {} (vals roots))]
+        total (volatile! (transient {}))
+        roots (persistent!
+                (reduce-kv (fn [out root graph]
+                             (let [package (root-package graph options)]
+                               (vswap! total merge-support! (:support package))
+                               (assoc! out root package)))
+                           (transient {}) symbolic))
+        support (persistent! @total)]
     (merge {:plan plan :db db :roots roots :support support
             :options options :representation (:representation options)
             :mode :build :reason reason :revisited (count roots)}
@@ -328,17 +337,23 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
           (assoc (rebuild plan target options (:reason decision)) :root-work (:work decision))
           (let [affected (:roots discovery)
                 symbolic (when (seq affected) (provenance/contributions plan target affected :symbolic))
-                [next-roots changes]
-                (reduce (fn [[roots changes] root]
-                          (let [old (get roots root)
-                                graph (get symbolic root)
-                                new (when (seq graph) (root-package root graph options))
-                                new (if (= old new) old new)
-                                changes (if (identical? old new) changes
-                                          (add-delta (add-delta changes (:support old) -1) (:support new) 1))]
-                            [(if new (assoc roots root new) (dissoc roots root)) changes]))
-                        [roots {}] affected)
-                [next-support crossings] (apply-delta support changes)
+                changes (volatile! (transient {}))
+                next-roots
+                (if (empty? affected) roots
+                  (persistent!
+                    (reduce (fn [out root]
+                              (let [old (get roots root)
+                                    graph (get symbolic root)
+                                    new (when (seq graph) (root-package graph options))]
+                                (when (not= (:support old) (:support new))
+                                  (vswap! changes add-delta! (:support old) -1)
+                                  (vswap! changes add-delta! (:support new) 1))
+                                (cond
+                                  (= old new) out
+                                  new (assoc! out root new)
+                                  :else (dissoc! out root))))
+                            (transient roots) affected)))
+                [next-support crossings] (apply-delta support (persistent! @changes))
                 fields (if (seq crossings) (refresh-aggregates state next-support crossings)
                          (reuse-fields state))]
             (merge (assoc state :db target :roots next-roots :support next-support

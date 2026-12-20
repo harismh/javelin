@@ -92,4 +92,33 @@
         (assert (= (:result index) (p/answer-support plan support)))
         (assert (= (:winners index) (p/winners plan support)))
         (recur index support (next changes))))))
+;; Dense construction and patching use the same distinct basis semantics.
+;; Multiple rows share values, and one complete group disappears.
+(let [plan (p/compile-plan schema grouped)
+      row (fn [i] [(str (if (> i 1000) (inc (mod i 6)) (mod i 7))) (mod i 19) i])
+      original (into {} (map (fn [i] [(row i) 1])) (range 1 1001))
+      removed (filter #(= "0" (first (row %))) (range 1 1001))
+      added (range 1001 1401)
+      changes (into (mapv #(vector (row %) false) removed) (map #(vector (row %) true) added))
+      support (reduce (fn [m [basis present?]] (if present? (assoc m basis 1) (dissoc m basis)))
+                      original changes)
+      initial (aggregate/prepare plan original)
+      patched (aggregate/advance initial changes support)
+      fresh (aggregate/prepare plan support)]
+  (assert (= (:groups patched) (:groups fresh)))
+  (assert (not (contains? (:groups patched) ["0"])))
+  (assert (= (frequencies (:result patched)) (frequencies (:result fresh))
+             (frequencies (p/answer-support plan support))))
+  (assert (= (frequencies (:result initial)) (frequencies (p/answer-support plan original))))
+  (assert (identical? (:result patched) (:result (aggregate/advance patched [] support)))))
+
+;; Exact sums remain exact beyond a machine integer during dense builds.
+(let [plan (p/compile-plan schema scalar)
+      large 9223372036854775807
+      support {[large 1] 1 [large 2] 1}
+      state (aggregate/prepare plan support)
+      next (aggregate/advance state [[[large 1] false]] {[large 2] 1})]
+  (assert (= (+' large large) (:result state)))
+  (assert (= large (:result next))))
+
 (println :provenance-aggregates-passed)

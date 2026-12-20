@@ -2,6 +2,10 @@
 
 **Experiment · [M57](../../ROADMAP.md#m57-maintain-aggregates)** · [Decision records](README.md)
 
+[M58](0070-aggregate-builders.md) changes how the engine builds these
+indexes and separates the cost of a transaction from the work a reader
+does after it commits.
+
 ## Two drivers trade scores
 
 Consider two reports over the same ratings.

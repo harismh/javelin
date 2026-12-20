@@ -69,6 +69,9 @@
         group-index (zipmap (:groups plan) (range))
         aggregate-index (zipmap (:aggregates plan) (range))]
     {:plan plan :group-slots group-slots :aggregates aggregates
+     :flat? (not (:minima? plan))
+     :sum-updates (into [] (keep-indexed (fn [i {:keys [op slot]}]
+                                           (when (= 'sum op) [(inc i) slot]))) aggregates)
      :find (mapv (fn [column]
                    (if (expr/variable? column)
                      [:group (group-index column)]
@@ -77,7 +80,10 @@
      :sum-slots (into [] (comp (filter #(= 'sum (:op %))) (map :slot)) aggregates)}))
 
 (defn- group-key [layout basis]
-  (mapv #(nth basis %) (:group-slots layout)))
+  (case (count (:group-slots layout))
+    0 []
+    1 [(nth basis (first (:group-slots layout)))]
+    (mapv #(nth basis %) (:group-slots layout))))
 
 (defn- empty-group [layout]
   {:n 0
@@ -154,15 +160,13 @@
         (assoc state :positions positions :row-keys row-keys :rows rows))
       :else (assoc state :rows (assoc rows (positions key) after)))))
 
-(defn- apply-crossings [state crossings]
+(defn- install-groups [state groups touched memberships]
   (let [layout (:layout state)
-        grouped (group-by (fn [[basis _]] (group-key layout basis)) crossings)
         [next output-changes]
-        (reduce-kv
-          (fn [[state changed] key changes]
+        (reduce
+          (fn [[state changed] key]
             (let [old (get (:groups state) key)
-                  group (reduce (fn [g [basis present?]] (change-group layout g basis present?))
-                                (or old (empty-group layout)) changes)
+                  group (get groups key)
                   before (group-summary layout key old)
                   after (group-summary layout key group)
                   state (if (pos? (:n group))
@@ -176,20 +180,89 @@
                             (update state :winners dissoc key))
                           state)]
               [state (if (= (:tuple before) (:tuple after)) changed (inc changed))]))
-          [state 0] grouped)
+          [state 0] touched)
         next (if (zero? output-changes) next
                (assoc next :result (result-of layout (:rows next))))]
-    (assoc next :work {:memberships (count crossings) :groups (count grouped)
+    (assoc next :work {:memberships memberships :groups (count touched)
                        :output-changes output-changes})))
+
+(defn- apply-crossings [state crossings]
+  (let [layout (:layout state)
+        grouped (group-by (fn [[basis _]] (group-key layout basis)) crossings)
+        groups (reduce-kv
+                 (fn [out key changes]
+                   (assoc out key
+                          (reduce (fn [g [basis present?]] (change-group layout g basis present?))
+                                  (or (get out key) (empty-group layout)) changes)))
+                 (:groups state) grouped)]
+    (install-groups state groups (keys grouped) (count crossings))))
+
+(defn- flat-stream [layout prior feed]
+  ;; Builders are private to this call. Each touched group gets one transient
+  ;; vector containing its row count and aggregate values. The prior groups
+  ;; and all published indexes remain persistent.
+  (let [updates (:sum-updates layout)
+        builders
+        (feed
+          (fn [out basis present?]
+            (if-not (every? (fn [[_ slot]] (integer? (nth basis slot))) updates)
+              (reduced nil)
+              (let [key (group-key layout basis)
+                    b (or (get out key)
+                          (let [g (or (get prior key) (empty-group layout))]
+                            (transient (into [(:n g)] (:values g)))))
+                    sign (if present? 1 -1)
+                    n (+ (nth b 0) sign)
+                    _ (when (neg? n) (throw (ex-info "Negative aggregate membership" {:basis basis})))
+                    b (assoc! b 0 n)
+                    b (reduce (fn [b [i slot]]
+                                (assoc! b i (+' (nth b i) (*' sign (nth basis slot)))))
+                              b updates)]
+                (assoc! out key b))))
+          (transient {}))]
+    (when builders
+      (let [builders (persistent! builders)
+            groups (persistent!
+                     (reduce-kv (fn [out key b]
+                                  (let [b (persistent! b)]
+                                    (assoc! out key {:n (nth b 0) :values (vec (rest b))})))
+                                (transient {}) builders))]
+        {:groups groups :touched (keys builders)}))))
+
+(defn- tree-stream [layout prior feed]
+  (let [groups (persistent!
+                 (feed (fn [out basis present?]
+                         (let [key (group-key layout basis)
+                               group (or (get out key) (empty-group layout))]
+                           (assoc! out key (change-group layout group basis present?))))
+                       (transient prior)))]
+    {:groups groups}))
+
+(defn- support-feed [support]
+  (fn [rf init]
+    (reduce-kv (fn [out basis _] (rf out basis true)) init support)))
+
+(defn- crossing-feed [crossings]
+  (fn [rf init]
+    (reduce (fn [out [basis present?]] (rf out basis present?)) init crossings)))
+
+(declare prepare)
+
+(defn- apply-flat-crossings [state crossings support]
+  (let [layout (:layout state)]
+    (if-let [{:keys [groups touched]} (flat-stream layout (:groups state) (crossing-feed crossings))]
+      (install-groups state groups touched (count crossings))
+      (prepare (get-in state [:layout :plan]) support))))
 
 (defn prepare
   "Build indexes from positive support keys. Nonintegral sums use the reference
    evaluator so floating-point subtraction cannot drift."
   [plan support]
   (let [layout (layout plan)
-        crossings (map (fn [basis] [basis true]) (keys support))]
-    (if (integral-sums? layout crossings)
-      (apply-crossings (empty-state layout) (vec crossings))
+        feed (support-feed support)
+        built (if (:flat? layout) (flat-stream layout {} feed) (tree-stream layout {} feed))]
+    (if built
+      (install-groups (empty-state layout) (:groups built) (keys (:groups built)) (count support))
       {:layout layout :incremental? false :result (provenance/answer-support plan support)
        :winners {} :work {:memberships (count support) :groups 0 :output-changes 0}})))
 
@@ -199,6 +272,8 @@
   [state crossings support]
   (cond
     (empty? crossings) (assoc state :work {:memberships 0 :groups 0 :output-changes 0})
+    (and (:incremental? state) (get-in state [:layout :flat?]) (> (count crossings) 1))
+    (apply-flat-crossings state crossings support)
     (and (:incremental? state) (integral-sums? (:layout state) crossings))
     (apply-crossings state crossings)
     :else (prepare (get-in state [:layout :plan]) support)))

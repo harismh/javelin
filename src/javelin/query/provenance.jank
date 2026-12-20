@@ -512,15 +512,30 @@
     :times (reduce *' 1 (map node-weight (rest node)))
     (throw (ex-info "Invalid provenance node" {:node node}))))
 
+(defn- value-weight [value]
+  (if (number? value) value (if (true? value) 1 (node-weight value))))
+
+(defn root-support
+  "Compute one root's support directly. Each basis key occurs once in a root map."
+  [rows]
+  (if (<= (count rows) 32)
+    (reduce-kv (fn [out basis value] (assoc out basis (value-weight value))) {} rows)
+    (persistent!
+      (reduce-kv (fn [out basis value] (assoc! out basis (value-weight value)))
+                 (transient {}) rows))))
+
 (defn support
   "Combine root contributions into basis multiplicities. Accepts symbolic or
    numeric contributions."
   [roots]
-  (reduce-kv (fn [out _ rows]
-               (reduce-kv (fn [out basis value]
-                            (update out basis (fnil +' 0) (if (number? value) value
-                                                          (if (true? value) 1 (node-weight value)))))
-                          out rows)) {} roots))
+  (if (= 1 (count roots))
+    (root-support (val (first roots)))
+    (persistent!
+      (reduce-kv (fn [out _ rows]
+                   (reduce-kv (fn [out basis value]
+                                (assoc! out basis (+' (get out basis 0) (value-weight value))))
+                              out rows))
+                 (transient {}) roots))))
 
 (defn- minimum [op slot rows]
   (let [sql? (= op sql-min)
