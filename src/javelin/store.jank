@@ -649,6 +649,23 @@
 
 (defn conn? [conn] (and (some? (group conn)) (not (closed? conn))))
 
+(defn ^:no-doc primary-connection? [conn]
+  (and (conn? conn) (nil? (writer conn)) (not (::replica? (meta conn)))))
+
+(declare live)
+
+(defn ^:no-doc on-connection-close!
+  "Register an internal, nonblocking cleanup for this connection only."
+  [conn cleanup]
+  (when-not (primary-connection? conn)
+    (throw (ex-info "Expected a local connection" {:error :subscription/source})))
+  (lmdb/locked (:handle (live conn))
+    (fn []
+      (when (closed? conn) (throw (ex-info "Connection is closed" {})))
+      (let [hooks (::close-hooks (meta conn)) token (gensym "close-hook")]
+        (swap! hooks assoc token cleanup)
+        (fn [] (swap! hooks dissoc token))))))
+
 (defn- live [conn]
   (when (closed? conn) (throw (ex-info "Connection is closed" {})))
   (when-let [w (writer conn)]
@@ -755,6 +772,7 @@
 
 (defn- add-connection [store current]
   (let [conn (atom nil :meta {::store store ::closed (atom false) ::tail (atom nil)
+                              ::close-hooks (atom {})
                               ::replica? (:replica? (:handle store))
                               ::projection-cache (atom nil) ::policy-cache (policy-cache/create)})]
     (reset! conn (view conn current))
@@ -894,6 +912,10 @@
             (or @(::tail (meta conn))
                 (do
                   (reset! (::closed (meta conn)) true)
+                  (let [hooks (::close-hooks (meta conn))
+                        pending @hooks]
+                    (reset! hooks {})
+                    (doseq [cleanup (vals pending)] (cleanup)))
                   (policy-cache/close! (::policy-cache (meta conn)))
                   (reset! conn nil)
                   (swap! members #(filterv (fn [c] (not (identical? c conn))) %))

@@ -1,0 +1,181 @@
+(ns javelin.subscription
+  "Internal pull subscriptions over committed local connection snapshots."
+  (:require [clojure.set :as set]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.store :as store]))
+
+(def ^:private marker (atom nil))
+(def ^:dynamic ^:private *refreshing* #{})
+
+(defn subscription? [x]
+  (identical? marker (::marker (meta x))))
+
+(defn- control [sub]
+  (when-not (subscription? sub)
+    (throw (ex-info "Expected a subscription" {:error :subscription/type})))
+  (::control (meta sub)))
+
+(defn closed? [sub]
+  (= :closed (:phase @(control sub))))
+
+(defn- closed-error []
+  (ex-info "Subscription is closed" {:error :subscription/closed}))
+
+(defn- cleanup! [state]
+  (when-let [unregister (:unregister state)] (unregister))
+  (when-let [release (:release state)] (release)))
+
+(defn close! [sub]
+  (let [state (control sub)]
+    (loop []
+      (let [old @state]
+        (when-not (= :closed (:phase old))
+          (if (compare-and-set! state old {:phase :closed})
+            (do
+              ;; Closing never waits for a query or takes a store lock.
+              (reset! sub nil)
+              (cleanup! (or (:previous old) old))
+              (when-let [done (:done old)] (deliver done true)))
+            (recur))))))
+  nil)
+
+(defn- shape [form inputs]
+  (let [q (query/sections form)
+        bindings (if (contains? q :in) (:in q) '[$])
+        find (:find q)]
+    (when-not (and (= '$ (first bindings))
+                   (= 1 (count (filter expr/source? bindings)))
+                   (= (count (rest bindings)) (count inputs)))
+      (throw (ex-info "Subscriptions require one local query source"
+                      {:error :subscription/source})))
+    (let [relation? (and (seq find)
+                         (every? expr/variable? find)
+                         (not-any? #(contains? q %) [:order-by :limit :offset :keys :strs :syms :with]))
+          unordered? (and (seq find) (not (some #{'.} find))
+                          (not (vector? (first find)))
+                          (not-any? #(contains? q %) [:order-by :limit :offset]))]
+      {:delta? (boolean relation?) :unordered? (boolean unordered?)})))
+
+(defn- unsupported? [e]
+  (some? (:maintenance/reason (ex-data e))))
+
+(defn- try-maintain [db form inputs]
+  (try
+    (maintenance/prepare db form inputs)
+    (catch cpp/jank.runtime.object_ref e
+      (if (unsupported? e) nil (throw e)))))
+
+(defn- maintained-value [state]
+  ;; Ordinary scalar count over an empty relation is nil.
+  (if (and (get-in state [:plan :count?]) (empty? (:support state)))
+    nil (:result state)))
+
+(defn- initial [db form inputs execute]
+  (if-let [state (try-maintain db form inputs)]
+    {:maintenance state :result (maintained-value state) :mode :build
+     :reason :initial :revisited (:revisited state)}
+    {:result (execute db) :mode :query :reason :unsupported :revisited 0}))
+
+(defn subscribe [conn form inputs execute]
+  (when-not (store/primary-connection? conn)
+    (throw (ex-info "Subscriptions require a local connection" {:error :subscription/source})))
+  (let [shape (shape form inputs)
+        db (store/db conn)
+        first-state (initial db form inputs execute)
+        release (when (:maintenance first-state) (store/track-changes! conn))]
+    (try
+      (let [state (atom (merge first-state {:phase :open :revision (:revision db)
+                                            :release release :shape shape :execute execute}))
+            sub (atom (:result first-state) :meta {::marker marker ::control state})]
+        (try
+          (let [unregister (store/on-connection-close! conn #(close! sub))]
+            (loop []
+              (let [old @state]
+                (if (= :closed (:phase old))
+                  (do (unregister) (throw (closed-error)))
+                  (if (compare-and-set! state old (assoc old :conn conn :unregister unregister))
+                    sub (recur))))))
+          (catch cpp/jank.runtime.object_ref e
+            (close! sub)
+            (throw e))))
+      (catch cpp/jank.runtime.object_ref e
+        (when release (release))
+        (throw e)))))
+
+(defn- next-state [old]
+  (let [db (store/db (:conn old))]
+    (if (= (:revision old) (:revision db))
+      (assoc old :mode :same-revision :reason :same-revision :revisited 0)
+      (let [maintained
+            (when-let [m (:maintenance old)]
+              (try
+                (if (get-in old [:shape :delta?])
+                  (maintenance/advance-with-deltas m db)
+                  (maintenance/advance m db))
+                (catch cpp/jank.runtime.object_ref e
+                  (when-not (unsupported? e) (throw e))
+                  nil)))]
+        (if maintained
+          (assoc old :revision (:revision db) :maintenance maintained
+                     :result (maintained-value maintained) :mode (:mode maintained)
+                     :reason (:reason maintained) :revisited (:revisited maintained))
+          (let [value ((:execute old) db)]
+            (when-let [release (:release old)] (release))
+            (assoc (dissoc old :maintenance :release) :revision (:revision db)
+                   :result value :mode :query :reason :unsupported :revisited 0)))))))
+
+(defn- response [old new]
+  (let [a (:result old) b (:result new)
+        {:keys [delta? unordered?]} (:shape old)
+        crossings (when (and delta? (not= (:revision old) (:revision new)))
+                    (get-in new [:maintenance :result-delta]))
+        changed? (cond
+                   (identical? a b) false
+                   crossings (boolean (or (seq (:added crossings)) (seq (:removed crossings))))
+                   (and unordered? (not (and (set? a) (set? b))))
+                   (not= (frequencies a) (frequencies b))
+                   :else (not= a b))]
+    (cond-> {:from (:revision old) :to (:revision new) :changed? changed? :result b}
+      delta? (assoc :added (cond crossings (:added crossings)
+                                 (identical? a b) #{} :else (set/difference (set b) (set a)))
+                    :removed (cond crossings (:removed crossings)
+                                   (identical? a b) #{} :else (set/difference (set a) (set b)))))))
+
+(defn refresh! [sub]
+  (when (some #(identical? sub %) *refreshing*)
+    (throw (ex-info "Recursive subscription refresh" {:error :subscription/recursive})))
+  (let [state (control sub)]
+    (loop []
+      (let [old @state]
+        (case (:phase old)
+          :closed (throw (closed-error))
+          :busy (do @(:done old) (recur))
+          :open
+          (let [done (promise) busy {:phase :busy :previous old :done done}]
+            (if-not (compare-and-set! state old busy) (recur)
+              (try
+                (let [new (binding [*refreshing* (conj *refreshing* sub)] (next-state old))
+                      report (response old new)
+                      new (if (:maintenance new)
+                            (update new :maintenance dissoc :result-delta) new)]
+                  ;; A concurrent close may revoke this refresh at any point.
+                  (if (and (identical? @state busy)
+                           (compare-and-set! sub (:result old) (:result new)))
+                    (if (compare-and-set! state busy new)
+                      report
+                      (do (reset! sub nil) (throw (closed-error))))
+                    (do (close! sub) (throw (closed-error)))))
+                (catch cpp/jank.runtime.object_ref e
+                  (compare-and-set! state busy old)
+                  (throw e))
+                (finally (deliver done true)))))
+          (throw (closed-error)))))))
+
+(defn status
+  "Internal route diagnostics without exposing the retained snapshot."
+  [sub]
+  (let [s @(control sub)
+        s (if (= :busy (:phase s)) (:previous s) s)]
+    (select-keys s [:phase :revision :mode :reason :revisited])))

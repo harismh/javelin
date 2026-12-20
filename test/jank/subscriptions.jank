@@ -1,0 +1,165 @@
+(ns subscriptions-checks
+  (:require [javelin.core :as d]
+            [javelin.auth :as auth]
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
+
+(defn fails? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+(def schema {:post/owner {:db/valueType :db.type/ref}
+             :post/score {:db/valueType :db.type/long}
+             :person/kind {:db/valueType :db.type/string}
+             :post/noise {:db/valueType :db.type/long}})
+(def relation
+  '[:find ?p :in $ ?kind :where [?p :post/owner ?o]
+                                  [?o :person/kind ?kind]])
+(def total
+  '[:find (count ?score) . :with ?p
+    :where [?p :post/owner ?o] [?p :post/score ?score] [?o :person/kind "x"]])
+(def ordered
+  '[:find ?p ?score :where [?p :post/score ?score] :order-by [?score :desc]])
+(def pulled
+  '[:find ?p (pull ?p [{:post/owner [:db/id :person/kind]}])
+    :where [?p :post/owner ?o]])
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn [{:db/id 1 :person/kind "x"}
+                     {:db/id 2 :person/kind "y"}
+                     {:db/id 10 :post/owner 1 :post/score 5}
+                     {:db/id 11 :post/owner 1 :post/score 5}
+                     {:db/id 12 :post/owner 2 :post/score 8}])
+  (let [before (d/db conn)
+        rev (:revision before)
+        sub (d/subscribe relation conn "x")
+        count-sub (d/subscribe total conn)
+        order-sub (d/subscribe ordered conn)
+        pull-sub (d/subscribe pulled conn)
+        saved @sub]
+    (try
+      (assert (= #{[10] [11]} saved (d/q relation before "x")))
+      (assert (= 2 @count-sub (d/q total before)))
+      (assert (= @order-sub (d/q ordered before)))
+      (assert (= (frequencies @pull-sub) (frequencies (d/q pulled before))))
+      (assert (= {:from rev :to rev :changed? false :result saved :added #{} :removed #{}}
+                 (d/refresh! sub)))
+      (d/transact! conn [[:db/add 1 :person/kind "y"] [:db/add 2 :person/kind "x"]])
+      (let [after (d/db conn)
+            report (d/refresh! sub)
+            count-report (d/refresh! count-sub)
+            order-report (d/refresh! order-sub)
+            pull-report (d/refresh! pull-sub)]
+        (assert (= #{[12]} @sub (d/q relation after "x")))
+        (assert (= #{[12]} (:added report)))
+        (assert (= #{[10] [11]} (:removed report)))
+        (assert (:changed? report))
+        (assert (= rev (:from report)))
+        (assert (= (:revision after) (:to report)))
+        (assert (= :build (:mode (subscription/status sub))))
+        (assert (= :dense (:reason (subscription/status sub))))
+        (assert (= 1 @count-sub (d/q total after)))
+        (assert (not (contains? count-report :added)))
+        (assert (not (contains? order-report :added)))
+        (assert (= @order-sub (d/q ordered after)))
+        (assert (= (frequencies @pull-sub) (frequencies (d/q pulled after))))
+        (assert (not (contains? pull-report :added)))
+        (assert (= :query (:mode (subscription/status pull-sub))))
+        (assert (:changed? pull-report))
+        (assert (= #{[10] [11]} saved)))
+      (d/transact! conn [[:db/add 2 :person/kind "y"]])
+      (let [report (d/refresh! count-sub)]
+        (assert (nil? @count-sub))
+        (assert (= (d/q total (d/db conn)) (:result report))))
+      (dotimes [i 34] (d/transact! conn [[:db/add 10 :post/noise i]]))
+      (assert (= (d/q relation (d/db conn) "x") (:result (d/refresh! sub))))
+      (assert (= :build (:mode (subscription/status sub))))
+      (assert (= :coverage (:reason (subscription/status sub))))
+      (finally
+        (doseq [s [sub count-sub order-sub pull-sub]]
+          (d/close s)
+          (d/close s)
+          (assert (d/closed? s))
+          (assert (nil? @s))
+          (assert (fails? #(d/refresh! s))))))
+    (assert (not (:exact? (store/change-status (d/db conn) rev))))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (let [sub (d/subscribe relation conn "x")]
+    (assert (= #{} @sub))
+    (d/close conn)
+    (assert (d/closed? sub))
+    (assert (nil? @sub))
+    (assert (fails? #(d/refresh! sub)))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (let [db (d/db conn)]
+    (assert (fails? #(d/subscribe relation db "x")))
+    (assert (fails? #(d/subscribe '[:find ?x :in $ $other :where [?x :a 1]] conn db)))
+    (assert (fails? #(d/subscribe relation conn)))
+    (assert (fails? #(d/subscribe '[:find ?missing :where [?x :person/kind "x"]] conn)))
+    (assert (fails? #(d/subscribe relation (d/filter db (fn [_ _] true)) "x")))
+    (let [handle (auth/bind (auth/protect conn) :reader (fn [_] {:all? true}))]
+      (try
+        (assert (fails? #(d/subscribe relation handle "x")))
+        (finally (d/close handle))))
+    (d/transact! conn [[:db/add 1 :person/kind "x"]])
+    (assert (not (:exact? (store/change-status (d/db conn) (:revision db)))))))
+
+;; Sparse refresh, duplicate projected pull values and :with multiplicity.
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn (into [{:db/id 1 :person/kind "x"} {:db/id 2 :person/kind "y"}]
+                        (map (fn [i] {:db/id i :post/owner 1 :post/score 5}) (range 10 30))))
+  (let [sub (d/subscribe relation conn "x")
+        count-sub (d/subscribe total conn)
+        pull-sub (d/subscribe '[:find (pull ?p [:post/score])
+                                :where [?p :post/score ?v]] conn)]
+    (try
+      (assert (= 20 @count-sub))
+      (d/transact! conn [[:db/add 10 :post/owner 2]])
+      (assert (= #{[10]} (:removed (d/refresh! sub))))
+      (assert (= :incremental (:mode (subscription/status sub))))
+      (assert (= 19 (:result (d/refresh! count-sub))))
+      (d/transact! conn [[:db/retract 10 :post/score 5]])
+      (let [report (d/refresh! pull-sub)]
+        (assert (not (contains? report :added)))
+        (assert (:changed? report))
+        (assert (= 19 (count @pull-sub))))
+      (finally (doseq [s [sub count-sub pull-sub]] (d/close s))))))
+
+;; Empty scalar count is nil under ordinary query semantics.
+(d/with-conn [conn (d/create-conn nil schema)]
+  (let [sub (d/subscribe total conn)]
+    (try
+      (assert (nil? @sub))
+      (d/transact! conn [{:db/id 1 :person/kind "x"}
+                         {:db/id 10 :post/owner 1 :post/score 5}
+                         {:db/id 11 :post/owner 1 :post/score 5}])
+      (assert (= 2 (:result (d/refresh! sub))))
+      (d/transact! conn [[:db/add 1 :person/kind "y"]])
+      (assert (nil? (:result (d/refresh! sub))))
+      (assert (nil? @sub))
+      (finally (d/close sub)))))
+
+;; Removing one of two proofs leaves membership unchanged. Skipping an
+;; intermediate restoration also produces no net membership crossing.
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn (into [{:db/id 1 :person/kind "x"}]
+                        (map (fn [i] {:db/id i :post/owner 1 :post/score 5}) (range 10 30))))
+  (let [form '[:find ?p :where (or-join [?p] [?p :post/score ?s] [?p :post/owner ?o])]
+        sub (d/subscribe form conn)
+        saved @sub]
+    (try
+      (d/transact! conn [[:db/retract 10 :post/score 5]])
+      (let [report (d/refresh! sub)]
+        (assert (= saved (:result report)))
+        (assert (not (:changed? report)))
+        (assert (= #{} (:added report) (:removed report))))
+      (d/transact! conn [[:db/add 10 :post/score 5]])
+      (d/transact! conn [[:db/retract 10 :post/score 5]])
+      (let [report (d/refresh! sub)]
+        (assert (= saved (:result report)))
+        (assert (not (:changed? report)))
+        (assert (= #{} (:added report) (:removed report))))
+      (finally (d/close sub)))))
+
+(println :subscriptions-passed)

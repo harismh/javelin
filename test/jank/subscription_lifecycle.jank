@@ -1,0 +1,143 @@
+(ns subscription-lifecycle-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]))
+
+(def path (str (first *command-line-args*) "/roster"))
+(def schema {:trainer/name {:db/valueType :db.type/string}
+             :pokemon/name {:db/valueType :db.type/string}
+             :pokemon/trainer {:db/valueType :db.type/ref}})
+(def roster [{:db/id 1 :trainer/name "Misty"}
+             {:db/id 2 :trainer/name "Brock"}
+             {:db/id 3 :pokemon/name "Staryu" :pokemon/trainer 1}])
+(def team '[:find ?p ?name :in $ ?trainer
+            :where [?p :pokemon/trainer ?trainer] [?p :pokemon/name ?name]])
+(def profile '[:find (pull ?t [:trainer/name {:pokemon/_trainer [:pokemon/name]}]) .
+               :in $ ?name :where [?t :trainer/name ?name]])
+(defn- fails? [f] (try (f) false (catch :default _ true)))
+
+;; Two independent handles share the same store and commit history.
+(d/with-conn [writer (d/create-conn path schema)]
+  (d/transact! writer roster)
+  (d/with-conn [reader (d/create-conn path schema)]
+    (let [rev (:revision (d/db reader))
+          fast (d/subscribe team reader 1)
+          slow (d/subscribe team writer 1)
+          card (d/subscribe profile reader "Misty")
+          original @card]
+      (assert (= {:trainer/name "Misty" :pokemon/_trainer [{:pokemon/name "Staryu"}]}
+                 original))
+      (d/with-transaction [tx writer]
+        (d/transact! tx [[:db/add 3 :pokemon/name "Private"]])
+        (assert (fails? #(d/subscribe team tx 1)))
+        (assert (= #{[3 "Private"]} (d/q team (d/db tx) 1)))
+        (assert (= #{[3 "Staryu"]} (:result (d/refresh! fast))))
+        (d/abort-transact tx))
+      (assert (= rev (:to (d/refresh! fast))))
+      ;; Only the child changes. The trainer still satisfies the same :where.
+      (d/transact! writer [[:db/add 3 :pokemon/name "Starmie"]])
+      (let [edit (d/refresh! fast)
+            renamed (d/refresh! card)]
+        (assert (= #{[3 "Staryu"]} (:removed edit) @slow))
+        (assert (= #{[3 "Starmie"]} (:added edit) @fast))
+        (assert (:changed? renamed))
+        (assert (= (d/q profile (d/db writer) "Misty") (:result renamed) @card))
+        (assert (= [{:pokemon/name "Starmie"}] (:pokemon/_trainer @card)))
+        (assert (not (contains? renamed :added)))
+        (d/transact! writer [[:db/add 3 :pokemon/trainer 2]])
+        (assert (= {:trainer/name "Misty"} (:result (d/refresh! card))))
+        (assert (pos? (:bytes (store/change-status (d/db writer) rev))))
+        (d/close reader)
+        (assert (and (d/closed? fast) (d/closed? card)))
+        (assert (fails? #(d/refresh! fast)))
+        (d/close fast)
+        (assert (= #{[3 "Starmie"]} (:result edit)))
+        (assert (= "Staryu" (get-in original [:pokemon/_trainer 0 :pokemon/name])))
+        (assert (= "Starmie" (get-in renamed [:result :pokemon/_trainer 0 :pokemon/name])))
+        (assert (some? (store/committed-changes (d/db writer) rev)))
+        (let [net (d/refresh! slow)]
+          (assert (= rev (:from net)))
+          (assert (= (:revision (d/db writer)) (:to net)))
+          (assert (= #{[3 "Staryu"]} (:removed net)))
+          (assert (= #{} (:result net) (:added net) @slow)))
+        (d/close slow)
+        (assert (zero? (:bytes (store/change-status (d/db writer) rev))))
+        (d/transact! writer [[:db/add 3 :pokemon/trainer 1]])
+        (assert (zero? (:bytes (store/change-status (d/db writer) rev))))))))
+
+;; Reopening starts from the persisted answer, with no prior reader state.
+(d/with-conn [c (d/create-conn path schema {:snapshot-storage :disk})]
+  (let [sub (d/subscribe team c 1)]
+    (assert (= #{[3 "Starmie"]} @sub))
+    (d/transact! c [[:db/add 3 :pokemon/name "Staryu"]])
+    (d/evict-rows! (d/db c))
+    (assert (= #{[3 "Staryu"]} (:result (d/refresh! sub)) (d/q team (d/db c) 1)))
+    (d/close sub)))
+
+(defn- await! [value]
+  (loop [tries 1000]
+    (if (realized? value)
+      @value
+      (do (assert (pos? tries) "Timed out waiting for subscription reader")
+          (cpp/usleep 10000)
+          (recur (dec tries))))))
+
+;; A single revision may be consumed once per subscription, even if two
+;; callers race to refresh it.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c roster)
+  (let [sub (d/subscribe team c 1)
+        start (promise)
+        poll (fn [] (await! start) (d/refresh! sub))
+        a (future (poll))
+        b (future (poll))]
+    (d/transact! c [[:db/add 3 :pokemon/name "Starmie"]])
+    (deliver start true)
+    (let [reports [(await! a) (await! b)]]
+      (assert (= 1 (count (filter :changed? reports))))
+      (assert (every? #(= (:result %) #{[3 "Starmie"]} @sub) reports)))
+    (d/close sub)))
+
+;; Stop an ordinary query inside the input function, after choosing a
+;; snapshot. Neither a failed run nor a late return may replace the cache.
+(def transform '[:find ?id ?value :in $ ?f
+                 :where [?id :pokemon/name ?name] [(?f ?name) ?value]])
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c roster)
+  (let [rev (:revision (d/db c))
+        step (atom :read)
+        entered (promise)
+        resume (promise)
+        transform-name (fn [x]
+                         (case @step
+                           :fail (throw (ex-info "Interrupted read" {}))
+                           :wait (do (deliver entered true) (await! resume))
+                           nil)
+                         x)
+        sub (d/subscribe transform c transform-name)
+        original @sub]
+    (d/transact! c [[:db/add 3 :pokemon/name "Starmie"]])
+    (assert (zero? (:bytes (store/change-status (d/db c) rev))))
+    (reset! step :fail)
+    (assert (fails? #(d/refresh! sub)))
+    (assert (= #{[3 "Staryu"]} original @sub))
+    (reset! step :read)
+    (let [retry (d/refresh! sub)]
+      (assert (= rev (:from retry)))
+      (assert (= #{[3 "Starmie"]} (:result retry) @sub)))
+    (d/transact! c [[:db/add 3 :pokemon/name "Psyduck"]])
+    (reset! step :wait)
+    (let [reading (future (fails? #(d/refresh! sub)))]
+      (try
+        (await! entered)
+        (assert (= #{[3 "Starmie"]} @sub))
+        (d/transact! c [[:db/add 3 :pokemon/name "Poliwag"]])
+        (d/close c)
+        (assert (d/closed? sub))
+        (finally (deliver resume true)))
+      (assert (await! reading))
+      (assert (d/closed? sub))
+      (assert (nil? @sub))
+      (assert (= #{[3 "Staryu"]} original)))))
+
+(println :subscription-lifecycle-passed)

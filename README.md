@@ -150,6 +150,27 @@ link in either direction using Javelin’s [three index orders](src/javelin/inde
 Only reference attributes contribute to VAE. A level of 1 doesn’t
 create a link to Misty.
 
+### Refreshing a query
+
+A team screen can keep its last answer until it’s ready to redraw.
+Pass the same query and inputs to `d/subscribe` with a live connection.
+Reading `@team` returns the cached answer. Only `d/refresh!` advances it.
+
+```clojure
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c roster)
+  (let [team (d/subscribe team-of c "Misty")]
+    (d/transact! c [{:db/id 9 :pokemon/name "Psyduck" :pokemon/trainer 1}])
+    @team              ;; (["Staryu"])
+    (d/refresh! team)  ;; {:from 1 :to 2 :changed? true :result (["Psyduck"] ["Staryu"])}
+    @team))            ;; (["Psyduck"] ["Staryu"])
+```
+
+The ordered query returns the full roster. For a plain set of tuples,
+the [refresh report](examples/jank/README.md#query-subscriptions) also
+includes `:added` and `:removed`. Closing the connection closes its
+subscriptions. Use `(d/close team)` to stop following the team sooner.
+
 ## Query planner
 
 ```clojure

@@ -1,0 +1,267 @@
+(ns m62-bench
+  "Matched local polling across immutable answers and independent transaction effects."
+  (:include "unistd.h" "libproc.h" "sys/resource.h" "gc/gc.h")
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]))
+
+(cpp/raw "
+namespace m62_memory {
+struct snapshot { int status; uint64_t physical, resident, heap, free_bytes, allocated, cycles; };
+inline snapshot read() {
+  rusage_info_v2 usage{};
+  auto status = proc_pid_rusage(getpid(), RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t *>(&usage));
+  GC_prof_stats_s gc{};
+  GC_get_prof_stats(&gc, sizeof(gc));
+  return {status, usage.ri_phys_footprint, usage.ri_resident_size,
+          gc.heapsize_full - gc.unmapped_bytes, gc.free_bytes_full - gc.unmapped_bytes,
+          gc.allocd_bytes_before_gc + gc.bytes_allocd_since_gc, gc.gc_no};
+}
+}")
+
+(def forms
+  {:union (:union base/forms)
+   :count '[:find (count ?p) . :where [?p :post/owner ?owner] [?owner :person/kind "x"]]
+   :pull '[:find ?p (pull ?p [{:post/owner [:db/id :person/kind]}]) :where [?p :post/owner ?owner] :order-by [?p]]})
+(defn reader-kinds [kind] (if (= kind :mixed) [:union :count :pull :union] [kind]))
+(defn reference [model kind]
+  (case kind
+    :union (:result (base/reference model :union))
+    :count (let [n (count (filter (fn [[_ attrs]] (and (:post/owner attrs) (= "x" (get-in model [(:post/owner attrs) :person/kind])))) model))]
+             (when (pos? n) n))
+    :pull (vec (sort-by first (keep (fn [[p attrs]]
+                           (when-let [owner (:post/owner attrs)]
+                             [p {:post/owner {:db/id owner :person/kind (get-in model [owner :person/kind])}}])) model)))))
+(defn refs [model kinds] (mapv #(reference model %) kinds))
+
+(defn physical! [protocol phase]
+  (when (= protocol :memory)
+    (let [x (cpp/m62_memory.read)]
+      (assert (= 0 (.-status x)))
+      (base/emit! {:stage :memory :phase phase :physical-bytes (long (.-physical x))
+                   :resident-bytes (long (.-resident x)) :heap-size (long (.-heap x))
+                   :heap-in-use (-' (long (.-heap x)) (long (.-free_bytes x)))
+                   :allocated-total (long (.-allocated x)) :gc-cycles (long (.-cycles x))}))))
+(defn checkpoint! [protocol phase collected]
+  (physical! protocol phase)
+  (when (= protocol :memory)
+    (cpp/GC_gcollect)
+    (physical! protocol collected)
+    (cpp/usleep (cpp/uint32_t 100000))))
+
+(defn values-at [model e a]
+  (let [v (get-in model [e a])] (if (nil? v) #{} (if (set? v) v #{v}))))
+(defn receipt-delta [before after tx]
+  (into #{}
+    (mapcat (fn [[e a]]
+              (let [old (values-at before e a) new (values-at after e a)]
+                (concat (map #(vector e a % false) (set/difference old new))
+                        (map #(vector e a % true) (set/difference new old))))))
+    (into #{} (map (fn [[_ e a _]] [e a])) tx)))
+(defn write! [conn model tx step ordinal]
+  (let [next-model (reduce base/apply-form model tx)
+        [expected-model expected] (reduce (fn [[m facts] form]
+                                            (let [next (base/apply-form m form)]
+                                              [next (into facts (receipt-delta m next [form]))]))
+                                          [model #{}] tx)
+        net-facts (count (receipt-delta model next-model tx))
+        before (:revision (d/db conn))
+        [receipt elapsed] (base/timed #(d/transact! conn tx))
+        after (:revision (:db-after receipt))
+        actual (into #{} (map (fn [f] [(:e f) (:a f) (:v f) (:added f)])) (:tx-data receipt))]
+    (base/check! next-model expected-model [:receipt-model step ordinal])
+    (base/check! expected actual [:receipt step ordinal])
+    (base/check! before (:revision (:db-before receipt)) [:receipt-before step ordinal])
+    (base/check! after (:revision (d/db conn)) [:receipt-after step ordinal])
+    (base/emit! {:stage :write :step step :ordinal ordinal :write-ns elapsed :facts (count expected)
+                 :edits (count tx) :net-facts net-facts :from before :to after})
+    [next-model elapsed]))
+(defn commit-batches [conn model batches step]
+  (reduce (fn [[model total] [ordinal tx]]
+            (let [[next-model elapsed] (write! conn model tx step ordinal)]
+              [next-model (+ total elapsed)])) [model 0] (map-indexed vector batches)))
+
+(defn gap [model i n width]
+  (let [p (+ 10000 (mod (* 13 i) n)) owner (or (get-in model [p :post/owner]) (base/owner-for (- p 10000) n))]
+    (into [[(base/change-owner-kind model owner)]]
+          (map (fn [j] [[:db/add p :post/noise (+ 1000000 (* i 100) j)]]) (range (dec width))))))
+(defn roundtrip [model i n]
+  (let [p (+ 10000 (mod (* 17 i) n)) owner (get-in model [p :post/owner])
+        label (get-in model [owner :person/kind])]
+    (if owner [[(base/change-owner-kind model owner)] [[:db/add owner :person/kind label]]]
+        [[[:db/add p :post/noise (+ 2000000 i)]]])))
+(defn trace-step [model i n]
+  (case (mod i 15)
+    9 [:idle []]
+    10 [:roundtrip (roundtrip model i n)]
+    11 [:dense [(mapv #(base/change-owner-kind model %) (range 1 (inc (base/person-count n))))]]
+    12 [:idle []]
+    13 (if (zero? (mod (quot i 15) 3)) [:gap-32 (gap model i n 32)]
+           [:slow-four (gap model i n 4)])
+    14 (if (zero? (mod (quot i 15) 3)) [:gap-33 (gap model i n 33)]
+           [:idle []])
+    (base/step model n (+ (* 9 (quot i 15)) (mod i 15)))))
+
+(defn relation? [kind] (= kind :union))
+(defn answer-report [kind previous actual from to]
+  (cond-> {:from from :to to :changed? (not= previous actual) :result actual}
+    (relation? kind) (assoc :added (set/difference actual previous) :removed (set/difference previous actual))))
+(defn start-reader! [mode conn kind reader expected]
+  (let [form (get forms kind)
+        [operation setup] (case mode
+                            :sub (base/timed #(d/subscribe form conn))
+                            :prepared (base/timed #(d/prepare-q (d/db conn) form))
+                            :direct [nil 0])
+        [actual first-read] (case mode
+                              :sub (base/timed #(deref operation))
+                              :prepared (base/timed #(d/execute-prepared operation []))
+                              :direct (base/timed #(d/q form (d/db conn))))
+        status (when (= mode :sub) (sub/status operation))]
+    (base/check! expected actual [:initial kind reader])
+    (base/emit! {:stage :startup :reader reader :kind kind :setup-ns setup :first-ns first-read
+                 :mode (:mode status) :reason (:reason status) :revisited (:revisited status)})
+    {:operation operation :kind kind :previous actual :expected expected :initial actual :reader reader}))
+
+(def cache-batch 256)
+(defn cached-reads [operation]
+  (loop [i 0 result nil]
+    (if (= i cache-batch) result (recur (inc i) @operation))))
+
+(defn refresh-reader! [ctx reader expected]
+  (let [{:keys [mode conn step phase from to]} ctx
+        {:keys [operation kind previous]} reader
+        _ (when (= mode :sub) (base/check! previous @operation [:stale-cache step (:reader reader)]))
+        [value elapsed] (case mode
+                          :sub (base/timed #(d/refresh! operation))
+                          :direct (base/timed #(d/q (get forms kind) (d/db conn)))
+                          :prepared (base/timed #(d/execute-prepared operation [])))
+        actual (if (= mode :sub) (:result value) value)
+        [report report-ns] (if (= mode :sub) [value 0]
+                             (base/timed #(answer-report kind previous actual from to)))
+        [cached cache-ns] (if (= mode :sub) (base/timed #(cached-reads operation)) [actual 0])
+        status (when (= mode :sub) (sub/status operation))
+        want (answer-report kind (:expected reader) expected from to)]
+    (base/check! expected actual [:answer step (:reader reader)])
+    (base/check! expected cached [:cached step (:reader reader)])
+    (base/check! (:expected reader) previous [:prior-value step (:reader reader)])
+    (base/check! want report [:report step (:reader reader)])
+    (when (= mode :sub)
+      (base/check! to (:revision status) [:status-revision step (:reader reader)]))
+    (base/emit! {:stage :poll :step step :phase phase :reader (:reader reader) :kind kind
+                 :from from :to to :poll-ns elapsed :report-ns report-ns :cache-ns cache-ns :cache-reads (if (= mode :sub) cache-batch 0)
+                 :changed? (:changed? want) :added-count (count (:added want)) :removed-count (count (:removed want))
+                 :mode (:mode status) :reason (:reason status) :revisited (:revisited status)})
+    [(assoc reader :previous actual :expected expected) (+ elapsed report-ns) elapsed cache-ns]))
+
+(defn history! [conn phase parent]
+  (let [db (d/db conn) s (store/change-status db parent)]
+    (base/emit! (merge {:stage :history :phase phase :revision (:revision db)} s))
+    s))
+
+(defn run-step! [ctx model readers i]
+  (let [{:keys [conn mode n]} ctx
+        [phase batches] (trace-step model i n)
+        from (:revision (d/db conn))
+        [model write-ns] (commit-batches conn model batches i)
+        to (:revision (d/db conn))
+        wanted (refs model (mapv :kind readers))
+        poll-context (assoc ctx :step i :phase phase :from from :to to)
+        [next-readers report-total read-total cache-total]
+        (reduce (fn [[out report-total read-total cache-total] reader]
+                  (let [[r elapsed read cache] (refresh-reader! poll-context reader (nth wanted (:reader reader)))]
+                    [(conj out r) (+ report-total elapsed) (+ read-total read) (+ cache-total cache)]))
+                [[] 0 0 0] readers)]
+    (when (contains? #{:gap-32 :gap-33} phase)
+      (let [s (history! conn phase from)]
+        (base/check! (if (= phase :gap-32) 32 33) (- to from) [:gap i])
+        (base/check! (= phase :gap-32) (:covered? s) [:coverage i])
+        (when (= mode :sub)
+          (base/check! (and (= phase :gap-32) (not= (:kind ctx) :pull)) (:exact? s) [:exact-coverage i]))))
+    (base/emit! {:stage :step :step i :phase phase :from from :to to :commits (count batches)
+                 :write-ns write-ns :read-ns read-total :report-ns report-total :cache-ns cache-total
+                 :service-ns (+ write-ns read-total) :report-service-ns (+ write-ns report-total)})
+    [model next-readers]))
+
+(defn close-readers! [ctx readers]
+  (let [{:keys [conn mode protocol]} ctx
+        revision (:revision (d/db conn))]
+    (when (= mode :sub)
+      (let [split (quot (count readers) 2)
+            [close-first close-ns] (base/timed #(doseq [r (take split readers)] (d/close (:operation r))))]
+        (doseq [r (take split readers)] (base/check! true (d/closed? (:operation r)) [:closed-first (:reader r)]))
+        (when (pos? split)
+          (doseq [r (drop split readers)] (base/check! false (d/closed? (:operation r)) [:still-open (:reader r)])))
+        (let [status (history! conn :half-open (dec revision))]
+          (when (pos? split)
+            (base/check! true (:exact? status) :remaining-trackers)
+            (assert (pos? (:bytes status)))))
+        (checkpoint! protocol :half-open :half-open-gc)
+        (let [[closed close-rest-ns] (base/timed #(doseq [r (drop split readers)] (d/close (:operation r))))]
+          (base/emit! {:stage :close :first-ns close-ns :last-ns close-rest-ns :readers (count readers)}))
+        (doseq [r readers] (base/check! true (d/closed? (:operation r)) [:closed-last (:reader r)]))))
+    (let [s (history! conn :closed (dec revision))]
+      (base/check! 0 (:bytes s) :released-history)
+      (base/check! false (:exact? s) :released-exact))
+    (checkpoint! protocol :closed :closed-gc)))
+
+(defn active-study! [ctx original original-model]
+  (let [{:keys [conn mode kind cycles protocol]} ctx
+        kinds (reader-kinds kind)
+        initial (refs original-model kinds)
+        readers (mapv (fn [reader k] (start-reader! mode conn k reader (nth initial reader))) (range (count kinds)) kinds)]
+    (checkpoint! protocol :active :active-gc)
+    (let [[model final] (loop [i 0 model original-model readers readers]
+                          (if (= i (* 15 cycles)) [model readers]
+                            (let [[model next-readers] (run-step! ctx model readers i)]
+                              (when (= i (dec (quot (* 15 cycles) 2)))
+                                (history! conn :midpoint (dec (:revision (d/db conn))))
+                                (checkpoint! protocol :midpoint :midpoint-gc))
+                              (recur (inc i) model next-readers))))]
+      (doseq [r final]
+        (base/check! (nth initial (:reader r)) (:initial r) [:original-answer (:reader r)])
+        (base/check! (nth initial (:reader r)) (d/q (get forms (:kind r)) original) [:original-db (:reader r)])
+        (base/check! (reference model (:kind r)) (d/q (get forms (:kind r)) (d/db conn)) [:final-db (:reader r)]))
+      (history! conn :final (dec (:revision (d/db conn))))
+      (checkpoint! protocol :final :final-gc)
+      (close-readers! ctx final)
+      (base/emit! {:stage :retained :initial-revision (:revision original) :final-revision (:revision (d/db conn))
+                   :checks (* 3 (count final))}))))
+
+(defn study! [ctx]
+  (let [{:keys [conn n kind cycles mode protocol]} ctx
+        model (base/initial-model n)]
+    (checkpoint! protocol :before-load :before-load-gc)
+    (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+    (let [original (d/db conn)]
+      (checkpoint! protocol :loaded :loaded-gc)
+      (active-study! ctx original model)
+      (checkpoint! protocol :released :released-gc)
+      (base/emit! {:stage :done :kind kind :posts n :cycles cycles :steps (* 15 cycles)
+                   :mode mode :protocol protocol :readers (count (reader-kinds kind))
+                   :initial-revision (:revision original) :final-revision (:revision (d/db conn))}))))
+
+(defn replay! [n cycles]
+  (let [model (base/initial-model n)]
+    (base/emit! {:stage :fixture :schema base/schema :initial-tx (base/initial-tx model)
+                 :form (get forms :union) :initial (reference model :union)})
+    (loop [i 0 model model]
+      (when (< i (* 15 cycles))
+        (let [[phase batches] (trace-step model i n)
+              [after receipts] (reduce (fn [[m out] tx]
+                                         (let [[m facts] (reduce (fn [[m facts] form]
+                                                                   (let [next (base/apply-form m form)]
+                                                                     [next (into facts (receipt-delta m next [form]))]))
+                                                                 [m #{}] tx)]
+                                           [m (conj out facts)])) [model []] batches)]
+          (base/emit! {:stage :replay :i i :phase phase :batches batches :receipts receipts
+                       :answer (reference after :union)})
+          (recur (inc i) after))))))
+
+(defn -main [mode kind n cycles protocol directory]
+  (if (= mode "replay")
+    (replay! (parse-long n) (parse-long cycles))
+    (d/with-conn [conn (d/create-conn (when-not (= directory "memory") directory) base/schema)]
+      (study! {:conn conn :mode (keyword mode) :kind (keyword kind) :n (parse-long n)
+               :cycles (parse-long cycles) :protocol (keyword protocol)}))))

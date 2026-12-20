@@ -101,6 +101,78 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
   those reads finish. Closing the store prevents new work immediately.
   The native environment stays open until its last reader exits.
 
+### Query subscriptions
+
+Use `d/subscribe` when you need the same query at intervals. Pass a
+live connection in place of the database you would pass to `d/q`.
+If the query declares `:in`, put `$` first and supply the remaining
+inputs in order. The query and input values stay fixed for the life
+of the subscription.
+This example uses the customer and order schema from [Build and run](#build-and-run).
+
+```clojure
+(def orders-for
+  '[:find ?order ?total
+    :in $ ?name
+    :where [?order :order/customer ?customer]
+           [?customer :customer/name ?name]
+           [?order :order/total ?total]])
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :customer/name "Jo"}
+                  {:db/id 2 :order/customer 1 :order/total 42}])
+  (let [orders (d/subscribe orders-for c "Jo")]
+    (try
+      (let [initial @orders]
+        (d/transact! c [[:db/add 2 :order/total 50]])
+        (d/transact! c [[:db/add 2 :order/total 60]])
+        (assert (= initial @orders #{[2 42]}))
+        (d/refresh! orders))
+      (finally (d/close orders)))))
+;; {:from 1 :to 3 :changed? true :result #{[2 60]}
+;;  :removed #{[2 42]} :added #{[2 60]}}
+```
+
+The first answer is ready when `d/subscribe` returns. Treat the handle
+as read-only. Dereferencing it reads the cache without checking the store.
+A successful `d/refresh!` replaces the cache and returns a report.
+Previously returned answers stay valid. If evaluation throws, the next
+refresh retries from the last successful revision.
+
+* `:from` and `:to` identify the two committed revisions. A second refresh
+  without a commit returns the same revision for both.
+* `:result` has the shape of a fresh `d/q` at the target revision.
+  `:changed?` compares the answers. Changing 42 to 50 and back to 42
+  would advance `:to` with `:changed? false`.
+* For a plain unordered set of variable tuples, `:added` and `:removed`
+  give the net difference. Other shapes, including `pull`, `:with`,
+  aggregates and ordered results, use the full answer. A change in the
+  number of identical rows still counts as a change.
+
+To follow an entity and its incoming references, put `pull` in the
+query. For example, a change to order 2 changes Jo’s card even though
+the customer record stays the same.
+
+```clojure
+(def customer-card
+  '[:find (pull ?c [:customer/name {:order/_customer [:order/total]}]) .
+    :in $ ?name
+    :where [?c :customer/name ?name]])
+```
+
+Use `(d/subscribe customer-card c "Jo")` while `c` is open. For a
+single lookup at a fixed revision, use `(d/pull db pattern id)`.
+
+Close a subscription with `d/close` when you finish reading it. Closing
+its connection also closes it. A closed handle dereferences to `nil`
+and rejects refresh. Use `d/closed?` to distinguish a closed handle
+from a live query whose answer is `nil`.
+
+This version supports one local, unfiltered primary connection. Keep
+using ordinary queries for filtered views, transactions and remote sources.
+The [design record](../../doc/adr/0075-pull-based-subscriptions.md)
+explains what the reader retains and when it recomputes an answer.
+
 ### Authorized reads
 
 `d/filter` takes its lifetime from the first argument.

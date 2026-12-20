@@ -14,6 +14,7 @@ cost separately.
 - [Authorized reads](#authorized-reads) compares access policies and the cost of maintaining visible facts.
 - [Query maintenance](#query-maintenance) compares updating a result with rerunning the query.
 - [Factorized provenance](#factorized-provenance) measures the cost of keeping the facts behind an answer.
+- [Query subscriptions](#query-subscriptions) compares polling a subscription with direct and prepared queries.
 - [Analytics and graphs](#analytics-and-graphs) covers join counts, updates, graph traversals and disk spilling.
 - [Catalog search](#catalog-search) covers ingestion, text, documents, vector recall and reopening.
 - [Recovery and replication](#recovery-and-replication) covers backups, replay lag and compaction.
@@ -469,6 +470,48 @@ versions saw zero median footprint growth during the comparison.
 
 Including planning and initial preparation, the unindexed refresh
 fell from 541 to 381 ms. The indexed refresh rose from 352 to 361 ms.
+
+## Query subscriptions
+
+[M62](subscriptions/M62/README.md) measures how long it takes a reader
+to catch up after a series of commits. A [subscription](../examples/jank/README.md#query-subscriptions)
+returns the new answer, its revision and whether the answer changed.
+For the union query it also reports which rows appeared or disappeared.
+One interval changes every owner. Others leave the answer unchanged
+or let the reader fall behind by 32 or 33 commits.
+
+The table gives median total time across three runs on **1,024 posts**.
+Each run sums 472 in-memory writes and 180 polling intervals after setup.
+The mixed case polls four readers in sequence at each interval. Direct
+and prepared queries return answers only. Subscription times include
+the refresh report.
+
+| Workload | Direct | Prepared | Subscription |
+| --- | ---: | ---: | ---: |
+| Union with overlapping matches | 8.131 s | 7.825 s | **0.931 s** |
+| Scalar count | 0.548 s | 0.547 s | **0.138 s** |
+| Ordered nested `pull` | 3.235 s | 3.318 s | **2.510 s** |
+| Two unions, one count and one `pull` | 21.317 s | 20.955 s | **5.044 s** |
+
+An incremental union refresh can compare just the rows affected by
+the edits. That cut the median for small edits from 1.466 to 0.211 ms
+versus comparing the complete sets. Large edits and expired change
+records still required rebuilds. The union’s 99th-percentile refresh
+took 55.0 ms, compared with 50.9 ms for a prepared query. Median write
+time rose from 41 to 45 µs. Nested `pull` reruns the query whenever
+the revision advances and saves work on polls with no intervening commit.
+
+In three separate runs, median peak physical footprint for the union
+was 69.7 MiB with a prepared query and 86.8 MiB with a subscription.
+Both mixed workloads peaked near 104 MiB. These are whole-process
+measurements, including the driver and its reference answers.
+
+On a separate **128-post disk** trace, original Datalevin answered a
+fresh union query in 1.175 ms at the median, compared with 5.83 ms
+for direct Javelin queries. Refreshing a Javelin subscription took
+0.227 ms at the median and 7.642 ms at the 99th percentile. Datalevin’s
+99th percentile was 1.918 ms. The [study](subscriptions/M62/README.md)
+details the different startup, durability and result contracts.
 
 ## Analytics and graphs
 

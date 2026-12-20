@@ -123,6 +123,7 @@ M58 [builds aggregate indexes in one pass](#m58-build-aggregate-indexes-in-one-p
 M59 [explains changes in a query result](#m59-explain-how-a-query-result-changed) using two available snapshots.
 M60 [reuses unchanged proofs](#m60-reuse-unchanged-proofs-across-snapshots) when a reader asks for explanations repeatedly.
 M61 [limits memory use during packed comparisons](#m61-limit-memory-use-during-packed-comparisons) and measures each stage of the read.
+M62 [refreshes a subscribed query on demand](#m62-pull-based-subscriptions) across committed revisions.
 
 ## M0 Measure contention
 
@@ -1386,6 +1387,22 @@ The [investigation](doc/adr/0074-packed-proof-memory.md) separates
 memory held by the reader from temporary work during comparison. The
 [benchmarks](benchmarks/provenance/M61/README.md) follow a reader
 through a small edit and compare two independently prepared snapshots.
+
+## M62 Pull-based subscriptions
+
+A screen may refresh once while a writer commits many transactions.
+Keep the query and its last immutable answer together. On request, move
+to one committed snapshot and report the net change since the previous
+successful refresh. A reader can skip revisions and still get the same
+answer as a fresh query.
+
+The [subscription API](examples/jank/README.md#query-subscriptions)
+uses [bounded change tracking](doc/adr/0063-committed-changes.md) for
+eligible queries. The [design](doc/adr/0075-pull-based-subscriptions.md)
+describes when to run the query again and how closing a connection
+releases reader state. The [benchmarks](benchmarks/subscriptions/M62/README.md)
+compare refresh with direct and prepared queries and measure the cost
+to writers.
 
 ## How to evaluate a change
 

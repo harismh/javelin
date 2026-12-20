@@ -23,6 +23,7 @@
             [javelin.replica :as replica]
             [javelin.search :as search-engine]
             [javelin.store :as store]
+            [javelin.subscription :as subscription]
             [javelin.idoc :as idoc]
             [javelin.pull :as pull-engine]
             [javelin.transaction :as tx]))
@@ -105,12 +106,14 @@
        (store/connect dir schema opts true))))
 
 (defn close [conn]
-  (cond (auth/handle? conn) (auth/unbind! conn)
+  (cond (subscription/subscription? conn) (subscription/close! conn)
+        (auth/handle? conn) (auth/unbind! conn)
         (remote/handle? conn) (remote/close! conn)
         :else (store/close conn)))
 
 (defn closed? [conn]
-  (cond (auth/handle? conn) (nil? @((:javelin.auth/access (meta conn))))
+  (cond (subscription/subscription? conn) (subscription/closed? conn)
+        (auth/handle? conn) (nil? @((:javelin.auth/access (meta conn))))
         (remote/handle? conn) (remote/closed? conn)
         :else (store/closed? conn)))
 
@@ -579,6 +582,18 @@
       (when trace (doseq [event events] (trace event)))
       rows)
     (plan-query :execute false form inputs :auto)))
+
+(defn subscribe
+  "Run a query on a local connection and retain its immutable result.
+   Dereference the subscription for the cached result. Call refresh! to catch
+   up explicitly and close it to release retained state."
+  [form conn & inputs]
+  (subscription/subscribe conn form inputs (fn [db] (apply q form db inputs))))
+
+(defn refresh!
+  "Catch a subscription up to the latest committed snapshot."
+  [sub]
+  (subscription/refresh! sub))
 
 (defn- count-compiler [form options]
   (cond

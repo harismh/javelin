@@ -219,11 +219,11 @@
 (defn- rebuilt [plan db reason work]
   (assoc (rebuild plan db) :reason reason :work work))
 
-(defn advance
+(defn- advance*
   "Advance an immutable maintained result. Strategy controls apply only after
    coverage and lineage checks. Discovery stops when the estimated full scan
    is cheaper than the bounded recheck."
-  [{:keys [plan db by-root support result] :as state} target]
+  [{:keys [plan db by-root support result] :as state} target delta?]
   (let [same-source? (and (some? (store/source-id db))
                           (identical? (store/source-id db) (store/source-id target)))
         same-schema? (= (:schema db) (:schema target))
@@ -236,7 +236,7 @@
         strategy (:strategy plan)]
     (cond
       (and lineage? (= (:revision db) (:revision target)))
-      (assoc state :mode :incremental :reason :same-revision :work {:roots 0 :discovery 0} :revisited 0)
+      (assoc (dissoc state :result-delta) :mode :incremental :reason :same-revision :work {:roots 0 :discovery 0} :revisited 0)
 
       (not lineage?)
       (assoc (prepare target (:form plan) (:inputs plan) {:strategy strategy})
@@ -261,17 +261,38 @@
                             (= 1 (count rs)) (let [r (first rs) s (root-support plan target (:inputs plan) r)]
                                               (if (seq s) {r s} {}))
                             :else (group-roots plan target :many-form (conj (:inputs plan) rs)))
-                [by-root support result]
+                touched (when delta? (volatile! #{}))
+                [by-root next-support result]
                 (reduce (fn [[by-root support result] r]
                           (let [old (get by-root r {})
                                 new (get new-roots r {})
                                 keys (into (set (keys old)) (keys new))
                                 support (merge-support (merge-support support old -1) new 1)
+                                _ (when touched (vswap! touched into keys))
                                 result (if (:count? plan) (count support)
                                          (reduce (fn [s k] (if (contains? support k) (conj s k) (disj s k)))
                                                  result keys))]
                             [(if (seq new) (assoc by-root r new) (dissoc by-root r)) support result]))
-                        [by-root support result] rs)]
-            {:plan plan :db target :by-root by-root :support support
-             :result result :mode :incremental :reason (if (= strategy :incremental) :forced :sparse)
-             :work work :revisited (count rs)}))))))
+                        [by-root support result] rs)
+                delta (when touched
+                        (reduce (fn [out k]
+                                  (cond
+                                    (and (not (contains? support k)) (contains? next-support k))
+                                    (update out :added conj k)
+                                    (and (contains? support k) (not (contains? next-support k)))
+                                    (update out :removed conj k)
+                                    :else out))
+                                {:added #{} :removed #{}} @touched))]
+            (cond-> {:plan plan :db target :by-root by-root :support next-support
+                     :result result :mode :incremental :reason (if (= strategy :incremental) :forced :sparse)
+                     :work work :revisited (count rs)}
+              delta (assoc :result-delta delta))))))))
+
+(defn advance [state target]
+  (advance* state target false))
+
+(defn advance-with-deltas
+  "Internal subscription path. Incremental results include net membership
+   crossings. Rebuilds omit them and require a full result comparison."
+  [state target]
+  (advance* state target true))
