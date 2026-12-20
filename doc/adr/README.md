@@ -79,6 +79,8 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M48 | [0060 · Filter snapshots and live connections](0060-filtered-databases.md) | 0003, 0006, 0010, 0011, 0059 |
 | M49 | [0061 · Share the work of filtering a database](0061-policy-reuse.md) | 0003, 0006, 0059, 0060 |
 | M50 | [0062 · Check compiled queries across revisions](0062-compiler-test-feedback.md) | 0003, 0029, 0040 |
+| M51 | [0063 · Refresh readers across several committed revisions](0063-committed-changes.md) | 0006, 0007, 0060, 0061 |
+| M52 | [0064 · Maintain a positive query across revisions](0064-incremental-positive-queries.md) | 0008, 0038, 0039, 0062, 0063 |
 
 ## Reviewing a proposal
 

@@ -1,0 +1,93 @@
+(ns incremental-witnesses
+  "All subdatabases and one-fact retractions for the M50 overlapping union."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.maintenance :as incq]
+            [javelin.store :as store]))
+
+(def schema {:post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :post/owner {:db/valueType :db.type/ref}
+             :person/kind {:db/valueType :db.type/string}})
+
+(def fixture (edn/read-string (slurp "test/reference/compiler-plans/scenarios.edn")))
+(def facts (mapv #(vec (rest %)) (:initial fixture)))
+(defn verify! [truth context]
+  (when-not truth (throw (ex-info "Support check failed" context))))
+
+;; One monomial per possible derivation. Repeating the owner token records
+;; its two uses in the query, once outside the union and once inside.
+;; The numbers index the facts in the fixture, starting at zero.
+(verify! (= facts [[1 :person/kind "x"] [2 :person/kind "y"]
+                   [10 :post/owner 1] [11 :post/owner 2]
+                   [10 :post/tag "x"] [10 :post/tag "y"] [11 :post/tag "x"]])
+         {:issue :fixture-changed})
+(def terms {[10 "x"] [[2 4] [2 2 0]]
+            [10 "y"] [[2 5]]
+            [11 "x"] [[3 6]]
+            [11 "y"] [[3 3 1]]})
+
+(defn present? [mask i] (pos? (bit-and mask (bit-shift-left 1 i))))
+(defn model [mask]
+  (into {} (map (fn [[row alternatives]]
+                  [row (count (filter (fn [term] (every? #(present? mask %) term))
+                                      alternatives))]) terms)))
+(defn rows [counts] (into #{} (keep (fn [[row n]] (when (pos? n) row)) counts)))
+(defn retract [i] (into [:db/retract] (nth facts i)))
+
+;; Commit each change through the ordinary writer. Every deletion and its
+;; inverse must flow through the incremental path, including 2 -> 1 -> 2.
+(defn check-state [conn prepared maintained mask]
+  (let [db (d/db conn)
+        counts (model mask)
+        expected (rows counts)
+        actual (d/q (:form fixture) db)
+        reused (d/execute-prepared prepared db [])]
+    (verify! (= expected actual reused (:result maintained))
+             {:mask mask :expected expected :direct actual :prepared reused
+              :maintained (:result maintained)})
+    (verify! (= (select-keys counts expected) (:support maintained))
+             {:mask mask :expected counts :support (:support maintained)})
+    maintained))
+
+(defn move! [conn prepared maintained tx mask]
+  (d/transact-ack! conn tx)
+  (let [next-state (incq/advance maintained (d/db conn))]
+    (verify! (= :incremental (:mode next-state)) {:mask mask :mode (:mode next-state)})
+    (check-state conn prepared next-state mask)))
+
+(defn edits [previous target]
+  (vec (for [i (range 7) :when (not= (present? previous i) (present? target i))]
+         (if (present? target i) (nth (:initial fixture) i) (retract i)))))
+
+(defn effect [a b]
+  (cond (not= (:result a) (:result b)) :changed
+        (not= (:support a) (:support b)) :support-only
+        :else :neither))
+
+(defn check-edges! [conn prepared initial mask totals]
+  (reduce (fn [state i]
+            (let [target (- mask (bit-shift-left 1 i))
+                  after (move! conn prepared state [(retract i)] target)]
+              (vswap! totals update (effect state after) (fnil inc 0))
+              (move! conn prepared after [(nth (:initial fixture) i)] mask)))
+          initial (filter #(present? mask %) (range 7))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn (:initial fixture))
+  (let [original (d/db conn)
+        form (:form fixture)
+        prepared (d/prepare-q original form)
+        totals (volatile! {})
+        release (store/track-changes! conn)
+        first-state (incq/prepare original form [])]
+    (try
+      (loop [mask 127 before (check-state conn prepared first-state 127)]
+        (let [after (check-edges! conn prepared before mask totals)]
+          (when (pos? mask)
+            (recur (dec mask) (move! conn prepared after (edits mask (dec mask)) (dec mask))))))
+      (verify! (= {:changed 232 :support-only 32 :neither 184} @totals) @totals)
+      (verify! (= (set (:expected fixture)) (:result first-state)
+                  (d/execute-prepared prepared original [])) {:issue :retained-result})
+      (finally (release)))))
+
+(println :incremental-witnesses-passed)

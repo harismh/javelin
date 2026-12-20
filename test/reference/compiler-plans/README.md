@@ -136,11 +136,19 @@ overlapping witnesses disappear. A separate multivalue count detects
 loss of `:with`. The harness also checks a deliberately injected mismatch,
 shrinks it, saves and reloads the case, and verifies the clean replay.
 
+The [incremental check](../../jank/incremental_witnesses.jank) uses the
+same seven initial facts. It assigns a token to each fact, lists the
+ways each answer can be derived and tests every subset. For each
+present fact it commits a retraction and then adds the fact back.
+It compares the number of remaining derivations with the maintained
+state and the visible rows with direct and prepared queries.
+
 From the repository root, use a writable scratch directory.
 
 ```sh
 work=$(mktemp -d)
 script/test-jank --focus compiler_scenarios
+script/test-jank --focus incremental_witnesses
 script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
 script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
 

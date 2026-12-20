@@ -91,6 +91,11 @@
         (assert (= :error (first bad)))
         (assert (= :ok (first two) (first three)))
         (assert (= (+ lsn 2) (wal-lsn c) (wal-lsn other)))
+        ;; The rejected request never contributed an edge. Both handles see
+        ;; the successful edits, including the acknowledgement-only tail.
+        (assert (= #{10 created} (store/changed-rows @c revision)
+                                 (store/changed-rows @other revision)))
+        (assert (= #{10} (store/changed-rows (:db-before report2) revision)))
         (assert (= [(+ revision 1) (+ revision 2) (+ revision 2) (+ revision 3)]
                    (mapv :revision [(:db-before report2) (:db-after report2)
                                     (:db-before report3) (:db-after report3)])))
@@ -145,6 +150,7 @@
   (d/with-conn [c (d/create-conn path schema opts)]
     (let [put! lmdb/store!
           lsn (wal-lsn c)
+          release (store/track-changes! c)
           initial-revision (:revision @c)
           [leader good bad]
           (with-redefs [lmdb/store! (fn [& args]
@@ -163,7 +169,24 @@
       (assert (= (inc initial-revision) (:revision (d/db c))))
       (assert (= 1 (:rank (d/entity @c 5))))
       (assert (nil? (d/entity @c 400)))
-      (assert (nil? (d/entity @c 401))))))
+      (assert (nil? (d/entity @c 401)))
+      (assert (= [5] (mapv :e (:changes (store/committed-changes @c initial-revision)))))
+      ;; The next batch reuses the abandoned revision numbers. An exact
+      ;; consumer must see each surviving request once, in commit order.
+      (let [outcomes (mapv result
+                       (grouped! c
+                         #(d/transact-ack! c [[:db/add 6 :rank 2]])
+                         [#(d/transact-ack! c [[:db/add 7 :rank 3]])
+                          #(d/transact-ack! c [[:db/add 8 :rank 4]])]
+                         (constantly nil)))
+            delta (store/committed-changes (d/db c) initial-revision)]
+        (assert (every? #(= [:ok :transacted] %) outcomes))
+        (assert (= (+ lsn 3) (wal-lsn c)))
+        (assert (= [5 6 7 8] (mapv :e (:changes delta))))
+        (assert (= (mapv #(+ initial-revision %) [1 2 3 4])
+                   (mapv :revision (:entries delta)))))
+      (release)
+      (assert (nil? (store/committed-changes @c initial-revision))))))
 
 (let [path (str root "/resize")]
   (d/with-conn [c (d/create-conn path schema opts)]
@@ -243,6 +266,8 @@
     (let [report (d/transact! c [[:db/add 10 :extra 42]])]
       (assert (= 3 (:revision (:db-before report))))
       (assert (= 4 (:revision (:db-after report))))
+      ;; Revision three came from outside the local Datalog writer.
+      (assert (nil? (store/changed-rows (d/db c) 2)))
       (assert (= 42 (:extra (d/entity @c 10)))))
     (d/transact-ack! c [[:db/add 10 :note (str "a" (char 0) "b")]]))
   (d/with-conn [c (d/create-conn path)]

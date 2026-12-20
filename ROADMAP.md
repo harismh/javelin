@@ -112,6 +112,8 @@ M47 [authorizes reads within one tenant store](#m47-authorized-reads).
 M48 [filters snapshots and live connections](#m48-filtered-databases).
 M49 [shares the work of filtering a database](#m49-policy-construction-and-reuse).
 M50 [checks compiler changes across revisions](#m50-check-compiler-changes-across-revisions).
+M51 [tracks committed changes](#m51-track-committed-changes) so readers can catch up across transactions.
+M52 [maintains positive query results](#m52-maintain-positive-query-results) as the supporting facts change.
 
 ## M0 Measure contention
 
@@ -1216,6 +1218,35 @@ removing a single cast note changes the results.
 See [ADR-0062](doc/adr/0062-compiler-test-feedback.md) for the checks
 and the [runner measurements](benchmarks/testing/M50/README.md) for
 the cost of compiling and rerunning them.
+
+## M51 Track committed changes
+
+A live report can miss several transactions between reads. A bounded
+window of changed entities and attributes lets a filtered reader revisit
+the affected rows at the new revision. If it cannot account for every
+change, it rebuilds the selection from the requested snapshot.
+
+An internal consumer can also request the facts added and removed
+while it is active. [ADR-0063](doc/adr/0063-committed-changes.md)
+explains how logical changes relate to group commit and recovery.
+The [refresh study](benchmarks/authorization/M51/README.md) measures
+catch-up after 1 to 33 commits and the cost to writers.
+
+## M52 Maintain positive query results
+
+A post can have the same label through its tag and its owner. Removing
+the tag changes the number of ways to derive the answer. The label
+disappears only when the last derivation goes away.
+
+An internal plan tracks those counts for a subset of positive joins,
+unions and scalar counts. It follows changed facts back to affected
+entities, rechecks them at the requested revision and publishes a new
+immutable result. Ordinary `d/q` calls keep no maintenance state.
+
+[ADR-0064](doc/adr/0064-incremental-positive-queries.md) describes the
+supported plans, the [independent checks](test/jank/incremental_witnesses.jank)
+and when a plan has to start over. The [maintenance study](benchmarks/query-maintenance/M52/README.md)
+compares small edits with updates affecting every post.
 
 ## How to evaluate a change
 

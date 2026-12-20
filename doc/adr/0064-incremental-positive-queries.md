@@ -1,0 +1,122 @@
+# ADR-0064 · Maintain a positive query across revisions
+
+**[M52](../../ROADMAP.md#m52-maintain-positive-query-results)** · [Decision records](README.md)
+
+## When does a row disappear?
+
+Consider the [overlapping union](../../test/reference/compiler-plans/scenarios.edn)
+from the compiler tests. Every post must have an owner. Either a tag
+on the post or the owner's category can supply the label.
+
+```clojure
+[:find ?p ?label
+ :where [?p :post/owner ?owner]
+        (or-join [?p ?label]
+          [?p :post/tag ?label]
+          (and [?p :post/owner ?who] [?who :person/kind ?label]))]
+```
+
+Post 10 has tag `"x"` and its owner belongs to category `"x"`. A
+fresh query can stop looking for another way to produce `[10 "x"]`
+once it knows that row belongs to the result. A plan that maintains
+the result needs to know what survives a retraction.
+
+| Edit | Support for `[10 "x"]` | Result |
+| --- | ---: | --- |
+| Start with both matches | 2 | Present once |
+| Remove the tag | 1 | Still present |
+| Change the owner's category to `"z"` | 0 | Absent |
+
+The [provenance semiring model](https://www.cs.ucdavis.edu/~green/papers/pods07.pdf)
+gives us a small independent test. Let `o`, `t` and `k` denote the
+owner link, tag and category facts. The two derivations give
+`o × t + o × o × k`. The second arm uses the same owner link twice.
+Assign 1 to each present fact and 0 to each absent one. The sum gives
+the support count, and a positive count means the row is present.
+
+## Decision
+
+Keep support in an [internal query plan](../../src/javelin/query/maintenance.jank).
+The plan retains the last database value, the contributions of each
+root entity, totals by output key and an immutable result. The caller
+opts into [exact changes](0063-committed-changes.md) for the lifetime
+of the plan. Ordinary reads, fact storage and the public `d/q` interface
+need no provenance fields or execution hints.
+
+Each branch produces distinct bindings for all its variables, including
+variables local to an `or-join` arm. Group them by root and add one
+unit of support for every binding that produces the same key. For a
+relation the key is the projected row. For a scalar `count` the key is
+the [distinct aggregate basis](0039-distinct-aggregation.md), including
+the variables named in `:with`. Count the keys with positive support.
+Summing their weights would overcount repeated values.
+
+## Advance to a new revision
+
+1. Check the store, schema, revision chain and starting token. Rebuild
+   from the requested snapshot if any link or exact payload is missing.
+2. For each changed fact, find every place its attribute occurs in
+   the plan. Follow the reference path backwards through indexed
+   postings in both snapshots. Removing a link can make a root
+   unreachable in the new snapshot. Adding one can make it reachable
+   for the first time.
+3. Take the union of the affected roots. With no roots there is no
+   query to run. Bind a single root as a scalar or supply several
+   through one collection input per branch, such as `[?p ...]`.
+   Replace each root's contributions with its matches at the target
+   revision. Rechecking a root once handles changes to both sides of
+   a join in one commit.
+4. Update membership for the touched keys and return the new state.
+   Replacing one derivation with another in the same interval never
+   exposes an intermediate removal. A reader holding the previous
+   result can continue using it.
+
+## Scope and costs
+
+The first plans cover local in-memory row snapshots, indexed attributes
+and positive branches connected by a tree of references. The first
+projected variable identifies the root. For a scalar count, the first
+pattern supplies the root. The planner expands at most 64 alternatives
+and preserves scalar inputs and required bindings across branches.
+It rejects unsupported shapes. Negation, recursion, ranked search and
+live delivery require separate semantics. Support says how many
+bindings remain. It cannot identify the original source of a fact or
+explain an answer to an untrusted caller.
+
+Retaining a result costs space proportional to the supported keys and
+their contributions across roots, in addition to the prior snapshot.
+One change to a popular owner can reach most of the posts. A bounded
+change window limits the history cost, while the cost of revisiting
+those posts still depends on the data.
+
+## Checks
+
+The [independent test](../../test/jank/incremental_witnesses.jank)
+enumerates all 128 subsets of seven facts. At each of the 448 possible
+single retractions and its inverse it compares the model with direct,
+prepared and maintained results. It checks the internal support map
+as well. Of the 448 retractions, 232 change the answer, 32 change only
+the support and 184 change neither. The middle group catches a bug
+that comparing visible rows alone would miss.
+
+The [plan tests](../../test/jank/query_maintenance.jank) exercise counts
+with and without `:with`, scalar inputs inside union arms and changes to
+two levels of references. They also check separate stores at the same
+revision and a revision number reused after an abort.
+
+## When to keep a result
+
+In the [maintenance experiment](../../benchmarks/query-maintenance/M52/README.md)
+with 1,024 posts, the median update to the union took 0.244 ms during
+the sequence of small edits. Repeating the prepared query took 36.487 ms.
+That sequence included edits with no effect on the answer. Rechecking
+eight or nine posts took 0.648 ms.
+
+Passing a collection of affected IDs to each branch reduced repeated
+planning work. Even so, when every post was affected, updating the
+union took 67.96 ms and a fresh query took 47.64 ms. The scalar count
+without `:with` took 24.94 ms to update and 3.38 ms to recompute.
+Rebuilding support after a gap also costs more than computing the
+answer alone. A future planner should compare the cost of following
+the affected references with a scan for each query shape before
+choosing to maintain a result.

@@ -1,0 +1,176 @@
+(ns maintenance-bench
+  "Independent positive-query reference and matched fresh/prepared/maintained clocks."
+  (:include "gc/gc.h")
+  (:require [authorization-fixture :as fixture]
+            [javelin.core :as d]
+            [javelin.query.maintenance :as maintained]
+            [javelin.store :as store]))
+
+(def schema {:post/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :post/owner {:db/valueType :db.type/ref}
+             :person/kind {:db/valueType :db.type/string}
+             :post/noise {:db/valueType :db.type/long}})
+(def labels ["x" "y" "z" "w"])
+(def forms
+  {:union '[:find ?p ?label :where [?p :post/owner ?owner]
+             (or-join [?p ?label] [?p :post/tag ?label]
+               (and [?p :post/owner ?who] [?who :person/kind ?label]))]
+   :join '[:find ?p ?label :where [?p :post/owner ?owner] [?owner :person/kind ?label]]
+   :count '[:find (count ?label) . :where [?p :post/owner ?owner] [?owner :person/kind ?label]]
+   :count-with '[:find (count ?label) . :with ?p
+                  :where [?p :post/owner ?owner] [?owner :person/kind ?label]]})
+(defn check! [expected actual phase]
+  (when-not (= expected actual)
+    (throw (ex-info "Maintained result differs from the independent model"
+                    {:phase phase :expected-count (when (coll? expected) (count expected))
+                     :actual-count (when (coll? actual) (count actual))}))))
+(defn emit! [v] (fixture/emit! v))
+(defn nanos [] (fixture/nanos))
+(defn timed [f]
+  (let [start (nanos) result (f)] [result (-' (nanos) start)]))
+(defn heap! [phase]
+  (cpp/GC_gcollect)
+  (emit! {:stage :memory :phase phase
+          :heap-in-use (-' (long (cpp/GC_get_heap_size)) (long (cpp/GC_get_free_bytes)))}))
+(defn person-count [n] (quot n 8))
+(defn owner-for [idx n] (inc (mod (quot idx 8) (person-count n))))
+(defn initial-model [n]
+  (merge
+    (into {} (map (fn [p] [p {:person/kind (nth labels (mod (dec p) (count labels)))}]))
+          (range 1 (inc (person-count n))))
+    (into {} (map (fn [i]
+                    (let [owner (owner-for i n) kind (nth labels (mod (dec owner) (count labels)))]
+                      [(+ 10000 i) {:post/owner owner :post/tag #{kind "shared"}}]))) (range n))))
+(defn initial-tx [model]
+  (vec (for [[e attrs] model [a value] attrs v (if (set? value) value [value])]
+         [:db/add e a v])))
+(defn apply-form [model [op e a v]]
+  (if (= a :post/tag)
+    (update-in model [e a] (fnil (if (= op :db/add) conj disj) #{}) v)
+    (if (= op :db/add)
+      (assoc-in model [e a] v)
+      (if (= v (get-in model [e a])) (update model e dissoc a) model))))
+(defn add-weight [support key] (update support key (fnil inc 0)))
+(defn reference [model kind]
+  ;; Enumerate independent, explicitly modeled derivations by each post. The
+  ;; two union arms add separate weights to the same projected result key.
+  (let [support (reduce-kv
+                  (fn [out post attrs]
+                    (if-let [owner (:post/owner attrs)]
+                      (let [label (get-in model [owner :person/kind])]
+                        (case kind
+                          :union (let [tagged (reduce (fn [m tag] (add-weight m [post tag])) out (:post/tag attrs))]
+                                   (if label (add-weight tagged [post label]) tagged))
+                          :join (if label (add-weight out [post label]) out)
+                          :count (if label (add-weight out [label]) out)
+                          :count-with (if label (add-weight out [label post]) out)))
+                      out)) {} model)
+        result (if (contains? #{:count :count-with} kind) (count support) (set (keys support)))]
+    {:support support :result result}))
+(defn verify! [expected fresh prepared state phase]
+  (check! (:result expected) fresh [phase :direct])
+  (check! (:result expected) prepared [phase :prepared])
+  (check! (:result expected) (:result state) [phase :maintained])
+  (check! (:support expected) (:support state) [phase :support]))
+(defn next-label [label] (if (= label "x") "y" "x"))
+(defn change-owner-kind [model owner]
+  [:db/add owner :person/kind (next-label (get-in model [owner :person/kind]))])
+(defn step [model n i]
+  (let [idx (mod (* (quot i 9) 7) n) p (+ 10000 idx)
+        owner (or (get-in model [p :post/owner]) (owner-for idx n))
+        target (inc (mod owner (person-count n)))
+        label (get-in model [owner :person/kind])]
+    (case (mod i 9)
+      0 [:support-only [[[(if (contains? (get-in model [p :post/tag]) label) :db/retract :db/add) p :post/tag label]]]]
+      1 [:category [[(change-owner-kind model owner)]]]
+      2 [:simultaneous [[[:db/add p :post/owner target] (change-owner-kind model target)]]]
+      3 [:owner-remove [[[:db/retract p :post/owner owner]]]]
+      4 [:owner-restore [[[:db/add p :post/owner (owner-for idx n)]]]]
+      5 [:repeated-fact [[[:db/add p :post/owner owner]]]]
+      6 [:net-zero [[[:db/add p :post/tag "temporary"] [:db/retract p :post/tag "temporary"]]]]
+      7 [:unrelated [[[:db/add p :post/noise i]]]]
+      8 [:gap-four [[(change-owner-kind model owner)]
+                    [[:db/add p :post/noise (+ i 10000)]]
+                    [[:db/add p :post/noise (+ i 20000)]]
+                    [[:db/add p :post/noise (+ i 30000)]]]])))
+(defn density-counts [n]
+  (let [owners (person-count n)]
+    (sort (set (filter #(<= % owners) [2 4 8 16 (quot owners 4) owners])))))
+(defn bulk-step [model n owners]
+  [(cond (= owners (person-count n)) :all-owners
+         (= owners (quot (person-count n) 4)) :quarter-owners
+         :else (keyword (str "bulk-" (* 8 owners))))
+   [(mapv #(change-owner-kind model %) (range 1 (inc owners)))]])
+(defn overflow-step [model]
+  [:overflow (into [[(change-owner-kind model 1)]]
+                   (map #(vector [:db/add 10000 :post/noise (+ 1000000 %)]) (range 32)))])
+(defn rotate-order [i]
+  (nth [[:direct :prepared :advance] [:prepared :advance :direct] [:advance :direct :prepared]] (mod i 3)))
+(defn run-step! [conn kind form prepared model state phase batches i]
+  (let [before (:revision (d/db conn))
+        [model commit-ns] (timed #(reduce (fn [m tx]
+                                          (d/transact! conn tx)
+                                          (reduce apply-form m tx)) model batches))
+        db (d/db conn)
+        expected (reference model kind)
+        probes {:direct #(d/q form db) :prepared #(d/execute-prepared prepared db [])
+                :advance #(maintained/advance state db)}
+        measurements (reduce (fn [m arm] (assoc m arm (timed (get probes arm)))) {} (rotate-order i))
+        [fresh fresh-ns] (:direct measurements)
+        [reused prepared-ns] (:prepared measurements)
+        [after advance-ns] (:advance measurements)
+        route (:mode after)
+        effect (cond (not= (:result state) (:result after)) :changed
+                     (not= (:support state) (:support after)) :support-only
+                     :else :neither)]
+    (verify! expected fresh reused after phase)
+    (check! (if (= phase :overflow) :build :incremental) route [phase :route])
+    (emit! {:stage :step :phase phase :round i :checks 5 :route route :effect effect
+            :commits (count batches) :revision-gap (-' (:revision db) before)
+            :direct-ns fresh-ns :prepared-ns prepared-ns :advance-ns advance-ns
+            :edit-and-model-ns commit-ns :revisited (:revisited after)
+            :roots (count (:by-root after)) :basis (count (:support after))
+            :support-count (reduce + 0 (vals (:support after)))})
+    [model after]))
+(defn study! [conn kind n cycles]
+  (let [model (initial-model n) form (get forms kind)]
+    (doseq [tx (partition-all 512 (initial-tx model))] (d/transact! conn (vec tx)))
+    (let [db (d/db conn) expected (reference model kind)
+          [fresh direct-ns] (timed #(d/q form db))
+          [prepared prepare-ns] (timed #(d/prepare-q db form))
+          [reused prepared-ns] (timed #(d/execute-prepared prepared db []))
+          release (store/track-changes! conn)]
+      (try
+        (heap! :before-maintenance)
+        (let [[original build-ns] (timed #(maintained/prepare db form []))]
+          (verify! expected fresh reused original :initial)
+          (emit! {:stage :startup :checks 4 :query kind :posts n
+                  :direct-ns direct-ns :prepare-ns prepare-ns :prepared-ns prepared-ns
+                  :build-ns build-ns :revisited (:revisited original)
+                  :roots (count (:by-root original)) :basis (count (:support original))
+                  :support-count (reduce + 0 (vals (:support original)))})
+          (heap! :maintained)
+          (let [[model final]
+                (loop [i 0 model model current original]
+                  (if (= i (* 9 cycles)) [model current]
+                    (let [[phase batches] (step model n i)
+                          [next-model next-state] (run-step! conn kind form prepared model current phase batches i)]
+                      (recur (inc i) next-model next-state))))
+                densities (density-counts n)
+                [model final] (reduce (fn [[m current] [i owners]]
+                                        (let [[phase batches] (bulk-step m n owners)]
+                                          (run-step! conn kind form prepared m current phase batches (+ i (* 9 cycles)))))
+                                      [model final] (map-indexed vector densities))
+                [phase batches] (overflow-step model)
+                [model final] (run-step! conn kind form prepared model final phase batches (+ (count densities) (* 9 cycles)))]
+            (check! (:result expected) (:result original) :retained-result)
+            (check! (:support expected) (:support original) :retained-support)
+            (check! (:result expected) (d/execute-prepared prepared db []) :retained-prepared)
+            (emit! {:stage :retained :checks 3 :initial-roots (count (:by-root original))
+                    :final-roots (count (:by-root final))})
+            (heap! :after-trace)
+            (emit! {:stage :done :query kind :posts n :cycles cycles})))
+        (finally (release))))))
+(defn -main [kind n cycles]
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (study! conn (keyword kind) (parse-long n) (parse-long cycles))))

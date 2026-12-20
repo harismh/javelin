@@ -12,6 +12,7 @@ cost separately.
 - [Capacity and disk traffic](#capacity-and-disk-traffic) covers large synthetic joins and DuckDB.
 - [Record access and writes](#record-access-and-writes) covers YCSB, contention and durability.
 - [Authorized reads](#authorized-reads) compares access policies and the cost of maintaining visible facts.
+- [Query maintenance](#query-maintenance) compares updating a result with rerunning the query.
 - [Analytics and graphs](#analytics-and-graphs) covers join counts, updates, graph traversals and disk spilling.
 - [Catalog search](#catalog-search) covers ingestion, text, documents, vector recall and reopening.
 - [Recovery and replication](#recovery-and-replication) covers backups, replay lag and compaction.
@@ -161,6 +162,15 @@ also measures waiting time from each write's scheduled arrival.
 
 ## Authorized reads
 
+The [M51 refresh study](authorization/M51/README.md) checks a live
+reader after 1 to 33 commits. With two distinct entities edited over
+32 commits, catching up took **1.54 ms** at the median. Rebuilding the
+2,560 visible entities took **96.75 ms** on the previous build. At 33
+commits the history had expired and both builds took about 95 ms.
+Keeping the history reduced plain write throughput by 8.4% in a
+separate single-writer test. The [write measurements](authorization/M51/README.md#write-overhead-and-retained-history)
+also cover an idle reader and optional tracking of exact changes.
+
 The [M49 study](authorization/M49/README.md) measures how much work
 two [live readers](../examples/jank/README.md#authorized-reads) can
 share on one connection. Both builds read the same 46,360 source facts.
@@ -201,6 +211,22 @@ more than 30 ms. The median was 13.8 ms. On a separate database
 containing only those 320 visible entities, the median was 16.4 ms
 and the slowest pass took 18.7 ms. The protected process kept the
 whole source store open. The cause of the periodic pauses is unknown.
+
+## Query maintenance
+
+The [M52 study](query-maintenance/M52/README.md) compares a fresh
+`d/q`, a reusable prepared query and an internal plan that retains
+the current answer and the number of ways to derive each key.
+It tests an overlapping union, a join and counts with and without
+`:with`. All three paths read the same snapshot after each edit.
+The timings separate initial construction from subsequent reads.
+
+With 1,024 posts, maintaining the union took **0.244 ms** at the
+median over a sequence of small edits, including some with no effect.
+Repeating the prepared query took **36.487 ms**. When a single commit
+affected all 1,024 posts, updating the union took **67.96 ms** and a
+fresh query took **47.64 ms**. The number of posts reachable from a
+changed fact matters more here than the number of commits.
 
 ## Analytics and graphs
 

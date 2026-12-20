@@ -64,6 +64,8 @@ def affected(paths, root=ROOT):
             if not module.startswith("javelin."):
                 return set(BY_NAME)
             source_changes.add(module)
+        elif path == "test/reference/compiler-plans/scenarios.edn":
+            selected.update({"compiler_scenarios", "incremental_witnesses"})
         elif path.startswith("test/reference/compiler-plans/"):
             selected.add("compiler_plans")
         elif path.startswith("test/reference/compiler-scenarios/"):

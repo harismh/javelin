@@ -1,0 +1,146 @@
+(ns revision-gap-bench
+  "Matched committed revision gaps and write costs on independent M49 stores."
+  (:include "gc/gc.h")
+  (:require [authorization-fixture :as fixture]
+            [history-adapter :as history]
+            [javelin.core :as d]
+            [javelin.store :as store]))
+
+(defn emit! [v] (fixture/emit! v))
+(defn check! [a b label] (fixture/check! a b {:phase label}))
+(defn facts [db] (into #{} (map (juxt :e :a :v)) (d/datoms db :eav)))
+(def point '[:find ?v . :in $ ?e :where [?e :item/amount ?v]])
+(def owner '[:find ?p . :in $ ?e :where [?e :item/owner ?p]])
+(defn revision [conn] (:revision (d/db conn)))
+(defn read-wide [conn] (d/filter conn {:principal [:user/id "wide"]}))
+(defn selection [live] @(get @((:javelin.auth/access (meta live))) :selection))
+(defn diagnostic [conn live parent]
+  (let [entry (selection live) source (d/db conn)]
+    {:mode (:mode entry) :reprojected (:reprojected entry)
+     :grant-changed (count (get-in entry [:grants :changed]))
+     :summary-rows (some-> (store/changed-rows source parent) count)
+     :history (history/status source parent)}))
+(defn memory! [phase]
+  (cpp/GC_gcollect)
+  (emit! {:stage :memory :phase phase
+          :heap-in-use (-' (long (cpp/GC_get_heap_size)) (long (cpp/GC_get_free_bytes)))}))
+(defn physical [conn]
+  (let [db (d/db conn)]
+    {:facts (facts db) :point (d/q point db 1025) :owner (d/q owner db 1025)}))
+(defn verify! [live expected prepared prepared-owner actual label]
+  (check! (:point expected) actual label)
+  (check! (:point expected) (d/execute-prepared prepared live [1025]) label)
+  (check! (:owner expected) (d/execute-prepared prepared-owner [1025]) label)
+  (check! (count (:facts expected)) (d/count-datoms live nil nil nil) label)
+  (check! (:facts expected) (facts live) label))
+(defn probe! [conn live prepared prepared-owner expected parent phase round gap]
+  (let [start (fixture/nanos)
+        actual (d/q point live 1025)
+        elapsed (-' (fixture/nanos) start)
+        diag (diagnostic conn live parent)]
+    (check! gap (-' (revision conn) parent) :revision-distance)
+    (verify! live expected prepared prepared-owner actual phase)
+    (emit! (merge {:stage :refresh :phase phase :round round :gap gap :elapsed-ns elapsed
+                   :parent parent :revision (revision conn) :checks 6} diag))))
+(defn hidden! [conn hidden]
+  (d/transact! conn [[:db/add 1027 :item/amount (-' -1000000 (swap! hidden inc))]]))
+(defn gap! [conn gap visible hidden]
+  ;; The first commit changes a visible fact. A consumer that checks only the
+  ;; last summary will miss it when the last commit changes a hidden entity.
+  (d/transact! conn [[:db/add 1025 :item/amount visible]])
+  (dotimes [i (dec gap)] (hidden! conn hidden)))
+(defn fresh! [conn expected]
+  (let [fresh (read-wide conn)
+        start (fixture/nanos)
+        answer (d/q point fresh 1025)
+        elapsed (-' (fixture/nanos) start)]
+    (check! (:point expected) answer :fresh)
+    (check! (:facts expected) (facts fresh) :fresh)
+    (emit! {:stage :fresh :elapsed-ns elapsed :checks 2 :mode (:mode (selection fresh))})
+    (d/close fresh)))
+(defn gap-study! [conn physical-dir rounds beyond]
+  (d/with-conn [initial-ref (d/get-conn (str physical-dir "/initial-wide"))]
+    (d/with-conn [edited-ref (d/get-conn (str physical-dir "/edited-wide"))]
+      (d/with-conn [moved-ref (d/get-conn (str physical-dir "/moved-wide"))]
+        (let [initial (physical initial-ref) edited (physical edited-ref) moved (physical moved-ref)
+              live (read-wide conn)
+              pinned (d/filter (d/db conn)
+                        (fn [db {:keys [e a v]}]
+                          (let [visible? (fn [eid] (let [g (:access/group (d/entity db eid))]
+                                                     (and g (<= 1 g 128))))]
+                            (and (visible? e) (contains? #{:access/group :tenant/key :person/key :person/weight
+                                                          :person/private :item/key :item/amount :item/private
+                                                          :item/owner :item/reviewer :item/tag} a)
+                                 (or (not (contains? #{:item/owner :item/reviewer} a)) (visible? v))))))
+              prepared (d/prepare-q live point) prepared-owner (d/prepare-q live owner)
+              hidden (atom 0) state (atom false) gaps [1 2 4 8 32 beyond]]
+          (verify! live initial prepared prepared-owner (d/q point live 1025) :initial)
+          (check! (:facts initial) (facts pinned) :pinned-initial)
+          (memory! :live-initial)
+          (dotimes [r rounds]
+            (doseq [gap (if (even? r) gaps (reverse gaps))]
+              (let [parent (revision conn)
+                    edited? (swap! state not) expected (if edited? edited initial)]
+                (gap! conn gap (:point expected) hidden)
+                (probe! conn live prepared prepared-owner expected parent :gap r gap))))
+          ;; Inbound owner/reviewer edges into a newly hidden person disappear.
+          (let [parent (revision conn)]
+            (d/transact! conn [[:db/add 1025 :item/amount (:point edited)]
+                              [:db/add 1 :access/group 129]])
+            (hidden! conn hidden)
+            (probe! conn live prepared prepared-owner moved parent :incoming rounds 2)
+            (fresh! conn moved))
+          (let [parent (revision conn) user (d/entid (d/db conn) [:user/id "wide"])
+                empty {:point nil :owner nil :facts #{}}]
+            (d/transact! conn [[:db/retract user :user/mode "standard"]])
+            (hidden! conn hidden)
+            (probe! conn live prepared prepared-owner empty parent :revoked rounds 2)
+            (fresh! conn empty))
+          (check! (:facts initial) (facts pinned) :pinned-retained)
+          (emit! {:stage :pinned :checks 2})
+          (memory! :live-final)
+          (d/close live)
+          (emit! {:stage :done :mode :gaps}))))))
+(defn write-study! [conn mode n]
+  (let [live (when (= mode "live") (read-wide conn))
+        _ (when live (d/q point live 1025))
+        release (when (= mode "exact") (history/track! conn))
+        edit (fn [i] [[:db/add 1025 :item/amount (+ 1000000 i)]])]
+    (dotimes [i 64] (d/transact! conn (edit i)))
+    (memory! :warm)
+    (let [start-rev (revision conn) start (fixture/nanos)
+          samples (mapv (fn [i] (let [t (fixture/nanos)]
+                                (d/transact! conn (edit (+ i 64)))
+                                (-' (fixture/nanos) t))) (range n))
+          elapsed (-' (fixture/nanos) start)
+          source (d/db conn)
+          status (history/status source (-' (:revision source) 32))]
+      (check! (+' start-rev n) (:revision source) :write-revisions)
+      (check! (+ 1000000 63 n) (d/q point source 1025) :write-value)
+      (emit! {:stage :write :mode mode :n n :elapsed-ns elapsed :samples-ns samples
+              :history status :history-33 (history/status source (-' (:revision source) 33))})
+      (memory! :final)
+      (when release
+        (let [parent (-' (:revision source) 32)
+              exact (history/exact source parent)
+              expected (mapv (fn [i] #{{:e 1025 :a :item/amount :v (+ 1000000 i) :added true}
+                                        {:e 1025 :a :item/amount :v (+ 999999 i) :added false}})
+                             (range (+ 64 n -32) (+ 64 n)))]
+          (check! parent (:parent exact) :exact-parent)
+          (check! (:revision source) (:revision exact) :exact-target)
+          (check! 64 (count (:changes exact)) :exact-count)
+          (check! expected (mapv set (partition 2 (:changes exact))) :exact-payload)
+          (check! nil (history/exact source (dec parent)) :exact-overflow)
+          (release)
+          (check! nil (history/exact source parent) :exact-released)
+          (let [released (history/status source parent)]
+            (check! 0 (:bytes released) :exact-bytes-released)
+            (emit! {:stage :exact-checked :checks 7 :released released})))
+        (memory! :after-release))
+      (when live (d/close live))
+      (emit! {:stage :done :mode :writes}))))
+(defn -main [mode store path count-text & [beyond-text]]
+  (d/with-conn [conn (d/get-conn store)]
+    (case mode
+      "gaps" (gap-study! conn path (parse-long count-text) (parse-long beyond-text))
+      "writes" (write-study! conn path (parse-long count-text)))))

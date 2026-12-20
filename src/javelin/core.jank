@@ -231,7 +231,8 @@
                                             (get (:identity-index database) principal)
                                             (when (contains? (:entities database) principal) principal))))
             (auth-denied!))
-          (let [prior @selection]
+          (let [prior (let [p @selection]
+                        (when (and p (identical? (:source-id p) (store/source-id database))) p))]
             (if (and prior (= (:source-revision prior) (:revision database))
                      (= (:source-schema prior) (:schema database))
                      (= (get-in prior [:grants :policies]) (:policies database)))

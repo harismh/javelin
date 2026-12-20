@@ -1,0 +1,5 @@
+(ns history-adapter
+  (:require [javelin.store :as store]))
+(defn track! [conn] (store/track-changes! conn))
+(defn status [database parent] (store/change-status database parent))
+(defn exact [database parent] (store/committed-changes database parent))

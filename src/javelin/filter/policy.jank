@@ -198,7 +198,7 @@
 
 (defn refresh
   "Refresh raw grants and reference-pruned rows. ids and attrs must describe
-   the complete immediately preceding transaction, or be nil."
+   all intervening committed transactions, or be nil when coverage is unavailable."
   [db principal prior ids attrs resolved]
   (let [deps (when (and prior (some? ids) (some? attrs)) (dependencies (:policies db)))
         incremental? (and prior (some? ids) (some? attrs) (some? deps)

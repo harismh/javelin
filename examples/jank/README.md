@@ -180,6 +180,13 @@ Javelin can verify that their permissions match. Each reader still
 needs its own handle and prepared queries. See the [design record](../../doc/adr/0060-filtered-databases.md)
 for policy syntax, supported sources and limits.
 
+If several transactions commit between reads, Javelin can [refresh
+affected rows together](../../doc/adr/0063-committed-changes.md).
+The store remembers at most 32 revisions. A large edit can shorten
+that window. When the history is incomplete or a policy change can
+affect other rows, the reader rebuilds its selection at the requested
+revision. A fixed snapshot keeps its original facts in either case.
+
 #### Tenant access
 
 For a store per tenant, authenticate the user and check their membership

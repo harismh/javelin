@@ -138,7 +138,7 @@
     (d/transact! conn [[:db/add 1 :price 1]])
     (d/transact! conn [[:db/add 2 :price 2]])
     (assert (= #{[1 1] [2 2]} (plan [])))
-    (assert (= :build (:mode (auth/diagnostics bound))))
+    (assert (= :incremental (:mode (auth/diagnostics bound))))
 
     (d/transact! conn (mapv (fn [i] {:db/id (+ 4 i) :shops [4] :price 0}) (range 4100)))
     (assert (= #{[1 1] [2 2]} (plan [])))

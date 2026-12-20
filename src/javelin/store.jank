@@ -469,6 +469,8 @@
                       {:snapshot (materialize txn h) :refresh :full})
                   :id (lmdb/snapshot-id txn) :position position)))))))
 
+(declare attach-changes empty-history)
+
 (defn- new-store [path schema opts storage replica?]
   (let [kv (:kv-opts opts {})
         existing? (and path (not (contains? kv :mapsize))
@@ -491,7 +493,11 @@
                              (fn [txn]
                                {:id nil :snapshot (open-snapshot txn (initialize! txn schema opts)
                                                                 storage store-id)}))))))
+            state (atom (assoc (empty-history) :trackers 0 :pending (atom (empty-history))))
+            _ (swap! published update :snapshot attach-changes state)
+            _ (swap! state assoc :head-token (::change-token (meta (:snapshot @published))))
             store {:path path :handle active :members (atom []) :published published :storage storage
+                   :change-state state
                    :store-id store-id
                    :scopes (atom 0) :writing (atom false) :vector-builder (atom nil)
                    :batch (when (and (not replica?) (get-in active [:journal :opts :wal?]))
@@ -502,20 +508,132 @@
       (finally (when-not @ready (lmdb/close-env handle))))))
 
 (defn- view [conn data]
-  (with-meta data (assoc (select-keys (meta data) [::changed-rows]) ::conn conn)))
+  (with-meta data (assoc (select-keys (meta data) [::change-state ::change-token]) ::conn conn)))
 
-(defn changed-rows
-  "Return a bounded set of changed entity IDs for the immediate predecessor.
-   Refreshes and large transactions may have no change hint."
-  [database parent-revision]
-  (let [{:keys [parent revision ids]} (::changed-rows (meta database))]
-    (when (and (= parent parent-revision) (= revision (:revision database))) ids)))
+(def ^:private history-revisions 32)
+(def ^:private history-ids 16384)
+(def ^:private exact-count 8192)
+(def ^:private exact-bytes 1048576)
+(declare db)
 
-(defn changed-attributes
-  "Attributes touched by the immediately preceding transaction, when known."
-  [database parent-revision]
-  (let [{:keys [parent revision attributes]} (::changed-rows (meta database))]
-    (when (and (= parent parent-revision) (= revision (:revision database))) attributes)))
+(defn ^:no-doc source-id [database] (::change-state (meta database)))
+
+(defn- attach-changes [data state]
+  (with-meta data {::change-state state ::change-token (random-uuid)}))
+
+(defn- empty-history []
+  {:entries {} :first nil :last nil :exact-first nil :id-count 0 :exact-count 0 :byte-count 0})
+
+(defn- entry-cost [h e sign]
+  (-> h
+      (update :id-count + (* sign (count (:ids e))))
+      (update :exact-count + (* sign (count (:changes e))))
+      (update :byte-count + (* sign (or (:bytes e) 0)))))
+
+(defn- drop-first [h]
+  (let [r (:first h) e (get-in h [:entries r])]
+    (-> (entry-cost h e -1)
+        (update :entries dissoc r)
+        (cond-> (and (:exact-first h) (<= (:exact-first h) r))
+          (assoc :exact-first (inc r)))
+        (update :first inc))))
+
+(defn- append-entry [h e]
+  (let [r (:revision e)
+        h (if (and (:last h) (not= (:parent e) (:last h))) (merge h (empty-history)) h)
+        h (-> (entry-cost h e 1)
+              (assoc-in [:entries r] e)
+              (assoc :last r)
+              (cond-> (nil? (:first h)) (assoc :first r))
+              (cond-> (and (some? (:changes e)) (nil? (:exact-first h))) (assoc :exact-first r)))
+        h (loop [h h]
+            (if (and (:first h)
+                     (or (>= (- r (:first h)) history-revisions)
+                         (> (:id-count h) history-ids)))
+              (recur (drop-first h)) h))]
+    (loop [h h]
+      (if (or (> (:exact-count h) exact-count) (> (:byte-count h) exact-bytes))
+        (let [r (:exact-first h)
+              old (get-in h [:entries r])
+              h (if (some? (:changes old))
+                  (-> (entry-cost h (dissoc old :ids) -1)
+                      (update-in [:entries r] dissoc :changes :bytes))
+                  h)]
+          (recur (assoc h :exact-first (inc r))))
+        h))))
+
+(defn- commit-history [state pending token]
+  (swap! state
+    (fn [s]
+      (let [entries (:entries pending)
+            s (reduce (fn [h r]
+                        (let [e (get entries r)
+                              e (if (zero? (:trackers s)) (dissoc e :changes :bytes) e)]
+                          (append-entry h e)))
+                      s (range (:first pending) (inc (:last pending))))]
+        (assoc s :head-token token)))))
+
+(defn- stage-change! [state entry]
+  (swap! (:pending @state) append-entry entry))
+
+(defn- with-staging [store f]
+  (let [pending (:pending @(:change-state store))]
+    (reset! pending (empty-history))
+    (try (f) (finally (reset! pending (empty-history))))))
+
+(defn- covered [database parent]
+  (let [state (::change-state (meta database))
+        {:keys [entries]} (when state @state)
+        revision (:revision database)
+        token (::change-token (meta database))]
+    (when (and state token (integer? parent) (<= 0 parent revision)
+               (<= (- revision parent) history-revisions))
+      (loop [r revision t token out ()]
+        (if (= r parent)
+          (when (or (seq out) (= token (:head-token @state))
+                    (= token (:token (get entries revision)))) (vec out))
+          (let [entry (get entries r)]
+            (when (and entry (= t (:token entry)) (= (dec r) (:parent entry))
+                       (some? (:ids entry)))
+              (recur (dec r) (:parent-token entry) (conj out entry)))))))))
+
+(defn changed-rows [database parent-revision]
+  (when-let [entries (covered database parent-revision)]
+    (reduce into #{} (map :ids entries))))
+
+(defn changed-attributes [database parent-revision]
+  (when-let [entries (covered database parent-revision)]
+    (reduce into #{} (map :attributes entries))))
+
+(defn ^:no-doc committed-changes [database parent-revision]
+  (when-let [entries (covered database parent-revision)]
+    (when (every? #(some? (:changes %)) entries)
+      {:store-id (::change-state (meta database)) :schema (:schema database)
+       :parent parent-revision :revision (:revision database)
+       :entries entries :changes (vec (mapcat :changes entries))})))
+
+(defn ^:no-doc track-changes! [conn]
+  (let [state (::change-state (meta (db conn)))
+        released (atom false)]
+    (when-not state (throw (ex-info "Change tracking unavailable" {})))
+    (swap! state update :trackers inc)
+    (fn []
+      (when (compare-and-set! released false true)
+        (swap! state (fn [s]
+                       (let [s (update s :trackers dec)]
+                         (if (zero? (:trackers s))
+                           (-> s (update :entries #(into {} (map (fn [[r e]] [r (dissoc e :changes :bytes)]) %)))
+                               (assoc :exact-count 0 :byte-count 0 :exact-first nil))
+                           s))))))))
+
+(defn ^:no-doc change-status [database parent]
+  (when-let [state (::change-state (meta database))]
+    (let [s @state]
+      {:revisions (count (:entries s))
+       :ids (:id-count s)
+       :bytes (:byte-count s)
+       :covered? (some? (covered database parent))
+       :exact? (some? (committed-changes database parent))})))
 
 (defn policy-cache [conn] (::policy-cache (meta conn)))
 
@@ -557,7 +675,17 @@
   ;; Writers and refreshes serialize here, but a committed-ID probe can
   ;; run concurrently. Publish the immutable root last so a reader that
   ;; sees its ID will also see the matching view on every connection.
-  (let [prior (:snapshot @(:published store))]
+  (let [prior (:snapshot @(:published store))
+        state (:change-state store)
+        pending (:pending @state)]
+    (when (and (:last @pending)
+               (= (:token (get-in @pending [:entries (:last @pending)])) (::change-token (meta data))))
+      (commit-history state @pending (::change-token (meta data))))
+    (reset! pending (empty-history))
+    (when (and (not (identical? prior data))
+               (not= (:revision prior) (:revision data))
+               (not= (::change-token (meta data)) (:head-token @state)))
+      (swap! state assoc :head-token (::change-token (meta data))))
     (when-not (identical? data prior)
       (doseq [c @(:members store)] (reset! c (view c data))))
     ;; An empty write can leave its candidate ID unused. A nil ID forces
@@ -573,7 +701,8 @@
     (if (and (= (:revision h) (:revision cached))
              (= (:search-generation h) (:search-generation cached))
              (= (:remote-history h) (:remote-history cached)))
-      cached (open-snapshot txn h (:storage store) (:store-id store)))))
+      cached (attach-changes (open-snapshot txn h (:storage store) (:store-id store))
+                             (:change-state store)))))
 
 (defn- write-current
   "Use the published root when the active write transaction directly follows
@@ -759,7 +888,7 @@
     (lmdb/locked (:handle (group conn))
       (fn []
         (when-not (closed? conn)
-          (let [{:keys [writing scopes members handle path published]} (live conn)]
+          (let [{:keys [writing scopes members handle path published] :as store} (live conn)]
             (when (or @writing (pos? @scopes))
               (throw (ex-info "Cannot close a store during an active scope" {})))
             (or @(::tail (meta conn))
@@ -769,6 +898,7 @@
                   (reset! conn nil)
                   (swap! members #(filterv (fn [c] (not (identical? c conn))) %))
                   (when (empty? @members)
+                    (swap! (:change-state store) merge (empty-history) {:head-token nil})
                     ;; A following prepared plan may keep this closed connection
                     ;; alive. Retained reports own their roots independently.
                     (when-let [root (:row-root (:snapshot @published))] (generation/retire! root))
@@ -967,18 +1097,33 @@
                   (assoc after :row-root (generation/overlay root revision rows)
                                :ordered-ave (row-index/overlay (:ordered-ave before) schema updates)))
                 (assoc after :entities entities))
-        ;; Retain only bounded IDs, never a previous snapshot.
-        after (with-meta after (when (<= (count changed) 4096)
-                                 {::changed-rows (cond-> {:parent (:revision before)
-                                                         :revision revision :ids changed}
-                                                  (seq (:policies before))
-                                                  (assoc :attributes (into #{} (map :a) updates)))}))]
-    (assoc result :updates updates
+        state (::change-state (meta before))
+        token (random-uuid)
+        ids (when (and (= schema (:schema before)) (<= (count changed) 4096))
+              (into #{} (map :e) updates))
+        exact (when (and state (pos? (:trackers @state)) (some? ids)
+                         (<= (count updates) exact-count))
+                (vec (vals (reduce (fn [m {:keys [e a v] :as d}]
+                                     (let [k [e a v]]
+                                       (if (contains? m k) (dissoc m k)
+                                         (assoc m k (select-keys d [:e :a :v :added])))))
+                                   {} updates))))
+        bytes (when (some? exact)
+                (reduce (fn [n d]
+                          (if (> n exact-bytes) (reduced n)
+                            (+ n (* 4 (count (edn/encode d)))))) 0 exact))
+        entry {:parent (:revision before) :revision revision :token token
+               :parent-token (::change-token (meta before)) :ids ids
+               :attributes (when (some? ids) (into #{} (map :a) updates))}
+        entry (if (and (some? exact) (<= bytes exact-bytes))
+                (assoc entry :changes exact :bytes bytes) entry)
+        after (with-meta after {::change-state state ::change-token token})]
+    (assoc result :updates updates :change-entry entry
            :after (if (:search-indexes before) (search/advance before after updates) after))))
 
 (defn db-with [database forms]
   (check-view database)
-  (check-vector-backlog! (:after (changes database forms -1))))
+  (with-meta (check-vector-backlog! (:after (changes database forms -1))) nil))
 
 (defn- persist-result! [txn before {:keys [after entities changed updates] :as result}]
   (let [;; An imported base has no complete on-disk AVE, so ave-range always
@@ -1001,6 +1146,8 @@
           ;; entity (or tombstone) suffices for reopen and the scan fallback.
           (lmdb/store! txn (str "e/" e)
                        (when (or (:transactional-base before) attrs) (edn/encode (or attrs {})))))))
+    (when-let [state (::change-state (meta before))]
+      (stage-change! state (:change-entry result)))
     (assoc result :after (if (:search-generation before)
                            (search-generation/advance! txn before after updates)
                            after))))
@@ -1026,14 +1173,17 @@
     (fn []
       (let [{:keys [handle writing] :as store} (live conn)]
         (when @writing (throw (ex-info "Use the transaction-bound connection for writes" {})))
-        (let [[value after id] (wal/transact-growing handle
+        (with-staging store
+          (fn []
+           (let [[value after id] (wal/transact-growing handle
                                   (fn [txn]
-                                    (let [before (write-current store txn)
+                                    (let [_ (reset! (:pending @(:change-state store)) (empty-history))
+                                          before (write-current store txn)
                                           [value after] (f txn before)]
                                       [value after (when (not= (:revision before) (:revision after))
                                                      (lmdb/snapshot-id txn))])))]
           (when-not (::vector-refusal value) (publish! store after id))
-          value)))))
+             value)))))))
 
 (defn persist-search-indexes! [conn]
   (when (or (writer conn) (not (:path (writable (live conn)))))
@@ -1187,15 +1337,18 @@
 (defn- commit-requests! [{:keys [handle members writing] :as store} requests]
   (lmdb/locked handle
     (fn []
-      (let [batch (when (and (seq @members) (not @writing))
+      (with-staging store
+        (fn []
+         (let [batch (when (and (seq @members) (not @writing))
                     (wal/transact-growing handle
                       (fn [txn]
-                        (let [before (write-current store txn)]
+                        (let [_ (reset! (:pending @(:change-state store)) (empty-history))
+                              before (write-current store txn)]
                           (when (batchable-snapshot? before)
                             (apply-batch! txn before requests))))))]
         (if-let [[after id outcomes] batch]
           (do (when after (publish! store after id)) outcomes)
-          (mapv #(async-writer/attempt (fn [] (single-request %))) requests))))))
+          (mapv #(async-writer/attempt (fn [] (single-request %))) requests))))))))
 
 (defn- transact-operation! [conn forms with-report?]
   (let [value
@@ -1232,12 +1385,15 @@
         (let [{:keys [writing handle] :as store} (live conn)]
           (when @writing (throw (ex-info "Use the write connection for nested work" {})))
           (reset! writing true)
-          (try
+          (with-staging store
+           (fn []
+            (try
             ;; A user callback can have side effects. Never replay it on map growth.
             (let [[value after id]
                   (wal/transact handle
                     (fn [txn]
-                      (let [closed (atom false) aborted (atom false)
+                      (let [_ (reset! (:pending @(:change-state store)) (empty-history))
+                            closed (atom false) aborted (atom false)
                             before (write-current store txn)
                             tx (atom before
                                  :meta {::store store ::closed closed
@@ -1252,7 +1408,7 @@
               value)
             (catch cpp/jank.runtime.object_ref error
               (if (contains? (ex-data error) ::abort) (::abort (ex-data error)) (throw error)))
-            (finally (reset! writing false))))))))
+            (finally (reset! writing false))))))))))
 
 (defn- stage-columns!
   "Stage a disjoint group and construct its next header. The caller validates

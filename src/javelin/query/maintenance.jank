@@ -1,0 +1,199 @@
+(ns javelin.query.maintenance
+  "Internal maintenance for positive, connected local queries."
+  (:require [clojure.set :as set]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.store :as store]))
+
+(defn- unsupported [reason]
+  (throw (ex-info "Unsupported maintained query" {:maintenance/reason reason})))
+
+(defn- substitute [form replacements]
+  (cond
+    (vector? form) (mapv #(substitute % replacements) form)
+    (seq? form) (apply list (map #(substitute % replacements) form))
+    :else (get replacements form form)))
+
+(declare expand-body)
+
+(defn- expand-clause [clause globals]
+  (cond
+    (vector? clause)
+    (if (and (= 3 (count clause)) (keyword? (second clause))
+             (or (expr/variable? (first clause)) (integer? (first clause)))
+             (not (seq? (nth clause 2))))
+      [[clause]]
+      (unsupported [:pattern clause]))
+
+    (and (seq? clause) (= 'or-join (first clause)) (vector? (second clause)))
+    (let [exposed (set/union (expr/variables (second clause)) globals)]
+      (mapcat (fn [arm]
+                (let [locals (set/difference (expr/variables arm) exposed)
+                      replacements (into {} (map (fn [v] [v (symbol (str "?" (name (gensym "local"))))])) locals)
+                      arm (substitute arm replacements)]
+                  (if (and (seq? arm) (= 'and (first arm)))
+                    (expand-body (rest arm) globals)
+                    (expand-clause arm globals))))
+              (drop 2 clause)))
+    :else (unsupported :clause)))
+
+(defn- expand-body [body globals]
+  (reduce (fn [branches clause]
+            (let [arms (expand-clause clause globals)]
+              (when (> (* (count branches) (count arms)) 64) (unsupported :branches))
+              (vec (for [branch branches arm arms] (into branch arm)))))
+          [[]] body))
+
+(defn- paths [db root patterns]
+  (let [entities (set (map first patterns))
+        edges (distinct (for [[e a v] patterns
+                              :when (and (expr/variable? v) (contains? entities v)
+                                         (= :db.type/ref (get-in db [:schema a :db/valueType])))]
+                          [e a v]))]
+    (when (or (not (every? expr/variable? entities))
+              (not (every? #(and (contains? (:schema db) %)
+                                 (not (get-in db [:schema % :db/noindex])))
+                           (map second patterns))))
+      (unsupported :schema))
+    (loop [known {root []} remaining (vec edges)]
+      (if (empty? remaining)
+        (do (when-not (every? #(contains? known %) entities) (unsupported :disconnected))
+            known)
+        (let [ready (filterv #(contains? known (first %)) remaining)]
+          (when (empty? ready) (unsupported :disconnected))
+          (let [next (reduce (fn [m [e a v]]
+                               (when (contains? m v) (unsupported :cycle))
+                               (assoc m v (conj (get m e) a))) known ready)]
+            (recur next (filterv #(not (contains? (set ready) %)) remaining))))))))
+
+(defn- branch-plan [db root patterns bindings]
+  (when-not (some #(= root (first %)) patterns) (unsupported :root))
+  (let [paths (paths db root patterns)
+        vars (vec (sort (expr/variables patterns)))]
+    {:paths paths :patterns patterns :vars vars :root-slot (get (zipmap vars (range)) root)
+     :all-form {:find vars :in (vec bindings) :where patterns}
+     :many-form {:find vars :in (conj (vec bindings) [root '...]) :where patterns}
+     :form {:find vars :in (conj (vec bindings) root)
+            :where patterns}}))
+
+(defn- basis-key [row vars basis]
+  (let [slots (zipmap vars row)]
+    (mapv slots basis)))
+
+(defn- root-support [plan db inputs root]
+  (reduce (fn [out {:keys [form vars]}]
+            (reduce (fn [m row]
+                      (update m (basis-key row vars (:basis plan)) (fnil inc 0)))
+                    out
+                    (apply query/q form (concat [db] inputs [root]))))
+          {} (:branches plan)))
+
+(defn- merge-support [total part sign]
+  (reduce-kv (fn [m k n]
+               (let [v (+ (get m k 0) (* sign n))]
+                 (if (pos? v) (assoc m k v) (dissoc m k))))
+             total part))
+
+(defn- result [plan support]
+  (if (:count? plan) (count support) (set (keys support))))
+
+(defn- source-token [db] (:javelin.store/change-token (meta db)))
+
+(defn- group-roots [plan db form-key inputs]
+  (reduce
+                  (fn [out {:keys [all-form vars root-slot]}]
+                    (reduce (fn [out row]
+                              (let [root (nth row root-slot)
+                                    k (basis-key row vars (:basis plan))]
+                                (update-in out [root k] (fnil inc 0))))
+                            out (apply query/q all-form (cons db inputs))))
+                  {} (map (fn [branch] (assoc branch :all-form (get branch form-key))) (:branches plan))))
+
+(defn- rebuild [plan db]
+  (let [by-root (group-roots plan db :all-form (:inputs plan))
+        support (reduce #(merge-support %1 %2 1) {} (vals by-root))]
+    {:plan plan :db db :by-root by-root :support support
+     :result (result plan support) :mode :build :revisited (count by-root)}))
+
+(defn prepare
+  "Prepare a positive connected query. Inputs contains values after the database.
+   The caller owns a track-changes! lease for the lifetime of incremental use."
+  [db form inputs]
+  (when-not (and (map? (:entities db)) (nil? (:scan db)) (nil? (:row-root db)))
+    (unsupported :source))
+  (let [{:keys [find where in with] :as q} (query/sections form)
+        bindings (or in '[$])
+        count? (and (= 2 (count find)) (= '. (second find))
+                    (seq? (first find)) (= 'count (ffirst find))
+                    (= 2 (count (first find))))
+        basis (if count? (vec (distinct (concat [(second (first find))] with))) (vec find))
+        root (if count? (ffirst where) (first find))]
+    (when-not (and (every? #{:find :where :in :with} (keys q))
+                   (= '$ (first bindings)) (= (count (rest bindings)) (count inputs))
+                   (every? expr/variable? (rest bindings))
+                   (every? expr/variable? basis) (expr/variable? root)
+                   (not (contains? (set (rest bindings)) root))
+                   (or count? (and (seq find) (empty? with))))
+      (unsupported :shape))
+    ;; Validate original scoping before expanding alternatives.
+    (query/prepare form (cons db inputs))
+    (let [branches (expand-body where (set (rest bindings)))
+          plans (mapv #(branch-plan db root % bindings) branches)
+          _ (when-not (every? (fn [b] (set/subset? (set basis) (set (:vars b)))) plans)
+              (unsupported :projection))
+          plan {:root root :basis basis :count? count? :inputs (vec inputs)
+                :branches plans :form form}]
+      (rebuild plan db))))
+
+(defn- reverse-roots [db path eid]
+  (reduce (fn [ids a]
+            (reduce (fn [out target] (into out (get-in db [:ave a target] #{}))) #{} ids))
+          #{eid} (reverse path)))
+
+(defn- affected-roots [plan old db changes]
+  (reduce (fn [out {:keys [e a]}]
+            (reduce (fn [out {:keys [patterns paths]}]
+                      (reduce (fn [out [entity attr _]]
+                                (if (= a attr)
+                                  (let [path (get paths entity)]
+                                    (into (into out (reverse-roots old path e))
+                                          (reverse-roots db path e)))
+                                  out)) out patterns))
+                    out (:branches plan))) #{} changes))
+
+(defn advance
+  "Advance an immutable maintained result, rebuilding when coverage is absent."
+  [{:keys [plan db by-root support result] :as state} target]
+  (let [delta (when (and (identical? (store/source-id db) (store/source-id target))
+                         (= (:schema db) (:schema target)))
+                (store/committed-changes target (:revision db)))
+        entries (:entries delta)
+        lineage? (if (seq entries)
+                   (= (source-token db) (:parent-token (first entries)))
+                   (and delta (= (source-token db) (source-token target))))]
+    (cond
+      (and lineage? (= (:revision db) (:revision target)))
+      (assoc state :mode :incremental :revisited 0)
+
+      (not lineage?) (prepare target (:form plan) (:inputs plan))
+
+      :else
+      (let [rs (affected-roots plan db target (:changes delta))
+            new-roots (cond
+                        (empty? rs) {}
+                        (= 1 (count rs)) (let [r (first rs) s (root-support plan target (:inputs plan) r)]
+                                          (if (seq s) {r s} {}))
+                        :else (group-roots plan target :many-form (conj (:inputs plan) rs)))
+            [by-root support result]
+            (reduce (fn [[by-root support result] r]
+                      (let [old (get by-root r {})
+                            new (get new-roots r {})
+                            keys (into (set (keys old)) (keys new))
+                            support (merge-support (merge-support support old -1) new 1)
+                            result (if (:count? plan) (count support)
+                                     (reduce (fn [s k] (if (contains? support k) (conj s k) (disj s k)))
+                                             result keys))]
+                        [(if (seq new) (assoc by-root r new) (dissoc by-root r)) support result]))
+                    [by-root support result] rs)]
+        {:plan plan :db target :by-root by-root :support support
+         :result result :mode :incremental :revisited (count rs)}))))

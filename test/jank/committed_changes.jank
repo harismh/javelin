@@ -1,0 +1,108 @@
+(ns committed-changes-checks
+  (:require [javelin.core :as d]
+            [javelin.store :as store]))
+
+(def schema {:name {:db/valueType :db.type/string}
+             :n {:db/valueType :db.type/long}})
+(d/with-conn [c (d/create-conn nil schema)]
+  (let [initial (d/db c)
+        r (:revision initial)
+        release (store/track-changes! c)]
+    (d/transact! c [{:db/id 1 :name "one" :n 1}])
+    (let [one (d/db c)]
+      (d/transact! c [[:db/add 1 :name "two"]])
+      (d/transact! c [[:db/add 2 :n 2]])
+      (let [latest (d/db c)
+            delta (store/committed-changes latest r)]
+        (assert (= #{1 2} (store/changed-rows latest r)))
+        (assert (= #{:name :n} (store/changed-attributes latest r)))
+        (assert (= 3 (count (:entries delta))))
+        (assert (= #{{:e 1 :a :name :v "one" :added true}
+                     {:e 1 :a :name :v "one" :added false}
+                     {:e 1 :a :name :v "two" :added true}
+                     {:e 1 :a :n :v 1 :added true}
+                     {:e 2 :a :n :v 2 :added true}}
+                   (set (:changes delta))))
+        (assert (= #{1} (store/changed-rows one r)))
+        (assert (nil? (store/changed-rows (d/db-with latest [[:db/add 3 :n 3]]) r)))
+        (let [private (atom nil)]
+          (d/with-transaction [tx c]
+            (d/transact! tx [[:db/add 9 :n 9]])
+            (reset! private (d/db tx))
+            (assert (nil? (store/committed-changes @private (:revision latest))))
+            (d/abort-transact tx))
+          (d/transact! c [[:db/add 8 :n 8]])
+          (assert (nil? (store/committed-changes @private (:revision latest)))))
+        (release)
+        (release)
+        (assert (nil? (store/committed-changes latest r)))
+        (assert (= #{1 2} (store/changed-rows latest r)))))
+    (dotimes [i 33] (d/transact! c [[:db/add 1 :n (+ 10 i)]]))
+    (assert (nil? (store/changed-rows (d/db c) r)))
+    (assert (<= (:revisions (store/change-status (d/db c) r)) 32))))
+(d/with-conn [c (d/create-conn nil
+                 (assoc schema :link {:db/valueType :db.type/ref}))]
+  (let [a (store/track-changes! c)
+        b (store/track-changes! c)]
+    (d/transact! c [{:db/id 1 :name "one" :link 1}])
+    (a)
+    (let [before (d/db c)
+          r (:revision before)]
+      (d/transact! c [[:db/add 2 :n 2] [:db/retract 2 :n 2]
+                      [:db/retractEntity 1]])
+      (let [delta (store/committed-changes (d/db c) r)]
+        (assert (= #{{:e 1 :a :name :v "one" :added false}
+                     {:e 1 :a :link :v 1 :added false}}
+                   (set (:changes delta)))))
+      (let [r (:revision (d/db c))]
+        (d/with-transaction [tx c]
+          (d/transact! tx [[:db/add 3 :n 3]])
+          (d/with-transaction [nested tx]
+            (d/transact! nested [[:db/add 4 :n 4]])))
+        (assert (= [3 4] (mapv :e (:changes (store/committed-changes (d/db c) r))))))
+      (let [r (:revision (d/db c))
+            large (apply str (repeat 300000 "x"))]
+        (d/transact! c [[:db/add 5 :name large]])
+        (assert (= #{5} (store/changed-rows (d/db c) r)))
+        (assert (nil? (store/committed-changes (d/db c) r))))
+      (let [r (:revision (d/db c))
+            prior-ids (:ids (store/change-status (d/db c) r))
+            large (apply str (repeat 150000 "y"))]
+        (d/transact! c [[:db/add 7 :name large]])
+        (d/transact! c [[:db/add 8 :name large]])
+        (assert (= #{7 8} (store/changed-rows (d/db c) r)))
+        ;; Evicting exact payloads must not reduce the summary ID budget.
+        (assert (= (+ prior-ids 2) (:ids (store/change-status (d/db c) r))))
+        (assert (nil? (store/committed-changes (d/db c) r)))
+        (assert (some? (store/committed-changes (d/db c) (inc r)))))
+      (let [r (:revision (d/db c))]
+        (dotimes [i 32] (d/transact! c [[:db/add 6 :n i]]))
+        (assert (some? (store/committed-changes (d/db c) r)))
+        (d/transact! c [[:db/add 6 :n 32]])
+        (assert (nil? (store/changed-rows (d/db c) r)))))
+    (b)))
+
+;; Automatic schema extension breaks coverage. A consumer can rebuild
+;; at the new schema, then follow later changes. Closing the last handle
+;; retires the window while the immutable database stays readable.
+(let [c (d/create-conn nil schema)
+      release (store/track-changes! c)
+      r (:revision (d/db c))]
+  (try
+    (d/transact! c [[:db/add 1 :new-attr "first"]])
+    (let [base (d/db c)]
+      (assert (nil? (store/changed-rows base r)))
+      (assert (nil? (store/committed-changes base r)))
+      (d/transact! c [[:db/add 1 :new-attr "next"]])
+      (let [db (d/db c) parent (:revision base)]
+        (assert (= #{1} (store/changed-rows db parent)))
+        (assert (= 2 (count (:changes (store/committed-changes db parent)))))
+        (assert (nil? (store/committed-changes db r)))
+        (d/close c)
+        (assert (nil? (store/committed-changes db parent)))
+        (assert (zero? (:bytes (store/change-status db parent))))
+        (assert (= "next" (:new-attr (d/entity db 1))))))
+    (finally
+      (release)
+      (when-not (d/closed? c) (d/close c)))))
+(println :committed-changes-passed)

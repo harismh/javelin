@@ -87,9 +87,9 @@ Closing the last live filter or its base connection clears the shared
 cache. An open handle can still hold its most recent selection until
 it refreshes or closes.
 
-On a miss, an existing handle can [apply one transaction](0060-filtered-databases.md#how-an-edit-reaches-a-report)
-to its previous selection. If a reader skips a revision, it needs
-either a matching selection at the current revision or a rebuild.
+On a miss, the M49 reader could [apply one transaction](0060-filtered-databases.md#how-an-edit-reaches-a-report)
+to its previous selection. [M51](0063-committed-changes.md) extends
+that path to several transactions when it has complete coverage.
 
 ## How to check the result
 

@@ -54,10 +54,11 @@ shortcuts. Query text and arguments stay independent of the policy.
 On an adjacent revision, use the [changed entity IDs](../../src/javelin/store.jank)
 from the transaction. If the reviewer moves out of the manager's
 branch, revisit the orders pointing to that reviewer even when those
-orders did not change. If a reader skips a revision, the schema
-changes or more than 4,096 entities change in one transaction, rebuild
-from the current revision. The change set contains only IDs, so a
-snapshot can release its predecessor.
+orders did not change. The original reader rebuilt after a skipped
+revision. [M51](0063-committed-changes.md) can combine the IDs across
+several commits. A missing summary, a schema change or more than 4,096
+changed entities in one transaction still requires a rebuild. Keeping
+the summaries lets a snapshot release its predecessor.
 
 ## Cost of a membership change
 

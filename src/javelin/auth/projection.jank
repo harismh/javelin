@@ -90,7 +90,7 @@
                       (get-in db [:opts :vector-opts])
                       (assoc :vector-opts (select-keys (get-in db [:opts :vector-opts])
                                                        [:dimensions :metric-type])))}]
-    {:source-revision (:revision db) :source-schema (:schema db) :visible visible
+    {:source-id (store/source-id db) :source-revision (:revision db) :source-schema (:schema db) :visible visible
      :view (search/build view) :mode :build :reprojected (count visible)}))
 
 (defn- identity-change [schema identities {:keys [e a v added]}]
@@ -131,7 +131,7 @@
                           :identity-index (reduce (partial identity-change schema) (:identity-index prior) updates)
                           :attribute-counts counts :count (reduce + 0 (vals counts)))
         view (search/advance prior view updates)]
-    {:source-revision (:revision db) :source-schema (:schema db) :visible visible
+    {:source-id (store/source-id db) :source-revision (:revision db) :source-schema (:schema db) :visible visible
      :view view :mode :incremental :reprojected (count affected)}))
 
 (defn project
@@ -140,7 +140,8 @@
   (supported! db g)
   (if (:all? g) db
     (let [current (get @cache g)
-          same-schema? (= (:source-schema current) (:schema db))
+          same-schema? (and current (identical? (:source-id current) (store/source-id db))
+                            (= (:source-schema current) (:schema db)))
           ids (when (and current same-schema?) (store/changed-rows db (:source-revision current)))
           entry (cond
                   (and current same-schema? (= (:source-revision current) (:revision db))) current

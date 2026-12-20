@@ -92,10 +92,11 @@ shares unchanged rows with the previous selection.
 
 Changing the manager of a branch can affect every order in it. A
 change to an attribute used on another entity therefore triggers a
-fresh evaluation. A revision gap, a schema change, a transaction over
-4,096 changed entities, or a policy whose dependencies cannot be
-bounded also causes a rebuild. The store keeps the change description
-for one revision and holds no chain of past snapshots.
+fresh evaluation. A gap in the available history, a schema change, a
+transaction over 4,096 changed entities, or a policy whose dependencies
+cannot be bounded also causes a rebuild. [M51](0063-committed-changes.md)
+extends the original one-transaction summary to a bounded window
+without retaining a chain of past snapshots.
 
 In the [M48 study](../../benchmarks/authorization/M48/README.md),
 each live handle built its own filtered snapshot. A second handle for
