@@ -1,0 +1,75 @@
+(ns provenance-native-minima-checks
+  (:include "filesystem" "string")
+  (:require [javelin.core :as d]
+            [javelin.columns.io :as io]
+            [javelin.query :as query]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-native :as native]
+            [javelin.query.reduce-tree :as tree]
+            [javelin.query.row-source :as rows]))
+
+(def schema {:post/owner {:db/valueType :db.type/ref}
+             :post/rank {:db/valueType :db.type/long}
+             :post/note {:db/valueType :db.type/string}
+             :person/name {:db/valueType :db.type/string}})
+
+(def minima '[:find (min ?rank) (min ?name)
+              :where [?p :post/owner ?person] [?p :post/rank ?rank]
+                     [?person :person/name ?name]])
+(def scalar '[:find (min ?rank) . :in $ ?floor
+              :where [?p :post/rank ?rank] [(>= ?rank ?floor)]])
+(def empty-min '[:find (min ?rank) :where [?p :post/rank ?rank] [(> ?rank 99)]])
+(def nullable '[:find (datalevin-bench.core/sql-min ?note)
+                :where [?p :post/rank ?rank]
+                       [(get-else $ ?p :post/note :datalevin-bench.core/sql-null) ?note]])
+(def all-null '[:find (datalevin-bench.core/sql-min ?note)
+                :where [?p :post/rank 9]
+                       [(get-else $ ?p :post/note :datalevin-bench.core/sql-null) ?note]])
+
+(defn check [db ref form inputs expected]
+  (let [plan (proof/compile-plan (:schema db) form inputs)]
+    (assert (some? plan))
+    (assert (= expected (apply d/q form ref inputs)))
+    (assert (not (realized? (:logical-plan plan))))
+    (assert (not (realized? (:native-template plan))))
+    (with-redefs [query/q (fn [& _] (throw (ex-info "Generic retry is forbidden" {})))
+                  rows/produce! (fn [& _] (throw (ex-info "Boxed retry is forbidden" {})))]
+      (assert (= {:answer expected :lowering :semijoin-minima} (native/answer plan db)))
+      (assert (= {:answer expected :lowering :semijoin-minima} (proof/evaluate plan db :answer))))
+    (assert (not (realized? (:logical-plan plan))))
+    (assert (not (realized? (:native-template plan))))
+    plan))
+
+(let [path (io/create-staging! (str (.string (cpp/std.filesystem.temp_directory_path)) "/javelin-provenance-minima"))
+      snapshot (str path "/store")]
+  (try
+    (d/with-conn [c (d/create-conn nil schema)]
+      (d/transact! c [{:db/id 1 :person/name "Zulu"}
+                      {:db/id 2 :person/name "Alpha"}
+                      {:db/id 10 :post/owner 1 :post/rank 1 :post/note "z"}
+                      {:db/id 11 :post/owner 2 :post/rank 5 :post/note "a"}
+                      {:db/id 12 :post/owner 2 :post/rank 5}
+                      {:db/id 13 :post/owner 2 :post/rank 9}])
+      (let [ref (d/db c)]
+        (d/export-columns! ref snapshot)
+        (let [db (d/open-column-db snapshot)]
+          (try
+            (let [plan (check db ref minima [] (list [1 "Alpha"]))]
+              (check db ref scalar [2] 5)
+              (check db ref scalar [99] nil)
+              (check db ref empty-min [] (list))
+              (check db ref nullable [] (list ["a"]))
+              (check db ref all-null [] (list [nil]))
+              (with-redefs [tree/run (constantly nil)
+                            rows/produce! (fn [& _] (throw (ex-info "Boxed retry is forbidden" {})))]
+                (assert (nil? (native/answer plan db))))
+              (assert (nil? (native/answer (assoc plan :native-safe? false) db)))
+              (assert (nil? (native/answer plan ref)))
+              (assert (nil? (native/answer plan (dissoc db :state))))
+              (assert (nil? (native/answer (assoc plan :schema {}) db)))
+              (assert (try (native/answer plan (with-meta db {:javelin.store/column-owner? (constantly false)}))
+                           false
+                           (catch cpp/jank.runtime.object_ref _ true))))
+            (finally (d/close-db db))))))
+    (finally (cpp/std.filesystem.remove_all (cpp/std.filesystem.path (cpp/cast cpp/std.string path))))))
+(println :provenance-native-minima-passed)

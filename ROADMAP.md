@@ -117,6 +117,7 @@ M52 [maintains positive query results](#m52-maintain-positive-query-results) as 
 M53 [tests a shared provenance compiler](#m53-test-a-shared-provenance-compiler) for answers, support counts and explanations.
 M54 [shares the join graph and native operators](#m54-share-the-join-graph-and-native-operators) with the provenance compiler.
 M55 [defers explanation planning](#m55-defer-explanation-planning) until a query needs to visit individual facts.
+M56 [explains minima](#m56-explain-minima) when several matches tie or a transaction removes a winner.
 
 ## M0 Measure contention
 
@@ -1300,6 +1301,20 @@ on a later snapshot without reusing the earlier snapshot's answers.
 the two paths share. The [measurements](benchmarks/provenance/M55/README.md)
 separate planning, the first answer, repeated execution and the cost
 of asking for an explanation.
+
+## M56 Explain minima
+
+A report can show the earliest release date and the lowest rating
+even when they belong to different films. Each value has its own
+supporting facts. Removing one of two tied ratings can change the
+explanation while the report stays the same. Removing the last tie
+can change the reported rating as well.
+
+[ADR-0068](doc/adr/0068-minimum-witnesses.md) describes how the
+compiler keeps track of those alternatives. The
+[comparison](benchmarks/provenance/M56/README.md) separates the cost
+of finding minima on the full JOB database from that of explaining
+and maintaining them on smaller fixtures.
 
 ## How to evaluate a change
 

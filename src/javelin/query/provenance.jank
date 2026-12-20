@@ -15,18 +15,45 @@
 (defn- decline [reason] (throw (ex-info "Unsupported provenance query" {::decline reason})))
 (defn rejection [e] (::decline (ex-data e)))
 
+(defn- subst-call [call bindings]
+  (apply list (map (fn [x]
+                     (cond
+                       (seq? x) (subst-call x bindings)
+                       (expr/variable? x) (get bindings x x)
+                       :else x))
+                   call)))
+
 (defn- subst [x bindings]
   (cond
+    ;; A predicate's vector arguments are literal values. Its nested calls
+    ;; and scalar variables are expressions, while its binding is syntax.
+    (and (vector? x) (seq? (first x)))
+    (into [(subst-call (first x) bindings)] (map #(subst % bindings)) (rest x))
+    (and (vector? x) (= 3 (count x)) (expr/variable? (first x)) (keyword? (second x)))
+    (mapv #(if (expr/variable? %) (get bindings % %) %) x)
     (vector? x) (mapv #(subst % bindings) x)
     (seq? x) (apply list (map #(subst % bindings) x))
     :else (get bindings x x)))
+
+(defn- literal-variable-vector? [form]
+  (letfn [(call? [x]
+            (cond
+              (vector? x) (seq (expr/variables x))
+              (seq? x) (some call? (rest x))
+              :else false))]
+    (cond
+      (and (vector? form) (seq? (first form))) (call? (first form))
+      (and (vector? form) (= 3 (count form)) (keyword? (second form))
+           (vector? (nth form 2))) (call? (nth form 2))
+      (sequential? form) (some literal-variable-vector? form)
+      :else false)))
 
 (declare expand)
 (defn- plain-clause? [clause]
   (and (vector? clause)
        (or (and (= 3 (count clause)) (expr/variable? (first clause))
                 (keyword? (second clause)) (not (seq? (nth clause 2))))
-           (and (= 1 (count clause)) (seq? (first clause))))))
+           (and (contains? #{1 2} (count clause)) (seq? (first clause))))))
 
 (defn- expand-one [clause globals]
   (cond
@@ -53,6 +80,21 @@
               (vec (for [b branches a arms] (into b a)))))
           [[]] clauses))
 
+(defn- name-wildcards [clauses]
+  ;; Each wildcard is a fresh existential. Keep it out of the projection
+  ;; while retaining the matching fact in symbolic witnesses.
+  (let [patterns (filter #(= 3 (count %)) clauses)]
+    (when-not (= (count patterns) (count (set patterns))) (decline :repeated-pattern)))
+  (first
+    (reduce (fn [[out used n] clause]
+              (if (and (= 3 (count clause)) (= '_ (nth clause 2)))
+                (let [[v n] (loop [n n]
+                              (let [v (symbol (str "?__provenance_wildcard_" n))]
+                                (if (contains? used v) (recur (inc n)) [v (inc n)])))]
+                  [(conj out (assoc clause 2 v)) (conj used v) n])
+                [(conj out clause) used n]))
+            [[] (expr/variables clauses) 0] clauses)))
+
 (defn- numeric-spec [schema patterns clause]
   (let [[op a b :as call] (first clause)
         vars (filter expr/variable? [a b])
@@ -72,9 +114,69 @@
   (let [[variable f literal left?] (numeric-spec schema patterns clause)]
     [variable (if left? (fn [v] (f v literal)) (fn [v] (f literal v)))]))
 
+(def ^:private sql-null :datalevin-bench.core/sql-null)
+(def ^:private sql-min 'datalevin-bench.core/sql-min)
+(def ^:private predicate-ops
+  '#{= == not= != < <= > >= in not-in like not-like and or not
+     pos? neg? zero? number? nil? some? true? false?
+     clojure.string/starts-with? clojure.string/ends-with? clojure.string/includes?})
+
+(defn- readable-attr? [schema attr]
+  (and (keyword? attr) (contains? schema attr) (not (get-in schema [attr :db/noindex]))))
+
+(defn- predicate-dependencies [schema variables entities call]
+  (when-not (seq? call) (decline :predicate))
+  (let [[op & args] call]
+    (if (= op 'missing?)
+      (let [[source entity attr] args]
+        (when-not (and (= 3 (count args)) (= '$ source) (contains? entities entity)
+                       (readable-attr? schema attr))
+          (decline :predicate))
+        #{[entity attr]})
+      (do
+        (when-not (contains? predicate-ops op) (decline :predicate))
+        (reduce (fn [deps arg]
+                  (cond
+                    ;; An absence test under negation or equality can turn
+                    ;; presence into a positive witness. Only top-level
+                    ;; missing? has the tracked absence semantics below.
+                    (seq? arg) (do (when (= 'missing? (first arg)) (decline :predicate))
+                                  (into deps (predicate-dependencies schema variables entities arg)))
+                    (expr/variable? arg) (do (when-not (contains? variables arg) (decline :predicate)) deps)
+                    :else deps))
+                #{} args)))))
+
+(declare describe-branch)
+
+(defn- describe-min-branch [schema clauses]
+  (let [patterns (filterv #(= 3 (count %)) clauses)
+        predicates (filterv #(= 1 (count %)) clauses)
+        bindings (filterv #(= 2 (count %)) clauses)
+        _ (when-not (= (count clauses) (+ (count patterns) (count predicates) (count bindings)))
+            (decline :clause))
+        branch (describe-branch schema patterns)
+        variables (:variables branch)
+        entities (set (map first patterns))
+        deps (reduce into #{} (map #(predicate-dependencies schema variables entities (first %)) predicates))
+        optional (mapv (fn [[[op source entity attr default :as call] output]]
+                         (when-not (and (= 5 (count call)) (= 'get-else op) (= '$ source)
+                                        (contains? entities entity) (readable-attr? schema attr)
+                                        (not= :db.cardinality/many (get-in schema [attr :db/cardinality]))
+                                        (= sql-null default) (expr/variable? output)
+                                        (not (contains? variables output)))
+                           (decline :optional))
+                         {:entity entity :attr attr :output output})
+                       bindings)
+        outputs (set (map :output optional))]
+    (when-not (= (count outputs) (count optional)) (decline :optional))
+    (assoc branch :min-branch? true :where clauses
+           :variables (into variables outputs) :predicates predicates :optional optional
+           :extra-dependencies (into deps (map (juxt :entity :attr)) optional))))
+
 (defn- describe-branch [schema clauses]
   (let [patterns (filterv #(= 3 (count %)) clauses)
         predicates (filterv #(= 1 (count %)) clauses)
+        _ (when-not (= (count clauses) (+ (count patterns) (count predicates))) (decline :clause))
         _ (doseq [predicate predicates] (numeric-spec schema patterns predicate))
         _ (when-not (= (count patterns) (count (set patterns))) (decline :repeated-pattern))
         _ (when-not (every? (fn [[_ a _]] (and (contains? schema a)
@@ -90,7 +192,10 @@
      :where clauses :graph graph}))
 
 (defn- materialize-branch [schema {:keys [root patterns where graph] :as branch}]
-  (let [tests (mapv #(numeric-test schema patterns %) (filterv #(= 1 (count %)) where))
+  (let [tests (when-not (:min-branch? branch)
+                (mapv #(numeric-test schema patterns %) (filterv #(= 1 (count %)) where)))
+        predicates (when (:min-branch? branch)
+                     (mapv #(expr/compile-call (first %)) (:predicates branch)))
         edges (:edges graph)
         edge-set (set edges)
         local (group-by first (remove edge-set patterns))
@@ -114,23 +219,28 @@
       (let [node (build root nil [])
             nodes (tree-seq #(some :child (:factors %)) #(keep :child (:factors %)) node)
             paths (into {} (map (juxt :entity :path)) nodes)
-            routes (reduce (fn [m [e a _]] (update m a (fnil conj #{}) (get paths e))) {} patterns)]
-        (assoc branch :node node :routes routes)))))
+            routes (reduce (fn [m [e a _]] (update m a (fnil conj #{}) (get paths e))) {} patterns)
+            routes (reduce (fn [m [e a]] (update m a (fnil conj #{}) (get paths e)))
+                           routes (:extra-dependencies branch))]
+        (assoc branch :node node :routes routes :tests predicates)))))
 
 (defn- aggregates [find with]
   (let [scalar? (= '. (peek (vec find)))
         find (if scalar? (pop (vec find)) (vec find))
-        agg? #(and (seq? %) (= 2 (count %)) (contains? '#{count sum} (first %))
+        agg? #(and (seq? %) (= 2 (count %)) (contains? '#{count sum min datalevin-bench.core/sql-min} (first %))
                    (expr/variable? (second %)))
         aggs (filterv agg? find)
         groups (filterv expr/variable? find)]
     (when-not (and (seq find) (= (count find) (+ (count aggs) (count groups)))
+                   (or (not-any? #(contains? '#{min datalevin-bench.core/sql-min} (first %)) aggs)
+                       (every? #(contains? '#{min datalevin-bench.core/sql-min} (first %)) aggs))
                    (every? expr/variable? with)
                    (or (not scalar?) (= 1 (count find)))
                    (or (seq aggs) (and (not scalar?) (empty? with)))
                    (= (count groups) (count (set groups))))
       (decline :find))
     {:find find :scalar? scalar? :groups groups :aggregates aggs
+     :minima? (boolean (and (seq aggs) (every? #(contains? '#{min datalevin-bench.core/sql-min} (first %)) aggs)))
      :basis (vec (distinct (concat groups (map second aggs) with)))}))
 
 (declare unique-basis?)
@@ -146,10 +256,15 @@
       (decline :shape))
     (let [projection (aggregates find with)
           _ (when (seq (set/intersection (set params) (set (:basis projection)))) (decline :input-projection))
+          ;; Substitution is safe for scalar values, never for query syntax.
+          _ (when (and (:minima? projection)
+                       (not-every? #(or (nil? %) (string? %) (number? %) (keyword? %)
+                                        (boolean? %) (char? %) (inst? %)) inputs))
+              (decline :input))
           ;; Straight positive conjunctions are checked below by the pattern,
           ;; predicate and projection guards. Disjunctions also need the
           ;; ordinary compiler's branch and required-variable validation.
-          _ (when (some seq? where)
+          _ (when (or (:minima? projection) (some seq? where))
               (try (query/prepare form (cons {:schema schema :entities {} :ave {} :vae {}
                                              :vae-revision 0 :revision 0} inputs))
                    (catch cpp/jank.runtime.object_ref _ (decline :query))))
@@ -167,10 +282,11 @@
                            ;; and nil values are outside this tree representation.
                            (when (and (seq params) (some #(contains? values (first %)) patterns))
                              (decline :entity-input))
-                           (let [patterns (if (seq params) (mapv #(subst % values) patterns) patterns)]
+                           (let [patterns (if (seq params) (mapv #(subst % values) patterns) patterns)
+                                 patterns (if (:minima? projection) (name-wildcards patterns) patterns)]
                              (when (some #(and (= 3 (count %)) (contains? #{nil '_} (nth % 2))) patterns)
                                (decline :wildcard))
-                             (describe-branch schema patterns)))
+                             ((if (:minima? projection) describe-min-branch describe-branch) schema patterns)))
                          branches-in)
           root (:root (first branches))]
       (when-not (and (seq branches) (every? #(= root (:root %)) branches)
@@ -185,10 +301,18 @@
                                               (get-in schema [a :db/valueType]))))
                             (:patterns branch)))
           (decline :sum-type)))
+      (when (:minima? projection)
+        (doseq [branch branches
+                {:keys [output]} (:optional branch)
+                column (:find projection)
+                :when (or (= output column) (and (seq? column) (= output (second column))))]
+          (when-not (and (seq? column) (= sql-min (first column))) (decline :optional-projection))))
       (when (and (:order-by q) (:scalar? projection)) (decline :order))
       (when (:order-by q) (query/window-order q (:find projection)))
       (let [plan (assoc projection :schema schema :form form :query q :inputs (vec inputs)
                         :root root :branches branches :arm-limit arm-limit
+                        :native-safe? (or (not (:minima? projection))
+                                          (not (literal-variable-vector? where)))
                         :logical-plan (delay (mapv #(materialize-branch schema %) branches))
                         :group-template (delay (group-plan/prepare form))
                         :native-template (delay (native/prepare form)))]
@@ -325,6 +449,42 @@
             out ids)))
       {} (:branches plan))))
 
+(defn- collect-min-roots [plan source roots walker add mul fact one]
+  (let [basis (:basis plan)
+        combine (fn [out k value]
+                  (if (contains? out k) (assoc out k (add (get out k) value))
+                    (assoc out k value)))]
+    (reduce
+      (fn [out {:keys [node tests optional predicates] :as branch}]
+        (let [projected (into (set basis)
+                              (concat (mapcat #(expr/variables (first %)) predicates)
+                                      (map :entity optional)))
+              scans {'$ (partial scan source)}]
+          (reduce
+            (fn [out eid]
+              (let [rel (walker source node eid projected)
+                    part
+                    (reduce-kv
+                      (fn [m bindings value]
+                        (let [[bindings value]
+                              (reduce (fn [[row weight] {:keys [entity attr output]}]
+                                        (let [e (get row entity)
+                                              [_ _ v] (first (scan source e attr nil))]
+                                          (if (some? v)
+                                            [(assoc row output v) (mul weight (fact e attr v))]
+                                            [(assoc row output sql-null) weight])))
+                                      [bindings value] optional)]
+                          (if (every? #(% bindings scans) tests)
+                            (let [k (mapv bindings basis)]
+                              (when (some nil? k) (decline :missing-binding))
+                              (combine m k value))
+                            m)))
+                      {} rel)]
+                (if (empty? part) out
+                  (update out eid (fn [prior] (reduce-kv combine (or prior {}) part))))))
+            out (if (nil? roots) (branch-roots source branch) roots))))
+      {} (:branches plan))))
+
 (defn contributions
   "Return root -> basis vector -> factorized value. nil roots means all roots.
    Modes are :symbolic, :support and :boolean."
@@ -332,11 +492,17 @@
   (check-source! plan source)
   (let [plan (upgrade plan)
         source (logical-source source)]
-    (case mode
-      :symbolic (collect-roots plan source roots symbolic-walk plus-node)
-      :support (collect-roots plan source roots weight-walk weight-plus)
-      :boolean (collect-roots plan source roots boolean-walk bool-plus)
-      (throw (ex-info "Unknown provenance interpretation" {:mode mode})))))
+    (if (:minima? plan)
+      (case mode
+        :symbolic (collect-min-roots plan source roots symbolic-walk plus-node times-node fact-node [:one])
+        :support (collect-min-roots plan source roots weight-walk weight-plus weight-times weight-fact 1)
+        :boolean (collect-min-roots plan source roots boolean-walk bool-plus bool-times bool-fact true)
+        (throw (ex-info "Unknown provenance interpretation" {:mode mode})))
+      (case mode
+        :symbolic (collect-roots plan source roots symbolic-walk plus-node)
+        :support (collect-roots plan source roots weight-walk weight-plus)
+        :boolean (collect-roots plan source roots boolean-walk bool-plus)
+        (throw (ex-info "Unknown provenance interpretation" {:mode mode}))))))
 
 (defn- node-weight [node]
   (case (first node)
@@ -356,6 +522,30 @@
                                                           (if (true? value) 1 (node-weight value)))))
                           out rows)) {} roots))
 
+(defn- minimum [op slot rows]
+  (let [sql? (= op sql-min)
+        candidates (if sql? (let [present (filter #(not= sql-null (nth % slot)) rows)]
+                               (if (seq present) present rows))
+                             rows)
+        best (reduce (fn [best row]
+                       (if (neg? (expr/ordered-compare (nth row slot) (nth best slot))) row best))
+                     (first candidates) (rest candidates))
+        value (nth best slot)]
+    {:value (if (and sql? (= value sql-null)) nil value)
+     :basis (into #{} (filter #(zero? (expr/ordered-compare (nth % slot) value))) candidates)}))
+
+(defn winners
+  "Per group, return one {:value v :basis #{...}} per minimum output.
+   All tied distinct basis rows are retained. SQL-null rows win only in an
+   all-null group. An empty relation has no groups or winners."
+  [plan support]
+  (when-not (:minima? plan) (throw (ex-info "Expected a minima plan" {})))
+  (let [slots (zipmap (:basis plan) (range))
+        groups (group-by (fn [row] (mapv #(nth row (slots %)) (:groups plan))) (keys support))]
+    (into {} (map (fn [[group rows]]
+                    [group (mapv (fn [[op variable]] (minimum op (slots variable) rows))
+                                 (:aggregates plan))])) groups)))
+
 (defn answer-support
   "Apply Datalog distinct basis semantics to a global basis support map."
   [plan support]
@@ -370,7 +560,9 @@
                   (let [[op var] expr]
                     (case op
                       count (count rows)
-                      sum (reduce +' 0 (map #(nth % (slots var)) rows))))))
+                      sum (reduce +' 0 (map #(nth % (slots var)) rows))
+                      min (:value (minimum op (slots var) rows))
+                      datalevin-bench.core/sql-min (:value (minimum op (slots var) rows))))))
         tuple (fn [rows] (mapv #(value rows %) find))]
     (let [grouped? (seq (:aggregates plan))
           result (cond
@@ -441,7 +633,8 @@
   "Reuse checked typed weighted-tree, grouped and fused physical kernels.
    Return nil when the logical proof or physical kernel declines."
   [plan db]
-  (when (and (:columns db) (:state db) (= (:schema plan) (:schema db)))
+  (when (and (not= false (:native-safe? plan))
+             (:columns db) (:state db) (= (:schema plan) (:schema db)))
     (check-source! plan db)
     (or
       (when (and (:scalar? plan) (= 1 (count (:find plan)))

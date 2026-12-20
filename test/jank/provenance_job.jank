@@ -1,0 +1,107 @@
+(ns provenance-job
+  "Check the logical evaluator independently of the typed minima operator."
+  (:require [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]
+            [javelin.test.job :as job]))
+
+(defn check! [plan db id phase expected]
+  (let [answer (proof/evaluate plan db :answer)
+        counts (proof/evaluate plan db :support)
+        symbolic (proof/evaluate plan db :symbolic)]
+    (when-not (and (= :factorized (:lowering answer))
+                   (= expected (:answer answer) (:answer counts) (:answer symbolic))
+                   (= (:support counts) (proof/support (:roots symbolic))))
+      (throw (ex-info "Logical JOB result differs from reference"
+                      {:query id :phase phase :expected expected :answer (:answer answer)
+                       :weighted (:answer counts) :symbolic (:answer symbolic)})))
+    (:support counts)))
+
+(defn verify-crossed! [conn plan]
+  ;; No movie has the winning combination. Tying a rating changes only
+  ;; its witnesses. Retracting Alpha then promotes the surviving title.
+  (let [zulu ["2001" "9.1" "Zulu"]
+        tied ["2001" "2.0" "Zulu"]
+        alpha ["2010" "2.0" "Alpha"]
+        release (store/track-changes! conn)]
+    (try
+      (reduce
+        (fn [prior [tx expected rows winners]]
+          (when tx (d/transact! conn [tx]))
+          (let [db (d/db conn)
+                state (if prior (retained/advance prior db) (retained/prepare plan db))
+                support (check! plan db 'q-13a :crossed [expected])
+                roots (retained/contributions state)]
+            (assert (= (if prior :incremental :build) (:mode state)))
+            (assert (= [expected] (:result state)))
+            (assert (= (zipmap rows (repeat 1)) support (:support state) (proof/support roots)))
+            (assert (= {[] (mapv (fn [v bases] {:value v :basis bases}) expected winners)}
+                       (:winners state)))
+            ;; Check the EAVs in the packed proof, including the owner of
+            ;; a tied rating. The value "2.0" alone cannot identify it.
+            (doseq [graph (vals roots)
+                    [[year rating title] node] graph]
+              (let [[movie date-id score-id] (if (= title "Alpha") [4 24 26] [3 23 25])
+                    nodes (set (tree-seq #(contains? #{:times :plus} (first %)) rest node))]
+                (assert (contains? nodes [:fact [movie :title/title title]]))
+                (assert (contains? nodes [:fact [date-id :movie-info/info year]]))
+                (assert (contains? nodes [:fact [score-id :movie-info-idx/info rating]]))))
+            state))
+        nil
+        [[nil ["2001" "2.0" "Alpha"] [zulu alpha] [#{zulu} #{alpha} #{alpha}]]
+         [[:db/add 25 :movie-info-idx/info "2.0"]
+          ["2001" "2.0" "Alpha"] [tied alpha] [#{tied} #{alpha tied} #{alpha}]]
+         [[:db/retract 4 :title/title "Alpha"] tied [tied] [#{tied} #{tied} #{tied}]]
+         [[:db/add 25 :movie-info-idx/info "9.1"] zulu [zulu] [#{zulu} #{zulu} #{zulu}]]])
+      (finally (release)))))
+
+(defn verify-edit! [schema plans]
+  (let [rows (edn/read-string (slurp "test/reference/job/witness-fixture.edn"))
+        {:keys [positive without-voice]}
+        (edn/read-string (slurp "test/reference/job/witness-answers.edn"))]
+    (assert (= 28 (count positive)))
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (d/transact! conn rows)
+      (let [release (store/track-changes! conn)]
+        (try
+          (let [before (d/db conn)
+                states (into {} (for [id (keys without-voice)]
+                                  [id (retained/prepare (get plans id) before)]))]
+            (doseq [[id expected] positive]
+              (check! (get plans id) before id :witness expected))
+            (d/transact! conn [[:db/retract 31 :cast-info/note "(voice) (uncredited)"]])
+            (doseq [[id expected] without-voice]
+              (let [original (get states id)
+                    current (retained/advance original (d/db conn))
+                    counts (check! (get plans id) (d/db conn) id :without-voice expected)]
+                (assert (= :incremental (:mode current)))
+                (assert (= expected (:result current)))
+                (assert (= counts (:support current) (proof/support (retained/contributions current))))
+                (assert (= (get positive id) (:result original)))
+                (assert (= (:support original) (proof/support (retained/contributions original)))))))
+          (finally (release)))))))
+
+(let [{:keys [items schema populated nullable-all-null] :as corpus}
+      (edn/read-string (slurp (first *command-line-args*)))
+      {:keys [fixture nullable-fixture]} (job/fixtures)
+      plans (into {} (for [[id form] items]
+                       (let [{:keys [plan reason]} (proof/compile-result schema form)]
+                         (when-not plan
+                           (throw (ex-info "JOB query declined" {:id id :reason reason})))
+                         [id plan])))]
+  (assert (= 113 (count plans) (count (:empty corpus)) (count populated)))
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (let [blank (d/db conn)]
+      (d/transact! conn fixture)
+      (doseq [[id plan] plans]
+        (check! plan blank id :empty (get (:empty corpus) id))
+        (check! plan (d/db conn) id :populated (get populated id)))
+      (verify-crossed! conn (get plans 'q-13a))))
+  (d/with-conn [conn (d/create-conn nil schema)]
+    (d/transact! conn nullable-fixture)
+    (check! (get plans 'q-1a) (d/db conn) 'q-1a :nullable nullable-all-null))
+  (verify-edit! schema plans))
+
+(println :provenance-job-passed)

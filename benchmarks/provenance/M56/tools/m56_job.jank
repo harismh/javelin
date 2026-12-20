@@ -1,0 +1,148 @@
+(ns m56-job
+  "Original full JOB query forms against the pinned independent JVM answers."
+  (:require [maintenance-bench :as base]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as proof]
+            [javelin.query.semijoin :as semijoin]))
+
+(def arms [:ordinary :prepared :answer])
+(defn rotated [items ordinal]
+  (let [offset (mod ordinal (count items))]
+    (into (subvec items offset) (subvec items 0 offset))))
+
+(defn inputs! [dir fixture-path]
+  (let [forms (edn/read-string (slurp (str dir "/queries.edn")))
+        oracle (edn/read-string (slurp (str dir "/jvm-answers.edn")))
+        reference (:items (edn/read-string (slurp fixture-path)))
+        replay (edn/read-string (str "[" (slurp (str dir "/rows.ednl")) "]"))
+        replay-by-id (into {} (map (juxt :query :rows)) replay)]
+    (assert (= 113 (count forms) (count oracle) (count replay-by-id) (count reference)))
+    (assert (= (into {} forms) (into {} reference)))
+    (assert (= (set (map first forms)) (set (keys oracle))))
+    (doseq [[id _] forms]
+      (base/check! (vec (get oracle id)) (get replay-by-id (subs (name id) 2)) [id :archive]))
+    {:forms forms :oracle oracle}))
+
+(defn verify-view! [db]
+  (assert (= [21 277878454] [(:revision db) (:count db)]))
+  (assert (and (:columns db) (:state db))))
+
+(defn inventory! [db forms]
+  (doseq [[id form] forms]
+    (let [{:keys [plan reason]} (proof/compile-result (:schema db) form [])]
+      (base/emit! {:stage :coverage :suite :job :id (keyword (name id))
+                   :accepted? (some? plan) :reason reason
+                   :physical? (some? (semijoin/plan form db))})))
+  (base/emit! {:stage :done :mode :inventory :suite :job}))
+
+(defn compile! [db form]
+  (let [{:keys [plan reason]} (proof/compile-result (:schema db) form [])]
+    (when-not plan (throw (ex-info "Selected JOB form declined" {:form form :reason reason})))
+    (assert (and (:logical-plan plan) (not (realized? (:logical-plan plan)))))
+    plan))
+
+(defn guard-plan [original]
+  ;; Preserve normal unified answer dispatch while preventing any accidental
+  ;; enumeration of full JOB witness assignments on a physical decline.
+  (assoc original :logical-plan
+         (delay (throw (ex-info "Full JOB native lowering declined" {:m56-native-decline true})))))
+
+(defn check-delays! [original guarded]
+  (assert (not (realized? (:logical-plan original))))
+  (assert (not (realized? (:logical-plan guarded)))))
+
+(defn answer! [plan db]
+  (try
+    (proof/evaluate plan db :answer)
+    (catch cpp/jank.runtime.object_ref e
+      (if (:m56-native-decline (ex-data e))
+        {:lowering :native-decline}
+        (throw e)))))
+
+(defn first-call [db form arm]
+  (let [start (base/nanos)
+        [op setup-ns] (case arm
+                        :ordinary [nil 0]
+                        :prepared (base/timed #(d/prepare-q db form))
+                        :answer (base/timed #(compile! db form)))
+        guarded (when (= arm :answer) (guard-plan op))
+        [value execute-ns] (base/timed #(case arm
+                                        :ordinary (d/q form db)
+                                        :prepared (d/execute-prepared op db [])
+                                        :answer (answer! guarded db)))
+        total-ns (- (base/nanos) start)]
+    {:op op :guarded guarded :value value :setup-ns setup-ns
+     :execute-ns execute-ns :total-ns total-ns}))
+
+(defn verify-answer! [expected arm value phase]
+  (if (and (= arm :answer) (= :native-decline (:lowering value)))
+    false
+    (do
+      (base/check! expected (vec (if (= arm :answer) (:answer value) value)) phase)
+      (when (= arm :answer) (assert (= :semijoin-minima (:lowering value))))
+      true)))
+
+(defn score! [db [id form] expected ordinal round repeats]
+  (let [id (keyword (name id))
+        expected (vec expected)
+        ordered (rotated arms (+ ordinal round))
+        ops (reduce
+              (fn [out arm]
+                (let [{:keys [op guarded value setup-ns execute-ns total-ns]} (first-call db form arm)
+                      verified? (verify-answer! expected arm value [id arm :first])]
+                  (when (and (= arm :answer) verified?) (check-delays! op guarded))
+                  (base/emit! {:stage :first :suite :job :id id :arm arm :position (get (zipmap ordered (range)) arm)
+                               :setup-ns setup-ns :execute-ns execute-ns :total-ns total-ns
+                               :verified? verified? :lowering (when (= arm :answer) (:lowering value))
+                               :logical-unrealized? (when (= arm :answer) (and verified? (not (realized? (:logical-plan guarded)))))})
+                  (assoc out arm {:op op :guarded guarded :verified? verified?})))
+              {} ordered)
+        original (get-in ops [:answer :op])
+        guarded (get-in ops [:answer :guarded])
+        native-ok? (get-in ops [:answer :verified?])
+        operations {:ordinary #(d/q form db)
+                    :prepared #(d/execute-prepared (get-in ops [:prepared :op]) db [])
+                    :answer #(answer! guarded db)}]
+    (when-not native-ok? (base/emit! {:stage :native-decline :id id :phase :first}))
+    (let [checks (volatile! (+ 2 (if native-ok? 1 0)))]
+      (dotimes [sample repeats]
+        (doseq [arm (rotated arms (+ ordinal round sample))
+                :when (or (not= arm :answer) native-ok?)]
+          (let [[value elapsed] (base/timed (get operations arm))
+                verified? (verify-answer! expected arm value [id arm sample])]
+            (if verified?
+              (do
+                (vswap! checks inc)
+                (when (= arm :answer) (check-delays! original guarded))
+                (base/emit! {:stage :warm :suite :job :id id :arm arm :sample sample
+                             :elapsed-ns elapsed :lowering (when (= arm :answer) (:lowering value))}))
+              (throw (ex-info "Native path declined after successful first answer" {:id id :phase sample}))))))
+      (base/emit! {:stage :verified :suite :job :id id :checks @checks :native? native-ok?}))))
+
+(defn ordinary-control! [db forms oracle]
+  (doseq [[id form] forms]
+    (let [expected (vec (get oracle id))
+          [ordinary elapsed] (base/timed #(d/q form db))
+          [prepared prep-ns] (base/timed #(d/prepare-q db form))
+          [value prepared-ns] (base/timed #(d/execute-prepared prepared db []))]
+      (base/check! expected (vec ordinary) [id :ordinary-control])
+      (base/check! expected (vec value) [id :prepared-control])
+      (base/emit! {:stage :control :id (keyword (name id)) :ordinary-ns elapsed
+                   :setup-ns prep-ns :prepared-ns prepared-ns :checks 2})))
+  (base/emit! {:stage :done :mode :control :suite :job}))
+
+(defn -main [mode db-dir inputs fixture selected repeats round]
+  (let [{:keys [forms oracle]} (inputs! inputs fixture)
+        repeats (parse-long repeats) round (parse-long round)]
+    (d/with-transactional-columns db-dir
+      (fn [db]
+        (verify-view! db)
+        (case mode
+          "inventory" (inventory! db forms)
+          "control" (ordinary-control! db forms oracle)
+          "score" (let [ids (set (edn/read-string selected)) indexed (map-indexed vector forms)]
+                    (doseq [[ordinal [id :as item]] (if (odd? round) (reverse indexed) indexed)
+                            :when (contains? ids (keyword (name id)))]
+                      (score! db item (get oracle id) ordinal round repeats))
+                    (base/emit! {:stage :done :mode :score :suite :job})))))))

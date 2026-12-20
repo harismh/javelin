@@ -1,6 +1,8 @@
 (ns javelin.query.provenance-native
   "Checked typed physical lowering for accepted provenance plans."
-  (:require [javelin.query.pipeline :as pipeline]
+  (:require [javelin.query.branch :as branch]
+            [javelin.query.pipeline :as pipeline]
+            [javelin.query.reduce-tree :as tree]
             [javelin.store :as store]))
 
 (defn prepare
@@ -8,13 +10,31 @@
   [form]
   (pipeline/prepare form))
 
+(defn- minimum-answer [plan database]
+  (when (and (:minima? plan) (empty? (:groups plan)))
+    (let [form (if (:scalar? plan)
+                 (assoc (:query plan) :find (:find plan))
+                 (:form plan))
+          args (:inputs plan)
+          bound (if (seq args)
+                  (when-let [bind (branch/prepare-inputs form)] (bind args))
+                  form)]
+      ;; The existing semijoin minima operator validates the bound form,
+      ;; column types and domain. Its successful empty relation is distinct
+      ;; from nil, which asks the caller to select another interpretation.
+      (when bound
+        (when-some [rows (tree/run bound database)]
+          {:answer (if (:scalar? plan) (ffirst rows) rows)
+           :lowering :semijoin-minima})))))
+
 (defn answer
-  "Return an answer and its physical lowering, or nil if the native typed
-   pipeline declines. The logical plan owns no borrowed column resources."
+  "Return an answer and its physical lowering, or nil if the checked typed
+   operators decline. The logical plan owns no borrowed column resources."
   [plan database]
-  (when (and plan (:columns database) (:state database)
+  (when (and plan (not= false (:native-safe? plan)) (:columns database) (:state database)
              (= (:schema plan) (:schema database)))
     (store/check-view database)
-    (let [[status result] (pipeline/dispatch :native false (:form plan)
-                                             (cons database (:inputs plan)) @(:native-template plan))]
-      (when (= :result status) result))))
+    (or (minimum-answer plan database)
+        (let [[status result] (pipeline/dispatch :native false (:form plan)
+                                                 (cons database (:inputs plan)) @(:native-template plan))]
+          (when (= :result status) result)))))

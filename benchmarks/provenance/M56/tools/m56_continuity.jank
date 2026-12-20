@@ -1,0 +1,101 @@
+(ns m56-continuity
+  "M56 continuity with guarded native answers."
+  (:require [m56-job :as guard]
+            [corpus-bench :as corpus]
+            [maintenance-bench :as base]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as proof]))
+
+(def arms [:ordinary :prepared :answer])
+(defn rotated [items ordinal]
+  (let [offset (mod ordinal (count items))]
+    (into (subvec items offset) (subvec items 0 offset))))
+
+(defn compile! [db form args]
+  (let [{:keys [plan reason]} (proof/compile-result (:schema db) form args)]
+    (when-not plan (throw (ex-info "Accepted corpus form declined" {:form form :reason reason})))
+    plan))
+
+(defn first-call [db form args arm]
+  (let [start (base/nanos)
+        [op setup-ns] (case arm
+                        :ordinary [nil 0]
+                        :prepared (base/timed #(d/prepare-q db form))
+                        :answer (base/timed #(compile! db form args)))
+        guarded (when (= arm :answer) (guard/guard-plan op))
+        [value execute-ns] (base/timed #(case arm
+                                        :ordinary (apply d/q form db args)
+                                        :prepared (d/execute-prepared op db args)
+                                        :answer (guard/answer! guarded db)))
+        total-ns (- (base/nanos) start)]
+    (when (= arm :answer) (guard/check-delays! op guarded))
+    {:op op :guarded guarded :value value :setup-ns setup-ns :execute-ns execute-ns :total-ns total-ns}))
+
+(defn verify! [expected arm value phase]
+  (when (and (= arm :answer) (= :native-decline (:lowering value)))
+    (throw (ex-info "Continuity physical lowering declined" {:phase phase})))
+  (base/check! expected (if (= arm :answer) (:answer value) value) phase))
+
+(defn score! [suite db case i round repeats setups]
+  (let [{:keys [id form args expected]} case
+        args (or args [])
+        expected (corpus/expected-answer case expected)
+        ordered (rotated arms (+ i round))
+        ops (reduce (fn [out arm]
+                      (let [{:keys [op guarded value setup-ns execute-ns total-ns]} (first-call db form args arm)]
+                        (verify! expected arm value [suite id arm :first])
+                        (base/emit! {:stage :first :suite suite :id id :arm arm
+                                     :position (get (zipmap ordered (range)) arm)
+                                     :setup-ns setup-ns :execute-ns execute-ns :total-ns total-ns
+                                     :lowering (when (= arm :answer) (:lowering value))
+                                     :logical? (when (= arm :answer) (boolean (some :node (:branches op))))
+                                     :logical-realized? (when (= arm :answer)
+                                                          (if-let [pending (:logical-plan op)] (realized? pending) true))
+                                     :native-realized? (when (= arm :answer)
+                                                         (if (:logical-plan op) (realized? (:native-template op)) true))
+                                     :group-realized? (when (= arm :answer)
+                                                        (if (:logical-plan op) (realized? (:group-template op)) true))})
+                        (assoc out arm {:op op :guarded guarded})))
+                    {} ordered)
+        operations {:ordinary #(apply d/q form db args)
+                    :prepared #(d/execute-prepared (get-in ops [:prepared :op]) db args)
+                    :answer #(guard/answer! (get-in ops [:answer :guarded]) db)}]
+    (dotimes [sample repeats]
+      (doseq [arm (rotated arms (+ i round sample))]
+        (let [[value elapsed] (base/timed (get operations arm))]
+          (verify! expected arm value [suite id arm sample])
+          (when (= arm :answer)
+            (guard/check-delays! (get-in ops [:answer :op]) (get-in ops [:answer :guarded])))
+          (base/emit! {:stage :warm :suite suite :id id :arm arm :sample sample
+                       :elapsed-ns elapsed :lowering (when (= arm :answer) (:lowering value))}))))
+    ;; Repeat plan construction separately, after initial and warm execution.
+    (dotimes [sample setups]
+      (doseq [arm (rotated [:prepared :answer] (+ i round sample))]
+        (let [[_ elapsed] (if (= arm :prepared)
+                            (base/timed #(d/prepare-q db form))
+                            (base/timed #(compile! db form args)))]
+          (base/emit! {:stage :setup :suite suite :id id :arm arm :sample sample :elapsed-ns elapsed}))))
+    (base/emit! {:stage :verified :suite suite :id id :checks (* 3 (inc repeats))})))
+
+(defn -main [mode suite dir workload selected repeats setups round]
+  (let [repeats (parse-long repeats) setups (parse-long setups) round (parse-long round)]
+    (if (= suite "job")
+      (let [{:keys [schema items]} (edn/read-string (slurp workload))]
+        (corpus/inventory! :job schema (mapv (fn [[id form]] {:id (keyword (name id)) :form form}) items)))
+      (let [suite (keyword suite) db (d/open-column-db (str dir "/columns"))]
+        (try
+          (let [cases (if (= suite :stats)
+                        (corpus/stats-cases dir)
+                        (mapv (fn [case]
+                                (assoc case :expected (edn/read-string (slurp (str dir "/" (name (:id case)) ".edn")))))
+                              (edn/read-string (slurp workload))))]
+            (if (= mode "inventory")
+              (corpus/inventory! suite (:schema db) cases)
+              (let [ids (set (edn/read-string selected))
+                    indexed (map-indexed vector cases)]
+                (doseq [[i case] (if (odd? round) (reverse indexed) indexed)
+                        :when (contains? ids (:id case))]
+                  (score! suite db case i round repeats setups))
+                (base/emit! {:stage :done :suite suite :mode :score}))))
+          (finally (d/close-db db)))))))

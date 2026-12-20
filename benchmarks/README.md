@@ -316,6 +316,29 @@ both primary runs. In a longer follow-up it took 6.7% more time than
 prepared execution on M55. The [report](provenance/M55/README.md)
 also measures explanation and retention costs.
 
+### Explaining minima
+
+[M56](provenance/M56/README.md) added all **113 JOB queries** to
+the experimental compiler. Across the four suites, it now accepts
+**263 of 266** queries. Every accepted query ran natively and its
+median warm time was within the 5% overhead target against both
+baselines. This comparison has six warm samples per case, fewer
+than M55's 18.
+
+| Full JOB database, 113 queries | Ordinary `d/q` | Prepared | M56 |
+| --- | ---: | ---: | ---: |
+| Plan construction | Included in call | 5.42 ms | 66.24 ms |
+| First call including setup | 3,812.10 ms | 3,784.97 ms | 3,875.01 ms |
+| Warm execution | 3,762.38 ms | 3,759.51 ms | 3,758.26 ms |
+
+These medians measure answers only. All three paths checked their
+results against saved Datalevin answers. They share the page cache,
+which affected the first pass. The
+[explanation experiment](../doc/adr/0068-minimum-witnesses.md)
+uses smaller databases. With 1,024 posts, removing one of four proofs
+of the minimum score left the score unchanged. Updating its packed
+explanation took **1.50 ms** against **35.80 ms** to rebuild it.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

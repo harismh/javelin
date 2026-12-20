@@ -71,7 +71,7 @@ def affected(paths, root=ROOT):
         elif path.startswith("test/reference/compiler-scenarios/"):
             selected.add("compiler_scenarios")
         elif path.startswith("test/reference/job/"):
-            selected.update({"job", "job_store"})
+            selected.update({"job", "job_store", "provenance_job"})
         elif path.startswith("test/reference/columns/"):
             selected.add("columns")
         elif path.startswith("examples/jank/sales"):

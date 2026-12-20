@@ -168,6 +168,13 @@ twice must reuse the same branch descriptors. The
 weighted count can leave those instructions and both alternative
 operator templates unused.
 
+The [minima check](../../jank/provenance_minima.jank) follows tied
+winners and optional values across revisions. The [column
+test](../../jank/provenance_native_minima.jank) checks that a minimum
+can use the typed operator without constructing its witnesses. The
+[JOB corpus](../job/README.md) checks all 113 original queries through
+the logical evaluator.
+
 From the repository root, use a writable scratch directory.
 
 ```sh
@@ -176,6 +183,7 @@ script/test-jank --focus compiler_scenarios
 script/test-jank --focus query_maintenance --focus incremental_witnesses
 script/test-jank --focus provenance --focus provenance_storage --focus provenance_witnesses
 script/test-jank --focus provenance_graph --focus provenance_native --focus provenance_planning
+script/test-jank --focus provenance_minima --focus provenance_native_minima --focus provenance_job
 script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
 script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
 

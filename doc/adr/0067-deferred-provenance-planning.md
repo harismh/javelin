@@ -2,6 +2,9 @@
 
 **Experiment · [M55](../../ROADMAP.md#m55-defer-explanation-planning)** · [Decision records](README.md)
 
+[M56](0068-minimum-witnesses.md) applies the same split to reports
+where several facts can tie for a minimum.
+
 ## What does a count need?
 
 How many post and badge pairs share an author?

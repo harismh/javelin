@@ -1,0 +1,187 @@
+(ns minima-bench
+  "Distributed minima ties, SQL-null, deletions and retained support."
+  (:require [maintenance-bench :as base]
+            [provenance-bench :as model]
+            [javelin.core :as d]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
+
+(def schema {:post/owner {:db/valueType :db.type/ref}
+             :person/kind {:db/valueType :db.type/string}
+             :post/score {:db/valueType :db.type/long}
+             :post/note {:db/valueType :db.type/string}
+             :post/noise {:db/valueType :db.type/long}})
+(def null-value :datalevin-bench.core/sql-null)
+(def form '[:find (min ?score) (min ?kind) (datalevin-bench.core/sql-min ?note)
+            :with ?owner
+            :where [?p :post/owner ?owner] [?p :post/score ?score]
+                   [?owner :person/kind ?kind]
+                   [(get-else $ ?p :post/note :datalevin-bench.core/sql-null) ?note]])
+
+(def tied-score #{0 1 8 9})
+(def tied-note #{32 33 40 41})
+(defn fixture [n]
+  (merge
+    (into {} (map (fn [owner]
+                    [owner {:person/kind (case owner 1 "z" 2 "y" (3 4) "a" "m")}]))
+          (range 1 (inc (quot n 8))))
+    (into {} (map (fn [i]
+                    (let [owner (inc (quot i 8))
+                          score (cond (contains? tied-score i) 1
+                                      (contains? #{3 4} owner) 2
+                                      :else (+ 3 (mod i 5)))
+                          note (cond (contains? tied-note i) "aa"
+                                     (and (>= i 16) (zero? (mod i 5))) "bb")]
+                      [(+ 10000 i) (cond-> {:post/owner owner :post/score score}
+                                    note (assoc :post/note note))])))
+          (range n))))
+
+(defn independent-winner [rows slot sql?]
+  (let [present (if sql? (remove #(= null-value (nth % slot)) rows) rows)
+        candidates (if (seq present) present rows)
+        value (reduce (fn [best v] (if (neg? (compare v best)) v best))
+                      (map #(nth % slot) candidates))]
+    {:value (if (= null-value value) nil value)
+     :basis (into #{} (filter #(= value (nth % slot))) candidates)}))
+
+(defn reference [data]
+  (let [support (reduce-kv
+                  (fn [m _ attrs]
+                    (if-let [owner (:post/owner attrs)]
+                      (if-let [score (:post/score attrs)]
+                        (update m [score (get-in data [owner :person/kind])
+                                   (get attrs :post/note null-value) owner] (fnil inc 0))
+                        m)
+                      m))
+                  {} data)
+        rows (keys support)
+        winners (mapv #(independent-winner rows % (= % 2)) (range 3))]
+    {:support support :winners {[] winners} :result (list (mapv :value winners))}))
+
+(defn phase! [phase want]
+  (let [winners (get (:winners want) []) support (:support want)]
+    (base/emit! {:stage :expected :phase phase :keys (count support) :proofs (reduce + (vals support))
+                 :answer (:result want)})
+    (doseq [[slot {:keys [value basis]}] (map-indexed vector winners)]
+      (base/emit! {:stage :winner :phase phase :slot slot :value value
+                   :basis (count basis) :proofs (reduce + (map support basis))}))))
+
+(defn check-state! [want state phase]
+  (base/check! (:result want) (:result state) [phase :result])
+  (base/check! (:support want) (:support state) [phase :support])
+  (base/check! (:winners want) (:winners state) [phase :winners])
+  (base/check! (:support want) (proof/support (retained/contributions state)) [phase :decoded-support]))
+
+(defn check-eval! [want plan mode value phase]
+  (base/check! (:result want) (:answer value) [phase mode])
+  (when (contains? #{:support :symbolic} mode)
+    (let [support (if (= mode :support) (:support value) (proof/support (:roots value)))]
+      (base/check! (:support want) support [phase mode :support])
+      (base/check! (:winners want) (proof/winners plan support) [phase mode :winners]))))
+
+(defn trace-step [data i]
+  (case i
+    0 [:remove-one-score [[[:db/retract 10000 :post/score 1]]]]
+    1 [:remove-owner-score [[[:db/retract 10001 :post/score 1]]]]
+    2 [:remove-last-score [[[:db/retract 10008 :post/score 1] [:db/retract 10009 :post/score 1]]]]
+    3 [:remove-kind-winners [[[:db/add 3 :person/kind "b"] [:db/add 4 :person/kind "b"]]]]
+    4 [:remove-one-note [[[:db/retract 10032 :post/note "aa"]]]]
+    5 [:remove-last-note [[[:db/retract 10033 :post/note "aa"]
+                           [:db/retract 10040 :post/note "aa"] [:db/retract 10041 :post/note "aa"]]]]
+    6 [:all-null [(vec (for [[e attrs] data :let [note (:post/note attrs)] :when note]
+                         [:db/retract e :post/note note]))]]
+    7 [:restore-winners [[[:db/add 10000 :post/score 1] [:db/add 10000 :post/note "0"]
+                          [:db/add 1 :person/kind "a"]]]]
+    8 [:unrelated [[[:db/add 10000 :post/noise 1]]]]
+    9 [:gap-33 (into [[[:db/add 2 :person/kind "a"]]]
+                     (map #(vector [:db/add 10000 :post/noise (+ 100 %)]) (range 32)))]))
+
+(def warm-arms [:ordinary :prepared :answer :support :symbolic :winners])
+(def trace-arms [:ordinary :prepared :answer :support :dag-advance :packed-advance :dag-build :packed-build])
+(defn warm! [db plan prepared want repeats round]
+  (let [ops {:ordinary #(d/q form db) :prepared #(d/execute-prepared prepared db [])
+             :answer #(proof/evaluate plan db :answer)
+             :support #(proof/evaluate plan db :support)
+             :symbolic #(proof/evaluate plan db :symbolic)
+             :winners #(proof/winners plan (:support want))}]
+    (dotimes [sample repeats]
+      (doseq [arm (model/rotated warm-arms (+ round sample))]
+        (let [[value elapsed] (base/timed (get ops arm))]
+          (case arm
+            (:ordinary :prepared) (base/check! (:result want) value [arm sample])
+            :winners (base/check! (:winners want) value [arm sample])
+            (check-eval! want plan arm value sample))
+          (base/emit! {:stage :warm :arm arm :sample sample :elapsed-ns elapsed}))))))
+
+(defn step! [conn plan prepared data states phase batches index round]
+  (let [old-want (reference data)
+        data (reduce (fn [m tx] (d/transact! conn tx) (reduce base/apply-form m tx)) data batches)
+        db (d/db conn)
+        want (reference data)
+        ops {:ordinary #(d/q form db) :prepared #(d/execute-prepared prepared db [])
+             :answer #(proof/evaluate plan db :answer)
+             :support #(proof/evaluate plan db :support)
+             :dag-advance #(retained/advance (:dag states) db)
+             :packed-advance #(retained/advance (:packed states) db)
+             :dag-build #(retained/prepare plan db {:representation :dag})
+             :packed-build #(retained/prepare plan db)}
+        results (reduce (fn [out arm] (assoc out arm (base/timed (get ops arm))))
+                        {} (model/rotated trace-arms (+ index round)))
+        dag (first (:dag-advance results)) packed (first (:packed-advance results))
+        fresh-dag (first (:dag-build results)) fresh-packed (first (:packed-build results))
+        mode (if (= :gap-33 phase) :build :incremental)]
+    (doseq [arm [:ordinary :prepared]]
+      (base/check! (:result want) (first (get results arm)) [phase arm]))
+    (doseq [arm [:answer :support]]
+      (check-eval! want plan arm (first (get results arm)) phase))
+    (doseq [state [dag packed fresh-dag fresh-packed]] (check-state! want state phase))
+    (doseq [old (vals states)] (check-state! old-want old [phase :historical]))
+    (base/check! (retained/contributions dag) (retained/contributions fresh-dag) [phase :dag])
+    (base/check! (retained/contributions packed) (retained/contributions fresh-packed) [phase :packed])
+    (base/check! (retained/contributions dag) (retained/contributions packed) [phase :representation])
+    (phase! phase want)
+    (doseq [arm trace-arms]
+      (base/emit! {:stage :sample :phase phase :arm arm :elapsed-ns (second (get results arm))}))
+    (doseq [[arm state] [[:dag dag] [:packed packed]]]
+      (assert (= mode (:mode state)))
+      (let [old (get states arm) shared (retained/shared-roots old state)]
+        (when (= mode :incremental)
+          (assert (>= shared (- (count (:roots old)) (:revisited state)))))
+        (base/emit! {:stage :sharing :phase phase :representation arm :mode mode
+                     :shared shared :revisited (:revisited state)})))
+    {:data data :states {:dag dag :packed packed}}))
+
+(defn -main [size-text repeats-text round-text]
+  (let [n (parse-long size-text) repeats (parse-long repeats-text) round (parse-long round-text)
+        data (fixture n) initial (reference data)]
+    (assert (and (>= n 48) (zero? (mod n 8))))
+    (d/with-conn [c (d/create-conn nil schema)]
+      (d/transact! c (base/initial-tx data))
+      (let [release (store/track-changes! c)]
+        (try
+          (let [db (d/db c)
+                [plan compile-ns] (base/timed #(proof/compile-plan (:schema db) form))
+                [prepared prepare-ns] (base/timed #(d/prepare-q db form))
+                _ (assert (and plan (:minima? plan) (not (realized? (:logical-plan plan)))))
+                [answer first-ns] (base/timed #(proof/evaluate plan db :answer))
+                [dag dag-ns] (base/timed #(retained/prepare plan db {:representation :dag}))
+                [packed packed-ns] (base/timed #(retained/prepare plan db))]
+            (assert (realized? (:logical-plan plan)))
+            (check-eval! initial plan :answer answer :first)
+            (check-state! initial dag :initial)
+            (check-state! initial packed :initial)
+            (base/check! (retained/contributions dag) (retained/contributions packed) :initial)
+            (base/emit! {:stage :startup :compile-ns compile-ns :prepare-ns prepare-ns
+                         :first-ns first-ns :dag-ns dag-ns :packed-ns packed-ns})
+            (phase! :initial initial)
+            (warm! db plan prepared initial repeats round)
+            (loop [i 0 data data states {:dag dag :packed packed}]
+              (when (< i 10)
+                (let [[phase batches] (trace-step data i)
+                      result (step! c plan prepared data states phase batches i round)]
+                  (recur (inc i) (:data result) (:states result)))))
+            (check-state! initial dag :original)
+            (check-state! initial packed :original)
+            (base/emit! {:stage :done :posts n :steps 10 :checks :passed}))
+          (finally (release)))))))

@@ -11,6 +11,13 @@ for 28 more queries, bringing the total to 54 across all 33 families.
 The same test removes the voice note from entity 31. Query 10a loses
 its match while 10b keeps it.
 
+Run `script/test-jank --focus provenance_job` to check the experimental
+compiler against the same answers. The [test](../../jank/provenance_job.jank)
+evaluates each query with Boolean matches, support counts and symbolic
+proofs. It also follows [query 13a](../../../doc/adr/0068-minimum-witnesses.md)
+through a rating tie and a retraction. Those edits have explicit expected
+winners for each column, independently of the JVM result files.
+
 ## Regenerating the additional answers
 
 Use a compiled Datalevin checkout at `cf77b26e` and run these commands

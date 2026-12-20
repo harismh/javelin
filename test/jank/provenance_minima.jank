@@ -1,0 +1,116 @@
+(ns provenance-minima-checks
+  (:require [javelin.core :as d]
+            [javelin.query.provenance :as p]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
+
+(def schema {:t/category {:db/valueType :db.type/string}
+             :t/score {:db/valueType :db.type/long}
+             :t/name {:db/valueType :db.type/string}
+             :t/optional {:db/valueType :db.type/long}
+             :t/marker {:db/valueType :db.type/string}})
+(def form
+  '[:find ?cat (min ?score) (min ?name) (datalevin-bench.core/sql-min ?optional)
+    :with ?t
+    :where [?t :t/category ?cat] [?t :t/score ?score] [?t :t/name ?name]
+           [(or (like ?name "a%") (>= ?score 2) (= ?name "b"))]
+           [(missing? $ ?t :t/marker)]
+           [(get-else $ ?t :t/optional :datalevin-bench.core/sql-null) ?optional]])
+(defn ids [winner] (into #{} (map peek) (:basis winner)))
+(defn check-state [state]
+  (let [plan (:plan state) db (:db state)
+        support (p/support (retained/contributions state))]
+    (assert (= (:support state) support))
+    (let [actual (frequencies (:result state))
+          expected (frequencies (d/q form db))]
+      (assert (= actual expected) {:actual actual :expected expected})
+      (assert (= actual (frequencies (p/answer-support plan support))
+                       (frequencies (:answer (p/evaluate plan db :boolean)))
+                       (frequencies (:answer (p/evaluate plan db :symbolic))))))
+    (assert (= (:winners state) (p/winners plan support)))
+    state))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :t/category "A" :t/score 2 :t/name "z" :t/optional 8}
+                  {:db/id 2 :t/category "A" :t/score 2 :t/name "a"}
+                  {:db/id 3 :t/category "A" :t/score 5 :t/name "a" :t/optional 3}
+                  {:db/id 4 :t/category "B" :t/score 1 :t/name "b"}])
+  (let [release (store/track-changes! c)
+        plan (p/compile-plan (:schema (d/db c)) form)
+        initial (check-state (retained/prepare plan (d/db c)))]
+    (try
+      (assert (:minima? plan))
+      (assert (= #{1 2} (ids (get-in initial [:winners ["A"] 0]))))
+      (assert (= #{2 3} (ids (get-in initial [:winners ["A"] 1]))))
+      (assert (= #{3} (ids (get-in initial [:winners ["A"] 2]))))
+      (assert (= {:value nil :basis #{["B" 1 "b" :datalevin-bench.core/sql-null 4]}}
+                 (get-in initial [:winners ["B"] 2])))
+      ;; Losing one tied proof leaves the other winner in place.
+      (d/transact! c [[:db/add 1 :t/score 6]])
+      (let [one (check-state (retained/advance initial (d/db c)))]
+        (assert (= :incremental (:mode one)))
+        (assert (= #{2} (ids (get-in one [:winners ["A"] 0]))))
+        (assert (pos? (retained/shared-roots initial one)))
+        ;; A negative guard changes from absent to present.
+        (d/transact! c [[:db/add 2 :t/marker "excluded"]])
+        (let [two (check-state (retained/advance one (d/db c)))]
+          (assert (= #{3} (ids (get-in two [:winners ["A"] 0]))))
+          ;; Restore the guard and populate an optional minimum.
+          (d/transact! c [[:db/retract 2 :t/marker "excluded"] [:db/add 2 :t/optional 1]])
+          (let [three (check-state (retained/advance two (d/db c)))]
+            (assert (= #{2} (ids (get-in three [:winners ["A"] 2]))))
+            (d/transact! c [[:db/retract 2 :t/optional 1]])
+            (let [four (check-state (retained/advance three (d/db c)))]
+              (assert (= #{3} (ids (get-in four [:winners ["A"] 2]))))
+              (doseq [old [initial one two three]] (check-state old))))))
+      (finally (release)))))
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (let [db (d/db c)
+        empty-form '[:find (min ?n) . :where [?e :t/score ?n]]
+        plan (p/compile-plan (:schema db) empty-form)]
+    (assert plan)
+    (assert (nil? (:answer (p/evaluate plan db :answer))))
+    (assert (= {} (p/winners plan {})))))
+
+;; Predicate vectors are literal values, even when a symbol in the vector
+;; has the same name as an input. Neither substitution nor renaming binds it.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :t/score 2}])
+  (let [db (d/db c)
+        literal '[:find (min ?n) :in $ ?cap :where [?e :t/score ?n] [(in ?n [?cap])]]
+        plan (p/compile-plan (:schema db) literal [2])]
+    (assert plan)
+    (assert (false? (:native-safe? plan)))
+    (assert (= (d/q literal db 2) (:answer (p/evaluate plan db :answer)) []))))
+
+;; A wildcard is existential for the answer, while its matched fact remains
+;; visible in symbolic witnesses. Separate wildcards must stay independent.
+(let [many-schema (assoc schema :t/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many})
+      wild '[:find (min ?score) :where [?t :t/score ?score] [?t :t/tag _]]]
+  (d/with-conn [c (d/create-conn nil many-schema)]
+    (d/transact! c [[:db/add 1 :t/score 4] [:db/add 1 :t/tag "a"] [:db/add 1 :t/tag "b"]
+                    [:db/add 2 :t/score 8] [:db/add 2 :t/tag "c"]])
+    (let [db (d/db c) plan (p/compile-plan (:schema db) wild)
+          symbolic (p/contributions plan db nil :symbolic)]
+      (assert (= (d/q wild db) (p/answer plan symbolic)))
+      (assert (= {[4] 2 [8] 1} (p/support symbolic)))
+      (assert (= {:value 4 :basis #{[4]}} (first (get (p/winners plan (p/support symbolic)) [])))))))
+
+(assert (nil? (p/compile-plan schema
+                '[:find (min ?n) :where [?e :t/score ?n] [(unregistered ?n)]])))
+(assert (nil? (p/compile-plan schema
+                '[:find (min ?n) :where [?e :t/score ?n] [(not (missing? $ ?e :t/marker))]])))
+(assert (nil? (p/compile-plan schema
+                '[:find (min ?n) :where [?e :t/score ?n] [?e :t/name _] [?e :t/name _]])))
+(assert (nil? (p/compile-plan schema
+                '[:find (min ?n) (count ?n) :where [?e :t/score ?n]])))
+(assert (nil? (p/compile-plan schema
+                '[:find (min ?n) :in $ ?cap :where [?e :t/score ?n] [(< ?n ?cap)]]
+                ['?not-a-literal])))
+(assert (nil? (p/compile-plan
+                (assoc-in schema [:t/optional :db/cardinality] :db.cardinality/many)
+                '[:find (datalevin-bench.core/sql-min ?v)
+                  :where [?e :t/score ?n]
+                         [(get-else $ ?e :t/optional :datalevin-bench.core/sql-null) ?v]])))
+(println :provenance-minima-passed)

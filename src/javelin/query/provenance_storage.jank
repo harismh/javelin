@@ -222,9 +222,10 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
         symbolic (provenance/contributions plan db nil :symbolic)
         roots (into {} (map (fn [[root graph]] [root (root-package root graph options)])) symbolic)
         support (reduce #(merge-support %1 (:support %2) 1) {} (vals roots))]
-    {:plan plan :db db :roots roots :support support :result (provenance/answer-support plan support)
-     :options options :representation (:representation options)
-     :mode :build :reason reason :revisited (count roots)}))
+    (cond-> {:plan plan :db db :roots roots :support support :result (provenance/answer-support plan support)
+             :options options :representation (:representation options)
+             :mode :build :reason reason :revisited (count roots)}
+      (:minima? plan) (assoc :winners (provenance/winners plan support)))))
 
 (defn prepare
   "Retain the positive expression graph and support for one immutable source."
@@ -267,8 +268,9 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
                               support (merge-support (merge-support support (:support old) -1) (:support new) 1)]
                           [(if new (assoc roots root new) (dissoc roots root)) support]))
                       [roots support] affected)]
-          (assoc state :db target :roots roots :support support :result (provenance/answer-support plan support)
-                       :mode :incremental :reason :covered :revisited (count affected)))
+          (cond-> (assoc state :db target :roots roots :support support :result (provenance/answer-support plan support)
+                               :mode :incremental :reason :covered :revisited (count affected))
+            (:minima? plan) (assoc :winners (provenance/winners plan support))))
         (rebuild plan target options :unsupported-delta)))))
 
 (defn shared-roots
