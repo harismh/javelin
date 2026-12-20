@@ -108,6 +108,7 @@ M43 [sizes scan windows in bytes](#m43-adaptive-scan-planning).
 M44 [compresses immutable columns](#m44-adaptive-column-compression).
 M45 [divides a query among workers](#m45-parallel-query-execution).
 M46 [checks mixed workloads during compaction](#m46-mixed-transactional-and-analytical-workloads).
+M47 [authorizes reads within one tenant store](#m47-authorized-reads).
 
 ## M0 Measure contention
 
@@ -1121,6 +1122,33 @@ writes waiting. Its cause remains open.
 
 See [ADR-0058](doc/adr/0058-mixed-workloads.md) and the
 [M46 study](benchmarks/replication/results/M46/README.md).
+
+## M47 Authorized reads
+
+An application binds an authenticated principal to a tenant connection.
+The same `d/q` form can run with full access, a subset of attributes,
+or access to the orders at a few branches. Each call resolves the
+current grant, including calls through an existing prepared query.
+
+Javelin materializes visible rows and indexes for each effective
+grant. If a reviewer leaves a branch, the manager's next query
+still sees the orders but can no longer follow the reviewer link.
+Javelin updates the affected references even when the orders
+themselves stay the same.
+
+On 81,920 entities, the first point lookup took **3.09 ms** for a
+grant covering 320 entities and **842 ms** for one covering 40,960.
+A second reader with the same wide grant took **0.12 ms** for that
+lookup. Javelin checks permission on each call and shares the indexes
+across readers with identical grants.
+
+After one person moved out of scope, the next lookup took less than
+0.45 ms. Skipping two commits forced a rebuild that took 576–619 ms.
+A bounded history of changed entity IDs could cover more than one
+revision without retaining old snapshots.
+
+See [ADR-0059](doc/adr/0059-authorized-reads.md) and the
+[M47 study](benchmarks/authorization/README.md).
 
 ## How to evaluate a change
 

@@ -75,6 +75,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M44 | [0056 · Choose an integer encoding per segment](0056-column-encoding.md) | 0005, 0051, 0052, 0055 |
 | M45 | [0057 · Split a reduction within one read transaction](0057-parallel-scans.md) | 0005, 0055, 0056 |
 | M46 | [0058 · Check reader and writer progress at the same time](0058-mixed-workloads.md) | 0005, 0020, 0056, 0057 |
+| M47 | [0059 · Authorize reads before query execution](0059-authorized-reads.md) | 0003, 0010–0012, 0016, 0019 |
 
 ## Reviewing a proposal
 

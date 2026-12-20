@@ -1,0 +1,85 @@
+(ns authorization-fixture
+  "Load independent physical views and confirm each SQL reference via ordinary d/q."
+  (:include "time.h" "cstdio" "gc/gc.h")
+  (:require [clojure.string :as str]
+            [javelin.core :as d]
+            [javelin.edn :as edn]))
+
+(defn nanos []
+  (let [ts (cpp/timespec)]
+    (cpp/clock_gettime cpp/CLOCK_MONOTONIC (cpp/& ts))
+    (long (cpp/+ (cpp/* (cpp/int64_t (.-tv_sec ts)) 1000000000) (.-tv_nsec ts)))))
+
+(defn emit! [value]
+  (println (pr-str value))
+  (cpp/fflush cpp/nullptr))
+
+(defn read-edn [root file]
+  (edn/read-string (slurp (str root "/" file ".edn"))))
+
+(defn sql-form [shape value]
+  (case shape
+    :rows (set value)
+    :count (or value 0)
+    value))
+
+(defn exact-form [shape value]
+  (if (= :rows shape) (set value) value))
+
+(defn check! [expected actual info]
+  (when-not (= expected actual)
+    (throw (ex-info "Authorization reference differs" (assoc info :expected expected :actual actual)))))
+
+(defn query! [database {:keys [id form args shape]} expected exact?]
+  (let [start (nanos)
+        answer (apply d/q form database args)
+        elapsed (-' (nanos) start)
+        actual (if exact? (exact-form shape answer) (sql-form shape answer))]
+    (check! expected actual {:query id})
+    {:query id :value (exact-form shape answer) :elapsed-ns elapsed}))
+
+(defn load! [input store name style expected]
+  (let [schema (read-edn input "schema")
+        source (str input "/" name)]
+    (d/with-conn [conn (d/create-conn store schema)]
+      (case style
+        "rows" (doseq [lines (partition-all 1024 (str/split-lines (slurp (str source "/rows.ednl"))))]
+                 (d/transact! conn (mapv edn/read-string lines)))
+        "columns" (let [columns (str store "-input")
+                        n (d/import-columns! (str source "/facts.bin") (str source "/schema.tsv") columns)]
+                    (check! expected n {:phase :import :store name})
+                    (d/fill-transactional-columns! conn columns n)))
+      (let [snapshot (d/db conn)]
+        (check! expected (d/count-datoms snapshot nil nil nil) {:phase :load :store name})
+        (emit! {:stage :loaded :store name :style style :revision (:revision snapshot)
+                :facts expected})))))
+
+(defn physical! [input stores destination]
+  (let [manifest (read-edn input "manifest")
+        queries (read-edn input "queries")
+        answers (read-edn input "answers")
+        verified (reduce
+                   (fn [results [name spec]]
+                     (let [label (clojure.core/name name)
+                           [phase role] (map keyword (str/split label #"-"))]
+                       (d/with-conn [conn (d/get-conn (str stores "/" label))]
+                         (let [db (d/db conn)
+                               expected (get-in answers [phase role])
+                               actual (into {}
+                                        (map (fn [{:keys [id] :as query}]
+                                               (let [observation (query! db query (get expected id) false)]
+                                                 [id (:value observation)])))
+                                        queries)]
+                           (check! (:facts spec) (d/count-datoms db nil nil nil) {:phase :physical :store name})
+                           (emit! {:stage :physical :store name :answers (count actual) :facts (:facts spec)})
+                           (assoc-in results [phase role] actual)))))
+                   {} (:stores manifest))]
+    (spit destination (str (pr-str verified) "\n"))
+    (emit! {:stage :done :physical-stores (count (:stores manifest)) :queries (count queries)})))
+
+(defn -main [mode input path & [name style]]
+  (let [manifest (read-edn input "manifest")]
+    (case mode
+      "load" (load! input path name style (get-in manifest [:stores (keyword name) :facts]))
+      "physical" (physical! input path name)
+      (throw (ex-info "Unknown fixture operation" {:mode mode})))))

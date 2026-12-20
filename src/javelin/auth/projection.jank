@@ -1,0 +1,155 @@
+(ns javelin.auth.projection
+  "Trusted application authorization for local, in-memory row snapshots."
+  (:require [javelin.index :as index]
+            [javelin.search.snapshot :as search]
+            [javelin.store :as store]
+            [javelin.transaction :as tx]))
+
+(defn- deny! [] (throw (ex-info "Authorization denied" {:error :auth/denied})))
+(defn grant [resolver principal]
+  (let [g (resolver principal)
+        {:keys [all? attributes scope revision]} g]
+    (when-not (and (map? g) (every? #{:all? :attributes :scope :revision} (keys g))
+                   (or (not (contains? g :scope)) (some? scope))
+                   (or (and (true? all?) (nil? attributes) (nil? scope))
+                       (and (not all?) (set? attributes) (every? keyword? attributes)
+                            (or (and (nil? scope) (not (contains? g :scope)))
+                                (and (map? scope) (= #{:attribute :values} (set (keys scope)))
+                                     (keyword? (:attribute scope)) (set? (:values scope))
+                                     (not (contains? (:values scope) nil)))))))
+      (deny!))
+    (cond-> (if all? {:all? true} {:attributes attributes :scope scope})
+      (contains? g :revision) (assoc :revision revision))))
+
+(defn supported! [db g]
+  (when-not (and (map? (:entities db)) (map? (:ave db)) (index/vae-current? db)
+                 (not-any? #(contains? db %) [:row-root :columns :scan :transactional-base :sparse-base]))
+    (throw (ex-info "Unsupported authorization source" {:error :auth/unsupported})))
+  (when-not (:all? g)
+    (when-not (every? #(contains? (:schema db) %) (:attributes g)) (deny!))
+    ;; Unindexed references have no reverse postings for incremental visibility
+    ;; changes. Tuple values can contain hidden component attributes.
+    (doseq [a (:attributes g)
+            :let [spec (get (:schema db) a)]]
+      (when (or (= :db.type/tuple (:db/valueType spec))
+                (and (:scope g) (= :db.type/ref (:db/valueType spec)) (:db/noindex spec)))
+        (throw (ex-info "Unsupported authorized attribute" {:error :auth/unsupported}))))
+    (when-let [attr (get-in g [:scope :attribute])]
+      (when-not (and (contains? (:schema db) attr) (not (get-in db [:schema attr :db/noindex])))
+        (throw (ex-info "Authorization scope requires an indexed attribute" {:error :auth/unsupported}))))))
+
+(defn- visible? [entities scope eid]
+  (let [row (get entities eid)]
+    (and row (or (nil? scope)
+                 (some #(contains? (:values scope) %) (get row (:attribute scope)))))))
+
+(defn- visible-ids [db scope]
+  (if-not scope
+    (set (keys (:entities db)))
+    (reduce (fn [ids value] (into ids (get-in db [:ave (:attribute scope) value] #{})))
+            #{} (:values scope))))
+
+(defn- project-row [db attrs scope visible eid]
+  (when (contains? visible eid)
+    (let [row (get-in db [:entities eid])
+          out (reduce-kv
+                (fn [out a values]
+                  (if (contains? attrs a)
+                    (let [values (if (and scope (= :db.type/ref (get-in db [:schema a :db/valueType])))
+                                   (into #{} (filter visible) values) values)]
+                      (if (seq values) (assoc out a values) out))
+                    out)) {} (or row {}))]
+      (when (seq out) out))))
+
+(defn- facts [eid row added]
+  (for [[a values] row v values] {:e eid :a a :v v :added added}))
+
+(defn- safe-schema [schema attrs]
+  (into {} (for [a attrs]
+             [a (select-keys (get schema a)
+                  [:db/valueType :db/cardinality :db/unique :db/noindex
+                   :db.fulltext/autoDomain :db/fulltext :db/idocFormat :db/domain])])))
+
+(defn- initial [db g]
+  (let [{:keys [attributes scope]} g
+        visible (visible-ids db scope)
+        entities (reduce (fn [out eid]
+                           (if-let [row (project-row db attributes scope visible eid)]
+                             (assoc out eid row) out)) {} visible)
+        schema (safe-schema (:schema db) attributes)
+        ave (index/build schema entities)
+        counts (reduce-kv (fn [out _ row]
+                            (reduce-kv (fn [m a vs] (update m a (fnil + 0) (count vs))) out row))
+                          {} entities)
+        view {:javelin/format store/format-version :schema schema :entities entities
+              :ave ave :vae (index/build-vae schema ave) :vae-revision 0
+              :identity-index (tx/identity-index schema entities)
+              :revision 0 :high-id (reduce max 0 (keys entities))
+              :count (reduce + 0 (vals counts)) :attribute-counts counts
+              :opts {:closed-schema? true}}]
+    {:source-revision (:revision db) :source-schema (:schema db) :visible visible
+     :view (search/build view) :mode :build :reprojected (count visible)}))
+
+(defn- identity-change [schema identities {:keys [e a v added]}]
+  (if (get-in schema [a :db/unique])
+    (if added (assoc identities [a v] e)
+      (if (= e (get identities [a v])) (dissoc identities [a v]) identities))
+    identities))
+
+(defn- advance [db g old ids]
+  (let [{:keys [attributes scope]} g
+        before (:visible old)
+        visible (reduce (fn [s e] (if (visible? (:entities db) scope e) (conj s e) (disj s e))) before ids)
+        moved (filter #(not= (contains? before %) (contains? visible %)) ids)
+        ;; Visibility changes also affect incoming references from unchanged rows.
+        affected (reduce (fn [out target]
+                           (reduce into out (vals (get (:vae db) target {})))) (set ids) moved)
+        prior (:view old)
+        changes (reduce (fn [out e]
+                          (let [a (get-in prior [:entities e])
+                                b (project-row db attributes scope visible e)]
+                            (if (= a b) out (assoc out e [a b])))) {} affected)
+        removes (vec (mapcat (fn [[e [a _]]] (facts e a false)) changes))
+        adds (vec (mapcat (fn [[e [_ b]]] (facts e b true)) changes))
+        updates (into removes adds)
+        entities (reduce-kv (fn [m e [_ row]] (if row (assoc m e row) (dissoc m e))) (:entities prior) changes)
+        schema (:schema prior)
+        rev (if (seq changes) (inc (:revision prior)) (:revision prior))
+        ave (index/apply-changes (:ave prior) schema updates)
+        counts (reduce (fn [m {:keys [a added]}]
+                         (let [n (+ (get m a 0) (if added 1 -1))]
+                           (if (pos? n) (assoc m a n) (dissoc m a)))) (:attribute-counts prior) updates)
+        high (if (and (contains? changes (:high-id prior)) (not (contains? entities (:high-id prior))))
+               (reduce max 0 (keys entities))
+               (reduce max (:high-id prior) (keys changes)))
+        view (assoc prior :entities entities :ave ave
+                          :vae (index/apply-vae (:vae prior) schema updates)
+                          :vae-revision rev :revision rev :high-id high
+                          :identity-index (reduce (partial identity-change schema) (:identity-index prior) updates)
+                          :attribute-counts counts :count (reduce + 0 (vals counts)))
+        view (search/advance prior view updates)]
+    {:source-revision (:revision db) :source-schema (:schema db) :visible visible
+     :view view :mode :incremental :reprojected (count affected)}))
+
+(defn project
+  "Materialize a validated grant over a trusted local snapshot."
+  [cache db g]
+  (supported! db g)
+  (if (:all? g) db
+    (let [current (get @cache g)
+          same-schema? (= (:source-schema current) (:schema db))
+          ids (when (and current same-schema?) (store/changed-rows db (:source-revision current)))
+          entry (cond
+                  (and current same-schema? (= (:source-revision current) (:revision db))) current
+                  (some? ids) (advance db g current ids)
+                  :else (initial db g))]
+      (when-not (identical? current entry)
+        (swap! cache (fn [entries]
+                       (let [entries (if (and (not (contains? entries g)) (>= (count entries) 32))
+                                       (dissoc entries (first (keys entries))) entries)]
+                         (assoc entries g entry)))))
+      (:view entry))))
+
+(defn status [cache g]
+  (if (:all? g) {:mode :full}
+    (select-keys (get @cache g) [:mode :reprojected])))

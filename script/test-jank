@@ -41,7 +41,7 @@ def main():
     with TemporaryDirectory(prefix="javelin-jank-") as scratch:
         tmp = Path(scratch)
         signed_bounds(tmp)
-        for name in ["transaction", "index_build", "generation", "query", "query_planner", "scalar_count", "projection",
+        for name in ["transaction", "index_build", "generation", "query", "query_planner", "scalar_count", "projection", "auth",
                      "semijoin", "branch", "count_kernel", "count_tree",
                      "grouped", "block_counts", "postings", "probe_leaf", "many_columns", "many_count",
                      "spill", "group_spill", "top_k", "external_sort", "spill_codec", "join_spill", "mask_simd", "minimum", "paged_minimum",

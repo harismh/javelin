@@ -1,0 +1,64 @@
+{
+  "source": {
+    "file-bytes": 4538368,
+    "allocated-bytes": 4538368,
+    "sha256": "08dd93cdd3aecd4a2433501620df64f8f8f51d1d264fbf56c6170b655eed10b5"
+  },
+  "observations": {
+    "narrow": [
+      {
+        "round": 0,
+        "updates": [
+          {
+            "phase": "hidden",
+            "revision": 4,
+            "commit_ns": 410000,
+            "incremental_first_ns": 109000,
+            "fresh_first_ns": 172000
+          },
+          {
+            "phase": "edited",
+            "revision": 5,
+            "commit_ns": 177000,
+            "incremental_first_ns": 123000,
+            "fresh_first_ns": 152000
+          },
+          {
+            "phase": "moved",
+            "revision": 6,
+            "commit_ns": 212000,
+            "incremental_first_ns": 302000,
+            "fresh_first_ns": 143000
+          }
+        ],
+        "memory": {
+          "elapsed_seconds": 0.20100900018587708,
+          "sample_interval_seconds": 0.02,
+          "samples": 7,
+          "peak_resident_bytes": 80396288,
+          "peak_physical_footprint_bytes": 70959632,
+          "last_sample_pageins": 18,
+          "last_sample_disk_read_bytes": 0,
+          "exit_code": 0
+        },
+        "gap": {
+          "commits_ns": 293000,
+          "revision": 8,
+          "first_ns": 130000
+        },
+        "diagnostics": [
+          "{:stage :authorization, :label :initial, :diagnostics {:mode :build, :reprojected 10}}",
+          "{:stage :authorization, :label :hidden, :diagnostics {:mode :incremental, :reprojected 1}}",
+          "{:stage :authorization, :label :rebuild, :diagnostics {:mode :build, :reprojected 10}}",
+          "{:stage :authorization, :label :edited, :diagnostics {:mode :incremental, :reprojected 1}}",
+          "{:stage :authorization, :label :rebuild, :diagnostics {:mode :build, :reprojected 10}}",
+          "{:stage :authorization, :label :moved, :diagnostics {:mode :incremental, :reprojected 9}}",
+          "{:stage :authorization, :label :rebuild, :diagnostics {:mode :build, :reprojected 9}}",
+          "{:stage :authorization, :label :gap, :diagnostics {:mode :build, :reprojected 9}}",
+          "{:stage :authorization, :label :new-grant, :diagnostics {:mode :build, :reprojected 10}}"
+        ],
+        "answers_verified": 128
+      }
+    ]
+  }
+}

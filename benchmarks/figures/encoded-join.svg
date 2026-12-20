@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220" viewBox="0 0 400 220"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Single-threaded join across 64 columns</title>
+  <desc id="desc">Each run counted 144,875,020 matches. Javelin took 39.15 seconds with compression and 56.50 without. Earlier DuckDB runs took 51.87 seconds with compression and 193.19 without.</desc>
+  <!-- JOB-bench/results/M44 and M42, full join, 1.8 px per second from zero. -->
+  <rect width="400" height="220" fill="#fff"/>
+  <g font-family="system-ui, sans-serif" fill="#202a31" font-size="12">
+    <text x="16" y="24" font-size="16" font-weight="700">64-column join · One thread</text>
+    <text x="16" y="43" fill="#475762">Seconds per count · One run each · Lower is faster</text>
+    <g font-weight="600">
+      <text x="16" y="65">Javelin · Compressed</text>
+      <text x="16" y="100">Javelin · Uncompressed</text>
+      <text x="16" y="135">DuckDB · Compressed</text>
+      <text x="16" y="170">DuckDB · Uncompressed</text>
+      <g text-anchor="end">
+        <text x="384" y="65">39.15 s</text>
+        <text x="384" y="100">56.50 s</text>
+        <text x="384" y="135">51.87 s</text>
+        <text x="384" y="170">193.19 s</text>
+      </g>
+    </g>
+    <rect x="16" y="72" width="70.46" height="11" fill="#c52e49"/>
+    <rect x="16" y="107" width="101.71" height="11" fill="#c52e49"/>
+    <rect x="16" y="142" width="93.37" height="11" fill="#ad7300"/>
+    <rect x="16" y="177" width="347.74" height="11" fill="#ad7300"/>
+    <text x="16" y="209" fill="#475762">DuckDB ran earlier on the same logical input.</text>
+  </g>
+</svg>

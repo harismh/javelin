@@ -11,6 +11,7 @@ cost separately.
 - [IMDb joins](#imdb-joins) compares Javelin with PostgreSQL, Datalevin and SQLite.
 - [Capacity and disk traffic](#capacity-and-disk-traffic) covers large synthetic joins and DuckDB.
 - [Record access and writes](#record-access-and-writes) covers YCSB, contention and durability.
+- [Authorized reads](#authorized-reads) compares access policies and the cost of maintaining visible facts.
 - [Analytics and graphs](#analytics-and-graphs) covers join counts, updates, graph traversals and disk spilling.
 - [Catalog search](#catalog-search) covers ingestion, text, documents, vector recall and reopening.
 - [Recovery and replication](#recovery-and-replication) covers backups, replay lag and compaction.
@@ -156,6 +157,27 @@ compactions in 60 seconds plus 44 ms to drain. A separate 30-second
 test used the ordinary row store on each engine. Write acknowledgment
 at p99 took 16.00 ms on Javelin and 0.55 ms on Datalevin. The report
 also measures waiting time from each write's scheduled arrival.
+
+## Authorized reads
+
+The [authorization study](authorization/README.md) runs the same
+queries with full access, selected attributes and two different sets
+of visible entities. It checks results against separate stores that
+contain only the allowed facts. The study measures the first read,
+reuse by another reader with the same grant, and the first read after
+a transaction changes membership.
+
+On 540,672 facts, the first point lookup with full access took
+0.17 ms, about the same as a direct read. Hiding two attributes
+across the whole store took 1.26 s on first use. A second reader
+with the same grant reused the indexes and took 0.14 ms. These
+times exclude opening the store.
+
+On the narrow grant, 16 of 50 warm passes over 12 queries took
+more than 30 ms. The median was 13.8 ms. On a separate database
+containing only those 320 visible entities, the median was 16.4 ms
+and the slowest pass took 18.7 ms. The protected process kept the
+whole source store open. The cause of the periodic pauses is unknown.
 
 ## Analytics and graphs
 

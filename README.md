@@ -21,7 +21,7 @@ after a change.
 Written in [jank](https://jank-lang.org/), Javelin uses a **multi-index
 planner** to choose between index lookups and typed column scans. Its
 **query compiler** turns eligible parts of the plan into efficient native
-code. On the [Join Order Benchmark](benchmarks/JOB-bench/results/2026-12-12-paired/README.md#run-order),
+code. In an [eight-pass comparison on the Join Order Benchmark](benchmarks/JOB-bench/results/2026-12-12-paired/README.md#run-order),
 Javelin’s median peak memory footprint was **80% smaller than PostgreSQL’s**
 (201 MiB versus 1,019 MiB).
 
@@ -31,29 +31,37 @@ Javelin’s median peak memory footprint was **80% smaller than PostgreSQL’s**
 
 ## Performance
 
-[![IMDb Join Order Benchmark by query family. Javelin took 3.977 seconds for 113 queries, Datalevin 49.081, PostgreSQL 109.386 and SQLite at least 846.094.](benchmarks/JOB-bench/results/2026-12-12-paired/job-family-latency.svg)](benchmarks/JOB-bench/results/2026-12-12-paired/job-family-latency.svg)
+[![IMDb Join Order Benchmark by query family. Javelin took 3.816 seconds for 113 queries on compressed columns. Earlier runs took 49.081 seconds on Datalevin, 109.386 on PostgreSQL and at least 846.094 on SQLite.](benchmarks/figures/job-compressed.svg)](benchmarks/figures/job-compressed.svg)
 
 <p align="center">
   <a href="benchmarks/ycsb/m0.md#datalog-c"><img width="400" src="benchmarks/figures/point-reads.svg" alt="YCSB C throughput peaked at 2.76 million reads per second for Javelin at eight workers."></a>
-  <a href="benchmarks/JOB-bench/results/M42/README.md#combined-query-and-measured-process-footprint"><img width="400" src="benchmarks/figures/wide-join.svg" alt="One-thread join times were 62.08 seconds for Javelin, 51.87 for DuckDB with compression and 193.19 without."></a>
+  <a href="benchmarks/JOB-bench/results/M44/README.md#fresh-full-scale-query-pairs"><img width="400" src="benchmarks/figures/encoded-join.svg" alt="On one thread, Javelin took 39.15 seconds with compression and 56.50 without. Earlier DuckDB runs took 51.87 and 193.19 seconds."></a>
 </p>
 
 | Benchmark | Workload | Javelin | Comparison |
 | --- | --- | ---: | ---: |
-| [Join Order Benchmark (JOB)](benchmarks/JOB-bench/results/2026-12-12-paired/README.md) | 113 IMDb queries over 277,878,454 facts, eight consecutive passes | **3.977 s** | PostgreSQL 109.386 s |
+| [Join Order Benchmark (JOB)](benchmarks/JOB-bench/results/job-encoding/README.md#matched-candidate-validation) | 113 IMDb queries over 277,878,454 facts, median of six warm passes | **3.816 s** compressed | 3.908 s raw |
 | [STATS-CEB after edits](benchmarks/stats-ceb/transactions.md#ordinary-connection-results) | Open a view and run all 146 counts after editing 25% of entities | 0.550 s | Datalevin 5.290 s |
-| [64-column join](benchmarks/JOB-bench/results/M42/README.md) | 10.78 billion synthetic facts, one thread, one run | 62.08 s | DuckDB compressed 51.87 s |
+| [64-column join](benchmarks/JOB-bench/results/M44/README.md#fresh-full-scale-query-pairs) | 10.78 billion synthetic facts, one thread, one run per layout | **39.15 s** compressed | 56.50 s raw |
 | [YCSB C](benchmarks/ycsb/m0.md#datalog-c) | Prepared lookups returning ten fields | **2.76M reads/s** | Datalevin 1.69M reads/s |
 | [YCSB A](benchmarks/ycsb/pages.md) | 50% reads, 50% updates | 15.3k–17.3k ops/s | Datalevin 94.7k–100.2k ops/s |
 | [Documents and text](benchmarks/analytics/M38.md#query-time-on-the-initial-snapshot) | Sum of 14 warm query medians on 5,000 films | 27.56 ms | Datalevin 40.78 ms |
 
-These studies used different builds on a 14-core Apple M4 Pro with
-24 GiB of RAM. JOB times are medians per pass. The table reports YCSB
-at eight workers. On YCSB A, both engines flushed the journal. Javelin
-also synced the data file before acknowledging writes.
+On the synthetic data, [sizing scans by bytes](benchmarks/JOB-bench/results/M43/README.md#fresh-matched-out-of-core-observations)
+cut a 32-column count from 100.53 s to 31.25 s. Compression shrank
+the store from **85.10 GiB to 21.76 GiB**. On 13 columns already in
+memory, [eight workers](benchmarks/JOB-bench/results/M45/README.md#final-four-budget-worker-sweep)
+counted 150 million matches in **0.685 s**, down from 4.95 s on one.
 
-The [benchmark guide](benchmarks/README.md) covers run order, memory,
-durability, recall, recovery and replication, with links to the raw results.
+While a reader checked current and retained snapshots, Javelin completed
+[30,720 writes and 30 compactions](benchmarks/replication/results/M46/README.md#sustained-native-comparison)
+in 60 seconds plus 44 ms to finish. In a separate [row-store trial](benchmarks/replication/results/M46/README.md#common-row-store-comparison-with-datalevin),
+write acknowledgment at p99 took 16.00 ms on Javelin and 0.55 ms on Datalevin.
+
+The [benchmark guide](benchmarks/README.md) links the runs on a 14-core
+Apple M4 Pro with 24 GiB of RAM. The JOB and join charts use earlier
+results for the other engines. Both YCSB rows use eight workers. On YCSB A,
+both engines flushed the journal and Javelin also synced the data file.
 
 ## Run locally
 
@@ -420,6 +428,19 @@ An ordinary snapshot at the same revision pinned none. In a
 the data file reached 3.00 GB while a reader held the initial revision
 through 30,720 updates. Check [`d/storage-stats`](examples/jank/README.md#storage-diagnostics)
 for the oldest reader and remaining map capacity.
+
+### Authorized reads
+
+A trusted application can [bind a reader](examples/jank/README.md#authorized-reads)
+to one tenant connection and a live permissions check. For example,
+a branch manager can run the same sales query as the regional manager.
+Javelin selects the visible orders and attributes **before** computing
+the total. Each call checks the current grant, even for a prepared query.
+
+The first version supports read-only access to ordinary local row stores.
+It [maintains visible rows and indexes](doc/adr/0059-authorized-reads.md)
+across small edits. The [authorization study](benchmarks/authorization/README.md)
+measures the first read, repeated queries and changes in membership.
 
 ### Typed column importer
 

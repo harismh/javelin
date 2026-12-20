@@ -1,0 +1,46 @@
+(ns javelin.auth
+  "Trusted application authorization for local in-memory row stores."
+  (:require [javelin.auth.projection :as projection]
+            [javelin.store :as store]))
+
+(def ^:private protected-marker (atom nil))
+(def ^:private handle-marker (atom nil))
+(defn- deny! [] (throw (ex-info "Authorization denied" {:error :auth/denied})))
+(defn handle? [x] (and (map? x) (identical? handle-marker (::marker (meta x)))))
+
+(defn protect
+  "Pin a local connection to one tenant. Keep this object in trusted code.
+   Bound handles share its bounded projection cache."
+  [conn]
+  (when (or (not (store/conn? conn)) (:javelin.store/writer (meta conn))) (deny!))
+  (let [db (store/db conn)]
+    (when-not (identical? conn (store/connection db)) (deny!))
+    (with-meta {:conn conn :cache (atom {})} {::marker protected-marker})))
+
+(defn bind
+  "Bind an authenticated principal to a protected store. The resolver is called
+   on each operation and returns an attributes/scope grant, {:all? true}, or
+   nil to deny. Keep the protected store and resolver in trusted code."
+  [protected principal resolver]
+  (when-not (and (identical? protected-marker (::marker (meta protected)))
+                 (some? principal) (ifn? resolver)) (deny!))
+  (let [state (atom {:protected protected :principal principal :resolver resolver})]
+    (with-meta {::id (atom nil)} {::marker handle-marker ::access (fn [] state)})))
+
+(defn unbind!
+  "Permanently revoke a bound handle and its prepared operations."
+  [handle]
+  (when-not (handle? handle) (deny!))
+  (reset! ((::access (meta handle))) nil)
+  nil)
+
+(defn diagnostics
+  "Trusted diagnostics for the current effective scope, excluding entity IDs."
+  [handle]
+  (when-not (handle? handle) (deny!))
+  (let [{:keys [protected principal resolver]} @((::access (meta handle)))]
+    (when-not protected (deny!))
+    (let [g (projection/grant resolver principal)
+          db (store/db (:conn protected))]
+      (projection/project (:cache protected) db g)
+      (projection/status (:cache protected) g))))

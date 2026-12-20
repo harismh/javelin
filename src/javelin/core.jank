@@ -2,6 +2,8 @@
   "Javelin on jank. Embedded databases, read-only column snapshots and loopback clients."
   (:refer-clojure :exclude [sync])
   (:require [javelin.checkpoint :as checkpoint]
+            [javelin.auth :as auth]
+            [javelin.auth.projection :as auth-projection]
             [javelin.wal-segment :as segment]
             [javelin.columns :as columns]
             [javelin.columns.ingest :as ingest]
@@ -208,16 +210,35 @@
   [conn]
   (store/with-replica-writer conn segment/trim-replica!))
 
+(defn- auth-denied! []
+  (throw (ex-info "Authorization denied" {:error :auth/denied})))
+
+(defn- authorized-view [handle]
+  (let [{:keys [protected principal resolver]} @((:javelin.auth/access (meta handle)))]
+    (when-not protected (auth-denied!))
+    (let [grant (auth-projection/grant resolver principal)
+          database (store/db (:conn protected))]
+      (auth-projection/project (:cache protected) database grant))))
+
+(defn- read-view [database]
+  (if (auth/handle? database) (authorized-view database) database))
+
+(defn- reject-auth-write! [conn]
+  (when (auth/handle? conn) (auth-denied!)))
+
 (defn db [conn]
+  (reject-auth-write! conn)
   (if (remote/datalog? conn) (remote/db conn) (store/db conn)))
 
 (defn with-db [conn f]
+  (reject-auth-write! conn)
   (if (remote/datalog? conn) (remote/with-db conn f) (store/with-db conn f)))
 
 (defn abort-transact [conn]
   (if (remote/tx? conn) (remote/call! conn :abort-tx) (store/abort-transact conn)))
 
 (defn call-with-transaction [conn options f]
+  (reject-auth-write! conn)
   (if (remote/datalog? conn) (remote/with-transaction conn options f)
       (store/call-with-transaction conn options f)))
 
@@ -306,6 +327,7 @@
 (defn transact!
   ([conn data] (transact! conn data nil))
   ([conn data tx-meta]
+   (reject-auth-write! conn)
    (if (remote/datalog? conn)
      (update (remote/report conn (tx-forms data) tx-meta) :tx-data
              (fn [rows] (mapv #(apply datom %) rows)))
@@ -315,6 +337,7 @@
   ([conn data] (transact-async conn data nil nil))
   ([conn data tx-meta] (transact-async conn data tx-meta nil))
   ([conn data tx-meta callback]
+   (reject-auth-write! conn)
    (when (remote/datalog? conn)
      (throw (ex-info "Remote Datalog async writes are unsupported" {:error :remote/unsupported})))
    (store/submit! conn #(transact! conn data tx-meta) callback)))
@@ -329,11 +352,13 @@
 (defn transact-ack!
   ([conn data] (transact-ack! conn data nil))
   ([conn data tx-meta]
+   (reject-auth-write! conn)
    (if (remote/datalog? conn)
      (remote/call! conn :ack (tx-forms data) tx-meta)
      (store/transact-ack! conn (tx-forms data)))))
 
 (defn db-with [database data]
+  (reject-auth-write! database)
   (checked database)
   (when-not (or (:entities database) (:row-root database))
     (throw (ex-info "Column snapshots are read only" {})))
@@ -400,9 +425,10 @@
     :else (throw (ex-info "Invalid entity identifier" {:id id}))))
 
 (defn entid [database id]
+  (let [database (read-view database)]
   (if (remote/view? database)
     (remote/call! database :entid id)
-    (local-entid database id)))
+    (local-entid database id))))
 
 (defn- local-entity [database id]
   (when-let [eid (entid database id)]
@@ -416,18 +442,22 @@
                    {:db/id eid} attrs)))))
 
 (defn entity [database id]
+  (let [database (read-view database)]
   (if (remote/view? database)
     (remote/call! database :entity id)
-    (local-entity database id)))
+    (local-entity database id))))
 
 (defn- local-pull [database pattern id]
   (pull-engine/project (:schema database) (partial entity database)
     (fn [a target] (map first (triples database nil a target))) pattern (entid database id)))
 
 (defn pull [database pattern id]
-  (if (remote/view? database)
-    (remote/call! database :pull pattern id)
-    (local-pull database pattern id)))
+  (let [bound? (auth/handle? database)
+        database (read-view database)]
+    (cond
+      (remote/view? database) (remote/call! database :pull pattern id)
+      (and bound? (nil? (local-entity database id))) nil
+      :else (local-pull database pattern id))))
 
 (defn- source [database]
   (if (db? database)
@@ -438,8 +468,44 @@
     (if (sequential? database) database
       (throw (ex-info "Expected a database or a sequence of triples" {})))))
 
+(defn- auth-expression? [x]
+  (cond
+    (expr/source? x) false
+    (and (seq? x) (contains? '#{fulltext idoc-match vec-neighbors} (first x))
+         (= '$ (second x)))
+    (every? auth-expression? (drop 2 x))
+    (map? x) (every? auth-expression? (mapcat identity x))
+    (coll? x) (every? auth-expression? x)
+    :else true))
+
+(defn- auth-form! [form]
+  (let [sections (query/sections form)
+        inputs (:in sections)]
+    (when-not (and (or (nil? inputs)
+                       (and (= '$ (first inputs))
+                            (every? (fn [input]
+                                      (and (not= '% input) (auth-expression? input)))
+                                    (rest inputs))))
+                   (every? auth-expression? (vals (dissoc sections :in))))
+      (auth-denied!))))
+
+(defn- auth-data-input? [x]
+  (cond
+    (or (auth/handle? x) (db? x)) false
+    (map? x) (every? auth-data-input? (mapcat identity x))
+    (coll? x) (every? auth-data-input? x)
+    :else true))
+
+(defn- auth-inputs! [form inputs]
+  (auth-form! form)
+  (when-not (every? auth-data-input? (rest inputs)) (auth-denied!)))
+
 (defn- plan-query [mode count? form inputs binder]
-  (let [database (first inputs)]
+  (let [original (first inputs)
+        inputs (if (auth/handle? original)
+                 (do (auth-inputs! form inputs) (cons (authorized-view original) (rest inputs)))
+                 inputs)
+        database (first inputs)]
     (when (db? database) (checked database))
     (if (measurement/observing?)
       (measurement/invoke #(planner/dispatch mode count? form inputs binder source))
@@ -556,6 +622,11 @@
        (execute (if conn (store/db conn) saved) inputs))
       ([view inputs] (execute (checked view) inputs)))))
 
+(defn- detached-template [database]
+  {:javelin/format store/format-version :schema (:schema database)
+   :entities {} :ave {} :vae {} :vae-revision 0 :identity-index {}
+   :revision 0 :high-id 0 :count 0 :attribute-counts {}})
+
 (defn prepare-q
   "Prepare a Datalog query, including scalar count queries.
    A prepared count or grouped count can use :compile :jit on a dynamic jank runtime.
@@ -565,6 +636,26 @@
   ([database form] (prepare-q database form {}))
   ([database form options]
    (cond
+     (auth/handle? database)
+     (let [_ (auth-form! form)
+           template (detached-template (authorized-view database))
+           schema (:schema template)
+           prepared (prepare-q template form options)
+           run (fn [inputs]
+                 (when-not (vector? inputs) (auth-denied!))
+                 (auth-inputs! form (cons database inputs))
+                 (let [view (authorized-view database)
+                       operation (if (= schema (:schema view))
+                                   prepared (prepare-q (detached-template view) form options))]
+                   (operation view inputs)))]
+       (fn
+         ([inputs] (run inputs))
+         ([view inputs]
+          (when-not (and (auth/handle? view)
+                         (identical? (:javelin.auth/access (meta database))
+                                     (:javelin.auth/access (meta view))))
+            (auth-denied!))
+          (run inputs))))
      (and (map? options) (contains? options :consume))
      (do
        (when-not (and (= #{:consume} (set (keys options))) (not (remote/view? database)))
@@ -603,9 +694,10 @@
     :else (count (triples database e a v))))
 
 (defn count-datoms [database e a v]
+  (let [database (read-view database)]
   (if (remote/view? database)
     (remote/call! database :count-datoms e a v)
-    (local-count-datoms database e a v)))
+    (local-count-datoms database e a v))))
 
 (defn analyze
   "The in-memory AVE and typed column occupancies are computed at open time."
@@ -685,9 +777,10 @@
   "Read datoms in :eav, :ave or :vae order. VAE contains reference facts
    only. Its optional components are target ID, attribute and source ID."
   [database idx & components]
+  (let [database (read-view database)]
   (if (remote/view? database)
     (remote-datoms database :datoms (cons idx components))
-    (local-datoms database idx components)))
+    (local-datoms database idx components))))
 
 (defn export-columns! [database path]
   (ingest/export! (:schema (readable database)) (datoms database :eav) path))
@@ -713,9 +806,10 @@
                (datoms database :ave a)))))
 
 (defn index-range [database a low high]
+  (let [database (read-view database)]
   (if (remote/view? database)
     (remote-datoms database :index-range [a low high])
-    (local-index-range database a low high)))
+    (local-index-range database a low high))))
 
 (defn- seek [database idx forward? components]
   (let [[x _ _ limit] components
@@ -735,10 +829,12 @@
       (vec (if limit (take limit rows) rows)))))
 
 (defn seek-datoms [database idx & components]
+  (let [database (read-view database)]
   (if (remote/view? database)
     (remote-datoms database :seek-datoms (cons idx components))
-    (seek database idx true components)))
+    (seek database idx true components))))
 (defn rseek-datoms [database idx & components]
+  (let [database (read-view database)]
   (if (remote/view? database)
     (remote-datoms database :rseek-datoms (cons idx components))
-    (seek database idx false components)))
+    (seek database idx false components))))

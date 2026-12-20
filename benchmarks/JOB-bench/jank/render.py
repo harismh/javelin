@@ -71,7 +71,7 @@ def panel(ax, items, lo, hi, variants=False):
                   ha="right" if variants else "center")
 
 
-def header(fig, summary, title, subtitle):
+def header(fig, summary, title, subtitle, note=None):
     height = fig.get_figheight()
     paired = "postgres_suite_seconds" in summary
     fig.text(.027, 1 - .39 / height, title, color=INK, fontsize=19, weight="bold")
@@ -84,11 +84,11 @@ def header(fig, summary, title, subtitle):
         lower = "≥ " if label == "SQLite" else ""
         fig.text(x + .014, y - .25 / height, f"{lower}{summary[key]:.3f} s",
                  color=MUTED, fontsize=10.5)
-    if paired:
+    if note is None and paired:
         order = summary["measurement"]["schedule"]
         note = (f"Javelin and PostgreSQL show medians from {summary['timed_passes_per_engine']} {order} runs each. "
                 "Datalevin and SQLite use December 6–7, 2026 results on the same M4 Pro. ")
-    else:
+    elif note is None:
         note = (f"Javelin ran in {len(summary['jank_suite_seconds'])} fresh processes. "
                 "The other engines use December 6–7, 2026 results on the same M4 Pro. ")
     fig.text(.027, .33 / height, note + "Legend times cover all 113 queries.", fontsize=9, color=MUTED)
@@ -126,24 +126,43 @@ def order_chart(out, consecutive, alternating):
     save(fig, out, "job-run-order")
 
 
-def render(out):
-    with (out / "per-query.csv").open(newline="") as stream:
+def render(out, readme=False):
+    source = out
+    note = None
+    if readme:
+        # Keep the paired comparison intact. Only the README uses later Javelin timings.
+        results = Path(__file__).resolve().parents[1] / "results"
+        source = results / "2026-12-12-paired"
+        study = json.loads((results / "job-encoding/evidence/four-arm-pairs.json").read_text())
+        times = study["per_query_median_ns"]["candidate-encoded"]
+        note = ("Javelin used compressed columns in six warm passes. Other engines use earlier "
+                "runs on the same M4 Pro. ")
+    with (source / "per-query.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
-    summary = json.loads((out / "summary.json").read_text())
+    summary = json.loads((source / "summary.json").read_text())
+    if readme:
+        if set(times) != {row["query"] for row in rows}:
+            raise ValueError("Compressed JOB query names differ from the paired study")
+        for row in rows:
+            row["jank_ms"] = times[row["query"]] / 1_000_000
+        summary["jank_median_seconds"] = study["median_seconds"]["candidate-encoded"]
     groups = [[r for r in rows if int(r["family"]) == i] for i in range(1, 34)]
     if len(rows) != 113 or not all(groups):
         raise ValueError("Incomplete comparison")
     plt.rcParams.update({"font.family": "DejaVu Sans", "svg.fonttype": "none",
                          "svg.hashsalt": "javelin-job", "hatch.linewidth": .65})
     alternating = out / "alternating/summary.json"
-    if alternating.is_file():
+    if not readme and alternating.is_file():
         order_chart(out, summary, json.loads(alternating.read_text()))
     fig, ax = plt.subplots(figsize=(16.4, 6.3))
     fig.subplots_adjust(left=.056, right=.986, top=.73, bottom=.19)
     header(fig, summary, "IMDb JOB latency by query family",
-           "113 queries  ·  33 families  ·  Sum of per-query times on a logarithmic scale  ·  Lower is faster")
+           "113 queries  ·  33 families  ·  Sum of per-query times on a logarithmic scale  ·  Lower is faster", note)
     panel(ax, groups, *bounds(groups))
     ax.set_xlabel("Query family", fontsize=10, color=INK, labelpad=8)
+    if readme:
+        save(fig, out, "job-compressed")
+        return
     save(fig, out, "job-family-latency")
 
     fig, axes = plt.subplots(3, 1, figsize=(16.4, 11.2))
@@ -161,4 +180,7 @@ def render(out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
-    render(parser.parse_args().results)
+    parser.add_argument("--readme", action="store_true",
+                        help="Write the README chart from the archived JOB studies to this directory")
+    args = parser.parse_args()
+    render(args.results, args.readme)

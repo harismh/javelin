@@ -1,0 +1,190 @@
+(ns authorization-checks
+  (:require [javelin.auth :as auth]
+            [javelin.core :as d]))
+
+(def schema
+  {:key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :group {:db/valueType :db.type/boolean}
+   :name {:db/valueType :db.type/string}
+   :secret {:db/valueType :db.type/string}
+   :link {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :body {:db/valueType :db.type/string :db/fulltext true :db.fulltext/autoDomain true}})
+(def rows [{:db/id 1 :key "one" :group false :name "One" :secret "s1" :link [2 3] :body "red fox"}
+           {:db/id 2 :key "two" :group false :name "Two" :secret "s2" :body "red bird"}
+           {:db/id 3 :key "three" :group true :name "Three" :secret "s3" :body "red deer"}
+           {:db/id 4 :key "four" :group false :name "Four" :link [2] :body "blue fox"}])
+(def attrs #{:key :group :name :link :body})
+(def narrow {:attributes attrs :scope {:attribute :group :values #{false}} :revision 1})
+(def policies (atom {:narrow narrow :attr {:attributes #{:key :name}}
+                     :all {:all? true} :none {:attributes attrs :scope {:attribute :group :values #{}}}}))
+(defn resolver [p] (get @policies p))
+(defn denied? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref e
+                   (contains? #{:auth/denied :auth/unsupported} (:error (ex-data e))))))
+(def names '[:find ?e ?n :where [?e :name ?n]])
+(def links '[:find ?e ?target :where [?e :link ?target]])
+(def count-names '[:find (count ?e) . :where [?e :name ?n]])
+(def search '[:find ?e :where [(fulltext $ :body "red") [[?e _ _]]]])
+
+(let [c (d/create-conn nil schema)]
+  (d/transact! c rows)
+  (let [protected (auth/protect c)
+        h (auth/bind protected :narrow resolver)
+        a (auth/bind protected :attr resolver)
+        full (auth/bind protected :all resolver)
+        empty-scope (auth/bind protected :none resolver)
+        prepared (d/prepare-q h names)
+        counted (d/prepare-q h count-names)
+        raw @c]
+    (assert (= #{[1 "One"] [2 "Two"] [4 "Four"]} (d/q names h)))
+    (assert (not= h a))
+    (assert (= 2 (count #{h a})))
+    (assert (= #{[1 2] [4 2]} (d/q links h)))
+    (assert (= #{[1] [2]} (d/q search h)))
+    (assert (= 3 (d/count-datoms h nil :name nil)))
+    (assert (= 0 (d/count-datoms h nil :secret nil)))
+    (assert (= 3 (counted [])))
+    (assert (= (d/q names h) (prepared [])))
+    (assert (= (prepared []) (prepared h [])))
+    (assert (denied? #(prepared raw [])))
+    (assert (denied? #(prepared a [])))
+    (assert (denied? #(d/q '[:find ?e :in $ $other :where [$other ?e :name _]] h raw)))
+    (assert (denied? #(d/q '[:find ?x :where [(identity $) ?x]] h)))
+    (assert (denied? #(d/q '[:find ?x :in $ ?x :where] h raw)))
+    (assert (denied? (fn [] (d/q '[:find ?e :in $ % :where (rule ?e)] h []))))
+    (assert (nil? (d/entity h 3)))
+    (assert (nil? (d/pull h '[*] 3)))
+    (assert (nil? (:secret (d/pull h '[*] 1))))
+    (assert (= #{2} (:link (d/entity h 1))))
+    (assert (= #{[1 :link 2] [4 :link 2]}
+               (set (map (juxt :e :a :v) (d/datoms h :vae 2)))))
+    (assert (= {:_link [{:name "One"} {:name "Four"}]}
+               (d/pull h [{:_link [:name]}] 2)))
+    (assert (empty? (d/datoms h :vae 3)))
+    (assert (= #{[1 "One"] [2 "Two"] [3 "Three"] [4 "Four"]} (d/q names a)))
+    (assert (= (d/q names @c) (d/q names full)))
+    (assert (empty? (d/q names empty-scope)))
+    (assert (denied? #(d/transact! h [[:db/add 1 :name "bad"]])))
+    (assert (denied? #(d/db-with h [[:db/add 1 :name "bad"]])))
+    (assert (denied? #(d/db h)))
+    ;; Membership changes also update references from unchanged owners.
+    (d/transact! c [[:db/add 2 :group true] [:db/add 3 :group false]])
+    (assert (= #{[1 "One"] [3 "Three"] [4 "Four"]} (prepared [])))
+    (assert (= #{[1 3]} (d/q links h)))
+    (assert (empty? (d/datoms h :vae 2)))
+    (assert (= #{[1] [3]} (d/q search h)))
+    (assert (= 3 (counted [])))
+    (assert (= :incremental (:mode (auth/diagnostics h))))
+    (swap! policies assoc :narrow {:attributes attrs :scope {:attribute :group :values #{true}} :revision 2})
+    (assert (= #{[2 "Two"]} (prepared [])))
+    (swap! policies dissoc :narrow)
+    (assert (denied? #(prepared [])))
+    (assert (denied? #(counted [])))
+    (assert (denied? #(d/entity h 1)))
+    (auth/unbind! full)
+    (assert (denied? #(d/q names full))))
+  (d/close c))
+
+;; Identical IDs and revisions in separate stores must not share projections.
+(let [left (d/create-conn nil schema)
+      right (d/create-conn nil schema)]
+    (d/transact! left [{:db/id 1 :key "one" :group false :name "Left"}])
+    (d/transact! right [{:db/id 1 :key "one" :group false :name "Right"}])
+    (swap! policies assoc :narrow narrow)
+    (let [l (auth/bind (auth/protect left) :narrow resolver)
+          r (auth/bind (auth/protect right) :narrow resolver)
+          p (d/prepare-q l names)]
+      (assert (= #{[1 "Left"]} (p [])))
+      (assert (= #{[1 "Right"]} (d/q names r)))
+      (assert (denied? #(p r [])))
+      (auth/unbind! l)
+      (assert (denied? #(p []))))
+    (d/close left)
+    (d/close right))
+
+(let [c (d/create-conn nil {:group {:db/valueType :db.type/long :db/noindex true}
+                            :name {:db/valueType :db.type/string}
+                            :tuple {:db/valueType :db.type/tuple
+                                    :db/tupleTypes [:db.type/string :db.type/long]}})
+      protected (auth/protect c)]
+  (d/transact! c [{:db/id 1 :group 1 :name "one"}])
+  (doseq [grant [{:attributes #{:name} :scope nil}
+                 {:attributes #{:name} :scope {:attribute :group :values #{1}}}
+                 {:attributes #{:tuple}}
+                 {:all? true :attributes #{:name}}
+                 {:attributes #{:missing}}
+                 nil]]
+    (let [h (auth/bind protected :user (fn [_] grant))]
+      (assert (denied? #(d/q names h)))))
+  (d/close c))
+(d/with-conn [conn (d/create-conn nil {:shops {:db/valueType :db.type/long
+                                                :db/cardinality :db.cardinality/many}
+                                        :price {:db/valueType :db.type/long}
+                                        :private {:db/valueType :db.type/string}})]
+  (d/transact! conn [{:db/id 1 :shops [1 2] :price 20}
+                     {:db/id 2 :shops [2 3] :price 30}
+                     {:db/id 3 :shops [4] :price 60}])
+  (let [protected (auth/protect conn)
+        rules (atom {:attributes #{:price} :scope {:attribute :shops :values #{1 2}} :revision 5})
+        bound (auth/bind protected :manager (fn [_] @rules))
+        q '[:find ?e ?p :where [?e :price ?p]]
+        plan (d/prepare-q bound q)
+        expected #{[1 20] [2 30]}]
+    (assert (= expected (plan [])))
+    (assert (= :build (:mode (auth/diagnostics bound))))
+    (d/transact! conn [[:db/retract 1 :shops 2] [:db/add 2 :private "skip"]])
+    (assert (= expected (plan [])))
+    (assert (= :incremental (:mode (auth/diagnostics bound))))
+    (d/transact! conn [[:db/add 1 :price 1]])
+    (d/transact! conn [[:db/add 2 :price 2]])
+    (assert (= #{[1 1] [2 2]} (plan [])))
+    (assert (= :build (:mode (auth/diagnostics bound))))
+
+    (d/transact! conn (mapv (fn [i] {:db/id (+ 4 i) :shops [4] :price 0}) (range 4100)))
+    (assert (= #{[1 1] [2 2]} (plan [])))
+    (assert (= :build (:mode (auth/diagnostics bound))))
+
+    (dotimes [i 36]
+      (let [group (+ 10 i)]
+        (swap! rules assoc-in [:scope :values] #{group})
+        (assert (empty? (d/q q bound)))))
+    (swap! rules assoc-in [:scope :values] #{1})
+    (assert (= #{[1 1]} (plan [])))
+
+    (doseq [bad [nil {} {:all? true :scope {}} {:attributes #{:price} :scope nil}
+                 {:attributes #{:price} :scope {:attribute :shops :values [1]}}
+                 {:attributes #{:price} :unknown true}]]
+      (reset! rules bad)
+      (assert (denied? #(plan []))))
+    ))
+(d/with-conn [c (d/create-conn nil {:account {:db/valueType :db.type/long :db/unique :db.unique/identity}
+                                    :branch {:db/valueType :db.type/long}
+                                    :qty {:db/valueType :db.type/long}})]
+  (d/transact! c [{:db/id 10 :account 11 :branch 1 :qty 5}
+                  {:db/id 20 :account 21 :branch 2 :qty 10}])
+  (let [policy (atom {:all? true})
+        protected (auth/protect c)
+        reader (auth/bind protected :manager (fn [_] @policy))
+        form '[:find [?q] :in $ ?key :where [?e :account ?key] [?e :qty ?q]]
+        p (d/prepare-q reader form)
+        calls (atom [])
+        cons-op (d/prepare-q reader form {:consume (fn [v] (swap! calls conj v) [v])})]
+    (assert (= [5] (p [11])))
+    (assert (= [5] (cons-op [11])))
+    (reset! policy {:attributes #{:account :branch :qty} :scope {:attribute :branch :values #{2}}})
+    (assert (nil? (p [11])))
+    (assert (nil? (cons-op [11])))
+    (assert (= [10] (cons-op [21])))
+    (assert (= [5 10] @calls))
+    (assert (nil? (d/entid reader [:account 11])))
+    (assert (= 20 (d/entid reader [:account 21])))
+    (d/transact! c [[:db/add 10 :branch 2] [:db/add 20 :branch 1]])
+    (assert (nil? (cons-op [21])))
+    (assert (= [5] (cons-op [11])))
+    (reset! policy nil)
+    (assert (denied? #(cons-op [11])))
+    (assert (denied? #(d/explain {:run? true} form reader 11)))
+    (assert (= [5 10 5] @calls))
+    ))
+
+(println :authorization-passed)

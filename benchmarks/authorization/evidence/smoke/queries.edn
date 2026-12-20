@@ -1,0 +1,14 @@
+[
+{:id :point-key :form [:find ?e ?v :in $ ?k :where [?e :item/key ?k] [?e :item/amount ?v]] :args [0] :shape :rows}
+{:id :point-allowed :form [:find ?v . :in $ ?e :where [?e :item/amount ?v]] :args [513] :shape :point}
+{:id :point-other :form [:find ?v . :in $ ?e :where [?e :item/amount ?v]] :args [515] :shape :point}
+{:id :owner-ref :form [:find ?p . :in $ ?e :where [?e :item/owner ?p]] :args [513] :shape :point}
+{:id :cross-ref :form [:find ?p . :in $ ?e :where [?e :item/reviewer ?p]] :args [521] :shape :point}
+{:id :count :form [:find (count ?e) . :where [?e :item/key _]] :args [] :shape :count}
+{:id :range-count :form [:find (count ?e) . :where [?e :item/amount ?v] [(>= ?v 800)]] :args [] :shape :count}
+{:id :sum :form [:find (sum ?v) . :with ?e :where [?e :item/amount ?v]] :args [] :shape :point}
+{:id :private-count :form [:find (count ?e) . :where [?e :item/private _]] :args [] :shape :count}
+{:id :owner-join :form [:find (count ?e) . :where [?e :item/owner ?p] [?p :person/weight ?w] [(>= ?w 0)]] :args [] :shape :count}
+{:id :branch :form [:find (count ?e) . :where [?e :item/key _] (or-join [?e] (and [?e :item/owner ?p] [?p :person/weight ?w] [(>= ?w 90)]) (and [?e :item/reviewer ?p] [?p :person/weight ?w] [(>= ?w 90)]))] :args [] :shape :count}
+{:id :no-private :form [:find (count ?e) . :where [?e :item/key _] (not [?e :item/private _])] :args [] :shape :count}
+]

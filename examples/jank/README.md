@@ -101,6 +101,60 @@ script/jank run examples/jank/sales.jank -- check "$dir" examples/jank/sales17.e
   those reads finish. Closing the store prevents new work immediately.
   The native environment stays open until its last reader exits.
 
+### Authorized reads
+
+Choose the tenant connection in trusted application code and keep one
+`auth/protect` value per connection. Bind the authenticated principal
+to it. The resolver returns the principal's current permissions in
+that store. In this example the manager can see order totals for one
+branch. The same prepared query follows a change of assignment.
+
+```clojure
+(require '[javelin.core :as d] '[javelin.auth :as auth])
+
+(def sales '[:find (sum ?amount) . :with ?order
+             :where [?order :order/total ?amount]])
+
+(d/with-conn [conn (d/create-conn nil {:order/total  {:db/valueType :db.type/long}
+                                       :order/branch {:db/valueType :db.type/string}})]
+  (d/transact! conn [{:db/id 1 :order/branch "East" :order/total 42}
+                     {:db/id 2 :order/branch "West" :order/total 75}])
+  (let [tenant (auth/protect conn)
+        grants (atom {:jo {:attributes #{:order/total}
+                           :scope {:attribute :order/branch :values #{"East"}}}})
+        reader (auth/bind tenant :jo #(get @grants %))
+        report (d/prepare-q reader sales)]
+    (try
+      (assert (= 42 (d/q sales reader)))
+      (swap! grants assoc-in [:jo :scope :values] #{"West"})
+      (assert (= 75 (d/execute-prepared report [])))
+      (finally (auth/unbind! reader)))))
+```
+
+An entity qualifies when at least one value of the indexed scope
+attribute matches the grant. The manager can read `:order/total`
+without seeing `:order/branch`. References to entities outside the
+scope disappear in both directions.
+
+- Omit `:scope` to allow the listed attributes across all entities.
+  Use `{:all? true}` for unrestricted reads within this store.
+- Return `nil` to deny access. Each operation checks the current
+  grant, including execution of an existing prepared query. Call
+  `auth/unbind!` to retire a handle permanently.
+- Identical grants share a cache inside the protected store. An
+  optional `:revision` on a grant separates versions of a policy.
+
+Pass the read-only handle directly to `d/q`. Queries must use a
+single database source and cannot take rules as inputs. Restricted
+grants cannot expose tuple attributes.
+
+Use an ordinary local connection with in-memory row indexes. The
+data can live on disk. Column stores and disk-backed row snapshots
+are unsupported. Keep connections, handles and resolvers inside
+trusted code. Supply only application data as query parameters.
+See the [design record](../../doc/adr/0059-authorized-reads.md)
+for the limits and maintenance costs.
+
 ### Saving search indexes
 
 For a local on-disk Datalog connection, save after loading documents or

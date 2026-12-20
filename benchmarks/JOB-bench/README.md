@@ -97,3 +97,11 @@ by the time Javelin took over Datalevin, with the largest gaps first.
 The charts include Datalevin, SQLite and the single archived PostgreSQL pass.
 To draw the charts with Matplotlib, run
 `python3 benchmarks/JOB-bench/jank/render.py "$out"`.
+
+To reproduce the [project README chart](../figures/job-compressed.svg),
+run `python3 benchmarks/JOB-bench/jank/render.py --readme "$out"` with
+an existing output directory. It combines Javelin’s [six warm passes on
+compressed columns](results/job-encoding/evidence/four-arm-pairs.json)
+with the [archived timings for the other engines](results/2026-12-12-paired/per-query.csv).
+The bars sum per-query medians within each family. Javelin’s legend
+shows the median time for the entire suite.

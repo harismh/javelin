@@ -497,7 +497,14 @@
       (finally (when-not @ready (lmdb/close-env handle))))))
 
 (defn- view [conn data]
-  (with-meta data {::conn conn}))
+  (with-meta data (assoc (select-keys (meta data) [::changed-rows]) ::conn conn)))
+
+(defn changed-rows
+  "Return a bounded set of changed entity IDs for the immediate predecessor.
+   Refreshes and large transactions may have no change hint."
+  [database parent-revision]
+  (let [{:keys [parent revision ids]} (::changed-rows (meta database))]
+    (when (and (= parent parent-revision) (= revision (:revision database))) ids)))
 
 (defn connection [database] (::conn (meta database)))
 (defn projection-cache [database]
@@ -943,7 +950,11 @@
                 (let [rows (reduce (fn [out e] (assoc out e (get entities e))) {} changed)]
                   (assoc after :row-root (generation/overlay root revision rows)
                                :ordered-ave (row-index/overlay (:ordered-ave before) schema updates)))
-                (assoc after :entities entities))]
+                (assoc after :entities entities))
+        ;; Retain only bounded IDs, never a previous snapshot.
+        after (with-meta after (when (<= (count changed) 4096)
+                                 {::changed-rows {:parent (:revision before)
+                                                  :revision revision :ids changed}}))]
     (assoc result :updates updates
            :after (if (:search-indexes before) (search/advance before after updates) after))))
 
