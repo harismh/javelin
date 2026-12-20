@@ -192,6 +192,14 @@ first batch must recover the same facts and totals as one that reads
 both revisions. A separate check combines symbolic, numeric and Boolean
 proofs on both sides of the small root cutoff.
 
+The [differential tests](../../jank/provenance_diff.jank) compare
+explanations at two snapshots. The [witness fixture](scenarios.edn)
+also supplies seven facts with independently enumerated proofs.
+For all 127 transitions between successive subsets, the witness test
+checks both in-memory and packed proofs. It uses the original subsets
+to decide which facts actually changed. For example, removing an owner
+can stop a tag from contributing while leaving that tag in the store.
+
 From the repository root, use a writable scratch directory.
 
 ```sh
@@ -201,7 +209,7 @@ script/test-jank --focus query_maintenance --focus incremental_witnesses
 script/test-jank --focus provenance --focus provenance_storage --focus provenance_witnesses
 script/test-jank --focus provenance_graph --focus provenance_native --focus provenance_planning
 script/test-jank --focus provenance_minima --focus provenance_native_minima --focus provenance_job
-script/test-jank --focus provenance_aggregates --focus provenance_strategy
+script/test-jank --focus provenance_aggregates --focus provenance_strategy --focus provenance_diff
 script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
 script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
 

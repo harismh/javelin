@@ -88,6 +88,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M56 | [0068 · Explain minima and ties](0068-minimum-witnesses.md) | 0008, 0063, 0065, 0066, 0067 |
 | M57 | [0069 · Maintain aggregates across revisions](0069-incremental-aggregates.md) | 0063, 0064, 0065, 0068 |
 | M58 | [0070 · Build aggregate indexes in one pass](0070-aggregate-builders.md) | 0063, 0065, 0069 |
+| M59 | [0072 · Explain how a query result changed](0072-differential-provenance.md) | 0063, 0065, 0068–0071 |
 
 ## Reviewing a proposal
 

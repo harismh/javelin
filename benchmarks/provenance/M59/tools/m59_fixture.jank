@@ -1,0 +1,168 @@
+(ns m59-fixture
+  "Endpoint oracle over an independent invoice/customer model."
+  (:require [clojure.set :as set]))
+
+(def schema {:sale/customer {:db/valueType :db.type/ref}
+             :sale/amount {:db/valueType :db.type/long}
+             :sale/value {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+             :sale/tag {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+             :sale/noise {:db/valueType :db.type/long}
+             :customer/region {:db/valueType :db.type/string}})
+
+(def forms
+  {:group '[:find ?region (count ?amount) (sum ?amount) :with ?sale
+           :where [?sale :sale/customer ?customer] [?sale :sale/amount ?amount]
+                  [?customer :customer/region ?region] :order-by ?region]
+   :membership '[:find ?sale :where [?sale :sale/customer ?customer]
+                                  [?customer :customer/region "east"]]
+   :support '[:find ?sale ?label :where [?sale :sale/amount ?amount]
+              (or-join [?sale ?label] [?sale :sale/tag ?label]
+                        (and [?sale :sale/customer ?customer] [?customer :customer/region ?label]))]
+   :proof '[:find ?sale ?region :where [?sale :sale/customer ?customer]
+                                       [?customer :customer/region ?region]]
+   :minimum '[:find (min ?amount) . :with ?sale :where [?sale :sale/amount ?amount]]
+   :wide '[:find ?region (count ?amount) (sum ?amount) :with ?sale
+          :where [?sale :sale/customer ?customer] [?sale :sale/value ?amount]
+                 [?customer :customer/region ?region] :order-by ?region]})
+
+(def scenarios
+  {:upstream :group :dense :group :swap :group :membership :membership :support :support
+   :proof :proof :ties :minimum :last-winner :minimum :wide :wide
+   :roundtrip :group :same-revision :group :gap :group})
+
+(defn region [owner]
+  (if (or (= owner 1) (= owner 2) (even? owner)) "east" "west"))
+
+(defn fixture [n shape]
+  (merge
+    (into {} (map (fn [owner] [owner {:customer/region (region owner)}]))
+          (range 1 (inc (quot n 8))))
+    (into {} (map (fn [i]
+                    (let [owner (inc (quot i 8))]
+                      [(+ 10000 i)
+                       (cond-> {:sale/customer owner :sale/amount (if (< i 4) 1 (+ 10 (mod i 17)))
+                                :sale/tag #{(region owner) "bonus"}}
+                         (= shape :wide) (assoc :sale/value (if (zero? i) (set (range 1 (inc n))) #{(+ 100000 i)})))])))
+          (range n))))
+
+(defn initial-tx [data]
+  (vec (for [[e attrs] data [a value] attrs v (if (set? value) value [value])]
+         [:db/add e a v])))
+
+(defn apply-form [data [op e a v]]
+  (if (contains? #{:sale/tag :sale/value} a)
+    (update-in data [e a] (fnil (if (= op :db/add) conj disj) #{}) v)
+    (if (= op :db/add)
+      (assoc-in data [e a] v)
+      (if (= v (get-in data [e a])) (update data e dissoc a) data))))
+
+(defn all-facts [data]
+  (into #{} (map (fn [[_ e a v]] [e a v])) (initial-tx data)))
+
+(defn batches [scenario n]
+  (case scenario
+    :upstream [[[:db/add 1 :customer/region "west"]]]
+    :dense [(mapv (fn [o] [:db/add o :customer/region (if (= "east" (region o)) "west" "east")])
+                  (range 1 (inc (quot n 8))))]
+    :swap [[[:db/add 10004 :sale/amount 15] [:db/add 10005 :sale/amount 14]]]
+    :membership [[[:db/add 1 :customer/region "west"] [:db/add 3 :customer/region "east"]]]
+    :support [[[:db/retract 10000 :sale/tag "east"]]]
+    :proof [[[:db/add 10000 :sale/customer 2]]]
+    :ties [[[:db/add 10000 :sale/amount 9]]]
+    :last-winner [(mapv (fn [e] [:db/add e :sale/amount 99]) (range 10000 10004))]
+    :wide [[[:db/add 10000 :sale/customer 3]]]
+    :roundtrip [[[:db/add 1 :customer/region "west"]] [[:db/add 1 :customer/region "east"]]]
+    :same-revision []
+    :gap (into [[[:db/add 1 :customer/region "west"]]]
+               (map (fn [i] [[:db/add 10000 :sale/noise i]]) (range 32)))))
+
+;; Each proof is a multiset of facts. A basis row can have multiple proofs.
+;; No compiler plan, support evaluator, or graph code determines the oracle.
+(defn term [facts] {(frequencies facts) 1})
+(defn add-proof [rows basis facts]
+  (update rows basis #(merge-with + (or % {}) (term facts))))
+
+(defn root-model [shape data e attrs]
+  (when-let [owner (:sale/customer attrs)]
+    (let [amount (:sale/amount attrs)
+          kind (get-in data [owner :customer/region])
+          link [e :sale/customer owner]
+          label [owner :customer/region kind]
+          score [e :sale/amount amount]]
+      (case shape
+        :group {[kind amount e] (term [link label score])}
+        :wide (into {} (map (fn [v] [[kind v e] (term [link label [e :sale/value v]])]))
+                    (:sale/value attrs))
+        :membership (when (= "east" kind) {[e] (term [link label])})
+        :proof {[e kind] (term [link label])}
+        :minimum {[amount e] (term [score])}
+        :support (reduce (fn [rows tag]
+                           (add-proof rows [e tag] [score [e :sale/tag tag]]))
+                         {[e kind] (term [score link label])} (:sale/tag attrs))))))
+
+(defn proof-count [bag] (reduce +' 0 (vals bag)))
+
+(defn reference [shape data]
+  (let [roots (reduce-kv (fn [out e attrs]
+                           (let [rows (root-model shape data e attrs)]
+                             (if (seq rows) (assoc out e rows) out))) {} data)
+        support (reduce-kv
+                  (fn [out _ rows]
+                    (reduce-kv (fn [m basis bag] (update m basis (fnil +' 0) (proof-count bag))) out rows))
+                  {} roots)
+        contributors (into #{} (for [[_ rows] roots [_ bag] rows [proof _] bag fact (keys proof)] fact))
+        rows (keys support)
+        groups (when (contains? #{:group :wide} shape)
+                 (into {} (map (fn [[kind entries]]
+                                 [[kind] {:result [kind (count entries) (reduce +' 0 (map second entries))]
+                                          :basis-count (count entries)
+                                          :proof-count (reduce +' 0 (map support entries)) :winners nil}]))
+                       (group-by first rows)))
+        min-value (when (and (= shape :minimum) (seq rows)) (reduce min (map first rows)))
+        winners (when min-value [{:value min-value :basis (into #{} (filter #(= min-value (first %))) rows)}])
+        groups (case shape
+                 :minimum {[] {:result min-value :basis-count (count rows)
+                               :proof-count (reduce +' 0 (vals support)) :winners winners}}
+                 (:group :wide) groups
+                 (into {} (map (fn [[basis n]]
+                                 [basis {:result basis :basis-count 1 :proof-count n :winners nil}])) support))
+        result (case shape
+                 (:group :wide) (mapv :result (map second (sort-by (comp first first) groups)))
+                 :minimum min-value
+                 (set rows))]
+    {:roots roots :support support :contributors contributors :all-facts (all-facts data)
+     :result result :rows (if (= shape :minimum) (if (seq rows) #{[result]} #{}) (set result))
+     :groups groups}))
+
+(defn difference [a b]
+  (let [before-roots (:roots a) after-roots (:roots b)
+        changes (fn [before after]
+                  (into {} (keep (fn [k]
+                                  (let [old (get before k 0) new (get after k 0)]
+                                    (when (not= old new) [k {:before old :after new}]))))
+                        (set/union (set (keys before)) (set (keys after)))))
+        root-changes
+        (into {} (keep (fn [root]
+                        (let [old (get before-roots root {}) new (get after-roots root {})
+                              rows (into {} (keep (fn [basis]
+                                                   (let [x (get old basis) y (get new basis)]
+                                                     (when (not= x y)
+                                                       [basis {:before x :after y
+                                                               :before-count (proof-count x) :after-count (proof-count y)}]))))
+                                         (set/union (set (keys old)) (set (keys new))))]
+                          (when (seq rows) [root rows]))))
+              (set/union (set (keys before-roots)) (set (keys after-roots))))
+        before-facts (:contributors a) after-facts (:contributors b)
+        groups (into {} (keep (fn [group]
+                               (let [old (get (:groups a) group) new (get (:groups b) group)]
+                                 (when (not= old new) [group {:before old :after new}]))))
+                     (set/union (set (keys (:groups a))) (set (keys (:groups b)))))]
+    {:before-result (:result a) :after-result (:result b)
+     :result-changed? (not= (:result a) (:result b))
+     :rows {:added (set/difference (:rows b) (:rows a)) :removed (set/difference (:rows a) (:rows b))}
+     :basis (changes (:support a) (:support b)) :roots root-changes
+     :facts {:added (set/intersection after-facts (set/difference (:all-facts b) (:all-facts a)))
+             :retracted (set/intersection before-facts (set/difference (:all-facts a) (:all-facts b)))}
+     :contributing {:entered (set/difference after-facts before-facts)
+                    :left (set/difference before-facts after-facts)}
+     :groups groups}))

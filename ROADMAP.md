@@ -120,6 +120,7 @@ M55 [defers explanation planning](#m55-defer-explanation-planning) until a query
 M56 [explains minima](#m56-explain-minima) when several matches tie or a transaction removes a winner.
 M57 [maintains aggregates](#m57-maintain-aggregates) when a transaction changes the facts behind a result.
 M58 [builds aggregate indexes in one pass](#m58-build-aggregate-indexes-in-one-pass) and measures how much work falls on the writer.
+M59 [explains changes in a query result](#m59-explain-how-a-query-result-changed) using two available snapshots.
 
 ## M0 Measure contention
 
@@ -1344,6 +1345,20 @@ changes in private working memory and publishes an immutable result.
 The [comparison](benchmarks/provenance/M58/README.md) also measures
 the time to commit a write, record the exact changes and refresh a
 reader against the new revision.
+
+## M59 Explain how a query result changed
+
+Three invoices move $12,000 of sales from East to West. Which records
+changed? The invoices might be identical in both snapshots. Updating a
+single customer's region can move all three through the join.
+
+The [experiment](doc/adr/0072-differential-provenance.md) compares the
+same query at both revisions. It separates changes to the answer from
+changes to the facts supporting it. The [benchmarks](benchmarks/provenance/M59/README.md)
+measure the cost of building explanations from scratch and reusing
+work a reader has already done. [Durable history](doc/adr/0071-history-policy.md)
+remains optional. Any intervening edits that cancel out are invisible
+to this comparison.
 
 ## How to evaluate a change
 

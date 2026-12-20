@@ -1,0 +1,205 @@
+(ns javelin.query.provenance-diff
+  "Net endpoint explanations for supported provenance plans. No transaction
+   history is consulted. Facts are restricted to contributors at either end."
+  (:refer-clojure :exclude [compare])
+  (:require [clojure.set :as set]
+            [javelin.columns.source :as columns]
+            [javelin.query :as query]
+            [javelin.query.provenance :as provenance]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
+
+(defn- invalid! [reason]
+  (throw (ex-info "Incompatible provenance endpoints" {:provenance-diff/reason reason})))
+
+(defn- plan-key [plan]
+  (when-not (and (map? plan) (contains? plan :schema) (contains? plan :form)
+                 (contains? plan :inputs) (contains? plan :basis)
+                 (:logical-plan plan) (seq (:branches plan)))
+    (invalid! :plan))
+  (select-keys plan [:schema :form :inputs]))
+
+(defn- check-endpoints! [plan before after]
+  (plan-key plan)
+  (doseq [db [before after]]
+    (store/check-view db)
+    (when-not (and (= (:schema plan) (:schema db))
+                   (or (map? (:entities db)) (:row-root db) (:scan db)
+                       (and (:columns db) (:state db))))
+      (invalid! :source)))
+  (when-not (and (some? (store/source-id before))
+                 (identical? (store/source-id before) (store/source-id after)))
+    (invalid! :lineage)))
+
+(defn- scan-source [db]
+  (let [db (if (and (:columns db) (nil? (:scan db))) (columns/source db) db)]
+    (or (:scan db) (fn [e a v] (query/facts db e a v)))))
+
+;; Normalize associativity and commutativity without distributing products
+;; over sums. Multiplicities of repeated operands are kept in the maps.
+(defn- canonicalizer []
+  (let [cache (volatile! {})]
+    (letfn [(canonical [expr]
+              (if-let [entry (get @cache expr)] entry
+                (let [op (first expr)
+                      entry
+                      (case op
+                        :one [[:one] 1]
+                        :fact [expr 1]
+                        (:plus :times)
+                        (let [children (mapv canonical (rest expr))
+                              weight (if (= op :plus)
+                                       (reduce +' 0 (map second children))
+                                       (reduce *' 1 (map second children)))
+                              operands
+                              (reduce (fn [out [child _]]
+                                        (cond
+                                          (and (= op :times) (= child [:one])) out
+                                          (= op (first child)) (merge-with +' out (second child))
+                                          :else (update out child (fnil +' 0) 1)))
+                                      {} children)
+                              [only n] (when (= 1 (count operands)) (first operands))
+                              node (cond
+                                     (empty? operands) [:one]
+                                     (= 1 (and only n)) only
+                                     :else [op operands])]
+                          [node weight])
+                        (invalid! :expression))]
+                  (vswap! cache assoc expr entry)
+                  entry)))]
+      canonical)))
+
+(defn- collect-facts! [expr seen facts]
+  (when-not (contains? @seen expr)
+    (vswap! seen conj expr)
+    (case (first expr)
+      :fact (vswap! facts conj (second expr))
+      :one nil
+      (:plus :times) (doseq [child (rest expr)] (collect-facts! child seen facts))
+      (invalid! :expression))))
+
+(defn- contributing [roots graph-at]
+  (let [seen (volatile! #{}) facts (volatile! #{})]
+    (doseq [root roots
+            expr (vals (graph-at root))]
+      (collect-facts! expr seen facts))
+    @facts))
+
+(defn- root-changes [before-roots after-roots before-at after-at shared? canonical]
+  (let [work (volatile! {:roots 0 :shared-roots 0 :basis-compares 0})
+        changes
+        (reduce
+          (fn [out root]
+            (vswap! work update :roots inc)
+            (if (shared? root)
+              (do (vswap! work update :shared-roots inc) out)
+              (let [a (or (before-at root) {}) b (or (after-at root) {})
+                    changed
+                    (reduce
+                      (fn [rows basis]
+                        (vswap! work update :basis-compares inc)
+                        (let [x (get a basis) y (get b basis)
+                              cx (when x (canonical x)) cy (when y (canonical y))]
+                          (if (= cx cy) rows
+                            (assoc rows basis {:before x :after y
+                                               :before-count (or (second cx) 0)
+                                               :after-count (or (second cy) 0)}))))
+                      {} (set/union (set (keys a)) (set (keys b))))]
+                (if (seq changed) (assoc out root changed) out))))
+          {} (set/union (set before-roots) (set after-roots)))]
+    [changes @work]))
+
+(defn- basis-changes [a b]
+  (reduce (fn [out basis]
+            (let [x (get a basis 0) y (get b basis 0)]
+              (if (= x y) out (assoc out basis {:before x :after y}))))
+          {} (set/union (set (keys a)) (set (keys b)))))
+
+(defn- group-support [plan support]
+  (let [slots (zipmap (:basis plan) (range))
+        group-key (fn [basis] (mapv #(nth basis (slots %)) (:groups plan)))]
+    (reduce-kv (fn [out basis n]
+                 (assoc-in out [(group-key basis) basis] n)) {} support)))
+
+(defn- group-summary [plan group support]
+  (when (seq support)
+    (let [answer (provenance/answer-support plan support)]
+      {:result (if (:scalar? plan) answer (first answer))
+       :basis-count (count support)
+       :proof-count (reduce +' 0 (vals support))
+       :winners (when (:minima? plan) (get (provenance/winners plan support) group))})))
+
+(defn- group-changes [plan a b]
+  (let [a (group-support plan a) b (group-support plan b)]
+    (reduce (fn [out group]
+              (let [x (group-summary plan group (get a group))
+                    y (group-summary plan group (get b group))]
+                (if (= x y) out (assoc out group {:before x :after y}))))
+            {} (set/union (set (keys a)) (set (keys b))))))
+
+(defn- result-rows [plan result support]
+  (cond
+    (empty? support) #{}
+    (:scalar? plan) #{[result]}
+    :else (set result)))
+
+(defn- same-result? [plan a b]
+  (if (or (:scalar? plan) (get-in plan [:query :order-by]))
+    (= a b)
+    (= (frequencies a) (frequencies b))))
+
+(defn- compare-endpoints [plan a b]
+  (let [before-at (:graph-at a) after-at (:graph-at b)
+        [roots work] (root-changes (:root-keys a) (:root-keys b) before-at after-at
+                                   (or (:shared? b) (constantly false)) (canonicalizer))
+        af (contributing (:root-keys a) before-at)
+        bf (contributing (:root-keys b) after-at)
+        before-scan (scan-source (:db a)) after-scan (scan-source (:db b))
+        ;; A fact that remains present can enter or leave a derivation. Only
+        ;; report it as changed when its truth differs at the endpoints.
+        entered (set/difference bf af)
+        left (set/difference af bf)
+        added (into #{} (filter (fn [[e attr v]] (empty? (before-scan e attr v)))) entered)
+        retracted (into #{} (filter (fn [[e attr v]] (empty? (after-scan e attr v)))) left)
+        ar (:result a) br (:result b)
+        arows (result-rows plan ar (:support a))
+        brows (result-rows plan br (:support b))]
+    {:before-result ar :after-result br :result-changed? (not (same-result? plan ar br))
+     :rows {:added (set/difference brows arows) :removed (set/difference arows brows)}
+     :basis (basis-changes (:support a) (:support b)) :roots roots
+     :facts {:added added :retracted retracted}
+     :contributing {:entered entered :left left}
+     :groups (group-changes plan (:support a) (:support b))
+     :work (assoc work :fact-probes (+ (count entered) (count left)))}))
+
+(defn- cold-endpoint [plan db]
+  (let [graphs (provenance/contributions plan db nil :symbolic)
+        support (provenance/support graphs)]
+    {:db db :root-keys (keys graphs) :graph-at graphs :support support
+     :result (provenance/answer-support plan support)}))
+
+(defn compare
+  "Compare one supported plan at two immutable snapshots. Reports net
+   endpoint effects, not intervening events or actors."
+  [plan before after]
+  (check-endpoints! plan before after)
+  (compare-endpoints plan (cold-endpoint plan before) (cold-endpoint plan after)))
+
+(defn compare-states
+  "Compare retained endpoint states even without connecting history. Shared
+   root packages can be skipped for expression comparison."
+  [before after]
+  (let [plan (:plan before)]
+    (when-not (and (= (plan-key plan) (plan-key (:plan after)))
+                   (every? #(and (map? (:roots %)) (map? (:support %)) (:db %)) [before after]))
+      (invalid! :plan))
+    (check-endpoints! plan (:db before) (:db after))
+    (let [endpoint (fn [state]
+                     {:db (:db state) :root-keys (keys (:roots state))
+                      :graph-at #(retained/unpack state %)
+                      :support (:support state) :result (:result state)})
+          a (endpoint before)
+          b (assoc (endpoint after) :shared?
+                   #(let [old (get (:roots before) %)]
+                      (and (some? old) (identical? old (get (:roots after) %)))))]
+      (compare-endpoints plan a b))))

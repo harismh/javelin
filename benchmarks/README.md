@@ -407,6 +407,26 @@ Changing one score took 111 µs against 101 µs on M57. The
 [design record](../doc/adr/0070-aggregate-builders.md) explains which
 work a reader can skip and which work a writer must do.
 
+### Explaining a change between snapshots
+
+In [M59](provenance/M59/README.md), changing one customer's region
+moved eight of 1,024 invoices between groups. The explanation traced
+all eight moves to one retracted fact and one new fact. The table shows
+median reader time across four runs with the execution order rotated.
+
+| Work requested | Without exact tracking | With exact tracking |
+| --- | ---: | ---: |
+| Run the ordinary query twice | 25.1 ms | 24.6 ms |
+| Build and compare both explanations, including planning | 58.0 ms | 59.9 ms |
+| Refresh an existing in-memory proof graph and compare | 44.7 ms | 16.1 ms |
+| Include planning and building that first graph too | 59.2 ms | 30.3 ms |
+
+The reader reused 1,016 roots with tracking. Without it, the reader
+rebuilt the second graph. Refreshing and comparing **packed** proofs
+took 94.7 ms even with tracking. The [design record](../doc/adr/0072-differential-provenance.md)
+explains why unchanged proofs still cost time. These timings exclude
+the writes and the [cost of recording exact changes](provenance/M58/README.md#write-study-results).
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

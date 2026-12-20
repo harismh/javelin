@@ -123,6 +123,7 @@ CASES = (
     Case('provenance_job', 'corpus', ':provenance-job-passed'),
     Case('provenance_aggregates', 'jit', ':provenance-aggregates-passed'),
     Case('provenance_strategy', 'jit', ':provenance-strategy-passed'),
+    Case('provenance_diff', 'jit', ':provenance-diff-passed'),
     Case('project_rows', 'directory', ':jank-project-rows-passed'),
     Case('anti_join', 'directory', 'anti-join checks passed'),
     Case('logical_branches', 'directory', 'logical branches checks passed'),

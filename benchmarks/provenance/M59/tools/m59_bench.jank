@@ -1,0 +1,234 @@
+(ns m59-bench
+  "Matched endpoint comparison across cold, pre-retained, refreshed and answer-only arms."
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.query.provenance-diff :as diff]
+            [maintenance-bench :as base]
+            [m59-fixture :as fixture]))
+
+(def arms [:fresh :retained :advance :answer-only])
+
+;; Our oracle uses tiny independent bags of proof terms. Each basis in these
+;; fixtures has at most two proofs with three logical facts each.
+(defn multiply-bags [left right]
+  (reduce-kv
+    (fn [out x nx]
+      (reduce-kv (fn [m y ny]
+                   (update m (merge-with + x y) (fnil +' 0) (*' nx ny))) out right))
+    {} left))
+
+(defn proof-bag [node]
+  (when node
+    (case (first node)
+      :one {{} 1}
+      :fact (fixture/term [(second node)])
+      :plus (reduce (fn [out child] (merge-with +' out (proof-bag child))) {} (rest node))
+      :times (reduce (fn [out child] (multiply-bags out (proof-bag child))) {{} 1} (rest node)))))
+
+(defn normalized-roots [roots]
+  (into {} (map (fn [[root rows]]
+                  [root (into {} (map (fn [[basis change]]
+                                       [basis (-> change
+                                                 (update :before proof-bag)
+                                                 (update :after proof-bag))])) rows)]))
+        roots))
+
+(defn verify! [expected actual phase]
+  (doseq [key [:before-result :after-result :result-changed? :rows :basis :facts :contributing :groups]]
+    (base/check! (get expected key) (get actual key) [phase key]))
+  (base/check! (:roots expected) (normalized-roots (:roots actual)) [phase :proof-bags]))
+
+(defn root-basis-count [value]
+  (reduce +' 0 (map count (vals (:roots value)))))
+
+(defn stats [value]
+  {:root-changes (count (:roots value)) :root-basis-changes (root-basis-count value)
+   :basis-changes (count (:basis value)) :group-changes (count (:groups value))
+   :row-adds (count (get-in value [:rows :added])) :row-removes (count (get-in value [:rows :removed]))
+   :fact-adds (count (get-in value [:facts :added])) :fact-retracts (count (get-in value [:facts :retracted]))
+   :contributors-entered (count (get-in value [:contributing :entered]))
+   :contributors-left (count (get-in value [:contributing :left]))
+   :result-changed? (:result-changed? value)})
+
+(defn setup-state [plan db representation]
+  (base/timed #(retained/prepare plan db {:representation representation})))
+
+(defn maybe-checkpoint! [memory?]
+  (when memory?
+    (base/heap! :after-setup)
+    (cpp/usleep (cpp/uint32_t 200000))))
+
+(defn arm! [context arm]
+  (let [{:keys [form before after representation memory?]} context]
+    (if (= arm :answer-only)
+      (do
+        (maybe-checkpoint! memory?)
+        (let [[answer elapsed] (base/timed #(vector (d/q form before) (d/q form after)))]
+          {:answer answer :clocks {:explain-ns elapsed :total-ns elapsed :comparison-ns elapsed}}))
+      (let [[plan compile-ns] (base/timed #(proof/compile-plan (:schema before) form))]
+        (assert (some? plan))
+        (case arm
+          :fresh
+          (do
+            (maybe-checkpoint! memory?)
+            (let [[answer elapsed] (base/timed #(diff/compare plan before after))]
+              {:answer answer :plan plan
+               :clocks {:compile-ns compile-ns :explain-ns elapsed :comparison-ns elapsed
+                        :total-ns (+' compile-ns elapsed)}}))
+          :retained
+          (let [[old old-ns] (setup-state plan before representation)
+                [new new-ns] (setup-state plan after representation)]
+            (maybe-checkpoint! memory?)
+            (let [[answer elapsed] (base/timed #(diff/compare-states old new))]
+              {:answer answer :old old :new new
+               :clocks {:compile-ns compile-ns :old-prepare-ns old-ns :new-prepare-ns new-ns
+                        :explain-ns elapsed :comparison-ns elapsed :total-ns (+' compile-ns old-ns new-ns elapsed)}}))
+          :advance
+          (let [[old old-ns] (setup-state plan before representation)]
+            (maybe-checkpoint! memory?)
+            (let [[new advance-ns] (base/timed #(retained/advance old after))
+                  [answer elapsed] (base/timed #(diff/compare-states old new))]
+              {:answer answer :old old :new new
+               :clocks {:compile-ns compile-ns :old-prepare-ns old-ns :advance-ns advance-ns
+                        :explain-ns elapsed :comparison-ns (+' advance-ns elapsed)
+                        :total-ns (+' compile-ns old-ns advance-ns elapsed)}})))))))
+
+(defn verify-arm! [context arm value]
+  (let [{:keys [expected old-ref new-ref]} context
+        {:keys [answer old new clocks]} value]
+    (if (= arm :answer-only)
+      (base/check! [(:result old-ref) (:result new-ref)] answer :answer-only)
+      (verify! expected answer arm))
+    (when old
+      (base/check! (:support old-ref) (:support old) [arm :old-support])
+      (base/check! (:result old-ref) (:result old) [arm :old-result])
+      (base/check! (:support new-ref) (:support new) [arm :new-support])
+      (base/check! (:result new-ref) (:result new) [arm :new-result]))
+    (base/emit! (merge {:stage :sample :arm arm} clocks
+                       (when (not= arm :answer-only) (stats answer))
+                       (when new {:target-mode (:mode new) :target-reason (:reason new)
+                                  :target-revisited (:revisited new)
+                                  :shared-roots (retained/shared-roots old new)})
+                       (when (not= arm :answer-only)
+                         (let [work (:work answer)]
+                           {:work-roots (:roots work) :work-shared-roots (:shared-roots work)
+                            :work-basis-compares (:basis-compares work) :work-fact-probes (:fact-probes work)}))))))
+
+(defn history-check! [context history scenario]
+  (let [{:keys [before after]} context
+        gap (-' (:revision after) (:revision before))
+        status (store/change-status after (:revision before))]
+    (when (= history :none) (base/check! 0 (:bytes status) :no-exact-bytes))
+    (when (pos? gap)
+      (base/check! (and (= history :tracked) (<= gap 32))
+                   (:exact? status) :history-coverage))
+    status))
+
+(defn route-check! [history scenario value]
+  (let [next (:new value)]
+    (case scenario
+      :same-revision (do (base/check! :incremental (:mode next) :same-revision)
+                         (base/check! :same-revision (:reason next) :same-revision-reason))
+      :gap (do (base/check! :build (:mode next) :gap-mode)
+               (base/check! :coverage (:reason next) :gap-reason))
+      (if (= history :none)
+        (do (base/check! :build (:mode next) :untracked-mode)
+            (base/check! :coverage (:reason next) :untracked-reason))
+        (if (= scenario :dense)
+          (base/check! :build (:mode next) :dense-mode)
+          (base/check! :incremental (:mode next) :covered-mode))))))
+
+(defn scenario-check! [scenario expected]
+  (case scenario
+    (:same-revision :roundtrip)
+    (do
+      (assert (false? (:result-changed? expected)))
+      (assert (every? empty? [(:roots expected) (:basis expected) (:groups expected)
+                              (get-in expected [:facts :added]) (get-in expected [:facts :retracted])
+                              (get-in expected [:contributing :entered]) (get-in expected [:contributing :left])])))
+    (:upstream :gap)
+    (do (base/check! #{[1 :customer/region "west"]} (get-in expected [:facts :added]) :upstream-add)
+        (base/check! #{[1 :customer/region "east"]} (get-in expected [:facts :retracted]) :upstream-retract)
+        (base/check! 8 (count (:roots expected)) :upstream-roots))
+    :proof (do (assert (false? (:result-changed? expected))) (assert (empty? (:basis expected)))
+               (assert (= 1 (count (:roots expected)))))
+    :swap (do (assert (false? (:result-changed? expected))) (assert (empty? (:groups expected)))
+              (assert (= 4 (count (:basis expected)))))
+    :support (do (assert (false? (:result-changed? expected))) (assert (= 1 (count (:basis expected)))))
+    :ties (do (assert (false? (:result-changed? expected))) (assert (= 1 (count (:groups expected)))))
+    :last-winner (assert (:result-changed? expected))
+    :membership (do (assert (= 8 (count (get-in expected [:rows :added]))))
+                    (assert (= 8 (count (get-in expected [:rows :removed])))))
+    :wide (assert (= 1 (count (:roots expected))))
+    :dense (assert (:result-changed? expected))))
+
+(defn snapshot-facts [db]
+  (into #{} (map (juxt :e :a :v)) (d/datoms db :eav)))
+
+(defn load! [conn data]
+  (doseq [tx (partition-all 512 (fixture/initial-tx data))]
+    (d/transact! conn (vec tx))))
+
+(defn rotate [xs shift]
+  (let [n (mod shift (count xs))]
+    (into [] (concat (drop n xs) (take n xs)))))
+
+(defn study! [conn scenario n history round representation mode]
+  (let [shape (get fixture/scenarios scenario)
+        data (fixture/fixture n shape)
+        _ (load! conn data)
+        before (d/db conn)
+        release (when (= history :tracked) (store/track-changes! conn))]
+    (try
+      (let [batches (fixture/batches scenario n)
+            final-data (reduce (fn [m tx] (d/transact! conn tx) (reduce fixture/apply-form m tx)) data batches)
+            after (d/db conn)
+            old-ref (fixture/reference shape data)
+            new-ref (fixture/reference shape final-data)
+            expected (fixture/difference old-ref new-ref)
+            memory? (not= mode :timing)
+            context {:form (fixture/forms shape) :before before :after after :representation representation
+                     :old-ref old-ref :new-ref new-ref :expected expected :memory? memory?}
+            order (if memory? [mode] (rotate arms round))]
+        (scenario-check! scenario expected)
+        (base/check! (count batches) (-' (:revision after) (:revision before)) :revision-gap)
+        (history-check! context history scenario)
+        (base/emit! (merge {:stage :expected :scenario scenario :shape shape :size n
+                           :history history :representation representation :commits (count batches)
+                           :roots-before (count (:roots old-ref)) :roots-after (count (:roots new-ref))
+                           :basis-before (count (:support old-ref)) :basis-after (count (:support new-ref))}
+                          (stats expected)))
+        (when memory? (base/heap! :before-work) (cpp/usleep (cpp/uint32_t 200000)))
+        (doseq [arm order]
+          (let [value (arm! context arm)]
+            (verify-arm! context arm value)
+            (when (= arm :advance) (route-check! history scenario value))
+            (when memory?
+              (base/check! (:all-facts old-ref) (snapshot-facts before) :historical-db)
+              (base/check! (:all-facts new-ref) (snapshot-facts after) :current-db)
+              (base/heap! :after-work)
+              (cpp/usleep (cpp/uint32_t 200000))
+              ;; Keep the explanation and any prepared states live through
+              ;; the post-work footprint interval.
+              (if (= arm :answer-only)
+                (base/check! (:result old-ref) (first (:answer value)) :live-answer)
+                (base/check! (:result old-ref) (:before-result (:answer value)) :live-explanation))
+              (when-let [old (:old value)]
+                (base/check! (:support old-ref) (:support old) :live-old)
+                (base/check! (:support new-ref) (:support (:new value)) :live-new)))))
+        (when-not memory?
+          (base/check! (:all-facts old-ref) (snapshot-facts before) :historical-db)
+          (base/check! (:all-facts new-ref) (snapshot-facts after) :current-db))
+        (let [status (history-check! context history scenario)]
+          (base/emit! {:stage :done :scenario scenario :size n :history history :representation representation
+                       :mode mode :round round :exact? (:exact? status) :history-bytes (:bytes status)
+                       :commits (count batches) :arms (count order)})))
+      (finally (when release (release))))))
+
+(defn -main [scenario size history round representation mode]
+  (d/with-conn [conn (d/create-conn nil fixture/schema)]
+    (study! conn (keyword scenario) (parse-long size) (keyword history) (parse-long round)
+            (keyword representation) (keyword mode))))

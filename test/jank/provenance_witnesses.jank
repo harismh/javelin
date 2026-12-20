@@ -1,8 +1,10 @@
 (ns provenance-witnesses
   "Check symbolic witnesses independently of the compiler and the packed codec."
-  (:require [javelin.core :as d]
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
             [javelin.edn :as edn]
             [javelin.query.provenance :as p]
+            [javelin.query.provenance-diff :as diff]
             [javelin.query.provenance-storage :as storage]
             [javelin.store :as store]))
 
@@ -73,6 +75,38 @@
   (vec (for [i (range (count facts)) :when (not= (present? before i) (present? after i))]
          (into [(if (present? after i) :db/add :db/retract)] (nth facts i)))))
 
+;; Losing the owner link can remove a tag from every proof while the
+;; tag itself is still present. Use the masks to distinguish those cases.
+(defn contributors [rows]
+  (set (for [terms (vals rows) term (keys terms) i term] (nth facts i))))
+
+(defn verify-difference! [before after old-state new-state]
+  (let [a (expected before) b (expected after)
+        left (set/difference (contributors a) (contributors b))
+        entered (set/difference (contributors b) (contributors a))
+        changed (filterv #(not= (a %) (b %)) (keys proofs))
+        weight (fn [terms] (reduce + 0 (vals terms)))
+        counts (into {} (for [row changed
+                              :let [x (weight (a row)) y (weight (b row))]
+                              :when (not= x y)]
+                          [row {:before x :after y}]))
+        report (diff/compare-states old-state new-state)]
+    (assert (= (not= (set (keys a)) (set (keys b))) (:result-changed? report)))
+    (assert (= {:added (set (remove a (keys b))) :removed (set (remove b (keys a)))}
+               (:rows report)))
+    (assert (= counts (:basis report)))
+    (assert (= {:entered entered :left left} (:contributing report)))
+    (assert (<= (get-in report [:work :fact-probes]) (+ (count entered) (count left))))
+    (assert (= {:added (set (remove #(present? before (tokens %)) entered))
+                :retracted (set (remove #(present? after (tokens %)) left))}
+               (:facts report)))
+    (assert (= (set (map #(vector (first %) %) changed))
+               (set (for [[post rows] (:roots report) row (keys rows)] [post row]))))
+    (doseq [row changed
+            [side want] [[:before (a row)] [:after (b row)]]]
+      (let [expr (get-in report [:roots (first row) row side])]
+        (assert (= want (when expr (frequencies (expand tokens expr)))))))))
+
 (d/with-conn [conn (d/create-conn nil schema)]
   (d/transact! conn (:initial fixture))
   (let [db (d/db conn)
@@ -87,8 +121,11 @@
           (check-revision! plan (d/db conn) mask states)
           (when (pos? mask)
             (d/transact-ack! conn (transaction mask (dec mask)))
-            (let [next-db (d/db conn)]
-              (recur (dec mask) (mapv #(storage/advance % next-db) states)))))
+            (let [next-db (d/db conn)
+                  next-states (mapv #(storage/advance % next-db) states)]
+              (doseq [[old new] (map vector states next-states)]
+                (verify-difference! mask (dec mask) old new))
+              (recur (dec mask) next-states))))
         (check-revision! plan db 127 initial))
       (finally (release)))))
 

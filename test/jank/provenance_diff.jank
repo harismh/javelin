@@ -1,0 +1,129 @@
+(ns provenance-diff-checks
+  (:require [javelin.core :as d]
+            [javelin.query.provenance :as p]
+            [javelin.query.provenance-diff :as diff]
+            [javelin.query.provenance-storage :as retained]))
+
+(def schema {:invoice/customer {:db/valueType :db.type/ref}
+             :invoice/amount {:db/valueType :db.type/long}
+             :customer/region {:db/valueType :db.type/string}
+             :invoice/noise {:db/valueType :db.type/long}})
+(def form
+  '[:find ?region (count ?amount) (sum ?amount) :with ?invoice
+    :where [?invoice :invoice/customer ?customer]
+           [?customer :customer/region ?region]
+           [?invoice :invoice/amount ?amount]])
+(def minimum
+  '[:find (min ?amount) . :with ?invoice
+    :where [?invoice :invoice/customer ?customer]
+           [?customer :customer/region "east"]
+           [?invoice :invoice/amount ?amount]])
+(defn same-explanation! [a b]
+  (doseq [k [:rows :basis :roots :facts :contributing :groups :result-changed?]]
+    (assert (= (get a k) (get b k)) {:key k :cold (get a k) :retained (get b k)})))
+(defn fails? [f]
+  (try (f) false (catch cpp/jank.runtime.object_ref _ true)))
+
+;; No change tracking is enabled. An upstream reference changes while the
+;; invoice, its value, and the result remain fixed.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :customer/region "east"}
+                  {:db/id 2 :customer/region "east"}
+                  {:db/id 3 :customer/region "west"}
+                  {:db/id 4 :customer/region "east"}
+                  {:db/id 10 :invoice/customer 1 :invoice/amount 5}
+                  {:db/id 11 :invoice/customer 2 :invoice/amount 5}
+                  {:db/id 12 :invoice/customer 3 :invoice/amount 9}])
+  (let [before (d/db c) plan (p/compile-plan (:schema before) form)
+        min-plan (p/compile-plan (:schema before) minimum)
+        old-dag (retained/prepare plan before {:representation :dag})
+        old-packed (retained/prepare plan before {:representation :packed})]
+    (d/transact! c [[:db/add 10 :invoice/customer 4]])
+    (let [after (d/db c)
+          change (diff/compare plan before after)
+          dag (diff/compare-states old-dag (retained/prepare plan after {:representation :dag}))
+          packed (diff/compare-states old-packed (retained/prepare plan after {:representation :packed}))]
+      (same-explanation! change dag)
+      (same-explanation! change packed)
+      (assert (false? (:result-changed? change)))
+      (assert (= {} (:basis change)))
+      (assert (= #{} (get-in change [:rows :added]) (get-in change [:rows :removed])))
+      (assert (= #{[10 :invoice/customer 4]} (get-in change [:facts :added])))
+      (assert (= #{[10 :invoice/customer 1]} (get-in change [:facts :retracted])))
+      (assert (contains? (get-in change [:contributing :left]) [1 :customer/region "east"]))
+      (assert (contains? (get-in change [:contributing :entered]) [4 :customer/region "east"]))
+      (let [proof (get-in change [:roots 10 ["east" 5 10]])]
+        (assert (= 1 (:before-count proof) (:after-count proof)))
+        (assert (not= (:before proof) (:after proof))))
+      ;; Change a downstream attribute of the new customer. The invoice
+      ;; reference itself stays fixed.
+      (d/transact! c [[:db/add 4 :customer/region "west"]])
+      (let [latest (d/db c) moved (diff/compare plan after latest)]
+        (assert (:result-changed? moved))
+        (assert (= #{[4 :customer/region "west"]} (get-in moved [:facts :added])))
+        (assert (= #{[4 :customer/region "east"]} (get-in moved [:facts :retracted])))
+        (assert (= {:before 1 :after 0} (get-in moved [:basis ["east" 5 10]])))
+        (assert (= {:before 0 :after 1} (get-in moved [:basis ["west" 5 10]])))
+        ;; Both initial minima tied at 5. The first invoice left east and
+        ;; changing the second promotes its new value.
+        (d/transact! c [[:db/add 11 :invoice/amount 8]])
+        (let [m (diff/compare min-plan before (d/db c))]
+          (assert (= 5 (:before-result m)))
+          (assert (= 8 (:after-result m)))
+          (assert (= 2 (count (get-in m [:groups [] :before :winners 0 :basis]))))
+          (assert (= 1 (count (get-in m [:groups [] :after :winners 0 :basis])))))
+        (d/transact! c [[:db/add 11 :invoice/amount 12]])
+        (let [m (diff/compare min-plan before (d/db c))]
+          (assert (= 5 (:before-result m)))
+          (assert (= 12 (:after-result m)))
+          (assert (= #{[12 11]} (get-in m [:groups [] :after :winners 0 :basis]))))
+        ;; Restore the original contributing facts. Customer 4 remains west
+        ;; and unrelated noise changes after the reference is restored.
+        (d/transact! c [[:db/add 10 :invoice/customer 1] [:db/add 11 :invoice/amount 5]])
+        (dotimes [i 33] (d/transact! c [[:db/add 12 :invoice/noise i]]))
+        (let [net (diff/compare plan before (d/db c))]
+          (assert (false? (:result-changed? net)))
+          (assert (= {} (:basis net) (:roots net) (:groups net)))
+          (assert (= {:added #{} :retracted #{}} (:facts net))))
+        ;; Historical readers retain their original answers.
+        (assert (= (frequencies (:result old-dag)) (frequencies (d/q form before))))
+        (assert (= change (diff/compare plan before after)))))))
+
+;; Two roots exchange the same distinct bases. Global counts and answers
+;; remain unchanged while the individual proofs differ.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :customer/region "east"}
+                  {:db/id 2 :customer/region "west"}
+                  {:db/id 10 :invoice/customer 1 :invoice/amount 5}
+                  {:db/id 11 :invoice/customer 2 :invoice/amount 5}])
+  (let [before (d/db c)
+        distinct-form '[:find ?region (count ?amount)
+                        :where [?i :invoice/customer ?c] [?c :customer/region ?region]
+                               [?i :invoice/amount ?amount]]
+        plan (p/compile-plan (:schema before) distinct-form)]
+    (d/transact! c [[:db/add 10 :invoice/customer 2] [:db/add 11 :invoice/customer 1]])
+    (let [change (diff/compare plan before (d/db c))]
+      (assert (false? (:result-changed? change)))
+      (assert (= {} (:basis change)))
+      (assert (= #{10 11} (set (keys (:roots change)))))
+      (assert (= 1 (get-in change [:roots 10 ["east" 5] :before-count])))
+      (assert (= 1 (get-in change [:roots 11 ["east" 5] :after-count]))))))
+
+;; Reject unknown lineage, different stores, expired views, and distinct
+;; inputs even when the schema and query text agree.
+(d/with-conn [a (d/create-conn nil schema)]
+  (d/with-conn [b (d/create-conn nil schema)]
+    (let [db (d/db a) other (d/db b)
+          input-form '[:find (min ?amount) . :in $ ?region
+                       :where [?i :invoice/customer ?c] [?c :customer/region ?r]
+                              [(= ?r ?region)] [?i :invoice/amount ?amount]]
+          east (p/compile-plan (:schema db) input-form ["east"])
+          west (p/compile-plan (:schema db) input-form ["west"])
+          expired (with-meta db (assoc (meta db) :javelin.store/scope (atom false)))]
+      (assert (and east west))
+      (assert (fails? #(diff/compare east db other)))
+      (assert (fails? #(diff/compare east (with-meta db nil) (with-meta db nil))))
+      (assert (fails? #(diff/compare east db expired)))
+      (assert (fails? #(diff/compare nil db db)))
+      (assert (fails? #(diff/compare-states (retained/prepare east db) (retained/prepare west db)))))))
+(println :provenance-diff-passed)
