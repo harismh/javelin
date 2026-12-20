@@ -1,6 +1,7 @@
 (ns javelin.filter.policy
   (:require [javelin.query :as query]
-            [javelin.filter.schema :as schema]))
+            [javelin.filter.schema :as schema]
+            [javelin.query.expression :as expr]))
 
 (defn- variable? [x] (schema/variable? x))
 (defn- vars-in [x] (into #{} (filter variable?) (tree-seq coll? seq x)))
@@ -29,13 +30,124 @@
     (get (:identity-index db) principal)
     (when (contains? (:entities db) principal) principal)))
 
+(defn- bind-value [env term value]
+  (cond
+    (= term '_) env
+    (variable? term) (if (contains? env term)
+                       (when (= (get env term) value) env)
+                       (assoc env term value))
+    (= term value) env))
+
+(defn- principal-clause? [p form]
+  (and (vector? form) (= 3 (count form)) (= p (first form))
+       (keyword? (second form))))
+
+(defn- resolve-prefix [db principal p clauses]
+  (reduce (fn [envs [_ a v]]
+            (when envs
+              (let [next (into [] (take 4097)
+                               (for [env envs
+                                     actual (get-in db [:entities principal a] #{})
+                                     :let [bound (bind-value env v actual)]
+                                     :when bound] bound))]
+                (when (<= (count next) 4096) (set next)))))
+          #{{p principal}} clauses))
+
+(defn- fast-rule
+  "Recognize a conjunction of principal facts, one indexed scope join, and
+   optional comparisons on the read value. All other forms use query/q."
+  [db principal policy prefix-cache]
+  (let [[_ p] (:in policy)
+        [head attr read-v] (:read policy)
+        body (:where policy)
+        prefix (filterv #(principal-clause? p %) body)
+        rest-body (filterv #(not (principal-clause? p %)) body)
+        read-clause [head attr read-v]
+        head-read? (and (variable? read-v) (some #(= read-clause %) rest-body))
+        rest-body (if head-read? (filterv #(not= read-clause %) rest-body) rest-body)
+        comparisons (filterv #(and (= 1 (count %)) (seq? (first %))) rest-body)
+        joins (filterv #(not (and (= 1 (count %)) (seq? (first %)))) rest-body)
+        prefix-vars (into #{p} (mapcat vars-in) prefix)]
+    (when (and (= 1 (count joins))
+               (let [[e a v :as join] (first joins)]
+                 (and (= 3 (count join)) (= head e) (keyword? a)
+                      (variable? v) (contains? prefix-vars v)))
+               (not (contains? prefix-vars head))
+               (not (some #(= head (nth % 2)) prefix))
+               (or (empty? comparisons) (variable? read-v))
+               (every? (fn [form]
+                         (every? (fn [arg]
+                                   (or (not (variable? arg))
+                                       (= arg read-v)
+                                       (contains? prefix-vars arg)))
+                                 (rest (first form)))) comparisons))
+      (let [[_ scope-attr scope-var] (first joins)
+            used (into #{} (mapcat vars-in) (concat [[scope-var] [read-v]] comparisons))
+            cache-key [p prefix]
+            envs (if (contains? @prefix-cache cache-key) (get @prefix-cache cache-key)
+                   (let [envs (resolve-prefix db principal p prefix)]
+                     (vswap! prefix-cache assoc cache-key envs) envs))
+            envs (when envs (if (contains? used p) envs (into #{} (map #(dissoc % p)) envs)))]
+        (when envs {:scope-attr scope-attr :scope-var scope-var :envs envs
+         :read (:read policy)
+         :tests (mapv #(expr/compile-call (first %)) comparisons)})))))
+
+(defn resolve-scope
+  "Resolve principal-only facts once for each policy. Signatures contain
+   complete bindings, never a principal hash. Unsupported rules retain the
+   ordinary query evaluator and disable cross-principal sharing."
+  [db principal]
+  (let [prefix-cache (volatile! {})
+        rules (reduce-kv (fn [out name policy]
+                           (assoc out name (fast-rule db principal policy prefix-cache)))
+                         {} (or (:policies db) {}))]
+    {:rules rules
+     :signature (when (every? some? (vals rules))
+                  (into {} (map (fn [[name rule]]
+                                  [name (select-keys rule [:scope-attr :scope-var :envs])])) rules))}))
+
+(defn- fast-rows [db rules candidate]
+  (let [groups (reduce-kv (fn [out _ rule]
+                            (if rule
+                              (update out (select-keys rule [:scope-attr :scope-var :envs])
+                                      (fnil conj []) rule)
+                              out)) {} rules)]
+    (reduce-kv
+      (fn [out {:keys [scope-attr scope-var envs]} group]
+        (reduce
+          (fn [out env]
+            (let [ids (get-in db [:ave scope-attr (get env scope-var)] #{})
+                  ids (if (some? candidate) (if (contains? ids candidate) [candidate] []) ids)]
+              (reduce
+                (fn [out eid]
+                  (reduce
+                    (fn [out {:keys [read tests]}]
+                      (let [[_ attr v] read]
+                        (reduce
+                          (fn [out actual]
+                            (if-let [bound (bind-value env v actual)]
+                              (if (every? #(% bound {}) tests)
+                                (update-in out [eid attr] (fnil conj #{}) actual) out)
+                              out))
+                          out (get-in db [:entities eid attr] #{}))))
+                    out group))
+                out ids)))
+          out envs))
+      {} groups)))
+
+(defn raw-resolved [db principal candidate resolved]
+  (let [rules (:rules resolved)
+        fast (fast-rows db rules candidate)]
+    (reduce-kv
+      (fn [out name rule]
+        (if rule out
+          (reduce (fn [m [e a v]] (update-in m [e a] (fnil conj #{}) v))
+                  out (allowed db principal (get (:policies db) name) candidate))))
+      fast rules)))
+
 (defn raw-rows [db principal candidate]
-  (let [id (principal-id db principal)]
-    (if-not id {}
-      (reduce (fn [out [_ policy]]
-                (reduce (fn [m [e a v]] (update-in m [e a] (fnil conj #{}) v))
-                        out (allowed db id policy candidate)))
-              {} (:policies db)))))
+  (when-let [id (principal-id db principal)]
+    (raw-resolved db id candidate (resolve-scope db id))))
 
 (defn prune-row [db raw eid]
   (let [row (reduce-kv
@@ -87,18 +199,18 @@
 (defn refresh
   "Refresh raw grants and reference-pruned rows. ids and attrs must describe
    the complete immediately preceding transaction, or be nil."
-  [db principal prior ids attrs]
+  [db principal prior ids attrs resolved]
   (let [deps (when (and prior (some? ids) (some? attrs)) (dependencies (:policies db)))
         incremental? (and prior (some? ids) (some? attrs) (some? deps)
                           (= (:source-schema prior) (:schema db))
                           (not-any? deps attrs)
                           (= (:policies prior) (:policies db)))]
     (if-not incremental?
-      (let [raw (raw-rows db principal nil)]
+      (let [raw (raw-resolved db principal nil resolved)]
         {:raw raw :rows (prune db raw) :policies (:policies db)})
       (let [before (:raw prior)
             raw (reduce (fn [m eid]
-                          (let [row (get (raw-rows db principal eid) eid)]
+                          (let [row (get (raw-resolved db principal eid resolved) eid)]
                             (if row (assoc m eid row) (dissoc m eid)))) before ids)
             moved (filter #(not= (contains? before %) (contains? raw %)) ids)
             affected (reduce (fn [out target]

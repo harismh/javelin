@@ -1,0 +1,205 @@
+(ns lifecycle-bench
+  "Observe independent reader lifetimes and exact grant sharing through d/filter."
+  (:include "gc/gc.h")
+  (:require [authorization-fixture :as fixture]
+            [javelin.core :as d]
+            [javelin.edn :as edn]))
+
+(defn- memory! [phase]
+  (cpp/GC_gcollect)
+  (let [heap (long (cpp/GC_get_heap_size))
+        free (long (cpp/GC_get_free_bytes))]
+    (fixture/emit! {:stage :memory :phase phase :heap-in-use-bytes (-' heap free)
+                    :collections (long (cpp/GC_get_gc_no))})))
+
+(defn- cache-status! [conn phase expected-handles]
+  (if-let [cache (:javelin.store/policy-cache (meta conn))]
+    (let [state @cache
+          entries (count (:entries state))]
+      (fixture/check! expected-handles (:handles state) {:phase phase :check :active-handles})
+      (fixture/check! true (<= entries 32) {:phase phase :check :cache-bound})
+      (when (zero? expected-handles)
+        (fixture/check! 0 entries {:phase phase :check :no-retained-cache}))
+      (fixture/emit! {:stage :cache :phase phase :supported? true :handles (:handles state)
+                      :entries entries :revision (:revision state)}))
+    (fixture/emit! {:stage :cache :phase phase :supported? false})))
+
+(defn- projection [handle]
+  (when-let [access (:javelin.auth/access (meta handle))]
+    (let [state @(access)]
+      (when-let [selection (:selection state)] @selection))))
+
+(defn- identity! [left right phase]
+  (let [a (:view (projection left))
+        b (:view (projection right))
+        eid 1025]
+    (fixture/check! true (boolean (and a b)) {:phase phase :check :projections-present})
+    (let [same? (identical? a b)]
+      (when (contains? #{:unequal-granular :unequal-wide :revoked-one} phase)
+        (fixture/check! false same? {:phase phase :check :unequal-projections}))
+      (fixture/emit! {:stage :identity :phase phase :same-view? same?
+                      :same-row? (boolean (and (get-in a [:entities eid]) (get-in b [:entities eid])
+                                               (identical? (get-in a [:entities eid]) (get-in b [:entities eid]))))}))))
+
+(defn- query-by-id [queries id]
+  (first (filter #(= id (:id %)) queries)))
+
+(defn- point! [handle point expected phase]
+  (let [result (fixture/query! handle point (get expected (:id point)) true)
+        entry (projection handle)]
+    (fixture/emit! (assoc result :stage :point :phase phase
+                         :mode (:mode entry) :reuse (:reuse entry)))))
+
+(defn- bind! [conn principal point expected label]
+  (let [start (fixture/nanos)
+        handle (d/filter conn {:principal [:user/id principal]})
+        elapsed (-' (fixture/nanos) start)]
+    (fixture/emit! {:stage :bind :phase label :principal principal :elapsed-ns elapsed})
+    (point! handle point expected label)
+    handle))
+
+(defn- checked! [handle queries expected phase]
+  (doseq [query queries]
+    (let [result (fixture/query! handle query (get expected (:id query)) true)]
+      (fixture/emit! (assoc result :stage :query :phase phase)))))
+
+(defn- denied! [f label]
+  (let [error (try (f) nil (catch cpp/jank.runtime.object_ref e (:error (ex-data e))))]
+    (fixture/check! :auth/denied error {:phase label})
+    (fixture/emit! {:stage :denied :phase label})))
+
+(defn- prepared! [prepared point expected label]
+  (let [actual (d/execute-prepared prepared (:args point))]
+    (fixture/check! (get expected (:id point)) actual {:phase label})
+    (fixture/emit! {:stage :prepared :phase label :value actual})))
+
+(defn- source-mode! [conn principal count-expected phase]
+  (let [eid (d/entid (d/db conn) [:user/id principal])
+        actual (d/count-datoms (d/db conn) eid :user/mode nil)]
+    (fixture/check! count-expected actual {:phase phase :principal principal})
+    (fixture/emit! {:stage :source-mode :phase phase :principal principal :facts actual})))
+
+(defn- lifecycle! [conn queries exact]
+  (let [point (query-by-id queries :point-allowed)
+        initial (:initial exact)
+        narrow (:narrow initial)
+        granular (:granular initial)
+        wide (:wide initial)
+        empty (:empty initial)]
+    (memory! :opened)
+    (cache-status! conn :opened 0)
+    (let [one (bind! conn "narrow" point narrow :first)
+          prep (d/prepare-q one (:form point))]
+      (memory! :one)
+    (cache-status! conn :one 1)
+      (let [peer (bind! conn "narrow2" point narrow :equal)]
+        (identity! one peer :equal)
+        (memory! :two)
+    (cache-status! conn :two 2)
+        (let [other (bind! conn "granular" point granular :unequal-granular)
+              broad (bind! conn "wide" point wide :unequal-wide)]
+          (identity! one other :unequal-granular)
+          (identity! one broad :unequal-wide)
+          (checked! other queries granular :unequal-granular)
+          (checked! broad queries wide :unequal-wide)
+          (memory! :unequal-open)
+    (cache-status! conn :unequal-open 4)
+          (d/close one)
+          (denied! #(apply d/q (:form point) one (:args point)) :closed-point)
+          (denied! #(d/execute-prepared prep (:args point)) :closed-prepared)
+          (denied! #(d/execute-prepared prep one (:args point)) :closed-prepared-explicit)
+          (point! peer point narrow :peer-survives)
+          (let [reopened (bind! conn "narrow" point narrow :reopen-with-peer)]
+            (identity! peer reopened :reopen-with-peer)
+            (d/close reopened))
+          (d/close peer)
+          (d/close other)
+          (d/close broad))))
+    (memory! :all-closed)
+    (cache-status! conn :all-closed 0)
+    ;; No local selection entry is retained across the all-closed checkpoint.
+    (let [one (bind! conn "narrow" point narrow :reopen-after-all)
+          peer (bind! conn "narrow2" point narrow :equal-reopen)
+          one-prep (d/prepare-q one (:form point))
+          peer-prep (d/prepare-q peer (:form point))
+          eid (d/entid (d/db conn) [:user/id "narrow"])]
+      (identity! one peer :equal-reopen)
+      (d/transact! conn [[:db/retract eid :user/mode "standard"]])
+      (source-mode! conn "narrow" 0 :revoked)
+      (source-mode! conn "narrow2" 1 :peer-not-revoked)
+      (point! one point empty :revoked)
+      (point! peer point narrow :peer-after-revocation)
+      (identity! one peer :revoked-one)
+      (checked! one queries empty :revoked)
+      (checked! peer queries narrow :peer-after-revocation)
+      (prepared! one-prep point empty :revoked)
+      (prepared! peer-prep point narrow :peer-after-revocation)
+      (let [fresh-one (bind! conn "narrow" point empty :fresh-revoked)
+            fresh-peer (bind! conn "narrow2" point narrow :fresh-peer)]
+        (identity! peer fresh-peer :fresh-peer)
+        (d/close fresh-one)
+        (d/close fresh-peer))
+      (d/transact! conn [[:db/add eid :user/mode "standard"]])
+      (source-mode! conn "narrow" 1 :restored)
+      (point! one point narrow :restored)
+      (point! peer point narrow :peer-after-restore)
+      (prepared! one-prep point narrow :restored)
+      (prepared! peer-prep point narrow :peer-after-restore)
+      (identity! one peer :equal-restored)
+      (d/close one)
+      (d/close peer))
+    (memory! :final-closed)
+    (cache-status! conn :final-closed 0)
+    (fixture/check! (get-in initial [:full (:id point)])
+                    (apply d/q (:form point) (d/db conn) (:args point))
+                    {:phase :trusted-source-remains})
+    (fixture/emit! {:stage :done :mode :lifecycle})))
+
+(defn- fact-tuples [facts] (into #{} (map (juxt :e :a :v)) facts))
+
+(defn- pressure-point! [handle spec phase]
+  (let [query {:id :pressure-point :form '[:find ?v . :in $ ?e :where [?e :item/amount ?v]]
+               :args [(:eid spec)] :shape :point}
+        result (fixture/query! handle query (:amount spec) false)
+        actual (fact-tuples (d/datoms handle :eav))]
+    (fixture/check! (:facts spec) actual {:phase phase :group (:group spec) :check :complete-facts})
+    (fixture/check! (count (:facts spec)) (d/count-datoms handle nil nil nil)
+                    {:phase phase :group (:group spec) :check :fact-count})
+    (fixture/emit! (assoc result :stage :pressure-point :phase phase :group (:group spec)
+                         :facts (count actual) :reuse (:reuse (projection handle))))))
+
+(defn- pressure! [conn specs]
+  (let [first-spec (first specs)
+        last-spec (last specs)]
+    (d/transact! conn (mapv (fn [{:keys [group]}]
+                             {:db/id (- group) :user/id (str "pressure-" group)
+                              :user/groups [group] :user/mode ["standard"] :user/clearance 2}) specs))
+    (memory! :pressure-opened)
+    (let [keeper (d/filter conn {:principal [:user/id "pressure-1"]})]
+      (pressure-point! keeper first-spec :keeper-initial)
+      (doseq [spec (rest specs)]
+        (let [reader (d/filter conn {:principal [:user/id (str "pressure-" (:group spec))]})]
+          (pressure-point! reader spec :distinct)
+          (d/close reader)
+          (cache-status! conn (keyword (str "group-" (:group spec))) 1)))
+      (memory! :pressure-full)
+      (pressure-point! keeper first-spec :keeper-after-eviction)
+      (let [newest (d/filter conn {:principal [:user/id (str "pressure-" (:group last-spec))]})]
+        (pressure-point! newest last-spec :newest-reopened)
+        (d/close newest))
+      (let [oldest (d/filter conn {:principal [:user/id "pressure-1"]})]
+        (pressure-point! oldest first-spec :oldest-reopened)
+        (identity! keeper oldest :oldest-reopened)
+        (d/close oldest))
+      (d/close keeper))
+    (cache-status! conn :pressure-all-closed 0)
+    (memory! :pressure-all-closed)
+    (fixture/emit! {:stage :done :mode :pressure})))
+
+(defn -main [input store exact-path & [mode]]
+  (let [queries (fixture/read-edn input "queries")
+        exact (edn/read-string (slurp exact-path))]
+    (d/with-conn [conn (d/get-conn store)]
+      (if (= mode "pressure")
+        (pressure! conn (edn/read-string (slurp (str input "/pressure.edn"))))
+        (lifecycle! conn queries exact)))))

@@ -97,12 +97,11 @@ fresh evaluation. A revision gap, a schema change, a transaction over
 bounded also causes a rebuild. The store keeps the change description
 for one revision and holds no chain of past snapshots.
 
-Each live handle owns its filtered snapshot. Opening another handle
-for the same principal repeats the work. In the [M48 study](../../benchmarks/authorization/M48/README.md),
-that second lookup took 881 ms for the wide grant. Reusing a handle
-is useful for repeated queries. A cache shared across handles would
-need to establish that both principals can still see exactly the same
-facts at the revision being read.
+In the [M48 study](../../benchmarks/authorization/M48/README.md),
+each live handle built its own filtered snapshot. A second handle for
+the same principal took 881 ms on its first lookup for the wide grant.
+[M49](0061-policy-reuse.md) shares that work when both readers can
+see exactly the same facts at the revision being read.
 
 ## Where to put tenant boundaries
 

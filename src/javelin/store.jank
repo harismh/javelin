@@ -8,6 +8,7 @@
             [javelin.edn :as edn]
             [javelin.generation :as generation]
             [javelin.filter.schema :as policy-schema]
+            [javelin.filter.cache :as policy-cache]
             [javelin.index :as index]
             [javelin.int64 :as int64]
             [javelin.lmdb :as lmdb]
@@ -516,6 +517,8 @@
   (let [{:keys [parent revision attributes]} (::changed-rows (meta database))]
     (when (and (= parent parent-revision) (= revision (:revision database))) attributes)))
 
+(defn policy-cache [conn] (::policy-cache (meta conn)))
+
 (defn connection [database] (::conn (meta database)))
 (defn projection-cache [database]
   (when-let [conn (connection database)] (::projection-cache (meta conn))))
@@ -624,7 +627,7 @@
 (defn- add-connection [store current]
   (let [conn (atom nil :meta {::store store ::closed (atom false) ::tail (atom nil)
                               ::replica? (:replica? (:handle store))
-                              ::projection-cache (atom nil)})]
+                              ::projection-cache (atom nil) ::policy-cache (policy-cache/create)})]
     (reset! conn (view conn current))
     (swap! (:members store) conj conn)
     conn))
@@ -762,6 +765,7 @@
             (or @(::tail (meta conn))
                 (do
                   (reset! (::closed (meta conn)) true)
+                  (policy-cache/close! (::policy-cache (meta conn)))
                   (reset! conn nil)
                   (swap! members #(filterv (fn [c] (not (identical? c conn))) %))
                   (when (empty? @members)

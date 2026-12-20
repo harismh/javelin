@@ -202,4 +202,74 @@
     (d/close h))
   (d/close c))
 
+;; Two readers start with the same grant. A transfer and both amounts
+;; change in one commit. The previous grant with the new amount would
+;; disclose 999 to Jo, or 888 on the way back.
+(let [s {:person/key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+         :person/team {:db/valueType :db.type/long}
+         :order/team {:db/valueType :db.type/long}
+         :order/amount {:db/valueType :db.type/long}
+         :order/settled? {:db/valueType :db.type/boolean}
+         :db/policies
+         '{:amount {:in [$ ?p] :read [?e :order/amount _]
+                    :where [[?p :person/team ?t] [?e :order/team ?t]]}
+           :settled {:in [$ ?p] :read [?e :order/settled? _]
+                     :where [[?p :person/team ?t] [?e :order/team ?t]]}}}
+      q '[:find ?e ?v ?paid :where [?e :order/amount ?v] [?e :order/settled? ?paid]]
+      together #{[10 17 false]}]
+  (d/with-conn [c (d/create-conn nil s)]
+    (d/transact! c [{:db/id 1 :person/key "Jo" :person/team 1}
+                    {:db/id 2 :person/key "Kai" :person/team 1}
+                    {:db/id 10 :order/team 1 :order/amount 17 :order/settled? false}
+                    {:db/id 20 :order/team 2 :order/amount 888 :order/settled? true}])
+    (let [jo (d/filter c {:principal [:person/key "Jo"]})
+          kai (d/filter c {:principal [:person/key "Kai"]})
+          a (d/prepare-q jo q)
+          b (d/prepare-q kai q)
+          transfer! (fn [away?]
+                      (d/transact! c [[:db/add 1 :person/team (if away? 2 1)]
+                                      [:db/add 10 :order/amount (if away? 999 17)]
+                                      [:db/add 20 :order/amount (if away? 27 888)]]))]
+      (assert (= together (a []) (b [])))
+      (transfer! true)
+      (assert (= #{[10 999 false]} (b [])))
+      (assert (= #{[20 27 true]} (a [])))
+      (let [ready (promise)
+            writes (future @ready (dotimes [i 23] (transfer! (odd? i))))]
+        (deliver ready true)
+        (dotimes [_ 45]
+          (assert (contains? #{together #{[20 27 true]}} (a [])))
+          (assert (contains? #{together #{[10 999 false]}} (b []))))
+        @writes)
+      (assert (= together (a []) (b [])))
+      (d/close jo)
+      (assert (denied? #(a [])))
+      (assert (= together (b [])))
+      (d/close kai))))
+
+;; The 65 × 65 principal matches exceed the fast path's 4,096 limit.
+;; The wildcard flag produces repeated bindings. Taking a prefix and
+;; deduplicating it would silently lose one or more groups.
+(d/with-conn [c (d/create-conn nil
+                 {:member/key {:db/valueType :db.type/string :db/unique :db.unique/identity}
+                  :member/group {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+                  :member/flag {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+                  :entry/group {:db/valueType :db.type/long}
+                  :entry/label {:db/valueType :db.type/long}
+                  :db/policies
+                  '{:label {:read [?e :entry/label _] :in [$ ?m]
+                            :where [[?m :member/group ?g]
+                                    [?m :member/flag _]
+                                    [?e :entry/group ?g]]}}})]
+  (let [groups (vec (range 1 66))]
+    (d/transact! c (into [{:db/id 1 :member/key "many" :member/group groups :member/flag groups}]
+                         (map (fn [i] {:db/id (+ 1000 i) :entry/group i :entry/label i})
+                              (range 1 69))))
+    (let [a (d/filter c {:principal [:member/key "many"]})
+          b (d/filter c {:principal [:member/key "many"]})]
+      (doseq [h [a b]]
+        (assert (= (set groups) (into #{} (map :v (d/datoms h :eav))))))
+      (d/close a)
+      (d/close b))))
+
 (println :filtered-views-passed)

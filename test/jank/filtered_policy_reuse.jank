@@ -1,0 +1,125 @@
+(ns filtered-policy-reuse
+  (:require [javelin.core :as d] [javelin.filter.policy :as policy]
+            [javelin.store :as store] [javelin.filter.cache :as cache]))
+
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/mode {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+   :user/groups {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :user/clearance {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+   :item/group {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :item/tag {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+   :item/owner {:db/valueType :db.type/ref}
+   :item/name {:db/valueType :db.type/string}
+   :db/policies
+   '{:name {:read [?e :item/name _] :in [$ ?p]
+            :where [[?p :user/mode "reader"] [?p :user/groups ?g] [?e :item/group ?g]]}
+     :tag {:read [?e :item/tag ?v] :in [$ ?p]
+           :where [[?p :user/mode "reader"] [?p :user/groups ?g] [?e :item/group ?g]
+                   [?e :item/tag ?v] [?p :user/clearance ?c] [(<= ?v ?c)]]}
+     :extra {:read [?e :item/tag 2] :in [$ ?p]
+             :where [[?p :user/mode "extra"] [?p :user/groups ?g] [?e :item/group ?g]]}
+     :owner {:read [?e :item/owner ?p] :in [$ ?p]
+             :where [[?e :item/group ?g] [?p :user/groups ?g] [?p :user/mode "reader"]]}}})
+
+(defn check-raw [db id]
+  (let [resolved (policy/resolve-scope db id)
+        fallback {:rules (into {} (map (fn [[name _]] [name nil])) (:policies db))}]
+    (assert (= (policy/raw-resolved db id nil fallback)
+               (policy/raw-resolved db id nil resolved)))
+    (doseq [eid (keys (:entities db))]
+      (assert (= (policy/raw-resolved db id eid fallback)
+                 (policy/raw-resolved db id eid resolved))))))
+(defn entry [h]
+  (let [state @((:javelin.auth/access (meta h)))] @(:selection state)))
+
+(let [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :user/id "a" :user/mode ["reader" "extra"] :user/groups [10 11] :user/clearance [1 3]}
+                  {:db/id 2 :user/id "b" :user/mode ["reader" "extra"] :user/groups [10 11] :user/clearance [1 3]}
+                  {:db/id 3 :user/id "c" :user/mode ["reader"] :user/groups [10 11] :user/clearance [1]}
+                  {:db/id 20 :item/group [10 11] :item/name "one" :item/tag [1 2 3 4] :item/owner 1}
+                  {:db/id 21 :item/group [11] :item/name "two" :item/tag [2 4] :item/owner 2}])
+  (doseq [id [1 2 3]] (check-raw @c id))
+  (let [a (d/filter c {:principal [:user/id "a"]})
+        b (d/filter c {:principal [:user/id "b"]})
+        different (d/filter c {:principal [:user/id "c"]})
+        q '[:find ?e ?v :where [?e :item/tag ?v]]
+        pa (d/prepare-q a q)
+        pb (d/prepare-q b q)
+        pc (d/prepare-q different q)
+        cache (store/policy-cache c)]
+    ;; The owner rule uses the principal in its read, so these two grants differ.
+    (assert (= (pa []) (pb [])))
+    (assert (not= (get-in (policy/raw-rows @c 1 nil) [20 :item/owner])
+                  (get-in (policy/raw-rows @c 2 nil) [20 :item/owner])))
+    (assert (not= (pa []) (pc [])))
+    (assert (not (identical? (:view (entry a)) (:view (entry b)))))
+    (d/transact! c [[:db/add 2 :user/clearance 4]])
+    (check-raw @c 2)
+    (assert (= (d/q q b) (pb [])))
+    (d/transact! c [[:db/retract 1 :user/mode "reader"]])
+    (check-raw @c 1)
+    (assert (= (d/q q a) (pa [])))
+    (d/close a) (d/close b) (d/close different)
+    (assert (= {:handles 0 :entries {} :order []} (select-keys @cache [:handles :entries :order]))))
+  (d/close c))
+
+;; Equal effective scopes on one connection share the same detached view.
+(let [s (update schema :db/policies dissoc :owner)
+      c (d/create-conn nil s)]
+  (d/transact! c [{:db/id 1 :user/id "a" :user/mode ["reader"] :user/groups [10] :user/clearance [2]}
+                  {:db/id 2 :user/id "b" :user/mode ["reader"] :user/groups [10] :user/clearance [2]}
+                  {:db/id 20 :item/group [10] :item/name "one" :item/tag [1 2 3]}])
+  (let [a (d/filter c {:principal [:user/id "a"]})
+        b (d/filter c {:principal [:user/id "b"]})
+        q '[:find ?e ?v :where [?e :item/tag ?v]]
+        pa (d/prepare-q a q)
+        pb (d/prepare-q b q)]
+    (assert (= (pa []) (pb [])))
+    (assert (identical? (:view (entry a)) (:view (entry b))))
+    (assert (= :shared (:reuse (entry b))))
+    (d/close a)
+    (assert (= #{[20 1] [20 2]} (pb [])))
+    (d/transact! c [[:db/retract 2 :user/mode "reader"]])
+    (assert (empty? (pb [])))
+    (d/close b))
+  (d/close c))
+
+;; Eviction, monotone revisions and closure also bound late readers.
+(let [c (cache/create)]
+  (cache/acquire! c)
+  (doseq [i (range 40)] (cache/remember! c [7 i] {:n i}))
+  (assert (= 32 (count (:entries @c))))
+  (assert (nil? (cache/lookup c [7 0])))
+  (assert (= {:n 39} (cache/lookup c [7 39])))
+  (cache/remember! c [8 :new] {:n 8})
+  (cache/remember! c [7 :late] {:n 7})
+  (assert (= #{[8 :new]} (set (keys (:entries @c)))))
+  (cache/close! c)
+  (cache/remember! c [9 :late] {:n 9})
+  (assert (empty? (:entries @c)))
+  (cache/release! c))
+
+;; A multi-hop fallback shares only for the same verified principal.
+(let [s (assoc schema :db/policies
+               '{:multi {:read [?e :item/name _] :in [$ ?p]
+                         :where [[?e :item/owner ?u] [?u :user/groups ?g]
+                                 [?p :user/groups ?g]]}})
+      c (d/create-conn nil s)]
+  (d/transact! c [{:db/id 1 :user/id "a" :user/groups [10]}
+                  {:db/id 2 :user/id "b" :user/groups [10]}
+                  {:db/id 20 :item/owner 1 :item/name "one"}])
+  (let [a (d/filter c {:principal [:user/id "a"]})
+        a2 (d/filter c {:principal [:user/id "a"]})
+        b (d/filter c {:principal [:user/id "b"]})
+        q '[:find ?e :where [?e :item/name _]]
+        cache (store/policy-cache c)]
+    (assert (= #{[20]} (d/q q a) (d/q q a2) (d/q q b)))
+    (assert (identical? (:view (entry a)) (:view (entry a2))))
+    (assert (not (identical? (:view (entry a)) (:view (entry b)))))
+    (d/close c)
+    (assert (:closed? @cache))
+    (assert (empty? (:entries @cache)))
+    (d/close a) (d/close a2) (d/close b)))
+
+(println :filtered-policy-reuse-passed)

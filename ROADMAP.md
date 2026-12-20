@@ -110,6 +110,7 @@ M45 [divides a query among workers](#m45-parallel-query-execution).
 M46 [checks mixed workloads during compaction](#m46-mixed-transactional-and-analytical-workloads).
 M47 [authorizes reads within one tenant store](#m47-authorized-reads).
 M48 [filters snapshots and live connections](#m48-filtered-databases).
+M49 [shares the work of filtering a database](#m49-policy-construction-and-reuse).
 
 ## M0 Measure contention
 
@@ -1169,13 +1170,27 @@ On 46,360 source facts, binding a live filter for 22,784 visible facts
 and making the first point lookup took 896 ms. A warm pass over 14 queries took
 104 ms, essentially level with a separate store of visible facts.
 One visible edit cost 8.73 ms on the next lookup. Two commits between
-reads forced an 843 ms rebuild. The next optimization is to reuse work
-across revisions and equivalent grants while checking the principal
-on every read.
+reads forced an 843 ms rebuild.
 
 See [ADR-0060](doc/adr/0060-filtered-databases.md), the
 [tenant access example](examples/jank/README.md#tenant-access) and the
 [M48 measurements](benchmarks/authorization/M48/README.md).
+
+## M49 Policy construction and reuse
+
+When a manager and an order both refer to a team, policies for separate
+order attributes can share the team lookup. A live `d/filter` handle
+checks the reader's identity on every operation. The connection reuses
+an indexed selection only when it can verify that the new reader can
+see exactly the same facts at the same revision.
+
+With 22,784 visible facts, binding and the first lookup fell from
+894 ms to 68 ms in matched runs. A different reader with equivalent
+permissions took 0.78 ms. The next lookup after one visible edit took
+1.03 ms. Two commits between reads still forced a rebuild, costing
+70 ms. The [M49 study](benchmarks/authorization/M49/README.md) also
+tests eviction, revocation and rules that need additional joins.
+See [ADR-0061](doc/adr/0061-policy-reuse.md) for the reuse criteria.
 
 ## How to evaluate a change
 

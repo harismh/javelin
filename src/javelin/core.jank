@@ -5,6 +5,7 @@
             [javelin.auth :as auth]
             [javelin.auth.projection :as auth-projection]
             [javelin.filter.policy :as policy]
+            [javelin.filter.cache :as policy-cache]
             [javelin.wal-segment :as segment]
             [javelin.columns :as columns]
             [javelin.columns.ingest :as ingest]
@@ -219,7 +220,7 @@
   (throw (ex-info "Authorization denied" {:error :auth/denied})))
 
 (defn- authorized-view [handle]
-  (let [{:keys [protected principal resolver policy? identity principal-eid selection]} @((:javelin.auth/access (meta handle)))]
+  (let [{:keys [protected principal resolver policy? identity principal-eid selection] :as state} @((:javelin.auth/access (meta handle)))]
     (when-not protected (auth-denied!))
     (let [database (store/db (:conn protected))]
       (if policy?
@@ -235,13 +236,24 @@
                      (= (:source-schema prior) (:schema database))
                      (= (get-in prior [:grants :policies]) (:policies database)))
               (:view prior)
-              (let [ids (when prior (store/changed-rows database (:source-revision prior)))
-                    attrs (when prior (store/changed-attributes database (:source-revision prior)))
-                    grants (policy/refresh database principal-eid (when prior (assoc (:grants prior) :source-schema (:source-schema prior))) ids attrs)
-                    entry (if (and prior (contains? grants :changed))
-                            (auth-projection/selected-advance database (:rows grants) prior (:changed grants))
-                            (auth-projection/selected database (:rows grants)))
-                    entry (assoc entry :grants grants)]
+              (let [resolved (policy/resolve-scope database principal-eid)
+                    signature (:signature resolved)
+                    key [(:revision database) (:schema database) (:policies database)
+                         (if signature [:scope signature] [:principal principal-eid])]
+                    cache (:policy-cache state)
+                    shared (policy-cache/lookup cache key)
+                    entry (if shared
+                            (assoc shared :reuse :shared)
+                            (let [ids (when prior (store/changed-rows database (:source-revision prior)))
+                                  attrs (when prior (store/changed-attributes database (:source-revision prior)))
+                                  grants (policy/refresh database principal-eid
+                                           (when prior (assoc (:grants prior) :source-schema (:source-schema prior)))
+                                           ids attrs resolved)
+                                  entry (if (and prior (contains? grants :changed))
+                                          (auth-projection/selected-advance database (:rows grants) prior (:changed grants))
+                                          (auth-projection/selected database (:rows grants)))
+                                  entry (assoc entry :grants grants :reuse :local)]
+                              (policy-cache/remember! cache key entry)))]
                 (reset! selection entry)
                 (:view entry)))))
         (let [grant (auth-projection/grant resolver principal)]

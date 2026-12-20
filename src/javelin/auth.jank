@@ -1,7 +1,8 @@
 (ns javelin.auth
   "Trusted application authorization for local in-memory row stores."
   (:require [javelin.auth.projection :as projection]
-            [javelin.store :as store]))
+            [javelin.store :as store]
+            [javelin.filter.cache :as policy-cache]))
 
 (def ^:private protected-marker (atom nil))
 (def ^:private handle-marker (atom nil))
@@ -31,7 +32,13 @@
   "Permanently revoke a bound handle and its prepared operations."
   [handle]
   (when-not (handle? handle) (deny!))
-  (reset! ((::access (meta handle))) nil)
+  (let [state ((::access (meta handle)))]
+    (loop []
+      (let [before @state]
+        (when before
+          (if (compare-and-set! state before nil)
+            (when-let [cache (:policy-cache before)] (policy-cache/release! cache))
+            (recur))))))
   nil)
 
 (defn diagnostics
@@ -60,5 +67,7 @@
         eid (if (vector? principal) (get (:identity-index db) principal)
               (when (contains? (:entities db) principal) principal))
         state (atom {:protected protected :principal principal :identity identity
-                     :policy? true :principal-eid eid :selection (atom nil)})]
+                     :policy? true :principal-eid eid :selection (atom nil)
+                     :policy-cache (store/policy-cache conn)})]
+    (policy-cache/acquire! (store/policy-cache conn))
     (with-meta {::id (atom nil)} {::marker handle-marker ::access (fn [] state)})))

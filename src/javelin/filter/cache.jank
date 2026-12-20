@@ -1,0 +1,44 @@
+(ns javelin.filter.cache
+  "Bounded, connection-local reuse of detached policy selections.")
+
+(def ^:private capacity 32)
+
+(defn create [] (atom {:handles 0 :entries {} :order [] :revision nil :closed? false}))
+
+(defn acquire! [cache]
+  (swap! cache (fn [state]
+                 (when (:closed? state)
+                   (throw (ex-info "Connection is closed" {:error :auth/denied})))
+                 (update state :handles inc)))
+  nil)
+
+(defn release! [cache]
+  (swap! cache (fn [state]
+                 (let [n (max 0 (dec (:handles state)))]
+                   (if (pos? n) (assoc state :handles n)
+                     (assoc state :handles 0 :entries {} :order [])))))
+  nil)
+
+(defn close! [cache]
+  (swap! cache assoc :closed? true :handles 0 :entries {} :order [])
+  nil)
+
+(defn lookup [cache key]
+  (when key (get-in @cache [:entries key])))
+
+(defn remember! [cache key entry]
+  (when key
+    (swap! cache
+      (fn [{:keys [handles entries order revision closed?] :as state}]
+        (let [incoming (first key)]
+          (if (or closed? (zero? handles) (and revision (< incoming revision))) state
+            (let [new-revision? (or (nil? revision) (> incoming revision))
+                  entries (if new-revision? {} entries)
+                  order (if new-revision? [] order)
+                  full? (>= (count order) capacity)
+                  entries (if full? (dissoc entries (first order)) entries)
+                  order (if full? (into [] (rest order)) order)]
+              (if (contains? entries key) state
+                (assoc state :revision incoming :entries (assoc entries key entry)
+                             :order (conj order key)))))))))
+  entry)

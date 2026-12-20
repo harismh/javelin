@@ -173,7 +173,11 @@ report only the live source. Closing it also retires prepared reads
 through it and leaves the base connection open.
 
 Live reads use a single local database with in-memory row indexes.
-The data can live on disk. See the [design record](../../doc/adr/0060-filtered-databases.md)
+The data can live on disk. Keep a live handle across repeated reads
+and close it when the session ends. Two readers can [share the visible
+indexes](../../doc/adr/0061-policy-reuse.md) on one connection when
+Javelin can verify that their permissions match. Each reader still
+needs its own handle and prepared queries. See the [design record](../../doc/adr/0060-filtered-databases.md)
 for policy syntax, supported sources and limits.
 
 #### Tenant access
