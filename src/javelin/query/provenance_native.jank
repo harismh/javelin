@@ -16,5 +16,5 @@
              (= (:schema plan) (:schema database)))
     (store/check-view database)
     (let [[status result] (pipeline/dispatch :native false (:form plan)
-                                             (cons database (:inputs plan)) (:native-template plan))]
+                                             (cons database (:inputs plan)) @(:native-template plan))]
       (when (= :result status) result))))

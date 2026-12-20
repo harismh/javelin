@@ -218,7 +218,8 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
 (defn- source-token [db] (:javelin.store/change-token (meta db)))
 
 (defn- rebuild [plan db options reason]
-  (let [symbolic (provenance/contributions plan db nil :symbolic)
+  (let [plan (provenance/upgrade plan)
+        symbolic (provenance/contributions plan db nil :symbolic)
         roots (into {} (map (fn [[root graph]] [root (root-package root graph options)])) symbolic)
         support (reduce #(merge-support %1 (:support %2) 1) {} (vals roots))]
     {:plan plan :db db :roots roots :support support :result (provenance/answer-support plan support)

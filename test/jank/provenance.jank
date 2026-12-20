@@ -85,6 +85,9 @@
               native (p/native-answer plan db)]
           (assert (= :weighted-tree (:lowering native)))
           (assert (= 2 (:answer native)))
+          (assert (not (realized? (:logical-plan plan))))
+          (assert (not (realized? (:group-template plan))))
+          (assert (not (realized? (:native-template plan))))
           (assert (nil? (p/native-answer
                           (p/compile-plan (assoc-in (:schema db) [:a :db/cardinality] :db.cardinality/many) form)
                           db))))

@@ -1,0 +1,125 @@
+(ns m55-logical
+  "Fresh logical demand versus explicit upgrade, with retained edits."
+  (:require [maintenance-bench :as base]
+            [provenance-bench :as model]
+            [shared-bench :as shared]
+            [javelin.core :as d]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
+
+(def arms [:ordinary :prepared :answer :support :symbolic :dag :packed
+           :upgrade-support :upgrade-symbolic])
+(defn explicit? [arm] (contains? #{:upgrade-support :upgrade-symbolic} arm))
+(defn logical? [plan]
+  (if-let [pending (:logical-plan plan)] (realized? pending)
+    (boolean (some :node (:branches plan)))))
+(defn expected [data shape]
+  (if (= shape :shared)
+    (let [support (shared/reference data)] {:result (count support) :support support})
+    (model/reference data shape)))
+(defn evaluate! [arm plan db form]
+  (case arm
+    :ordinary (d/q form db)
+    :prepared (d/execute-prepared plan db [])
+    :answer (proof/evaluate plan db :answer)
+    (:support :upgrade-support) (proof/evaluate plan db :support)
+    (:symbolic :upgrade-symbolic) (proof/evaluate plan db :symbolic)
+    :dag (retained/prepare plan db {:representation :dag})
+    :packed (retained/prepare plan db)))
+
+(defn check-value! [want arm value phase]
+  (case arm
+    (:ordinary :prepared) (base/check! (:result want) value phase)
+    :answer (base/check! (:result want) (:answer value) phase)
+    (:support :upgrade-support)
+    (do (base/check! (:result want) (:answer value) phase)
+        (base/check! (:support want) (:support value) phase))
+    (:symbolic :upgrade-symbolic)
+    (do (base/check! (:result want) (:answer value) phase)
+        (base/check! (:support want) (proof/support (:roots value)) phase))
+    (:dag :packed)
+    (do (base/check! (:result want) (:result value) phase)
+        (base/check! (:support want) (:support value) phase)
+        (base/check! (:support want) (proof/support (retained/contributions value)) phase))))
+
+(defn first! [db form arm upgrade]
+  (let [start (base/nanos)
+        [original compile-ns] (case arm
+                                :ordinary [nil 0]
+                                :prepared (base/timed #(d/prepare-q db form))
+                                (base/timed #(proof/compile-plan (:schema db) form)))
+        branches (:branches original)
+        lean? (some? (:logical-plan original))
+        realized-before? (when branches (logical? original))
+        [plan upgrade-ns] (if (explicit? arm)
+                            (base/timed #(upgrade original))
+                            [original 0])
+        [value execute-ns] (base/timed #(evaluate! arm plan db form))
+        total-ns (- (base/nanos) start)]
+    (when branches
+      (assert (some? original))
+      (assert (identical? branches (:branches original)))
+      (assert (logical? original))
+      (when lean?
+        (assert (not realized-before?))
+        (assert (not-any? :node branches))
+        (when (explicit? arm)
+          (assert (:logical? plan))
+          (assert (identical? (:branches plan) (:branches (upgrade original))))
+          (assert (identical? plan (upgrade plan))))
+        (when (contains? #{:dag :packed} arm)
+          (assert (:logical? (:plan value))))))
+    (base/emit! {:stage :first :arm arm :compile-ns compile-ns :upgrade-ns upgrade-ns
+                 :execute-ns execute-ns :total-ns total-ns :logical-before? realized-before?
+                 :logical-after? (when branches (logical? original))})
+    {:plan plan :value value}))
+
+(defn check-state! [want state phase]
+  (check-value! want (:representation state) state phase))
+
+(defn trace! [conn data shape states initial]
+  (let [tx [[:db/add 10000 :post/owner 2]]
+        data (reduce model/apply-form data tx)
+        want (expected data shape)]
+    (d/transact! conn tx)
+    (let [db (d/db conn)]
+      (doseq [arm [:dag :packed]]
+        (let [old (:value (get states arm))
+              [advanced elapsed] (base/timed #(retained/advance old db))
+              [rebuilt build-ns] (base/timed #(retained/prepare (:plan old) db {:representation arm}))]
+          (check-state! want advanced [arm :advance])
+          (check-state! want rebuilt [arm :rebuild])
+          (check-state! initial old [arm :retained])
+          (base/check! (retained/contributions rebuilt) (retained/contributions advanced) arm)
+          (assert (= :incremental (:mode advanced)))
+          (assert (>= (retained/shared-roots old advanced) (- (count (:roots old)) (:revisited advanced))))
+          (base/emit! {:stage :advance :arm arm :elapsed-ns elapsed :build-ns build-ns
+                       :revisited (:revisited advanced) :shared (retained/shared-roots old advanced)}))))))
+
+(defn -main [version kind size-text repeats-text round-text]
+  (let [shape (keyword kind) n (parse-long size-text) repeats (parse-long repeats-text)
+        round (parse-long round-text)
+        upgrade (if (= version "m55") @(find-var 'javelin.query.provenance/upgrade) identity)
+        data (model/initial-model shape n)
+        want (expected data shape)
+        form (if (= shape :shared) shared/form (get model/forms shape))]
+    (d/with-conn [c (d/create-conn nil (model/schema shape))]
+      (d/transact! c (base/initial-tx data))
+      (let [release (store/track-changes! c)]
+        (try
+          (let [db (d/db c)
+                states (reduce (fn [out arm]
+                                 (let [state (first! db form arm upgrade)]
+                                   (check-value! want arm (:value state) [arm :first])
+                                   (assoc out arm state)))
+                               {} (model/rotated arms round))]
+            (dotimes [sample repeats]
+              (doseq [arm (model/rotated arms (+ round sample))]
+                (let [[value elapsed] (base/timed #(evaluate! arm (:plan (get states arm)) db form))]
+                  (check-value! want arm value [arm sample])
+                  (base/emit! {:stage :warm :arm arm :sample sample :elapsed-ns elapsed}))))
+            (trace! c data shape states want)
+            (base/emit! {:stage :done :version (keyword version) :query shape :posts n
+                         :keys (count (:support want)) :proofs (reduce +' 0 (vals (:support want)))}))
+          (finally (release)))))))

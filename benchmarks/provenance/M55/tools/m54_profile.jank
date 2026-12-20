@@ -1,0 +1,26 @@
+(ns m54-profile
+  "Phase clocks for the separate instrumented M54 build."
+  (:require [maintenance-bench :as base]
+            [corpus-bench :as corpus]
+            [javelin.core :as d]
+            [javelin.edn :as edn]
+            [javelin.query.provenance :as proof]))
+
+(defn -main [suite dir workload repeats round]
+  (let [repeats (parse-long repeats) round (parse-long round)
+        db (d/open-column-db (str dir "/columns"))]
+    (try
+      (let [cases (if (= suite "stats") (corpus/stats-cases dir) (edn/read-string (slurp workload)))
+            cases (if (odd? round) (reverse cases) cases)]
+        (doseq [{:keys [id form args]} cases
+                :let [args (or args [])
+                      first-result (proof/profile-compile (:schema db) form args)]
+                :when (get-in first-result [:result :plan])]
+          (dotimes [i repeats]
+            (let [{:keys [result phases elapsed-ns]} (proof/profile-compile (:schema db) form args)
+                  [_ prepared-ns] (base/timed #(d/prepare-q db form))]
+              (assert (get result :plan))
+              (base/emit! (merge {:stage :profile :suite (keyword suite) :id id :sample i
+                                  :elapsed-ns elapsed-ns :prepare-ns prepared-ns} phases)))))
+        (base/emit! {:stage :done :suite (keyword suite)}))
+      (finally (d/close-db db)))))

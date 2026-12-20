@@ -1,0 +1,167 @@
+--- a/javelin/query/provenance.jank
++++ b/javelin/query/provenance.jank
+@@ -25,6 +24,0 @@
+-(defn- plain-clause? [clause]
+-  (and (vector? clause)
+-       (or (and (= 3 (count clause)) (expr/variable? (first clause))
+-                (keyword? (second clause)) (not (seq? (nth clause 2))))
+-           (and (= 1 (count clause)) (seq? (first clause))))))
+-
+@@ -33 +27,4 @@
+-    (plain-clause? clause) [[clause]]
++    (and (vector? clause) (= 3 (count clause))
++         (expr/variable? (first clause)) (keyword? (second clause))
++         (not (seq? (nth clause 2)))) [[clause]]
++    (and (vector? clause) (= 1 (count clause)) (seq? (first clause))) [[clause]]
+@@ -56 +53 @@
+-(defn- numeric-spec [schema patterns clause]
++(defn- numeric-test [schema patterns clause]
+@@ -69,7 +66,3 @@
+-    [variable f literal (= variable a)]))
+-
+-(defn- numeric-test [schema patterns clause]
+-  (let [[variable f literal left?] (numeric-spec schema patterns clause)]
+-    [variable (if left? (fn [v] (f v literal)) (fn [v] (f literal v)))]))
+-
+-(defn- describe-branch [schema clauses]
++    [variable (if (= variable a) (fn [v] (f v literal)) (fn [v] (f literal v)))]))
++
++(defn- tree [schema clauses]
+@@ -78 +71 @@
+-        _ (doseq [predicate predicates] (numeric-spec schema patterns predicate))
++        tests (mapv #(numeric-test schema patterns %) predicates)
+@@ -87,8 +80 @@
+-        root (if (= 1 (count natural)) (first natural) (ffirst patterns))]
+-    (when-not (and (seq patterns) (contains? aliases root)) (decline :root))
+-    {:root root :patterns patterns :variables (expr/variables patterns)
+-     :where clauses :graph graph}))
+-
+-(defn- materialize-branch [schema {:keys [root patterns where graph] :as branch}]
+-  (let [tests (mapv #(numeric-test schema patterns %) (filterv #(= 1 (count %)) where))
+-        edges (:edges graph)
++        root (if (= 1 (count natural)) (first natural) (ffirst patterns))
+@@ -101,0 +88 @@
++    (when-not (and (seq patterns) (contains? aliases root)) (decline :root))
+@@ -118 +105 @@
+-        (assoc branch :node node :routes routes)))))
++        {:root root :node node :patterns patterns :where clauses :graph graph :routes routes}))))
+@@ -139,2 +126,2 @@
+-  (let [{:keys [find where with] :as q} (query/sections form)
+-        bindings (get q :in '[$])
++  (let [{:keys [find where in with] :as q} (query/sections form)
++        bindings (or in '[$])
+@@ -149,7 +136,3 @@
+-          ;; Straight positive conjunctions are checked below by the pattern,
+-          ;; predicate and projection guards. Disjunctions also need the
+-          ;; ordinary compiler's branch and required-variable validation.
+-          _ (when (some seq? where)
+-              (try (query/prepare form (cons {:schema schema :entities {} :ave {} :vae {}
+-                                             :vae-revision 0 :revision 0} inputs))
+-                   (catch cpp/jank.runtime.object_ref _ (decline :query))))
++          _ (try (query/prepare form (cons {:schema schema :entities {} :ave {} :vae {}
++                                           :vae-revision 0 :revision 0} inputs))
++                 (catch cpp/jank.runtime.object_ref _ (decline :query)))
+@@ -157,8 +139,0 @@
+-          branches-in (if (every? vector? where)
+-                        (do
+-                          ;; Validate the same positive clause grammar as
+-                          ;; expand-one without allocating a branch per clause.
+-                          (when-not (every? plain-clause? where)
+-                            (decline :clause))
+-                          [where])
+-                        (expand where (set params)))
+@@ -168,3 +143,2 @@
+-                           (when (and (seq params) (some #(contains? values (first %)) patterns))
+-                             (decline :entity-input))
+-                           (let [patterns (if (seq params) (mapv #(subst % values) patterns) patterns)]
++                           (when (some #(contains? values (first %)) patterns) (decline :entity-input))
++                           (let [patterns (mapv #(subst % values) patterns)]
+@@ -173,3 +147,4 @@
+-                             (describe-branch schema patterns)))
+-                         branches-in)
+-          root (:root (first branches))]
++                             (tree schema patterns)))
++                         (expand where (set params)))
++          root (:root (first branches))
++          vars (fn [b] (expr/variables (:patterns b)))]
+@@ -177 +152 @@
+-                     (every? #(set/subset? (set (:basis projection)) (:variables %)) branches))
++                     (every? #(set/subset? (set (:basis projection)) (vars %)) branches))
+@@ -192,3 +167,2 @@
+-                        :logical-plan (delay (mapv #(materialize-branch schema %) branches))
+-                        :group-template (delay (group-plan/prepare form))
+-                        :native-template (delay (native/prepare form)))]
++                        :group-template (group-plan/prepare form)
++                        :native-template (native/prepare form))]
+@@ -210,8 +183,0 @@
+-
+-(defn upgrade
+-  "Materialize witness walkers and refresh routes from the validated plan.
+-   The original plan remains usable for answers. Repeated upgrades share the
+-   same logical descriptors and an upgraded plan can be reused directly."
+-  [plan]
+-  (if (:logical? plan) plan
+-    (assoc plan :branches @(:logical-plan plan) :logical? true)))
+@@ -333,2 +299 @@
+-  (let [plan (upgrade plan)
+-        source (logical-source source)]
++  (let [source (logical-source source)]
+@@ -396,2 +361 @@
+-  (let [plan (upgrade plan)
+-        old (logical-source old)
++  (let [old (logical-source old)
+@@ -418,21 +382,12 @@
+-          schema (:schema plan)
+-          basis (set (:basis plan))]
+-      (or
+-        ;; Common full-alias basis. Every remaining field must be
+-        ;; functionally determined by its owning entity.
+-        (every? (fn [[e a v]]
+-                  (and (contains? basis e)
+-                       (or (not (expr/variable? v)) (contains? basis v)
+-                           (not= :db.cardinality/many (get-in schema [a :db/cardinality])))))
+-                patterns)
+-        (loop [known basis]
+-          (let [next (reduce (fn [s [e a v]]
+-                               (cond-> s
+-                                 (and (contains? s e)
+-                                      (not= :db.cardinality/many (get-in schema [a :db/cardinality]))
+-                                      (expr/variable? v)) (conj v)
+-                                 (and (contains? s v) (get-in schema [a :db/unique])) (conj e)))
+-                             known patterns)]
+-            (if (= next known)
+-              (set/subset? (:variables (first (:branches plan))) known)
+-              (recur next))))))))
++          schema (:schema plan)]
++      (loop [known (set (:basis plan))]
++        (let [next (reduce (fn [s [e a v]]
++                             (cond-> s
++                               (and (contains? s e)
++                                    (not= :db.cardinality/many (get-in schema [a :db/cardinality]))
++                                    (expr/variable? v)) (conj v)
++                               (and (contains? s v) (get-in schema [a :db/unique])) (conj e)))
++                           known patterns)]
++          (if (= next known)
++            (set/subset? (expr/variables patterns) known)
++            (recur next)))))))
+@@ -454,5 +409,4 @@
+-      (when (and (seq (:groups plan)) (seq (:aggregates plan)))
+-        (when-let [template @(:group-template plan)]
+-          (let [[status value] (group-count/dispatch :execute false (:form plan)
+-                                                    (cons db (:inputs plan)) template identity)]
+-            (when (= :result status) {:answer value :lowering :grouped-typed}))))
++      (when (and (:group-template plan) (seq (:groups plan)) (seq (:aggregates plan)))
++        (let [[status value] (group-count/dispatch :execute false (:form plan)
++                                                  (cons db (:inputs plan)) (:group-template plan) identity)]
++          (when (= :result status) {:answer value :lowering :grouped-typed})))
+--- a/javelin/query/provenance_native.jank
++++ b/javelin/query/provenance_native.jank
+@@ -19 +19 @@
+-                                             (cons database (:inputs plan)) @(:native-template plan))]
++                                             (cons database (:inputs plan)) (:native-template plan))]
+--- a/javelin/query/provenance_storage.jank
++++ b/javelin/query/provenance_storage.jank
+@@ -221,2 +221 @@
+-  (let [plan (provenance/upgrade plan)
+-        symbolic (provenance/contributions plan db nil :symbolic)
++  (let [symbolic (provenance/contributions plan db nil :symbolic)

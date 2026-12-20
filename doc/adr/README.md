@@ -83,6 +83,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M52 | [0064 · Maintain a positive query across revisions](0064-incremental-positive-queries.md) | 0008, 0038, 0039, 0062, 0063 |
 | M53 | [0065 · Compile factorized provenance](0065-factorized-provenance.md) | 0008, 0009, 0036, 0039, 0063, 0064 |
 | M54 | [0066 · Share the join graph and native operators](0066-shared-join-graph.md) | 0008, 0010, 0036, 0039, 0065 |
+| M55 | [0067 · Defer explanation planning](0067-deferred-provenance-planning.md) | 0063, 0065, 0066 |
 
 ## Reviewing a proposal
 

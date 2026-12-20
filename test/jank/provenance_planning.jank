@@ -1,0 +1,39 @@
+(ns provenance-planning-checks
+  (:require [javelin.core :as d]
+            [javelin.query.provenance :as p]
+            [javelin.query.provenance-storage :as retained]))
+
+(def schema {:rank {:db/valueType :db.type/long} :tag {:db/valueType :db.type/string}})
+(def form '[:find (count ?e) . :where [?e :rank ?rank]])
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :rank 7 :tag "a"} {:db/id 2 :rank 7 :tag "b"}])
+  (let [db (d/db c) plan (p/compile-plan (:schema db) form)
+        distinct-rank (p/compile-plan (:schema db) '[:find (count ?rank) . :where [?e :rank ?rank]])]
+    (assert (not (:unique-basis? distinct-rank)))
+    (assert (= 1 (:answer (p/evaluate distinct-rank db :answer))))
+    (assert (= (d/q '[:find (count ?rank) . :where [?e :rank ?rank]] db)
+               (:answer (p/evaluate distinct-rank db :answer))))
+    (assert (not (realized? (:logical-plan plan))))
+    (assert (not (realized? (:group-template plan))))
+    (assert (not (realized? (:native-template plan))))
+    (assert (nil? (p/native-answer plan db)))
+    (assert (not (realized? (:logical-plan plan))))
+    (let [up (p/upgrade plan)]
+      (assert (realized? (:logical-plan plan)))
+      (assert (not (realized? (:group-template plan))))
+      (assert (not (realized? (:native-template plan))))
+      (assert (identical? up (p/upgrade up)))
+      (assert (identical? (:branches up) (:branches (p/upgrade plan))))
+      (assert (= (p/contributions up db nil :symbolic) (p/contributions plan db nil :symbolic)))
+      (assert (= (d/q form db) (p/answer up (p/contributions up db nil :support)))))
+    (let [fresh (p/compile-plan (:schema db) form)
+          state (retained/prepare fresh db)]
+      (assert (not (:logical? fresh)))
+      (assert (:logical? (:plan state)))
+      (assert (realized? (:logical-plan fresh)))
+      (assert (= (d/q form db) (:result state)))))
+  (assert (nil? (p/compile-plan schema
+                  '[:find ?e :where [?e :rank ?n] (or-join [[?missing] ?x] [?e :rank ?x])]))))
+(assert (nil? (p/compile-plan schema {:find '[?e] :in nil :where '[[?e :rank ?n]]})))
+(println :provenance-planning-passed)

@@ -40,10 +40,17 @@
             (let [p (checked-plan db projection [2])
                   g (checked-plan db aggregate [])
                   empty-p (checked-plan db projection [0])
+                  rank-count '[:find (count ?rank) . :where [?e :rank ?rank]]
+                  rank-plan (checked-plan db rank-count [])
                   expected-p #{[10 1] [11 2] [11 3] [12 2] [12 3] [13 2] [13 3]}
                   expected-g [["a" 5 3] ["b" 7 1]]]
               (assert (= expected-p (d/q projection ref 2)))
               (assert (= expected-g (d/q aggregate ref)))
+              ;; Five entities share three distinct ranks. The full-binding
+              ;; weighted tree cannot count this partial basis directly.
+              (assert (not (:unique-basis? rank-plan)))
+              (assert (= 3 (d/q rank-count ref) (:answer (proof/evaluate rank-plan db :answer))))
+              (assert (not= :weighted-tree (:lowering (proof/native-answer rank-plan db))))
               (with-redefs [rows/produce! (fn [& _] (throw (ex-info "Boxed retry is forbidden" {})))]
                 (assert (= {:answer expected-p :lowering :fused-projection} (native/answer p db)))
                 (assert (= {:answer expected-g :lowering :fused-batch} (native/answer g db)))

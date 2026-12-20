@@ -294,6 +294,28 @@ the graph and checks the distinct basis up front, even for a caller that
 only needs the answer. The prototype still declined all 113 JOB minima,
 two M24 queries with negation and one M27 query with an arithmetic binding.
 
+### Planning on demand
+
+[M55](provenance/M55/README.md) reran both builds with the same driver.
+The compiler prepared all 146 STATS-CEB counts in **24.2 ms**, down from
+**84.4 ms** in that comparison. None of the counts built instructions
+for walking individual facts.
+
+| STATS-CEB, 146 counts | M54 | M55 | Ordinary prepared queries on M55 |
+| --- | ---: | ---: | ---: |
+| Initial preparation | 84.38 ms | 24.16 ms | 4.98 ms |
+| Preparation and first execution | 566.36 ms | 501.17 ms | 491.63 ms |
+| Warm execution | 462.20 ms | 465.40 ms | 465.27 ms |
+
+Each row reports a separate median of suite totals. The first two
+include six passes with the starting order balanced across paths.
+The warm row covers 18 repetitions. The two experimental builds
+accepted the same 150 queries and both met the 5% warm target on 149.
+The [M24 projection](relations/composition.md) missed the target in
+both primary runs. In a longer follow-up it took 6.7% more time than
+prepared execution on M55. The [report](provenance/M55/README.md)
+also measures explanation and retention costs.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

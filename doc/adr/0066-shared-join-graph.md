@@ -2,6 +2,9 @@
 
 **Experiment · [M54](../../ROADMAP.md#m54-share-the-join-graph-and-native-operators)** · [Decision records](README.md)
 
+[M55](0067-deferred-provenance-planning.md) measures how much of the
+planning cost a caller can avoid when it needs only an answer.
+
 ## One query, two directions
 
 Which posts have an author with a badge?

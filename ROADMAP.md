@@ -116,6 +116,7 @@ M51 [tracks committed changes](#m51-track-committed-changes) so readers can catc
 M52 [maintains positive query results](#m52-maintain-positive-query-results) as the supporting facts change.
 M53 [tests a shared provenance compiler](#m53-test-a-shared-provenance-compiler) for answers, support counts and explanations.
 M54 [shares the join graph and native operators](#m54-share-the-join-graph-and-native-operators) with the provenance compiler.
+M55 [defers explanation planning](#m55-defer-explanation-planning) until a query needs to visit individual facts.
 
 ## M0 Measure contention
 
@@ -1285,6 +1286,20 @@ counts, fused projections and grouped reductions. The [design](doc/adr/0066-shar
 describes how these routes preserve distinct results. The
 [comparison](benchmarks/provenance/M54/README.md) tests both coverage
 and execution time against ordinary and prepared queries.
+
+## M55 Defer explanation planning
+
+A report can count matching posts from typed columns. Explaining why
+one post qualified takes a different operation. The engine must trace
+the facts that support it. The [experimental compiler](src/javelin/query/provenance.jank)
+checks the query and its joins up front. It builds the instructions
+for tracing facts only when needed. A reader can reuse those instructions
+on a later snapshot without reusing the earlier snapshot's answers.
+
+[ADR-0067](doc/adr/0067-deferred-provenance-planning.md) describes what
+the two paths share. The [measurements](benchmarks/provenance/M55/README.md)
+separate planning, the first answer, repeated execution and the cost
+of asking for an explanation.
 
 ## How to evaluate a change
 

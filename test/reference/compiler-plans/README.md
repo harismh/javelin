@@ -161,6 +161,13 @@ references and the driver ratings across 32 states. Both clause orders
 must yield the same rows, counts and original facts, even after a
 retained result advances to a new revision.
 
+The [planning check](../../jank/provenance_planning.jank) verifies when
+the compiler builds instructions for visiting individual facts. Asking
+twice must reuse the same branch descriptors. The
+[column check](../../jank/provenance.jank) verifies that a successful
+weighted count can leave those instructions and both alternative
+operator templates unused.
+
 From the repository root, use a writable scratch directory.
 
 ```sh
@@ -168,7 +175,7 @@ work=$(mktemp -d)
 script/test-jank --focus compiler_scenarios
 script/test-jank --focus query_maintenance --focus incremental_witnesses
 script/test-jank --focus provenance --focus provenance_storage --focus provenance_witnesses
-script/test-jank --focus provenance_graph --focus provenance_native
+script/test-jank --focus provenance_graph --focus provenance_native --focus provenance_planning
 script/test-jank --focus compiler_scenarios --jit --seed 5000 --cases 10
 script/test-jank --focus compiler_scenarios --replay /path/to/replay.edn
 
