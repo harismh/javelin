@@ -6,6 +6,7 @@
             [javelin.columns.source :as columns]
             [javelin.query :as query]
             [javelin.query.provenance :as provenance]
+            [javelin.query.provenance-aggregate :as aggregate]
             [javelin.query.provenance-storage :as retained]
             [javelin.store :as store]))
 
@@ -37,11 +38,12 @@
 
 ;; Normalize associativity and commutativity without distributing products
 ;; over sums. Multiplicities of repeated operands are kept in the maps.
-(defn- canonicalizer []
+(defn- canonicalizer [work]
   (let [cache (volatile! {})]
     (letfn [(canonical [expr]
               (if-let [entry (get @cache expr)] entry
-                (let [op (first expr)
+                (let [_ (when work (vswap! work update :canonical-nodes inc))
+                      op (first expr)
                       entry
                       (case op
                         :one [[:one] 1]
@@ -69,21 +71,24 @@
                   entry)))]
       canonical)))
 
-(defn- collect-facts! [expr seen facts]
+(defn- collect-facts! [expr seen facts work]
   (when-not (contains? @seen expr)
+    (when work (vswap! work update :fact-proof-nodes inc))
     (vswap! seen conj expr)
     (case (first expr)
       :fact (vswap! facts conj (second expr))
       :one nil
-      (:plus :times) (doseq [child (rest expr)] (collect-facts! child seen facts))
+      (:plus :times) (doseq [child (rest expr)] (collect-facts! child seen facts work))
       (invalid! :expression))))
 
-(defn- contributing [roots graph-at]
+(defn- contributing [roots graph-at work]
   (let [seen (volatile! #{}) facts (volatile! #{})]
     (doseq [root roots
             expr (vals (graph-at root))]
-      (collect-facts! expr seen facts))
+      (collect-facts! expr seen facts work))
     @facts))
+
+(declare graph-changes)
 
 (defn- root-changes [before-roots after-roots before-at after-at shared? canonical]
   (let [work (volatile! {:roots 0 :shared-roots 0 :basis-compares 0})
@@ -94,17 +99,7 @@
             (if (shared? root)
               (do (vswap! work update :shared-roots inc) out)
               (let [a (or (before-at root) {}) b (or (after-at root) {})
-                    changed
-                    (reduce
-                      (fn [rows basis]
-                        (vswap! work update :basis-compares inc)
-                        (let [x (get a basis) y (get b basis)
-                              cx (when x (canonical x)) cy (when y (canonical y))]
-                          (if (= cx cy) rows
-                            (assoc rows basis {:before x :after y
-                                               :before-count (or (second cx) 0)
-                                               :after-count (or (second cy) 0)}))))
-                      {} (set/union (set (keys a)) (set (keys b))))]
+                    changed (graph-changes a b canonical work)]
                 (if (seq changed) (assoc out root changed) out))))
           {} (set/union (set before-roots) (set after-roots)))]
     [changes @work]))
@@ -129,9 +124,10 @@
        :proof-count (reduce +' 0 (vals support))
        :winners (when (:minima? plan) (get (provenance/winners plan support) group))})))
 
-(defn- group-changes [plan a b]
+(defn- group-changes [plan a b work]
   (let [a (group-support plan a) b (group-support plan b)]
     (reduce (fn [out group]
+              (when work (vswap! work update :groups-summarized + 2))
               (let [x (group-summary plan group (get a group))
                     y (group-summary plan group (get b group))]
                 (if (= x y) out (assoc out group {:before x :after y}))))
@@ -148,12 +144,12 @@
     (= a b)
     (= (frequencies a) (frequencies b))))
 
-(defn- compare-endpoints [plan a b]
+(defn- compare-endpoints [plan a b work]
   (let [before-at (:graph-at a) after-at (:graph-at b)
-        [roots work] (root-changes (:root-keys a) (:root-keys b) before-at after-at
-                                   (or (:shared? b) (constantly false)) (canonicalizer))
-        af (contributing (:root-keys a) before-at)
-        bf (contributing (:root-keys b) after-at)
+        [roots root-work] (root-changes (:root-keys a) (:root-keys b) before-at after-at
+                                   (or (:shared? b) (constantly false)) (canonicalizer work))
+        af (contributing (:root-keys a) before-at work)
+        bf (contributing (:root-keys b) after-at work)
         before-scan (scan-source (:db a)) after-scan (scan-source (:db b))
         ;; A fact that remains present can enter or leave a derivation. Only
         ;; report it as changed when its truth differs at the endpoints.
@@ -169,8 +165,8 @@
      :basis (basis-changes (:support a) (:support b)) :roots roots
      :facts {:added added :retracted retracted}
      :contributing {:entered entered :left left}
-     :groups (group-changes plan (:support a) (:support b))
-     :work (assoc work :fact-probes (+ (count entered) (count left)))}))
+     :groups (group-changes plan (:support a) (:support b) work)
+     :work (assoc root-work :fact-probes (+ (count entered) (count left)))}))
 
 (defn- cold-endpoint [plan db]
   (let [graphs (provenance/contributions plan db nil :symbolic)
@@ -183,23 +179,220 @@
    endpoint effects, not intervening events or actors."
   [plan before after]
   (check-endpoints! plan before after)
-  (compare-endpoints plan (cold-endpoint plan before) (cold-endpoint plan after)))
+  (compare-endpoints plan (cold-endpoint plan before) (cold-endpoint plan after) nil))
 
-(defn compare-states
-  "Compare retained endpoint states even without connecting history. Shared
-   root packages can be skipped for expression comparison."
-  [before after]
+(defn- check-states! [before after]
   (let [plan (:plan before)]
     (when-not (and (= (plan-key plan) (plan-key (:plan after)))
                    (every? #(and (map? (:roots %)) (map? (:support %)) (:db %)) [before after]))
       (invalid! :plan))
     (check-endpoints! plan (:db before) (:db after))
+    plan))
+
+(defn- compare-retained [before after work]
+  (let [plan (check-states! before after)]
     (let [endpoint (fn [state]
                      {:db (:db state) :root-keys (keys (:roots state))
-                      :graph-at #(retained/unpack state %)
+                      :graph-at (fn [root]
+                                  (when work
+                                    (vswap! work update :visited-ids conj root)
+                                    (when (:packed (get (:roots state) root))
+                                      (vswap! work update :decoded-roots inc)))
+                                  (retained/unpack state root))
                       :support (:support state) :result (:result state)})
           a (endpoint before)
           b (assoc (endpoint after) :shared?
                    #(let [old (get (:roots before) %)]
                       (and (some? old) (identical? old (get (:roots after) %)))))]
-      (compare-endpoints plan a b))))
+      (compare-endpoints plan a b work))))
+
+(defn compare-states
+  "Compare retained endpoint states even without connecting history. Shared
+   root packages can be skipped for expression comparison."
+  [before after]
+  (compare-retained before after nil))
+
+(defn- work-counter []
+  (volatile! {:visited-roots 0 :decoded-roots 0 :fact-proof-nodes 0
+              :canonical-nodes 0 :proof-nodes 0 :groups-summarized 0}))
+
+(defn- read-graph [state root work]
+  (when-let [package (get (:roots state) root)]
+    (when (:packed package) (vswap! work update :decoded-roots inc))
+    (retained/unpack state root)))
+
+(defn- graph-facts [graph work]
+  (let [seen (volatile! #{}) facts (volatile! #{})]
+    (doseq [expr (vals graph)] (collect-facts! expr seen facts work))
+    @facts))
+
+(defn- adjust-count [counts key n]
+  (let [v (+' (get counts key 0) n)]
+    (when (neg? v) (invalid! :index))
+    (if (zero? v) (dissoc counts key) (assoc counts key v))))
+
+(defn- group-layout [plan]
+  (let [slots (zipmap (:basis plan) (range))
+        indices (mapv slots (:groups plan))]
+    (fn [basis] (mapv #(nth basis %) indices))))
+
+(defn- finish-work [work]
+  (assoc @work :proof-nodes (+ (:fact-proof-nodes @work) (:canonical-nodes @work))))
+
+(defn reader
+  "Build a reader-owned index for one retained endpoint. It contains only
+   current root fact sets, global contributor counts and group proof totals."
+  [state]
+  (let [plan (check-states! state state)
+        group-key (group-layout plan)
+        work (work-counter)
+        [root-facts fact-counts]
+        (reduce-kv
+          (fn [[roots counts] root _]
+            (vswap! work update :visited-roots inc)
+            (let [facts (graph-facts (read-graph state root work) work)]
+              [(assoc roots root facts)
+               (reduce #(adjust-count %1 %2 1) counts facts)]))
+          [{} {}] (:roots state))
+        group-counts
+        (reduce-kv (fn [out basis n] (adjust-count out (group-key basis) n))
+                   {} (:support state))]
+    {:state state :group-key group-key :root-facts root-facts :fact-counts fact-counts
+     :group-counts group-counts :work (assoc (finish-work work) :route :build
+                                             :basis-indexed (count (:support state)))}))
+
+(defn- indexed-summary [state group proof-count]
+  (when (pos? proof-count)
+    (let [plan (:plan state)
+          info (when (seq (:aggregates plan)) (aggregate/group-info (:aggregate-state state) group))
+          tuple (if info (:tuple info) group)]
+      {:result (if (:scalar? plan) (first tuple) tuple)
+       :basis-count (if info (:basis-count info) 1)
+       :proof-count proof-count :winners (:winners info)})))
+
+(defn- summary-row [plan summary]
+  (when summary
+    (if (:scalar? plan) [(:result summary)] (:result summary))))
+
+(defn- graph-changes [a b canonical work]
+  (reduce
+    (fn [rows basis]
+      (vswap! work update :basis-compares (fnil inc 0))
+      (let [x (get a basis) y (get b basis)
+            cx (when x (canonical x)) cy (when y (canonical y))]
+        (if (= cx cy) rows
+          (assoc rows basis {:before x :after y :before-count (or (second cx) 0)
+                             :after-count (or (second cy) 0)}))))
+    {} (set/union (set (keys a)) (set (keys b)))))
+
+(defn- signed-add [m key n]
+  (let [v (+' (get m key 0) n)]
+    (if (zero? v) (dissoc m key) (assoc m key v))))
+
+(defn- indexed-compare [reader after affected]
+  (let [before (:state reader) plan (:plan before)
+        work (work-counter)
+        work (volatile! (merge @work {:basis-compares 0}))
+        canonical (canonicalizer work)
+        [root-facts fact-delta touched-bases roots shared new-roots]
+        (reduce
+          (fn [[facts delta bases changes shared added] root]
+            (vswap! work update :visited-roots inc)
+            (let [old (get (:roots before) root) new (get (:roots after) root)]
+              (if (identical? old new)
+                [facts delta bases changes shared added]
+                (let [a (or (read-graph before root work) {})
+                      b (or (read-graph after root work) {})
+                      af (get facts root #{}) bf (graph-facts b work)
+                      delta (reduce #(signed-add %1 %2 -1) delta (set/difference af bf))
+                      delta (reduce #(signed-add %1 %2 1) delta (set/difference bf af))
+                      facts (if new (assoc facts root bf) (dissoc facts root))
+                      changed (graph-changes a b canonical work)]
+                  [facts delta (into bases (keys changed))
+                   (if (seq changed) (assoc changes root changed) changes)
+                   (if old (dec shared) shared) (if (and new (nil? old)) (inc added) added)]))))
+          [(:root-facts reader) {} #{} {} (count (:roots before)) 0] affected)
+        fact-counts
+        (reduce-kv (fn [m fact n]
+                     (let [v (+' (get m fact 0) n)]
+                       (when (neg? v) (invalid! :index))
+                       (if (zero? v) (dissoc m fact) (assoc m fact v))))
+                   (:fact-counts reader) fact-delta)
+        entered (into #{} (filter #(and (not (contains? (:fact-counts reader) %))
+                                         (contains? fact-counts %))) (keys fact-delta))
+        left (into #{} (filter #(and (contains? (:fact-counts reader) %)
+                                    (not (contains? fact-counts %)))) (keys fact-delta))
+        before-scan (scan-source (:db before)) after-scan (scan-source (:db after))
+        added (into #{} (filter (fn [[e a v]] (empty? (before-scan e a v)))) entered)
+        retracted (into #{} (filter (fn [[e a v]] (empty? (after-scan e a v)))) left)
+        [basis group-counts touched-groups]
+        (reduce
+          (fn [[changes counts groups] key]
+            (let [a (get (:support before) key 0) b (get (:support after) key 0)]
+              (if (= a b) [changes counts groups]
+                (let [group ((:group-key reader) key)
+                      v (+' (get counts group 0) (-' b a))]
+                  (when (neg? v) (invalid! :index))
+                  [(assoc changes key {:before a :after b})
+                   (if (zero? v) (dissoc counts group) (assoc counts group v))
+                   (conj groups group)]))))
+          [{} (:group-counts reader) #{}] touched-bases)
+        groups
+        (reduce (fn [out group]
+                  (vswap! work update :groups-summarized + 2)
+                  (let [a (indexed-summary before group (get (:group-counts reader) group 0))
+                        b (indexed-summary after group (get group-counts group 0))]
+                    (if (= a b) out (assoc out group {:before a :after b}))))
+                {} touched-groups)
+        [rows-added rows-removed]
+        (reduce-kv
+          (fn [[added removed] _ {:keys [before after]}]
+            (let [a (summary-row plan before) b (summary-row plan after)]
+              (if (= a b) [added removed]
+                [(if b (conj added b) added) (if a (conj removed a) removed)])))
+          [#{} #{}] groups)
+        ;; Group keys occur in projected tuples, so distinct groups cannot
+        ;; cancel one another. Scalar nil still needs its original comparison.
+        added-rows (set/difference rows-added rows-removed)
+        removed-rows (set/difference rows-removed rows-added)
+        ar (:result before) br (:result after)
+        changed? (if (or (:scalar? plan) (get-in plan [:query :order-by]))
+                   (not (same-result? plan ar br))
+                   (boolean (or (seq added-rows) (seq removed-rows))))
+        _ (vswap! work assoc :roots (+ (count (:roots before)) new-roots)
+                    :shared-roots shared :fact-probes (+ (count entered) (count left))
+                    :route :indexed)
+        diff {:before-result ar :after-result br :result-changed? changed?
+              :rows {:added added-rows :removed removed-rows}
+              :basis basis :roots roots :facts {:added added :retracted retracted}
+              :contributing {:entered entered :left left} :groups groups
+              :work (finish-work work)}
+        next (assoc reader :state after :root-facts root-facts :fact-counts fact-counts
+                           :group-counts group-counts :work (:work diff))]
+    {:diff diff :reader next}))
+
+(defn- indexed-aggregates? [state]
+  (or (empty? (get-in state [:plan :aggregates]))
+      (true? (get-in state [:aggregate-state :incremental?]))))
+
+(defn advance-reader
+  "Compare the indexed endpoint with a retained state. Direct incremental
+   refreshes inspect only their affected roots. Other transitions use the
+   full comparator and build a new reader. Neither path requires history."
+  [index after]
+  (let [before (:state index)
+        _ (check-states! before after)
+        same? (identical? before after)
+        direct? (and (:identity before)
+                     (= (:identity before) (get-in after [:transition :from]))
+                     (set? (get-in after [:transition :roots])))]
+    (if (and (or same? direct?) (indexed-aggregates? before) (indexed-aggregates? after))
+      (indexed-compare index after (if same? #{} (get-in after [:transition :roots])))
+      (let [work (volatile! (assoc @(work-counter) :visited-ids #{}))
+            diff (compare-retained before after work)
+            next (reader after)
+            measured (-> (finish-work work)
+                         (assoc :route :full :visited-roots (count (:visited-ids @work))
+                                :reader-build-work (:work next))
+                         (dissoc :visited-ids))]
+        {:diff (update diff :work merge measured) :reader next}))))

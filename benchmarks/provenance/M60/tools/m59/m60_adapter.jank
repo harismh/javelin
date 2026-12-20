@@ -1,0 +1,8 @@
+(ns m60-adapter
+  "The baseline has no differential reader index.")
+
+(defn make-reader [_]
+  (throw (ex-info "M59 baseline has no indexed reader" {})))
+
+(defn advance-reader [_ _]
+  (throw (ex-info "M59 baseline has no indexed reader" {})))

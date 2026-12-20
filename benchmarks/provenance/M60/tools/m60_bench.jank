@@ -1,0 +1,178 @@
+(ns m60-bench
+  "Matched M59/M60 endpoint measurements, including an opt-in difference reader."
+  (:include "unistd.h")
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.query.provenance :as proof]
+            [javelin.query.provenance-storage :as retained]
+            [maintenance-bench :as base]
+            [m59-fixture :as fixture]
+            [m59-bench :as m59]
+            [m60-adapter :as adapter]))
+
+(defn indexed-arm! [context arm]
+  (let [{:keys [form before after representation memory?]} context
+        [plan compile-ns] (base/timed #(proof/compile-plan (:schema before) form))
+        _ (assert (some? plan))
+        [old old-ns] (m59/setup-state plan before representation)
+        [reader reader-ns] (base/timed #(adapter/make-reader old))]
+    (case arm
+      :retained
+      (let [[new new-ns] (m59/setup-state plan after representation)]
+        (m59/maybe-checkpoint! memory?)
+        (let [[out elapsed] (base/timed #(adapter/advance-reader reader new))]
+          {:answer (:diff out) :old old :new new :reader reader :next-reader (:reader out)
+           :reader-route (:route out)
+           :clocks {:compile-ns compile-ns :old-prepare-ns old-ns :reader-prepare-ns reader-ns
+                    :new-prepare-ns new-ns :explain-ns elapsed :comparison-ns elapsed
+                    :total-ns (+' compile-ns old-ns reader-ns new-ns elapsed)}}))
+      :advance
+      (do
+        (m59/maybe-checkpoint! memory?)
+        (let [[new advance-ns] (base/timed #(retained/advance old after))
+              [out elapsed] (base/timed #(adapter/advance-reader reader new))]
+          {:answer (:diff out) :old old :new new :reader reader :next-reader (:reader out)
+           :reader-route (:route out)
+           :clocks {:compile-ns compile-ns :old-prepare-ns old-ns :reader-prepare-ns reader-ns
+                    :advance-ns advance-ns :explain-ns elapsed :comparison-ns (+' advance-ns elapsed)
+                    :total-ns (+' compile-ns old-ns reader-ns advance-ns elapsed)}})))))
+
+(defn run-arm! [context arm config]
+  (if (and (= config :indexed) (contains? #{:retained :advance} arm))
+    (indexed-arm! context arm)
+    (m59/arm! context arm)))
+
+(defn reader-work [value]
+  (let [old-work (get-in value [:reader :work])
+        next-work (get-in value [:next-reader :work])]
+    {:reader-visited-roots (:visited-roots old-work)
+     :reader-decoded-roots (:decoded-roots old-work)
+     :reader-proof-nodes (:proof-nodes old-work)
+     :reader-groups-summarized (:groups-summarized old-work)
+     :reader-basis-indexed (:basis-indexed old-work)
+     :next-reader-visited-roots (:visited-roots next-work)
+     :next-reader-decoded-roots (:decoded-roots next-work)
+     :next-reader-proof-nodes (:proof-nodes next-work)
+     :next-reader-groups-summarized (:groups-summarized next-work)
+     :next-reader-basis-indexed (:basis-indexed next-work)
+     :reader-root-fact-sets (some-> value :reader :root-facts count)
+     :reader-contributor-keys (some-> value :reader :fact-counts count)
+     :reader-group-keys (some-> value :reader :group-counts count)}))
+
+(defn baseline-work [context arm work]
+  ;; Both uninstrumented full comparators decode each present, nonshared
+  ;; endpoint root once, then read all endpoint roots for contributors.
+  ;; The exact count follows their source without adding timing overhead.
+  (let [{:keys [old-ref new-ref representation]} context
+        endpoint-roots (+ (count (:roots old-ref)) (count (:roots new-ref)))
+        shared (:shared-roots work)
+        packed? (and (not= arm :fresh) (= representation :packed))]
+    {:visited-roots (:roots work)
+     :decoded-roots (if packed? (- (* 2 endpoint-roots) (* 2 shared)) 0)
+     :groups-summarized (* 2 (count (set/union (set (keys (:groups old-ref)))
+                                              (set (keys (:groups new-ref))))))}))
+
+(defn diagnostics! [context arm config value]
+  (let [answer (:answer value)
+        work (:work answer)
+        prefix {:stage :diagnostic :arm arm :config config
+                :reader? (boolean (:reader value)) :next-reader? (boolean (:next-reader value))}]
+    (if (= arm :answer-only)
+      (base/emit! prefix)
+      (let [instrumented? (contains? work :visited-roots)
+            actual (if instrumented? work (baseline-work context arm work))]
+        (base/emit! (merge prefix
+                           {:counter-source (if instrumented? :instrumented :full-source)
+                            :route (or (:route work) (:route answer) (:reader-route value) :legacy)
+                            :visited-roots (:visited-roots actual)
+                            :decoded-roots (:decoded-roots actual)
+                            :proof-nodes (:proof-nodes actual)
+                            :groups-summarized (:groups-summarized actual)}
+                           (reader-work value)))))))
+
+(defn reader-reference [reference]
+  (let [root-facts (into {}
+                        (map (fn [[root rows]]
+                               [root (into #{} (for [[_ bag] rows [proof _] bag fact (keys proof)] fact))]))
+                        (:roots reference))
+        fact-counts (reduce (fn [out facts]
+                              (reduce (fn [counts fact] (update counts fact (fnil inc 0))) out facts))
+                            {} (vals root-facts))
+        group-counts (into {} (map (fn [[group summary]] [group (:proof-count summary)])) (:groups reference))]
+    {:root-facts root-facts :fact-counts fact-counts :group-counts group-counts}))
+
+(defn verify-reader! [expected state reader phase]
+  (assert (identical? state (:state reader)))
+  (doseq [key [:root-facts :fact-counts :group-counts]]
+    (base/check! (get expected key) (get reader key) [phase key])))
+
+(defn verify-value! [context arm config value]
+  (m59/verify-arm! context arm value)
+  (when (and (= config :indexed) (contains? #{:retained :advance} arm))
+    (assert (map? (:reader value)))
+    (assert (map? (:next-reader value)))
+    (verify-reader! (:old-reader-ref context) (:old value) (:reader value) [arm :old-reader])
+    (verify-reader! (:new-reader-ref context) (:new value) (:next-reader value) [arm :next-reader]))
+  (diagnostics! context arm config value))
+
+(defn study! [conn scenario n history round representation mode config]
+  (let [shape (get fixture/scenarios scenario)
+        data (fixture/fixture n shape)
+        _ (m59/load! conn data)
+        before (d/db conn)
+        release (when (= history :tracked) (store/track-changes! conn))]
+    (try
+      (let [batches (fixture/batches scenario n)
+            final-data (reduce (fn [m tx] (d/transact! conn tx) (reduce fixture/apply-form m tx)) data batches)
+            after (d/db conn)
+            old-ref (fixture/reference shape data)
+            new-ref (fixture/reference shape final-data)
+            expected (fixture/difference old-ref new-ref)
+            memory? (not= mode :timing)
+            context {:form (fixture/forms shape) :before before :after after :representation representation
+                     :old-ref old-ref :new-ref new-ref :expected expected :memory? memory?
+                     :old-reader-ref (reader-reference old-ref) :new-reader-ref (reader-reference new-ref)}
+            order (if memory? [mode] (m59/rotate m59/arms round))]
+        (m59/scenario-check! scenario expected)
+        (base/check! (count batches) (-' (:revision after) (:revision before)) :revision-gap)
+        (m59/history-check! context history scenario)
+        (base/emit! (merge {:stage :expected :scenario scenario :shape shape :size n
+                           :history history :representation representation :commits (count batches)
+                           :roots-before (count (:roots old-ref)) :roots-after (count (:roots new-ref))
+                           :basis-before (count (:support old-ref)) :basis-after (count (:support new-ref))}
+                          (m59/stats expected)))
+        (when memory? (base/heap! :before-work) (cpp/usleep (cpp/uint32_t 200000)))
+        (doseq [arm order]
+          (let [value (run-arm! context arm config)]
+            (verify-value! context arm config value)
+            (when (= arm :advance) (m59/route-check! history scenario value))
+            (when memory?
+              (base/check! (:all-facts old-ref) (m59/snapshot-facts before) :historical-db)
+              (base/check! (:all-facts new-ref) (m59/snapshot-facts after) :current-db)
+              (base/heap! :after-work)
+              (cpp/usleep (cpp/uint32_t 200000))
+              ;; Preserve both immutable states and any opt-in readers through
+              ;; the physical footprint plateau.
+              (if (= arm :answer-only)
+                (base/check! (:result old-ref) (first (:answer value)) :live-answer)
+                (base/check! (:result old-ref) (:before-result (:answer value)) :live-explanation))
+              (when-let [old (:old value)]
+                (base/check! (:support old-ref) (:support old) :live-old)
+                (base/check! (:support new-ref) (:support (:new value)) :live-new))
+              (when (:reader value)
+                (assert (map? (:reader value)))
+                (assert (map? (:next-reader value)))))))
+        (when-not memory?
+          (base/check! (:all-facts old-ref) (m59/snapshot-facts before) :historical-db)
+          (base/check! (:all-facts new-ref) (m59/snapshot-facts after) :current-db))
+        (let [status (m59/history-check! context history scenario)]
+          (base/emit! {:stage :done :scenario scenario :size n :history history :representation representation
+                       :mode mode :round round :config config :exact? (:exact? status) :history-bytes (:bytes status)
+                       :commits (count batches) :arms (count order)})))
+      (finally (when release (release))))))
+
+(defn -main [scenario size history round representation mode config]
+  (d/with-conn [conn (d/create-conn nil fixture/schema)]
+    (study! conn (keyword scenario) (parse-long size) (keyword history) (parse-long round)
+            (keyword representation) (keyword mode) (keyword config))))

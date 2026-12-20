@@ -277,3 +277,11 @@
     (and (:incremental? state) (integral-sums? (:layout state) crossings))
     (apply-crossings state crossings)
     :else (prepare (get-in state [:layout :plan]) support)))
+
+(defn group-info
+  "Read a single retained group without scanning its candidate bases."
+  [state key]
+  (when (:incremental? state)
+    (when-let [group (get (:groups state) key)]
+      (when-let [summary (group-summary (:layout state) key group)]
+        (assoc summary :basis-count (:n group))))))

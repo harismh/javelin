@@ -107,6 +107,14 @@
       (let [expr (get-in report [:roots (first row) row side])]
         (assert (= want (when expr (frequencies (expand tokens expr)))))))))
 
+;; Carry each reader through every edit. The reference comparison only
+;; has the two database values, so a stale index cannot affect it.
+(defn check-reader! [reader before after]
+  (let [step (diff/advance-reader reader after)
+        fresh (diff/compare (:plan before) (:db before) (:db after))]
+    (assert (= (dissoc fresh :work) (dissoc (:diff step) :work)))
+    (:reader step)))
+
 (d/with-conn [conn (d/create-conn nil schema)]
   (d/transact! conn (:initial fixture))
   (let [db (d/db conn)
@@ -117,7 +125,7 @@
       (let [initial (mapv #(storage/prepare plan db {:representation %}) [:dag :packed])]
         ;; One transaction can add and remove several facts. Include the
         ;; completely empty revision and recheck the original after 127 edits.
-        (loop [mask 127 states initial]
+        (loop [mask 127 states initial readers (mapv diff/reader initial)]
           (check-revision! plan (d/db conn) mask states)
           (when (pos? mask)
             (d/transact-ack! conn (transaction mask (dec mask)))
@@ -125,7 +133,7 @@
                   next-states (mapv #(storage/advance % next-db) states)]
               (doseq [[old new] (map vector states next-states)]
                 (verify-difference! mask (dec mask) old new))
-              (recur (dec mask) next-states))))
+              (recur (dec mask) next-states (mapv check-reader! readers states next-states)))))
         (check-revision! plan db 127 initial))
       (finally (release)))))
 
@@ -210,13 +218,14 @@
                                 (storage/prepare (p/compile-plan (:schema db) form) db)))
                             [delivery-patterns (reverse delivery-patterns)])]
           (verify-delivery! db (delivery-case 0) initial)
-          (reduce (fn [states mask]
+          (reduce (fn [[states readers] mask]
                     (let [fixture (delivery-case mask)]
                       (d/transact! conn (:tx fixture))
                       (let [target (d/db conn) advanced (mapv #(storage/advance % target) states)]
                         (assert (every? #(= :incremental (:mode %)) advanced))
                         (verify-delivery! target fixture advanced)
-                        advanced))) initial (range 1 32))
+                        [advanced (mapv check-reader! readers states advanced)])))
+                  [initial (mapv diff/reader initial)] (range 1 32))
           (verify-delivery! db (delivery-case 0) initial))
         (finally (release))))))
 
@@ -253,6 +262,13 @@
               (assert (identical? (:winners first-state) (:winners direct))))
             (doseq [current [direct stepped]]
               (check-scores! current {40 2 41 1} original))
+            ;; Both paths reach the same revision. The stepped state
+            ;; records changes from the tie, not from the initial reader.
+            (let [reader (diff/reader first-state)
+                  middle (check-reader! reader first-state tie)]
+              (check-reader! middle tie stepped)
+              (check-reader! reader first-state direct)
+              (check-reader! reader first-state stepped))
             (check-scores! tie {40 2 41 2} during)
             (check-scores! first-state {40 1 41 2} original))))
       (finally (release)))))
@@ -295,11 +311,12 @@
         (let [db (d/db conn)
               initial (mapv (fn [[q _]] (storage/prepare (p/compile-plan (:schema db) (assoc q :where where)) db))
                             shapes)]
-          (loop [mask 63 states initial]
+          (loop [mask 63 states initial readers (mapv diff/reader initial)]
             (check (d/db conn) mask states)
             (when (pos? mask)
               (d/transact! conn (edit mask (dec mask)))
-              (recur (dec mask) (mapv #(storage/advance % (d/db conn)) states))))
+              (let [advanced (mapv #(storage/advance % (d/db conn)) states)]
+                (recur (dec mask) advanced (mapv check-reader! readers states advanced)))))
           (check db 63 initial))
         (finally (release))))))
 

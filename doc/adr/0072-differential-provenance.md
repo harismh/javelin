@@ -109,3 +109,6 @@ group summaries across shared roots. A fact can contribute to several
 roots at once. Dropping one root must only remove the fact from the
 explanation when its last contribution disappears. Measure the added
 memory against the work saved on sparse changes and a full rebuild.
+
+[M60](0073-reuse-unchanged-proofs.md) tests that tradeoff with a
+reader that counts how many roots use each fact.

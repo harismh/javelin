@@ -200,6 +200,14 @@ checks both in-memory and packed proofs. It uses the original subsets
 to decide which facts actually changed. For example, removing an owner
 can stop a tag from contributing while leaving that tag in the store.
 
+The [same test](../../jank/provenance_witnesses.jank) carries an
+[indexed reader](../../../doc/adr/0073-reuse-unchanged-proofs.md)
+through edits to overlapping branches, delivery routes, driver
+ratings and tagged groups. Each explanation must match a fresh
+comparison using only the two database values. One reader sees an
+intermediate tie. Another reader skips it. Both must identify the
+same winners and supporting facts at the final revision.
+
 From the repository root, use a writable scratch directory.
 
 ```sh

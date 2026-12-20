@@ -121,6 +121,7 @@ M56 [explains minima](#m56-explain-minima) when several matches tie or a transac
 M57 [maintains aggregates](#m57-maintain-aggregates) when a transaction changes the facts behind a result.
 M58 [builds aggregate indexes in one pass](#m58-build-aggregate-indexes-in-one-pass) and measures how much work falls on the writer.
 M59 [explains changes in a query result](#m59-explain-how-a-query-result-changed) using two available snapshots.
+M60 [reuses unchanged proofs](#m60-reuse-unchanged-proofs-across-snapshots) when a reader asks for explanations repeatedly.
 
 ## M0 Measure contention
 
@@ -1359,6 +1360,20 @@ measure the cost of building explanations from scratch and reusing
 work a reader has already done. [Durable history](doc/adr/0071-history-policy.md)
 remains optional. Any intervening edits that cancel out are invisible
 to this comparison.
+
+## M60 Reuse unchanged proofs across snapshots
+
+Eight invoices change groups in a report over thousands of sales.
+[M59](#m59-explain-how-a-query-result-changed) could tell which eight
+had changed, yet still opened every invoice's proof to find out which
+facts the report used.
+
+An [experimental reader](doc/adr/0073-reuse-unchanged-proofs.md)
+counts how many invoices use each fact. When the last invoice stops
+using a fact, the reader checks whether the fact still exists. The
+[comparison](benchmarks/provenance/M60/README.md) measures the extra
+time and memory to build those counts, how much work they save on
+small edits and what happens when the reader needs to rebuild.
 
 ## How to evaluate a change
 

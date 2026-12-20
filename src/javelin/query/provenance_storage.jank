@@ -257,6 +257,7 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
                            (transient {}) symbolic))
         support (persistent! @total)]
     (merge {:plan plan :db db :roots roots :support support
+            :identity (gensym "retained") :transition nil
             :options options :representation (:representation options)
             :mode :build :reason reason :revisited (count roots)}
            (aggregate-fields plan support))))
@@ -318,6 +319,7 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
     (cond
       (and lineage? (= (:revision db) (:revision target)))
       (merge (assoc state :db target :mode :incremental :reason :same-revision :revisited 0
+                          :identity (gensym "retained") :transition {:from (:identity state) :roots #{}}
                           :root-work {:probes 0 :visits 0 :units 0})
              (reuse-fields state))
       (not same-schema?)
@@ -357,6 +359,7 @@ inline bool unzip(const char *data, size_t n, size_t expected, std::string *out)
                 fields (if (seq crossings) (refresh-aggregates state next-support crossings)
                          (reuse-fields state))]
             (merge (assoc state :db target :roots next-roots :support next-support
+                                :identity (gensym "retained") :transition {:from (:identity state) :roots affected}
                                 :mode :incremental :reason :covered :revisited (count affected)
                                 :root-work (:work decision))
                    fields)))))))

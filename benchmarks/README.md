@@ -427,6 +427,26 @@ took 94.7 ms even with tracking. The [design record](../doc/adr/0072-differentia
 explains why unchanged proofs still cost time. These timings exclude
 the writes and the [cost of recording exact changes](provenance/M58/README.md#write-study-results).
 
+### Reusing proofs across small edits
+
+[M60](provenance/M60/README.md) reran M59 with the same driver as
+the new build. One customer changed regions, moving eight invoices.
+The table gives median time to refresh an existing state and explain
+the change with exact tracking available. The last column includes
+planning and building the initial state and index.
+
+| Invoices and proof format | M59 | M60 without index | M60 with index | Indexed, including setup |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024 in memory | 19.80 ms | 18.87 ms | 0.49 ms | 23.75 ms |
+| 4,096 in memory | 99.76 ms | 106.64 ms | 0.52 ms | 117.60 ms |
+| 4,096 packed | 462.34 ms | 432.04 ms | 1.33 ms | 337.87 ms |
+
+The [reader](../doc/adr/0073-reuse-unchanged-proofs.md) decoded 16
+packed proofs on that refresh. Its initial index cost 203 ms and
+the process used 245 MiB, up from 229 MiB without the index and
+197 MiB on M59. When every invoice moved or the change window
+expired, rebuilding the index made comparisons slower.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

@@ -2,7 +2,8 @@
   (:require [javelin.core :as d]
             [javelin.query.provenance :as p]
             [javelin.query.provenance-diff :as diff]
-            [javelin.query.provenance-storage :as retained]))
+            [javelin.query.provenance-storage :as retained]
+            [javelin.store :as store]))
 
 (def schema {:invoice/customer {:db/valueType :db.type/ref}
              :invoice/amount {:db/valueType :db.type/long}
@@ -126,4 +127,61 @@
       (assert (fails? #(diff/compare east db expired)))
       (assert (fails? #(diff/compare nil db db)))
       (assert (fails? #(diff/compare-states (retained/prepare east db) (retained/prepare west db)))))))
+;; Reader indexes count a fact once per contributing root. Removing one of
+;; two roots must leave the shared fact globally present.
+(doseq [representation [:dag :packed]]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c [{:db/id 1 :customer/region "east"}
+                    {:db/id 2 :customer/region "east"}
+                    {:db/id 10 :invoice/customer 1 :invoice/amount 5}
+                    {:db/id 11 :invoice/customer 1 :invoice/amount 5}])
+    (let [lease (store/track-changes! c)
+          plan (p/compile-plan (:schema (d/db c)) form)
+          initial (retained/prepare plan (d/db c) {:representation representation :strategy :incremental})
+          index (diff/reader initial)]
+      (try
+        (d/transact! c [[:db/add 10 :invoice/customer 2]])
+        (let [one (retained/advance initial (d/db c))
+              step (diff/advance-reader index one)
+              out (:diff step)]
+          (same-explanation! out (diff/compare-states initial one))
+          (assert (= :indexed (get-in out [:work :route])))
+          (assert (= 1 (get-in out [:work :visited-roots])))
+          (assert (= (if (= representation :packed) 2 0) (get-in out [:work :decoded-roots])))
+          (assert (not (contains? (get-in out [:contributing :left]) [1 :customer/region "east"])))
+          (assert (= 0 (get-in out [:work :groups-summarized])))
+          (d/transact! c [[:db/add 11 :invoice/customer 2]])
+          (let [two (retained/advance one (d/db c))
+                out2 (:diff (diff/advance-reader (:reader step) two))
+                skipped (:diff (diff/advance-reader index two))
+                independent (:diff (diff/advance-reader index (retained/prepare plan (d/db c))))]
+            (same-explanation! out2 (diff/compare-states one two))
+            (same-explanation! skipped (diff/compare-states initial two))
+            (same-explanation! independent skipped)
+            (assert (= :indexed (get-in out2 [:work :route])))
+            (assert (= :full (get-in skipped [:work :route]) (get-in independent [:work :route])))
+            (assert (contains? (get-in out2 [:contributing :left]) [1 :customer/region "east"]))
+            ;; The old region still exists even after its last use.
+            (assert (= #{[11 :invoice/customer 1]} (get-in out2 [:facts :retracted])))
+            (assert (= :indexed (get-in (:diff (diff/advance-reader (:reader step) one)) [:work :route])))))
+        (finally (lease))))))
+;; Floating sums cannot be patched by subtraction. Even a directly linked
+;; retained state uses the full explanation path for this case.
+(let [schema {:item/value {:db/valueType :db.type/double}}
+      form '[:find (sum ?v) . :with ?e :where [?e :item/value ?v]]]
+  (d/with-conn [c (d/create-conn nil schema)]
+    (d/transact! c [{:db/id 1 :item/value 10000000000000000.0}
+                    {:db/id 2 :item/value 1.0}])
+    (let [lease (store/track-changes! c)
+          plan (p/compile-plan (:schema (d/db c)) form)
+          before (retained/prepare plan (d/db c) {:strategy :incremental})
+          index (diff/reader before)]
+      (try
+        (d/transact! c [[:db/retract 1 :item/value 10000000000000000.0]])
+        (let [after (retained/advance before (d/db c))
+              result (:diff (diff/advance-reader index after))]
+          (assert (= :full (get-in result [:work :route])))
+          (assert (= 1.0 (:after-result result)))
+          (same-explanation! result (diff/compare-states before after)))
+        (finally (lease))))))
 (println :provenance-diff-passed)
