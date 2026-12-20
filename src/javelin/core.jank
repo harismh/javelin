@@ -588,7 +588,8 @@
    Dereference the subscription for the cached result. Call refresh! to catch
    up explicitly and close it to release retained state."
   [form conn & inputs]
-  (subscription/subscribe conn form inputs (fn [db] (apply q form db inputs))))
+  (subscription/subscribe conn form inputs (fn [db] (apply q form db inputs))
+                          (fn [db pattern id] (pull db pattern id))))
 
 (defn refresh!
   "Catch a subscription up to the latest committed snapshot."

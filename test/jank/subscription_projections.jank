@@ -1,0 +1,105 @@
+(ns subscription-projections-checks
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
+
+(def schema {:book/title {:db/valueType :db.type/string}
+             :book/authors {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+             :person/name {:db/valueType :db.type/string}
+             :person/agency {:db/valueType :db.type/ref}
+             :person/trainer {:db/valueType :db.type/ref}
+             :agency/name {:db/valueType :db.type/string}
+             :noise/value {:db/valueType :db.type/long}})
+(def books
+  '[:find ?b (pull ?b [:book/title {:book/authors
+                      [:person/name {:person/agency [:agency/name]}]}])
+    :where [?b :book/title ?title] :order-by [?b]])
+(def agencies
+  '[:find ?a (pull ?a [:agency/name {:person/_agency
+                      [:person/name {:book/_authors [:book/title]}]}])
+    :where [?a :agency/name ?name] :order-by [?a :desc]])
+(def trainer
+  '[:find (pull ?t [:person/name {:person/_trainer [:person/name]}]) .
+    :in $ ?name :where [?t :person/name ?name]])
+
+(defn check! [sub form db & inputs]
+  (let [report (d/refresh! sub) expected (apply d/q form db inputs)]
+    (assert (= expected (:result report) @sub) {:actual (:result report) :expected expected})
+    report))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn
+    (into [{:db/id 1 :agency/name "A"} {:db/id 2 :agency/name "B"}
+           {:db/id 3 :person/name "Trainer"}]
+          (mapcat (fn [i]
+                    [{:db/id (+ 10 i) :person/name (str "P" i)
+                      :person/agency (if (even? i) 1 2) :person/trainer 3}
+                     {:db/id (+ 100 i) :book/title (str "B" i) :book/authors (+ 10 i)}])
+                  (range 24))))
+  (let [before (d/db conn) rev (:revision before)
+        b (d/subscribe books conn) a (d/subscribe agencies conn)
+        t (d/subscribe trainer conn "Trainer") saved @b]
+    (try
+      (assert (= saved (d/q books before)))
+      (assert (= @a (d/q agencies before)))
+      (assert (= @t (d/q trainer before "Trainer")))
+      (assert (= :build (:mode (subscription/status b))))
+      (d/transact! conn [[:db/add 10 :person/name "Changed"]])
+      (let [after (d/db conn) report (check! b books after)]
+        (check! a agencies after)
+        (check! t trainer after "Trainer")
+        (assert (:changed? report))
+        (assert (= :incremental (:mode (subscription/status b))))
+        (assert (= 1 (:revisited (subscription/status b))))
+        (assert (identical? (nth saved 3) (nth @b 3)))
+        (assert (= saved (d/q books before)))
+        (assert (not (:exact? (store/change-status after rev)))))
+      (d/transact! conn [[:db/add 10 :person/agency 2] [:db/add 100 :book/authors 11]])
+      (d/transact! conn [[:db/retract 100 :book/authors 10]])
+      (let [after (d/db conn)]
+        (check! b books after)
+        (check! a agencies after)
+        (check! t trainer after "Trainer"))
+      (d/transact! conn [[:db/retract 10 :person/trainer 3]])
+      (check! t trainer (d/db conn) "Trainer")
+      (dotimes [i 34] (d/transact! conn [[:db/add 100 :noise/value i]]))
+      (check! b books (d/db conn))
+      (assert (= :build (:mode (subscription/status b))))
+      (assert (= :coverage (:reason (subscription/status b))))
+      (finally (doseq [s [b a t]] (d/close s))))))
+
+;; Scalar shape changes and ambiguous root tuples fall back to ordinary q.
+(d/with-conn [conn (d/create-conn nil schema)]
+  (let [sub (d/subscribe trainer conn "Trainer")]
+    (try
+      (assert (nil? @sub))
+      (d/transact! conn [{:db/id 1 :person/name "Trainer"}])
+      (check! sub trainer (d/db conn) "Trainer")
+      (d/transact! conn [{:db/id 2 :person/name "Trainer"}])
+      (let [report (d/refresh! sub)]
+        (assert (= (:result report) (d/q trainer (d/db conn) "Trainer")))
+        (assert (= :query (:mode (subscription/status sub)))))
+      (finally (d/close sub)))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn (mapv (fn [i] {:db/id (+ 100 i) :book/title (str "B" i)}) (range 40)))
+  (let [sub (d/subscribe books conn)]
+    (try
+      (d/transact! conn (mapv (fn [i] [:db/add (+ 100 i) :book/title (str "C" i)]) (range 40)))
+      (check! sub books (d/db conn))
+      (assert (= :build (:mode (subscription/status sub))))
+      (assert (= :dense (:reason (subscription/status sub))))
+      (finally (d/close sub)))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn [{:db/id 1 :person/name "One"}])
+  (let [form '[:find (pull ?p [*]) . :where [?p :person/name "One"]]
+        sub (d/subscribe form conn)]
+    (try
+      (assert (= @sub (d/q form (d/db conn))))
+      (assert (= :query (:mode (subscription/status sub))))
+      (d/transact! conn [[:db/add 1 :person/agency 2] [:db/add 2 :agency/name "A"]])
+      (check! sub form (d/db conn))
+      (finally (d/close sub)))))
+
+(println :subscription-projections-passed)

@@ -1,0 +1,226 @@
+(ns javelin.subscription-projection
+  "Dependency planning for bounded literal pull projections in subscriptions."
+  (:require [clojure.set :as set]
+            [javelin.pull :as pull]
+            [javelin.query :as query]
+            [javelin.query.expression :as expr]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.store :as store]
+            [javelin.subscription-projection-result :as rows]))
+
+(defn- decline! [] (throw (ex-info "Unsupported subscription projection" {::decline true})))
+
+(defn- dependencies [schema pattern]
+  (letfn [(visit [out pattern path]
+            (when-not (vector? pattern) (decline!))
+            (reduce
+              (fn [out selector]
+                (let [pairs (cond
+                              (keyword? selector) [[selector nil]]
+                              (and (map? selector) (seq selector)) selector
+                              :else (decline!))]
+                  (reduce
+                    (fn [out [attr nested]]
+                      (when-not (keyword? attr) (decline!))
+                      (if (= attr :db/id)
+                        (do (when nested (decline!)) out)
+                        (let [reverse (pull/reverse-attr attr)
+                              a (or reverse attr)
+                              spec (get schema a)
+                              ref? (= :db.type/ref (:db/valueType spec))]
+                          (when-not (and spec (or (not (or reverse nested)) ref?)
+                                         (not (and ref? (:db/noindex spec))))
+                            (decline!))
+                          (let [direction (if reverse :reverse :forward)
+                                out (update out a (fnil conj #{}) [path direction])]
+                            (if nested (visit out nested (conj path [direction a])) out)))))
+                    out pairs)))
+              out pattern))]
+    (visit {} pattern [])))
+
+(defn- pull-column [x]
+  (when (and (seq? x) (= 'pull (first x)))
+    (let [[source entity pattern] (query/pull-arguments x)]
+      (when-not (and (= source '$) (vector? pattern))
+        (decline!))
+      {:kind :pull :entity entity :pattern pattern})))
+
+(defn- compile-projection [db form]
+  (let [q (query/sections form)
+        find (vec (:find q))
+        scalar? (= '. (peek find))
+        columns (if scalar? (pop find) find)
+        parsed (mapv (fn [x]
+                       (or (pull-column x)
+                           (when (expr/variable? x) {:kind :var :entity x})
+                           (decline!))) columns)
+        pulls (filter #(= :pull (:kind %)) parsed)
+        root (:entity (first pulls))
+        order (when (:order-by q) (query/window-order q find))
+        order-root? (and (= 1 (count order)) (< (ffirst order) (count parsed))
+                         (= root (:entity (nth parsed (ffirst order)))))]
+    (when-not (and (map? (:entities db)) (map? (:ave db))
+                   (not-any? #(contains? db %) [:scan :row-root :columns])
+                   (every? #{:find :where :in :order-by} (keys q))
+                   (seq parsed) (expr/variable? root)
+                   (every? #(= root (:entity %)) pulls)
+                   (or (not scalar?) (= 1 (count parsed)))
+                   (seq pulls)
+                   (or (empty? order) order-root?))
+      (decline!))
+    (let [vars (vec (distinct (cons root (map :entity (filter #(= :var (:kind %)) parsed)))))
+          deps (reduce (fn [out {:keys [pattern]}]
+                         (merge-with set/union out (dependencies (:schema db) pattern)))
+                       {} pulls)]
+      {:form form :root root :vars vars :columns parsed :dependencies deps
+       :shape {:scalar? scalar? :ordered? (boolean (seq order)) :descending? (boolean (second (first order)))}
+       :base-form (cond-> {:find vars :where (:where q)}
+                    (contains? q :in) (assoc :in (:in q)))
+       :slots (zipmap vars (range))})))
+
+(defn- root-rows [tuples]
+  (reduce (fn [out tuple]
+            (let [root (first tuple)]
+              (if (or (not (integer? root)) (contains? out root))
+                (reduced nil)
+                (assoc out root tuple))))
+          {} tuples))
+
+(defn- render [plan db pull base]
+  (when base
+    (mapv (fn [{:keys [kind entity pattern]}]
+            (let [id (nth base (get (:slots plan) entity))]
+              (if (= :pull kind) (pull db pattern id) id)))
+          (:columns plan))))
+
+(defn- from-base [plan base inputs pull reason]
+  (let [db (:db base)
+        by-root (root-rows (:result base))]
+    (when by-root
+      (let [rendered (into {} (map (fn [[root tuple]] [root (render plan db pull tuple)])) by-root)
+            result (rows/prepare (:shape plan) rendered)]
+        (when result
+          {:plan plan :base (dissoc base :result-delta) :by-root by-root :rows result :pull pull
+           :inputs (vec inputs) :mode :build :reason reason :revisited (count by-root)})))))
+
+(defn- prepared [plan db inputs pull reason]
+  (from-base plan (maintenance/prepare db (:base-form plan) inputs) inputs pull reason))
+
+(defn prepare [db form inputs pull]
+  (when (some #(and (seq? %) (= 'pull (first %))) (:find (query/sections form)))
+    (try
+      (prepared (compile-projection db form) db inputs pull :initial)
+      (catch cpp/jank.runtime.object_ref e
+        (if (or (::decline (ex-data e)) (:maintenance/reason (ex-data e))) nil (throw e))))))
+
+(defn- bounded-reduce [f init values]
+  (loop [out init values (seq values)]
+    (if (or (nil? out) (nil? values)) out
+      (recur (f out (first values)) (next values)))))
+
+(defn- add-bounded [out values limit]
+  (bounded-reduce (fn [out value]
+                    (let [out (conj out value)]
+                      (when (<= (count out) limit) out)))
+                  out values))
+
+(defn- incoming [db a target]
+  (get-in db [:ave a target] #{}))
+
+(defn- outgoing [db a source]
+  (map #(nth % 2) (query/facts db source a nil)))
+
+(defn- walk-back [db path nodes limit]
+  (loop [steps (reverse path) nodes nodes]
+    (cond
+      (nil? nodes) nil
+      (empty? steps) nodes
+      :else
+      (let [[direction a] (first steps)
+            next (bounded-reduce
+                   (fn [out node]
+                     (add-bounded out (if (= direction :forward)
+                                        (incoming db a node) (outgoing db a node)) limit))
+                   #{} nodes)]
+        (recur (rest steps) next)))))
+
+(defn- affected [plan before after entries limit]
+  (bounded-reduce
+    (fn [roots {:keys [ids attributes]}]
+      (bounded-reduce
+        (fn [roots a]
+          (bounded-reduce
+            (fn [roots e]
+              (bounded-reduce
+                (fn [roots [path direction]]
+                  (bounded-reduce
+                    (fn [roots db]
+                      (let [nodes (if (= direction :forward) #{e}
+                                    (add-bounded #{} (outgoing db a e) limit))
+                            found (when nodes (walk-back db path nodes limit))]
+                        (when found (add-bounded roots found limit))))
+                    roots [before after]))
+                roots (get (:dependencies plan) a)))
+            roots ids))
+        roots (filter #(contains? (:dependencies plan) %) attributes)))
+    #{} entries))
+
+(defn- relevant-entries [entries attrs]
+  (mapv #(update % :attributes (fn [as] (set/intersection as attrs))) entries))
+
+(defn- summary-size [entries]
+  (reduce (fn [n {:keys [ids attributes]}]
+            (+' n (*' (count ids) (count attributes)))) 0 entries))
+
+(defn- patch-base [by-root {:keys [added removed]}]
+  (let [without (reduce #(dissoc %1 (first %2)) by-root removed)]
+    (reduce (fn [out tuple]
+              (let [root (first tuple)]
+                (if (and (contains? out root) (not= (get out root) tuple))
+                  (reduced nil) (assoc out root tuple))))
+            without added)))
+
+(defn- rebuild [state db reason]
+  (try
+    (let [plan (compile-projection db (get-in state [:plan :form]))]
+      (prepared plan db (:inputs state) (:pull state) reason))
+    (catch cpp/jank.runtime.object_ref e
+      (if (or (::decline (ex-data e)) (:maintenance/reason (ex-data e))) nil (throw e)))))
+
+(defn- advance-base [state db entries]
+  (let [plan (:plan state)
+        before (get-in state [:base :db])
+        base-attrs (set (keys (get-in state [:base :plan :routes])))
+        base (maintenance/advance-summary-with-deltas (:base state) db
+               (relevant-entries entries base-attrs))]
+    (if (not= :incremental (:mode base))
+      (from-base plan base (:inputs state) (:pull state) (:reason base))
+      (let [delta (:result-delta base)
+            by-root (patch-base (:by-root state) delta)
+            limit (max 16 (quot (* 2 (max 1 (count (:by-root state)))) 3))
+            projected (when by-root (affected plan before db entries limit))
+            roots (when projected
+                    (add-bounded projected
+                      (concat (map first (:added delta)) (map first (:removed delta))) limit))]
+        (cond
+          (nil? by-root) nil
+          (nil? roots) (from-base plan base (:inputs state) (:pull state) :dense)
+          :else
+          (when-let [result (rows/advance (:rows state) roots
+                               (fn [root] (render plan db (:pull state) (get by-root root))))]
+            (assoc state :base (dissoc base :result-delta) :by-root by-root :rows result
+                         :mode :incremental :reason :sparse :revisited (:revisited result))))))))
+
+(defn advance
+  "Advance from committed summaries. Nil asks the caller to use ordinary q."
+  [state db]
+  (let [before (get-in state [:base :db])
+        entries (store/change-summary before db)]
+    (if-not entries
+      (rebuild state db (if (= (:schema before) (:schema db)) :coverage :schema))
+      (let [attrs (set/union (set (keys (get-in state [:base :plan :routes])))
+                             (set (keys (get-in state [:plan :dependencies]))))
+            entries (relevant-entries entries attrs)]
+        (if (> (summary-size entries) 8192)
+          (rebuild state db :dense)
+          (advance-base state db entries))))))

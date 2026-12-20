@@ -1,0 +1,97 @@
+(ns javelin.subscription-projection-result
+  "Immutable projected rows indexed by a unique, ordered entity root.")
+
+(defn- ordered-roots [shape roots]
+  (let [ordered (sort roots)]
+    (vec (if (:descending? shape) (reverse ordered) ordered))))
+
+(defn- positions [roots]
+  (zipmap roots (range (count roots))))
+
+(defn- result [shape rows]
+  (if (:scalar? shape) (ffirst rows) rows))
+
+(defn- admissible? [shape n]
+  (or (not (:scalar? shape)) (<= n 1)))
+
+(defn prepare
+  "Each root has one projected tuple, including tuples with nil values.
+   Equal tuples on different roots remain separate rows. Returns nil if a
+   scalar projection has more than one candidate root."
+  [shape rows-by-root]
+  (when (admissible? shape (count rows-by-root))
+    (let [roots (ordered-roots shape (keys rows-by-root))
+          rows (mapv #(get rows-by-root %) roots)]
+      {:shape shape :roots roots :positions (positions roots) :rows rows
+       :result (result shape rows) :changed? false
+       :revisited (count roots) :membership-changed? false})))
+
+(defn- changed-rows [state affected row-at]
+  (let [{:keys [positions rows]} state]
+    (reduce (fn [out root]
+              (let [ordinal (get positions root)
+                    before (when (some? ordinal) (nth rows ordinal))
+                    after (row-at root)]
+                (if (= before after) out
+                  (conj out [root ordinal before after]))))
+            [] affected)))
+
+(defn- patch-membership [state changes]
+  ;; Ordinals shift when a root enters or leaves. Reorder references to the
+  ;; existing tuples without rendering any unaffected projection.
+  (let [roots (reduce (fn [roots [root _ _ after]]
+                        (if (some? after) (conj roots root) (disj roots root)))
+                      (set (:roots state)) changes)
+        roots (ordered-roots (:shape state) roots)
+        replacements (into {} (map (fn [[root _ _ after]] [root after])) changes)
+        old-positions (:positions state)
+        old-rows (:rows state)
+        rows (mapv (fn [root]
+                     (if (contains? replacements root)
+                       (get replacements root)
+                       (nth old-rows (get old-positions root)))) roots)]
+    [roots (positions roots) rows]))
+
+(defn- adjust-weight [counts row sign]
+  (if (nil? row) counts
+    (let [n (+ (get counts row 0) sign)]
+      (if (zero? n) (dissoc counts row) (assoc counts row n)))))
+
+(defn- multiplicities-changed? [changes]
+  ;; Compare the net tuple multiplicity over affected roots only. A tuple
+  ;; moving from one root to another may leave the unordered answer equal.
+  (boolean (seq (reduce (fn [counts [_ _ before after]]
+                          (adjust-weight (adjust-weight counts before -1) after 1))
+                        {} changes))))
+
+(defn advance
+  "Render each distinct affected root once. row-at returns nil for an absent
+   root, or its projected tuple (which may contain nil). Reuse untouched
+   tuples and the old result object when the ordered output is equal."
+  [state affected row-at]
+  (let [affected (set affected)
+        changes (changed-rows state affected row-at)
+        {:keys [shape roots positions rows result] :as old} state]
+    (if (empty? changes)
+      (assoc state :changed? false :revisited (count affected) :membership-changed? false)
+      (let [membership-changed? (boolean (some (fn [[_ _ before after]]
+                                                  (or (nil? before) (nil? after))) changes))
+            [next-roots next-positions next-rows]
+            (if membership-changed?
+              (patch-membership old changes)
+              [roots positions (reduce (fn [out [_ ordinal _ after]] (assoc out ordinal after)) rows changes)])]
+        (when (admissible? shape (count next-roots))
+          (let [next-result (if (:scalar? shape) (ffirst next-rows) next-rows)
+                changed? (cond
+                           (:scalar? shape) (not= result next-result)
+                           (not (:ordered? shape)) (multiplicities-changed? changes)
+                           membership-changed? (not= result next-result)
+                           :else true)
+                ;; When membership moves but the ordered tuple sequence is
+                ;; equal, the existing result remains valid at every ordinal.
+                same-ordered? (and (:ordered? shape) (not (:scalar? shape)) (not changed?))]
+            {:shape shape :roots next-roots :positions next-positions
+             :rows (if same-ordered? rows next-rows)
+             :result (if (or same-ordered? (and (:scalar? shape) (not changed?))) result next-result)
+             :changed? changed? :revisited (count affected)
+             :membership-changed? membership-changed?}))))))

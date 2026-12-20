@@ -605,6 +605,23 @@
   (when-let [entries (covered database parent-revision)]
     (reduce into #{} (map :attributes entries))))
 
+(defn ^:no-doc change-summary
+  "Covered committed row/attribute summaries between two specific snapshots.
+   The first parent token must identify the supplied starting snapshot."
+  [before after]
+  (let [source (::change-state (meta before))
+        from (::change-token (meta before))
+        to (::change-token (meta after))]
+    (when (and source from to
+               (identical? source (::change-state (meta after)))
+               (= (:schema before) (:schema after)))
+      (when-let [entries (covered after (:revision before))]
+        (when (if (seq entries)
+                (= from (:parent-token (first entries)))
+                (= from to))
+          (mapv #(select-keys % [:revision :parent :parent-token :token :ids :attributes])
+                entries))))))
+
 (defn ^:no-doc committed-changes [database parent-revision]
   (when-let [entries (covered database parent-revision)]
     (when (every? #(some? (:changes %)) entries)

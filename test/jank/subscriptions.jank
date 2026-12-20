@@ -63,7 +63,7 @@
         (assert (= @order-sub (d/q ordered after)))
         (assert (= (frequencies @pull-sub) (frequencies (d/q pulled after))))
         (assert (not (contains? pull-report :added)))
-        (assert (= :query (:mode (subscription/status pull-sub))))
+        (assert (= :incremental (:mode (subscription/status pull-sub))))
         (assert (:changed? pull-report))
         (assert (= #{[10] [11]} saved)))
       (d/transact! conn [[:db/add 2 :person/kind "y"]])

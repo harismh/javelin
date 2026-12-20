@@ -4,6 +4,7 @@
             [javelin.query :as query]
             [javelin.query.expression :as expr]
             [javelin.query.maintenance :as maintenance]
+            [javelin.subscription-projection :as projection]
             [javelin.store :as store]))
 
 (def ^:private marker (atom nil))
@@ -72,18 +73,21 @@
   (if (and (get-in state [:plan :count?]) (empty? (:support state)))
     nil (:result state)))
 
-(defn- initial [db form inputs execute]
-  (if-let [state (try-maintain db form inputs)]
-    {:maintenance state :result (maintained-value state) :mode :build
-     :reason :initial :revisited (:revisited state)}
-    {:result (execute db) :mode :query :reason :unsupported :revisited 0}))
+(defn- initial [db form inputs execute pull]
+  (if-let [p (projection/prepare db form inputs pull)]
+    {:projection p :result (get-in p [:rows :result]) :mode (:mode p)
+     :reason (:reason p) :revisited (:revisited p)}
+    (if-let [state (try-maintain db form inputs)]
+      {:maintenance state :result (maintained-value state) :mode :build
+       :reason :initial :revisited (:revisited state)}
+      {:result (execute db) :mode :query :reason :unsupported :revisited 0})))
 
-(defn subscribe [conn form inputs execute]
+(defn subscribe [conn form inputs execute pull]
   (when-not (store/primary-connection? conn)
     (throw (ex-info "Subscriptions require a local connection" {:error :subscription/source})))
   (let [shape (shape form inputs)
         db (store/db conn)
-        first-state (initial db form inputs execute)
+        first-state (initial db form inputs execute pull)
         release (when (:maintenance first-state) (store/track-changes! conn))]
     (try
       (let [state (atom (merge first-state {:phase :open :revision (:revision db)
@@ -104,35 +108,53 @@
         (when release (release))
         (throw e)))))
 
+(defn- ordinary-next [old db]
+  (let [value ((:execute old) db)]
+    (when-let [release (:release old)] (release))
+    (assoc (dissoc old :projection :maintenance :release) :revision (:revision db)
+           :result value :mode :query :reason :unsupported :revisited 0)))
+
+(defn- maintained-next [old db]
+  (let [maintained
+        (when-let [m (:maintenance old)]
+          (try
+            (if (get-in old [:shape :delta?])
+              (maintenance/advance-with-deltas m db)
+              (maintenance/advance m db))
+            (catch cpp/jank.runtime.object_ref e
+              (when-not (unsupported? e) (throw e))
+              nil)))]
+    (if maintained
+      (assoc old :revision (:revision db) :maintenance maintained
+                 :result (maintained-value maintained) :mode (:mode maintained)
+                 :reason (:reason maintained) :revisited (:revisited maintained))
+      (ordinary-next old db))))
+
 (defn- next-state [old]
   (let [db (store/db (:conn old))]
-    (if (= (:revision old) (:revision db))
+    (cond
+      (= (:revision old) (:revision db))
       (assoc old :mode :same-revision :reason :same-revision :revisited 0)
-      (let [maintained
-            (when-let [m (:maintenance old)]
-              (try
-                (if (get-in old [:shape :delta?])
-                  (maintenance/advance-with-deltas m db)
-                  (maintenance/advance m db))
-                (catch cpp/jank.runtime.object_ref e
-                  (when-not (unsupported? e) (throw e))
-                  nil)))]
-        (if maintained
-          (assoc old :revision (:revision db) :maintenance maintained
-                     :result (maintained-value maintained) :mode (:mode maintained)
-                     :reason (:reason maintained) :revisited (:revisited maintained))
-          (let [value ((:execute old) db)]
-            (when-let [release (:release old)] (release))
-            (assoc (dissoc old :maintenance :release) :revision (:revision db)
-                   :result value :mode :query :reason :unsupported :revisited 0)))))))
+
+      (:projection old)
+      (if-let [next (projection/advance (:projection old) db)]
+        (assoc old :revision (:revision db) :projection next
+                   :result (get-in next [:rows :result]) :mode (:mode next)
+                   :reason (:reason next) :revisited (:revisited next))
+        (ordinary-next old db))
+
+      :else (maintained-next old db))))
 
 (defn- response [old new]
   (let [a (:result old) b (:result new)
         {:keys [delta? unordered?]} (:shape old)
         crossings (when (and delta? (not= (:revision old) (:revision new)))
                     (get-in new [:maintenance :result-delta]))
+        projection-change (when (and (= :incremental (:mode new)) (:projection new))
+                            (get-in new [:projection :rows :changed?]))
         changed? (cond
                    (identical? a b) false
+                   (some? projection-change) projection-change
                    crossings (boolean (or (seq (:added crossings)) (seq (:removed crossings))))
                    (and unordered? (not (and (set? a) (set? b))))
                    (not= (frequencies a) (frequencies b))

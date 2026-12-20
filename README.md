@@ -171,6 +171,11 @@ the [refresh report](examples/jank/README.md#query-subscriptions) also
 includes `:added` and `:removed`. Closing the connection closes its
 subscriptions. Use `(d/close team)` to stop following the team sooner.
 
+The same API can follow a [nested `pull`](examples/jank/README.md#query-subscriptions).
+When a Pokémon moves between trainers, both trainers’ cards can change.
+For eligible queries, Javelin follows the links in both snapshots and
+reuses the cards of trainers the move didn’t affect.
+
 ## Query planner
 
 ```clojure

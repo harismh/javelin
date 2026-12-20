@@ -608,7 +608,7 @@
 (defn- pull-form? [form]
   (and (seq? form) (= 'pull (first form))))
 
-(defn- pull-arguments [[_ & args :as form]]
+(defn ^:no-doc pull-arguments [[_ & args :as form]]
   (let [[source entity pattern] (if (expr/source? (first args)) args (cons '$ args))]
     (when-not (and (= (count form) (if (expr/source? (first args)) 4 3))
                    (expr/variable? entity))

@@ -1,7 +1,7 @@
 (ns javelin.pull
   (:require [clojure.string :as str]))
 
-(defn- reverse-attr [a]
+(defn ^:no-doc reverse-attr [a]
   (when (str/starts-with? (name a) "_")
     (let [k (subs (name a) 1)]
       (if-let [ns (namespace a)] (keyword ns k) (keyword k)))))

@@ -158,10 +158,31 @@ the customer record stays the same.
   '[:find (pull ?c [:customer/name {:order/_customer [:order/total]}]) .
     :in $ ?name
     :where [?c :customer/name ?name]])
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :customer/name "Jo"}
+                  {:db/id 2 :order/customer 1 :order/total 42}
+                  {:db/id 3 :customer/name "Kai"}])
+  (let [jo  (d/subscribe customer-card c "Jo")
+        kai (d/subscribe customer-card c "Kai")]
+    (d/transact! c [[:db/add 2 :order/customer 3]])
+    [@jo (:result (d/refresh! jo)) (:result (d/refresh! kai))]))
+;; [{:customer/name "Jo"  :order/_customer [{:order/total 42}]}
+;;  {:customer/name "Jo"}
+;;  {:customer/name "Kai" :order/_customer [{:order/total 42}]}]
 ```
 
-Use `(d/subscribe customer-card c "Jo")` while `c` is open. For a
-single lookup at a fixed revision, use `(d/pull db pattern id)`.
+The first card is Jo’s cached answer. Refresh removes the order from
+Jo’s card and adds it to Kai’s. The reader checks the relationship at
+both revisions to find everyone affected by the move. For a single
+lookup at a fixed revision, use `(d/pull db pattern id)`.
+
+[Incremental refresh](../../doc/adr/0076-incremental-pull-projections.md)
+works with literal pull patterns over supported positive queries. A
+result can have one row per root entity, including nested collections
+of related entities. If the query orders rows, it must order by that
+root ID alone to use this optimization. A scalar can have at most one
+matching root. Other queries continue to run through `d/q`.
 
 Close a subscription with `d/close` when you finish reading it. Closing
 its connection also closes it. A closed handle dereferences to `nil`

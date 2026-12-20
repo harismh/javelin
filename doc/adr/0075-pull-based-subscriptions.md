@@ -38,6 +38,9 @@ against the same snapshot. Keep `d/pull` as the single-snapshot lookup.
 
 ## What work is retained?
 
+These are the M62 execution paths. [M63](0076-incremental-pull-projections.md)
+adds incremental refresh for eligible nested pull queries.
+
 * For a supported positive query, the [maintenance plan](0064-incremental-positive-queries.md)
   holds its previous immutable snapshot and counts the matches supporting
   each output. It can revisit the affected roots after a sparse change.

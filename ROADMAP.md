@@ -124,6 +124,7 @@ M59 [explains changes in a query result](#m59-explain-how-a-query-result-changed
 M60 [reuses unchanged proofs](#m60-reuse-unchanged-proofs-across-snapshots) when a reader asks for explanations repeatedly.
 M61 [limits memory use during packed comparisons](#m61-limit-memory-use-during-packed-comparisons) and measures each stage of the read.
 M62 [refreshes a subscribed query on demand](#m62-pull-based-subscriptions) across committed revisions.
+M63 [updates nested pull results](#m63-incremental-pull-projections) when a related entity changes.
 
 ## M0 Measure contention
 
@@ -1403,6 +1404,21 @@ describes when to run the query again and how closing a connection
 releases reader state. The [benchmarks](benchmarks/subscriptions/M62/README.md)
 compare refresh with direct and prepared queries and measure the cost
 to writers.
+
+## M63 Incremental pull projections
+
+A customer’s card can change when someone edits an order, even when
+the customer still matches the query. In [M62](#m62-pull-based-subscriptions)
+one reader projecting related data accounted for over half the time
+spent on writes and polls in a four-reader workload.
+
+Compile the references in a pull pattern into paths the reader can
+follow back to affected entities. Check both snapshots when a link
+moves. Share unchanged results and preserve the order and multiplicity
+of a fresh query. The [design](doc/adr/0076-incremental-pull-projections.md)
+describes when the reader can reuse work. The
+[benchmarks](benchmarks/subscriptions/M63/README.md) compare refresh
+with M62 and measure the cost of retaining the result.
 
 ## How to evaluate a change
 

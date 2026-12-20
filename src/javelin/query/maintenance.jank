@@ -223,12 +223,12 @@
   "Advance an immutable maintained result. Strategy controls apply only after
    coverage and lineage checks. Discovery stops when the estimated full scan
    is cheaper than the bounded recheck."
-  [{:keys [plan db by-root support result] :as state} target delta?]
+  [{:keys [plan db by-root support result] :as state} target delta? summary]
   (let [same-source? (and (some? (store/source-id db))
                           (identical? (store/source-id db) (store/source-id target)))
         same-schema? (= (:schema db) (:schema target))
         delta (when (and same-source? same-schema?)
-                (store/committed-changes target (:revision db)))
+                (or summary (store/committed-changes target (:revision db))))
         entries (:entries delta)
         lineage? (if (seq entries)
                    (= (source-token db) (:parent-token (first entries)))
@@ -289,10 +289,17 @@
               delta (assoc :result-delta delta))))))))
 
 (defn advance [state target]
-  (advance* state target false))
+  (advance* state target false nil))
 
 (defn advance-with-deltas
   "Internal subscription path. Incremental results include net membership
    crossings. Rebuilds omit them and require a full result comparison."
   [state target]
-  (advance* state target true))
+  (advance* state target true nil))
+
+(defn advance-summary-with-deltas
+  "Internal path for token-checked, bounded row/attribute summaries. The
+   conservative cross product may revisit extra roots, but cannot miss one."
+  [state target entries]
+  (let [changes (for [{:keys [ids attributes]} entries e ids a attributes] {:e e :a a})]
+    (advance* state target true {:entries entries :changes changes})))

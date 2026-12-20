@@ -1,0 +1,71 @@
+(ns subscription-projection-result-tests
+  (:require [javelin.subscription-projection-result :as p]))
+
+(def asc {:ordered? true :descending? false})
+(def desc {:ordered? true :descending? true})
+(def unordered {:ordered? false})
+(def scalar {:scalar? true})
+
+(let [a [{:nested {:label "a"}}] b [{:nested {:label "b"}}]
+      initial (p/prepare asc {2 b 1 a 3 b})
+      calls (atom [])
+      replacement [{:nested {:label "changed"}}]
+      updated (p/advance initial [2 2] (fn [root] (swap! calls conj root) replacement))
+      same (p/advance updated #{2} (fn [_] [{:nested {:label "changed"}}]))
+      moved (p/advance same #{1 4} #(when (= % 4) a))]
+  (assert (= [1 2 3] (:roots initial)))
+  (assert (= [a b b] (:result initial)))
+  (assert (= [2] @calls))
+  (assert (= [a replacement b] (:result updated)))
+  (assert (:changed? updated))
+  (assert (= 1 (:revisited updated)))
+  (assert (not (:membership-changed? updated)))
+  (assert (identical? (:positions initial) (:positions updated)))
+  (assert (identical? a (nth (:result updated) 0)))
+  (assert (identical? b (nth (:result updated) 2)))
+  (assert (identical? (:result updated) (:result same)))
+  (assert (not (:changed? same)))
+  (assert (= [2 3 4] (:roots moved)))
+  (assert (= [replacement b a] (:result moved)))
+  (assert (:membership-changed? moved))
+  (assert (:changed? moved))
+  (assert (identical? replacement (first (:result moved))))
+  (assert (= [a b b] (:result initial))))
+
+(let [a [:same] initial (p/prepare desc {1 a 2 a})
+      moved (p/advance initial #{1 3} #(when (= % 3) [:same]))
+      removed (p/advance moved #{2} (constantly nil))]
+  (assert (= [2 1] (:roots initial)))
+  (assert (= [3 2] (:roots moved)))
+  (assert (identical? (:result initial) (:result moved)))
+  (assert (not (:changed? moved)))
+  (assert (:membership-changed? moved))
+  (assert (:changed? removed))
+  (assert (= [3] (:roots removed)))
+  (assert (= [a] (:result removed))))
+
+(let [initial (p/prepare unordered {1 [:a] 2 [:b] 3 [:a]})
+      swapped (p/advance initial #{1 2} #(if (= % 1) [:b] [:a]))
+      removed (p/advance swapped #{3} (constantly nil))]
+  (assert (= {[:a] 2 [:b] 1} (frequencies (:result swapped))))
+  (assert (not (:changed? swapped)))
+  (assert (:changed? removed))
+  (assert (= {[:a] 1 [:b] 1} (frequencies (:result removed))))
+  (assert (= [[:a] [:b] [:a]] (:result initial))))
+
+(let [empty (p/prepare scalar {})
+      present (p/advance empty #{1} (constantly [nil]))
+      filled (p/advance present #{1} (constantly [{:name "one"}]))
+      removed (p/advance filled #{1} (constantly nil))]
+  (assert (nil? (:result empty)))
+  (assert (nil? (:result present)))
+  (assert (not (:changed? present)))
+  (assert (= [1] (:roots present)))
+  (assert (= {:name "one"} (:result filled)))
+  (assert (:changed? filled))
+  (assert (nil? (:result removed)))
+  (assert (:changed? removed))
+  (assert (nil? (p/prepare scalar {1 [1] 2 [2]})))
+  (assert (nil? (p/advance filled #{2} (constantly [2])))))
+
+(println :subscription-projection-result-passed)

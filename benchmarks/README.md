@@ -498,8 +498,8 @@ the edits. That cut the median for small edits from 1.466 to 0.211 ms
 versus comparing the complete sets. Large edits and expired change
 records still required rebuilds. The union’s 99th-percentile refresh
 took 55.0 ms, compared with 50.9 ms for a prepared query. Median write
-time rose from 41 to 45 µs. Nested `pull` reruns the query whenever
-the revision advances and saves work on polls with no intervening commit.
+time rose from 41 to 45 µs. In M62, nested `pull` reran the query whenever
+the revision advanced and saved work on polls with no intervening commit.
 
 In three separate runs, median peak physical footprint for the union
 was 69.7 MiB with a prepared query and 86.8 MiB with a subscription.
@@ -512,6 +512,45 @@ for direct Javelin queries. Refreshing a Javelin subscription took
 0.227 ms at the median and 7.642 ms at the 99th percentile. Datalevin’s
 99th percentile was 1.918 ms. The [study](subscriptions/M62/README.md)
 details the different startup, durability and result contracts.
+
+### Updating nested pull results
+
+[M63](subscriptions/M63/README.md) reran the M62 subscription binary
+alongside the new build. The query returns each post and its owner’s
+category in post ID order. Editing one category can change eight posts
+without changing which posts match the query. The reader follows the
+references to those posts and [updates their projections](../doc/adr/0076-incremental-pull-projections.md).
+
+On 1,024 posts in memory, the median refresh after a small edit fell
+from **16.04 ms to 0.106 ms**. Counting only the 144 small edits that
+changed the answer, the median fell from **15.965 ms to 0.611 ms**.
+After one owner changed category, the reader reused all 1,016 unaffected
+tuples and refreshed the result in 0.125 ms. Dropping a post from the
+result took 2.75 ms because the reader rebuilt the row positions.
+
+| In-memory workload | M62 subscription | M63 subscription | M63 prepared query |
+| --- | ---: | ---: | ---: |
+| Ordered nested `pull` | 2.385 s | **0.328 s** | 3.109 s |
+| Two unions, one count and one `pull` | 4.804 s | **2.554 s** | 20.003 s |
+
+Each cell is the median of three runs, summing 472 writes and 180
+polls per reader. A subscription returns a refresh report. A prepared
+query returns the answer alone. The refresh medians above pool
+individual calls across runs.
+
+After 33 commits, the oldest edit had fallen outside the summary
+window. Rebuilding the pull result took 19.23 ms, up from 16.01 ms.
+Across all polls the 99th percentile stayed near 19.2 ms.
+
+Median peak process footprint rose from 68.9 to 84.8 MiB for the single
+pull reader. Both mixed workloads peaked near 104 MiB. The single
+reader allocated 61% fewer bytes over the run, including validation,
+while keeping more data live between polls.
+
+On the **1,024-post disk** workload, a fresh `d/q` took 7.72 ms in
+original Datalevin and 17.60 ms in Javelin at the median. Refreshing
+Javelin’s existing subscription took 0.127 ms. Its 99th percentile
+was 19.10 ms, compared with 11.59 ms for Datalevin’s fresh query.
 
 ## Analytics and graphs
 

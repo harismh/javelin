@@ -1,0 +1,104 @@
+(ns m63-bench
+  "Replay the M62 local polling study with retained pull projections."
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]))
+
+(defn sharing! [ctx before after]
+  (when (and (= :sharing (:protocol ctx)) (= :sub (:mode ctx)) (= :pull (:kind before)))
+    (let [old (into {} (map (fn [row] [(first row) row])) (:previous before))
+          rows (:previous after)
+          retained (filter (fn [row] (= row (get old (first row)))) rows)
+          reused (count (filter (fn [row] (identical? row (get old (first row)))) retained))
+          status (sub/status (:operation after))]
+      (when (contains? #{:incremental :same-revision} (:mode status))
+        (base/check! (count retained) reused [:shared-projections (:step ctx)]))
+      (base/emit! {:stage :sharing :step (:step ctx) :phase (:phase ctx)
+                   :reader (:reader before) :mode (:mode status) :reason (:reason status)
+                   :equal-rows (count retained) :shared-rows reused :rows (count rows)}))))
+
+(defn run-step! [ctx model readers i]
+  (let [{:keys [conn mode n]} ctx
+        [phase batches] (m62/trace-step model i n)
+        from (:revision (d/db conn))
+        [model write-ns] (m62/commit-batches conn model batches i)
+        to (:revision (d/db conn))
+        wanted (m62/refs model (mapv :kind readers))
+        poll-context (assoc ctx :step i :phase phase :from from :to to)
+        [next-readers report-total read-total cache-total]
+        (reduce (fn [[out report-total read-total cache-total] reader]
+                  (let [[r elapsed read cache] (m62/refresh-reader! poll-context reader (nth wanted (:reader reader)))]
+                    (sharing! poll-context reader r)
+                    [(conj out r) (+ report-total elapsed) (+ read-total read) (+ cache-total cache)]))
+                [[] 0 0 0] readers)]
+    (when (contains? #{:gap-32 :gap-33} phase)
+      (let [s (m62/history! conn phase from)]
+        (base/check! (if (= phase :gap-32) 32 33) (- to from) [:gap i])
+        (base/check! (= phase :gap-32) (:covered? s) [:coverage i])
+        (when (= mode :sub)
+          (base/check! (and (= phase :gap-32) (not= (:kind ctx) :pull)) (:exact? s) [:exact-coverage i]))))
+    (base/emit! {:stage :step :step i :phase phase :from from :to to :commits (count batches)
+                 :write-ns write-ns :read-ns read-total :report-ns report-total :cache-ns cache-total
+                 :service-ns (+ write-ns read-total) :report-service-ns (+ write-ns report-total)})
+    [model next-readers]))
+
+(defn active-study! [ctx original original-model]
+  (let [{:keys [conn mode kind cycles protocol]} ctx
+        kinds (m62/reader-kinds kind)
+        initial (m62/refs original-model kinds)
+        readers (mapv (fn [reader k] (m62/start-reader! mode conn k reader (nth initial reader))) (range (count kinds)) kinds)]
+    (m62/checkpoint! protocol :active :active-gc)
+    (let [[model final] (loop [i 0 model original-model readers readers]
+                          (if (= i (* 15 cycles)) [model readers]
+                            (let [[model next-readers] (run-step! ctx model readers i)]
+                              (when (= i (dec (quot (* 15 cycles) 2)))
+                                (m62/history! conn :midpoint (dec (:revision (d/db conn))))
+                                (m62/checkpoint! protocol :midpoint :midpoint-gc))
+                              (recur (inc i) model next-readers))))]
+      (doseq [r final]
+        (base/check! (nth initial (:reader r)) (:initial r) [:original-answer (:reader r)])
+        (base/check! (nth initial (:reader r)) (d/q (get m62/forms (:kind r)) original) [:original-db (:reader r)])
+        (base/check! (m62/reference model (:kind r)) (d/q (get m62/forms (:kind r)) (d/db conn)) [:final-db (:reader r)]))
+      (m62/history! conn :final (dec (:revision (d/db conn))))
+      (m62/checkpoint! protocol :final :final-gc)
+      (m62/close-readers! ctx final)
+      (base/emit! {:stage :retained :initial-revision (:revision original) :final-revision (:revision (d/db conn))
+                   :checks (* 3 (count final))}))))
+
+(defn study! [ctx]
+  (let [{:keys [conn n kind cycles mode protocol]} ctx
+        model (base/initial-model n)]
+    (m62/checkpoint! protocol :before-load :before-load-gc)
+    (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+    (let [original (d/db conn)]
+      (m62/checkpoint! protocol :loaded :loaded-gc)
+      (active-study! ctx original model)
+      (m62/checkpoint! protocol :released :released-gc)
+      (base/emit! {:stage :done :kind kind :posts n :cycles cycles :steps (* 15 cycles)
+                   :mode mode :protocol protocol :readers (count (m62/reader-kinds kind))
+                   :initial-revision (:revision original) :final-revision (:revision (d/db conn))}))))
+
+(defn replay! [n cycles]
+  (let [model (base/initial-model n)]
+    (base/emit! {:stage :fixture :schema base/schema :initial-tx (base/initial-tx model)
+                 :form (get m62/forms :pull) :initial (m62/reference model :pull)})
+    (loop [i 0 model model]
+      (when (< i (* 15 cycles))
+        (let [[phase batches] (m62/trace-step model i n)
+              [after receipts] (reduce (fn [[m out] tx]
+                                         (let [[m facts] (reduce (fn [[m facts] form]
+                                                                   (let [next (base/apply-form m form)]
+                                                                     [next (into facts (m62/receipt-delta m next [form]))]))
+                                                                 [m #{}] tx)]
+                                           [m (conj out facts)])) [model []] batches)]
+          (base/emit! {:stage :replay :i i :phase phase :batches batches :receipts receipts
+                       :answer (m62/reference after :pull)})
+          (recur (inc i) after))))))
+
+(defn -main [mode kind n cycles protocol directory]
+  (if (= mode "replay")
+    (replay! (parse-long n) (parse-long cycles))
+    (d/with-conn [conn (d/create-conn (when-not (= directory "memory") directory) base/schema)]
+      (study! {:conn conn :mode (keyword mode) :kind (keyword kind) :n (parse-long n)
+               :cycles (parse-long cycles) :protocol (keyword protocol)}))))

@@ -1,0 +1,150 @@
+(ns subscription-projection-trace-checks
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
+
+(def schema
+  {:agency/name   {:db/valueType :db.type/string}
+   :person/name   {:db/valueType :db.type/string}
+   :person/agency {:db/valueType :db.type/ref}
+   :book/title    {:db/valueType :db.type/string}
+   :book/authors  {:db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+   :book/price    {:db/valueType :db.type/long}})
+
+;; The same two links are traversed in opposite directions. One author
+;; can appear in many books and one book can appear under many agencies.
+(def books
+  '[:find ?b (pull ?b [:book/title {:book/authors [:person/name
+                                                   {:person/agency [:agency/name]}]}])
+    :where [?b :book/title ?title] :order-by [?b]])
+(def agencies
+  '[:find ?a (pull ?a [:agency/name {:person/_agency [:person/name
+                                                       {:book/_authors [:book/title]}]}])
+    :where [?a :agency/name ?name] :order-by [?a]])
+
+(def rows
+  (vec (concat
+         (for [i (range 16)] {:db/id (+ 1 i) :agency/name (str "Agency " i)})
+         (for [i (range 32)] {:db/id (+ 101 i) :person/name (str "Writer " i)
+                              :person/agency (inc (mod i 16))})
+         (for [i (range 64)] {:db/id (+ 201 i) :book/title (str "Book " i)
+                              :book/authors [(+ 101 (mod i 32)) (+ 101 (mod (inc i) 32))]}))))
+
+(defn- prices [n]
+  (mapv (fn [i] [[:db/add 201 :book/price (inc i)]]) (range n)))
+
+(def intervals
+  [;; A projected value changes on an entity two hops away.
+   [[[:db/add 1 :agency/name "North"]]]
+   [[[:db/add 201 :book/title "First edition"]]]
+   ;; One of several links moves. Then two adjacent links move between polls.
+   [[[:db/retract 201 :book/authors 102] [:db/add 201 :book/authors 105]]]
+   [[[:db/add 101 :person/agency 16]]
+    [[:db/retract 201 :book/authors 101] [:db/add 201 :book/authors 109]]]
+   ;; Two authors with the same projected name and agency are still distinct.
+   [[[:db/add 109 :person/name "Writer 4"] [:db/add 109 :person/agency 5]]]
+   [[[:db/retract 201 :book/authors 109]]]
+   ;; Dropping the last selected attribute can remove a projected map.
+   [[[:db/retract 201 :book/title "First edition"]]]
+   [[[:db/add 201 :book/title "Second edition"]]]
+   [[[:db/retractEntity 105]]]
+   [[{:db/id 105 :person/name "Returning" :person/agency 3}
+     [:db/add 201 :book/authors 105]]]
+   ;; Net zero, an idle read, then the last covered gap and the first
+   ;; expired gap. Place the visible edits before the unrelated commits.
+   [[[:db/add 105 :person/agency 9]] [[:db/add 105 :person/agency 3]]]
+   []
+   (into [[[:db/add 105 :person/name "Pen name"]]] (prices 31))
+   (into [[[:db/add 105 :person/agency 12]]] (prices 32))
+   [[[:db/add 12 :agency/name "South"]]]])
+
+(defn- check-interval! [conn subs]
+  (let [start (d/db conn)
+        saved (mapv deref subs)
+        forms [books agencies]]
+    (assert (= saved (mapv #(d/q % start) forms)))
+    (doseq [batches intervals]
+      (let [from (:revision (d/db conn))
+            prior (mapv deref subs)]
+        (doseq [tx batches] (d/transact! conn tx))
+        (let [db (d/db conn)
+              to (:revision db)]
+          (assert (= (+ from (count batches)) to))
+          (assert (= prior (mapv deref subs)))
+          (assert (zero? (:bytes (store/change-status db from))))
+          (doseq [i [0 1]]
+            (let [sub (nth subs i)
+                  answer (d/q (nth forms i) db)
+                  report (d/refresh! sub)
+                  status (subscription/status sub)]
+              (assert (= {:from from :to to :result answer
+                          :changed? (not= (nth prior i) answer)} report)
+                      (str "Projection mismatch at revision " to " for " (nth forms i)))
+              (when (= from (:revision start))
+                (assert (= :incremental (:mode status)))
+                (assert (< 0 (:revisited status) (count answer))))
+              (when (= 32 (count batches)) (assert (= :incremental (:mode status))))
+              (when (= 33 (count batches)) (assert (= :coverage (:reason status))))
+              (assert (= answer @sub)))))))
+    ;; Holding a previously published answer must be safe even after close.
+    (doseq [s subs] (d/close s))
+    (assert (= saved (mapv #(d/q % start) forms)))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn rows)
+  (check-interval! conn [(d/subscribe books conn) (d/subscribe agencies conn)]))
+
+;; A unique row per book at setup does not guarantee uniqueness after
+;; another author joins. The scalar also gains a second candidate book.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 101 :person/name "Alex"} {:db/id 102 :person/name "Sue"}
+                  {:db/id 201 :book/title "Spring" :book/authors [101]}
+                  {:db/id 202 :book/title "Summer" :book/authors [102]}])
+  (let [pairs '[:find ?b ?p (pull ?b [:book/title])
+                :where [?b :book/authors ?p] :order-by [?b]]
+        one '[:find (pull ?b [:book/title]) . :where [?b :book/authors 101]]
+        authors (d/subscribe pairs c)
+        book (d/subscribe one c)]
+    (doseq [tx [[[:db/add 202 :book/authors 101]]
+                [[:db/retract 201 :book/authors 101]]
+                [[:db/retract 202 :book/authors 101]]]]
+      (d/transact! c tx)
+      (doseq [[form sub] [[pairs authors] [one book]]]
+        (let [old @sub
+              expected (d/q form (d/db c))
+              report (d/refresh! sub)]
+          (assert (= expected (:result report) @sub))
+          (assert (= (not= old expected) (:changed? report))))))))
+
+;; Revision numbers alone cannot prove a path between snapshots. A
+;; transaction that rolls back can have the same number as a later commit.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/with-conn [peer (d/create-conn nil schema)]
+    (let [initial (d/db c)
+          tx [[:db/add 1 :agency/name "First"]]
+          simulated (d/db-with initial tx)
+          private (atom nil)]
+      (d/with-transaction [writing c]
+        (d/transact! writing tx)
+        (reset! private (d/db writing))
+        (d/abort-transact writing))
+      (d/transact! peer tx)
+      (d/transact! c tx)
+      (let [first-commit (d/db c)]
+        (assert (= (:revision first-commit) (:revision @private) (:revision (d/db peer))))
+        (assert (= [] (store/change-summary first-commit first-commit)))
+        (d/transact! c [[:db/add 1 :agency/name "Second"]])
+        (let [current (d/db c)
+              summary (store/change-summary first-commit current)]
+          (assert (= [#{1}] (mapv :ids summary)))
+          (assert (= [#{:agency/name}] (mapv :attributes summary)))
+          (doseq [other [@private (d/db peer) simulated]]
+            (assert (nil? (store/change-summary other first-commit)))
+            (assert (nil? (store/change-summary other current))))
+          (assert (nil? (store/change-summary current first-commit)))
+          (doseq [batch (prices 31)] (d/transact! c batch))
+          (assert (= 32 (count (store/change-summary first-commit (d/db c)))))
+          (d/transact! c [[:db/add 201 :book/price 32]])
+          (assert (nil? (store/change-summary first-commit (d/db c)))))))))
+
+(println :subscription-projection-traces-passed)

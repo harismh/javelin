@@ -92,6 +92,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M60 | [0073 · Reuse unchanged proofs across snapshots](0073-reuse-unchanged-proofs.md) | 0063, 0069, 0071, 0072 |
 | M61 | [0074 · Limit memory use during packed comparisons](0074-packed-proof-memory.md) | 0065, 0072, 0073 |
 | M62 | [0075 · Refresh a subscribed query on demand](0075-pull-based-subscriptions.md) | 0063, 0064, 0071, 0074 |
+| M63 | [0076 · Update nested pull results across revisions](0076-incremental-pull-projections.md) | 0003, 0063, 0064, 0075 |
 
 ## Reviewing a proposal
 
