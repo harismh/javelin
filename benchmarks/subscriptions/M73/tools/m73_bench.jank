@@ -1,0 +1,157 @@
+(ns m73-bench
+  "Shared benchmark for exact subscription reports and fresh endpoint oracles."
+  (:include "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m64-bench :as m64]
+            [m66-bench :as m66]
+            [m67-bench :as m67]
+            [m72-bench :as nested]))
+
+(defn scope-answer [kind model]
+  (let [group (get-in model [1 :user/group])
+        rows (into #{} (keep (fn [[e a]]
+                              (when (and (= group (:post/group a)) (contains? a :post/value))
+                                [e (:post/value a)]))) model)]
+    (case kind :relation rows :count (when (seq rows) (count rows)))))
+
+(defn scope-step [model n i]
+  (let [cycle (quot i 9) v (+ 1000000 (* cycle 100000))]
+    (case (mod i 9)
+      0 [:visible [[:db/add 10000 :post/value v]]]
+      1 [:hidden [[:db/add 10001 :post/value v]]]
+      2 [:retract [[:db/retract 10000 :post/value (get-in model [10000 :post/value])]]]
+      3 [:restore-row [[:db/add 10000 :post/value (inc v)]]]
+      4 [:transfer-away [[:db/add 10000 :post/group 2]]]
+      5 [:transfer-back [[:db/add 10000 :post/group 1]]]
+      6 [:dense (mapv (fn [j] [:db/add (+ 10000 j) :post/value (+ v 10000 j)]) (range n))]
+      7 [:revoke [[:db/add 1 :user/group 3]]]
+      8 [:restore-scope [[:db/add 1 :user/group 1]]])))
+
+(defn source [ctx] (if (:filtered? ctx) (:handle ctx) (d/db (:conn ctx))))
+(defn fresh! [ctx] (apply d/q (:form ctx) (source ctx) (:inputs ctx)))
+(defn expected-report [ctx from source-to old want]
+  (let [changed? (not= old want)
+        to (if (:filtered? ctx) (if changed? (inc from) from) source-to)]
+    (if (and (not (:filtered? ctx)) (set? old) (set? want))
+      (m62/answer-report :union old want from to)
+      {:from from :to to :changed? changed? :result want})))
+
+(defn start! [ctx model]
+  (let [expected ((:expected ctx) model)
+        [operation startup allocated] (m64/allocated #(apply d/subscribe (:form ctx) (:handle ctx) (:inputs ctx)))
+        events (atom [])
+        [reg listen] (if (= :push (:mode ctx))
+                       (base/timed #(d/listen! operation (fn [report] (m67/capture! events report))))
+                       [operation 0])
+        status (sub/status operation)
+        [fresh fresh-ns fresh-bytes] (m64/allocated #(fresh! ctx))
+        revision (if (:filtered? ctx) 0 (:revision (d/db (:conn ctx))))]
+    (base/check! expected fresh :fresh-initial)
+    (base/check! expected @operation :initial)
+    (base/check! true (identical? reg operation) :registration)
+    (base/emit! {:stage :startup :startup-ns startup :listen-ns listen :allocated-bytes allocated
+                 :fresh-ns fresh-ns :fresh-bytes fresh-bytes :mode (:mode status) :reason (:reason status)
+                 :revisited (:revisited status) :revision revision})
+    {:operation operation :events events :result @operation :model model :revision revision}))
+
+(defn endpoint-size [answer] (if (coll? answer) (count answer) 1))
+
+(defn run-edit! [ctx state i phase tx scored?]
+  (let [{:keys [operation events result model revision]} state
+        {:keys [mode conn expected]} ctx
+        plan (m67/prepare-write conn model tx)
+        oracle (expected (:after plan))
+        changed? (not= result oracle)
+        _ (base/check! (expected model) result [:prior i])
+        _ (base/check! result @operation [:stale i])
+        before-bytes (long (cpp/GC_get_total_bytes))
+        committed (m67/commit! plan)
+        want (expected-report ctx revision (:to committed) result oracle)
+        [report refresh-ns refresh-bytes delivery-ns]
+        (if (= mode :push)
+          (if changed?
+            (do (m67/await! #(seq @events) [:push i])
+                (base/check! 1 (count @events) [:callback-count i])
+                (let [{:keys [report at]} (first @events)]
+                  (reset! events [])
+                  [report 0 0 (- at (:start committed))]))
+            (do (base/check! 0 (count @events) [:silent i]) [want 0 0 0]))
+          (let [[report elapsed bytes] (m64/allocated #(d/refresh! operation))]
+            [report elapsed bytes 0]))
+        interaction-bytes (- (long (cpp/GC_get_total_bytes)) before-bytes)
+        [fresh fresh-ns fresh-bytes] (if (and (= mode :push) (not changed?))
+                                      [oracle 0 0]
+                                      (m64/allocated #(fresh! ctx)))
+        status (sub/status operation)
+        actual @operation
+        write-ns (- (:finish committed) (:start committed))]
+    (when (and (= :count (:kind ctx)) (not= want report))
+      (base/emit! {:stage :mismatch :expected want :actual report :fresh fresh}))
+    (base/check! want report [:report i])
+    (base/check! oracle actual [:cache i])
+    (base/check! oracle fresh [:fresh i])
+    (base/check! (expected model) result [:old-answer i])
+    (m67/check-write! plan committed i phase)
+    (base/emit! {:stage :poll :step i :phase phase :scored? scored? :from revision :to (:to want)
+                 :source-from (:from plan) :source-to (:to committed) :changed? changed?
+                 :rows (endpoint-size oracle) :scalar (when (integer? oracle) oracle)
+                 :same-result? (identical? result actual) :write-ns write-ns
+                 :refresh-ns refresh-ns :refresh-bytes refresh-bytes :delivery-ns delivery-ns
+                 :interaction-bytes interaction-bytes :service-ns (if (= mode :push) (max write-ns delivery-ns) (+ write-ns refresh-ns))
+                 :fresh-ns fresh-ns :fresh-bytes fresh-bytes :mode (:mode status) :reason (:reason status)
+                 :revisited (:revisited status)})
+    (assoc state :result actual :model (:after plan) :revision (:to want))))
+
+(defn active! [ctx model]
+  (let [{:keys [n warmup cycles step-fn phase-count protocol]} ctx
+        start (start! ctx model)]
+    (m62/checkpoint! protocol :active :active-gc)
+    (let [final (loop [i 0 state start]
+                  (if (= i (* phase-count (+ warmup cycles))) state
+                    (let [[phase tx] (step-fn (:model state) n i)]
+                      (recur (inc i) (run-edit! ctx state i phase tx (>= i (* phase-count warmup)))))))]
+      (base/check! ((:expected ctx) model) (:result start) :initial-retained)
+      (m62/checkpoint! protocol :final :final-gc)
+      (base/check! 0 (count @(:events final)) :extra-callback)
+      (d/close (:operation final))
+      (base/check! true (d/closed? (:operation final)) :closed)
+      (base/check! nil @(:operation final) :cleared)
+      (when (:filtered? ctx)
+        (d/close (:handle ctx))
+        (base/check! true (d/closed? (:handle ctx)) :handle-closed))
+      (let [history (m62/history! (:conn ctx) :closed (dec (:revision (d/db (:conn ctx)))))]
+        (base/check! false (:exact? history) :released-exact)
+        (base/check! 0 (:bytes history) :released-history))
+      (m62/checkpoint! protocol :closed :closed-gc))))
+
+(defn study! [ctx schema model]
+  (let [t0 (base/nanos)
+        {:keys [n kind warmup cycles phase-count protocol mode filtered?]} ctx]
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+      (m62/checkpoint! protocol :loaded :loaded-gc)
+      (let [initial (:revision (d/db conn))
+            [handle bind-ns] (if filtered? (base/timed #(d/filter conn {:principal [:user/id "a"]})) [conn 0])]
+        (base/emit! {:stage :bind :bind-ns bind-ns})
+        (active! (assoc ctx :conn conn :handle handle) model)
+        (m62/checkpoint! protocol :released :released-gc)
+        (base/emit! {:stage :done :kind kind :posts n :warmup warmup :cycles cycles :mode mode
+                     :protocol protocol :steps (* phase-count (+ warmup cycles)) :filtered? filtered?
+                     :initial-revision initial :final-revision (:revision (d/db conn))
+                     :elapsed-ns (- (base/nanos) t0)})))))
+
+(defn -main [shape mode n warmup cycles protocol]
+  (let [kind (keyword shape)]
+    (if (contains? #{:plain :filtered} kind)
+      (nested/-main shape mode n warmup cycles protocol)
+      (let [n (parse-long n)]
+        (study! {:kind kind :mode (keyword mode) :n n :warmup (parse-long warmup)
+                 :cycles (parse-long cycles) :protocol (keyword protocol) :filtered? true
+                 :phase-count 9 :form (case kind
+                                        :relation m66/scope-form
+                                        :count '[:find (count ?p) . :where [?p :post/value ?v]])
+                 :inputs [] :expected (partial scope-answer kind) :step-fn scope-step}
+                m66/scope-schema (m66/scope-model n))))))

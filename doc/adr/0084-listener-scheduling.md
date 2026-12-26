@@ -4,6 +4,9 @@
 
 ## One cursor per screen
 
+[M77](0090-listener-dependencies.md) keeps this worker pool and
+narrows the set of listeners queued after each publication.
+
 A screen can hold a [subscription](0080-subscription-delivery.md) for
 hours between updates. In M67 each listener occupied a thread for that
 whole interval. The work that must stay private is the reader's cursor,

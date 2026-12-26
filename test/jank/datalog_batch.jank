@@ -61,6 +61,8 @@
        opts (assoc opts :snapshot-storage storage :vector-opts {:dimensions 2})
        retained (volatile! nil)]
   (d/with-conn [c (d/create-conn path schema opts)]
+    ;; Intermediate committed reports require the bounded summary lease.
+    (store/track-summaries! c)
     (d/with-conn [other (d/create-conn path schema opts)]
       (assert (not (identical? c other)))
       (d/transact-ack! c [{:db/id 10 :key "base" :rank 0}])

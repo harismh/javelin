@@ -4,6 +4,8 @@
             [javelin.detached-view :as detached]
             [javelin.query :as query]
             [javelin.query.expression :as expr]
+            [javelin.query.provenance :as provenance]
+            [javelin.query.provenance-aggregate :as aggregates]
             [javelin.store :as store]))
 
 (defn- unsupported [reason]
@@ -46,26 +48,33 @@
           [[]] body))
 
 (defn- paths [db root patterns]
+  ;; A reference can connect an entity to the root in either direction.
+  ;; Keep the direction on each step so refresh follows the inverse index.
   (let [entities (set (map first patterns))
-        edges (distinct (for [[e a v] patterns
-                              :when (and (expr/variable? v) (contains? entities v)
-                                         (= :db.type/ref (get-in db [:schema a :db/valueType])))]
-                          [e a v]))]
+        edges (vec (distinct (for [[e a v] patterns
+                                   :when (and (expr/variable? v) (contains? entities v)
+                                              (= :db.type/ref (get-in db [:schema a :db/valueType])))]
+                               [e a v])))]
     (when (or (not (every? expr/variable? entities))
               (not (every? #(and (contains? (:schema db) %)
                                  (not (get-in db [:schema % :db/noindex])))
                            (map second patterns))))
       (unsupported :schema))
-    (loop [known {root []} remaining (vec edges)]
+    (loop [known {root []} remaining edges]
       (if (empty? remaining)
         (do (when-not (every? #(contains? known %) entities) (unsupported :disconnected))
             known)
-        (let [ready (filterv #(contains? known (first %)) remaining)]
-          (when (empty? ready) (unsupported :disconnected))
-          (let [next (reduce (fn [m [e a v]]
-                               (when (contains? m v) (unsupported :cycle))
-                               (assoc m v (conj (get m e) a))) known ready)]
-            (recur next (filterv #(not (contains? (set ready) %)) remaining))))))))
+        (let [edge (first (filter (fn [[e _ v]]
+                                   (or (contains? known e) (contains? known v))) remaining))]
+          (when-not edge (unsupported :disconnected))
+          (let [[e a v] edge
+                from? (contains? known e)
+                to? (contains? known v)]
+            (when (and from? to?) (unsupported :cycle))
+            (recur (if from?
+                     (assoc known v (conj (get known e) [:forward a]))
+                     (assoc known e (conj (get known v) [:reverse a])))
+                   (filterv #(not= edge %) remaining))))))))
 
 (defn- probe-plan [db form vars slots inputs]
   ;; Reuse the query planner's connected probe order. Slots contain only the
@@ -108,8 +117,57 @@
                  (if (pos? v) (assoc m k v) (dissoc m k))))
              total part))
 
+(defn- extreme [op values]
+  (when (seq values)
+    (reduce (fn [a b]
+              (let [c (expr/ordered-compare a b)]
+                (if (if (= op 'min) (pos? c) (neg? c)) b a)))
+            (keys values))))
+
+(defn- aggregate-change [op index basis sign]
+  (let [v (first basis)
+        values (:values index)
+        n (+ (get values v 0) sign)
+        _ (when (and (= op 'sum) (not (integer? v))) (unsupported :nonintegral-sum))
+        values (if (pos? n) (assoc values v n) (dissoc values v))
+        best (:best index)
+        best (if (contains? #{'min 'max} op)
+               (cond
+                 (empty? values) nil
+                 (and (neg? sign) (= v best) (zero? n)) (extreme op values)
+                 (nil? best) v
+                 (pos? sign) (let [c (expr/ordered-compare v best)]
+                               (if (if (= op 'min) (neg? c) (pos? c)) v best))
+                 :else best)
+               nil)]
+    {:values values :best best
+     :sum (if (= op 'sum) (+' (:sum index) (*' sign v)) 0)}))
+
+(defn- aggregate-result [op index support]
+  (case op
+    count (count support)
+    count-distinct (count (:values index))
+    sum (:sum index)
+    (min max) (:best index)))
+
+(defn- aggregate-index [op support]
+  (reduce (fn [index basis] (aggregate-change op index basis 1))
+          {:values {} :sum 0 :best nil} (keys support)))
+
 (defn- result [plan support]
-  (if (:count? plan) (count support) (set (keys support))))
+  (if-let [op (:aggregate plan)]
+    (aggregate-result op (aggregate-index op support) support)
+    (set (keys support))))
+
+(defn- finish-build [plan db by-root support answer builder]
+  (let [aggregate (when-let [p (:aggregate-plan plan)] (aggregates/prepare p support))
+        index (when-let [op (:aggregate plan)] (aggregate-index op support))]
+    {:plan plan :db db :by-root by-root :support support :aggregate-index index
+     :aggregate-state aggregate
+     :result (cond aggregate (:result aggregate)
+                   index (aggregate-result (:aggregate plan) index support)
+                   :else answer)
+     :mode :build :builder builder :revisited (count by-root)}))
 
 (defn- source-token [db]
   (or (:javelin.store/change-token (meta db))
@@ -128,68 +186,48 @@
 (defn- projected-rebuild [plan db]
   (let [by-root (group-roots plan db :all-form (:inputs plan))
         support (reduce #(merge-support %1 %2 1) {} (vals by-root))]
-    {:plan plan :db db :by-root by-root :support support
-     :result (result plan support) :mode :build :builder :projected
-     :revisited (count by-root)}))
+    (finish-build plan db by-root support (when-not (:aggregate-plan plan) (result plan support)) :projected)))
+
+(defn- spend! [budget]
+  (when (and budget (neg? (vswap! budget dec)))
+    (throw (ex-info "Incremental probe exceeds budget" {::budget true}))))
 
 (defn- reduce-probe
-  "Fold complete assignments through local indexed EAV probes."
-  [db {:keys [initial steps]} rf init]
-  (let [entities (:entities db)
-        ave (:ave db)]
-    (letfn [(visit [out row i]
-              (if (= i (count steps)) (rf out row)
-                (let [[es a vs literal] (nth steps i)
-                      e (nth row es)
-                      v (if (some? vs) (nth row vs) literal)
-                      emit (fn [out id value]
-                             (let [row (if (nil? e) (assoc row es id) row)
-                                   bound (when (some? vs) (nth row vs))]
-                               (cond
-                                 (and (some? vs) (nil? bound)) (visit out (assoc row vs value) (inc i))
-                                 (= (if (some? vs) bound literal) value) (visit out row (inc i))
-                                 :else out)))]
-                  (cond
-                    (some? e)
-                    (let [values (get-in entities [e a] #{})]
-                      (if (some? v)
-                        (if (contains? values v) (emit out e v) out)
-                        (reduce (fn [out value] (emit out e value)) out values)))
+  "Fold complete assignments through local indexed EAV probes. A refresh can
+   bound both intermediate probes and output assignments."
+  ([db probe rf init] (reduce-probe db probe rf init nil))
+  ([db {:keys [initial steps]} rf init budget]
+   (let [entities (:entities db)
+         ave (:ave db)]
+     (letfn [(visit [out row i]
+               (spend! budget)
+               (if (= i (count steps)) (rf out row)
+                 (let [[es a vs literal] (nth steps i)
+                       e (nth row es)
+                       v (if (some? vs) (nth row vs) literal)
+                       emit (fn [out id value]
+                              (spend! budget)
+                              (let [row (if (nil? e) (assoc row es id) row)
+                                    bound (when (some? vs) (nth row vs))]
+                                (cond
+                                  (and (some? vs) (nil? bound)) (visit out (assoc row vs value) (inc i))
+                                  (= (if (some? vs) bound literal) value) (visit out row (inc i))
+                                  :else out)))]
+                   (cond
+                     (some? e)
+                     (let [values (get (if entities (get entities e) (query/row db e)) a #{})]
+                       (if (some? v)
+                         (if (contains? values v) (emit out e v) out)
+                         (reduce (fn [out value] (emit out e value)) out values)))
 
-                    (some? v)
-                    (reduce (fn [out id] (emit out id v)) out (get-in ave [a v] #{}))
+                     (some? v)
+                     (reduce (fn [out id] (emit out id v)) out (get-in ave [a v] #{}))
 
-                    :else
-                    (reduce-kv (fn [out value ids]
-                                 (reduce (fn [out id] (emit out id value)) out ids))
-                               out (get ave a {}))))))]
-      (if initial (visit init initial 0) init))))
-
-(defn- rebuild [plan db]
-  (if-not (every? :probe (:branches plan))
-    (projected-rebuild plan db)
-    (let [roots (volatile! (transient {}))
-          support (volatile! (transient {}))]
-      ;; Each complete binding determines every EAV match. Branches are
-      ;; independent, so overlapping alternatives retain their own support.
-      (doseq [{:keys [probe root-slot basis-slots]} (:branches plan)]
-        (reduce-probe db probe
-          (fn [_ row]
-            (let [root (nth row root-slot)
-                  key (mapv #(nth row %) basis-slots)
-                  rs @roots
-                  part (get rs root {})
-                  total @support]
-              (vreset! roots (assoc! rs root (assoc part key (inc' (get part key 0)))))
-              (vreset! support (assoc! total key (inc' (get total key 0))))
-              nil)) nil))
-      (let [by-root (persistent! @roots)
-            support (persistent! @support)
-            answer (if (:count? plan) (count support)
-                     (persistent!
-                       (reduce-kv (fn [out key _] (conj! out key)) (transient #{}) support)))]
-        {:plan plan :db db :by-root by-root :support support :result answer
-         :mode :build :builder :probe :revisited (count by-root)}))))
+                     :else
+                     (reduce-kv (fn [out value ids]
+                                  (reduce (fn [out id] (emit out id value)) out ids))
+                                out (get ave a {}))))))]
+       (if initial (visit init initial 0) init)))))
 
 (defn- routes [branches]
   (reduce (fn [out {:keys [patterns paths]}]
@@ -197,89 +235,201 @@
                       (update out attr (fnil conj #{}) (get paths entity)))
                     out patterns)) {} branches))
 
+(declare factor-roots branching-leaves? determined-basis?)
+
+(defn- probe-rebuild [plan db budget]
+  (let [roots (volatile! (transient {}))
+        support (volatile! (transient {}))]
+    (doseq [{:keys [probe root-slot basis-slots]} (:branches plan)]
+      (reduce-probe db probe
+        (fn [_ row]
+          (let [root (nth row root-slot)
+                key (mapv #(nth row %) basis-slots)
+                rs @roots part (get rs root {}) total @support]
+            (vreset! roots (assoc! rs root (assoc part key (inc' (get part key 0)))))
+            (vreset! support (assoc! total key (inc' (get total key 0))))
+            nil)) nil budget))
+    (let [by-root (persistent! @roots)
+          support (persistent! @support)
+          answer (when-not (or (:aggregate plan) (:aggregate-plan plan))
+                   (persistent!
+                     (reduce-kv (fn [out key _] (conj! out key)) (transient #{}) support)))]
+      (finish-build plan db by-root support answer :probe))))
+
+(defn- rebuild [plan db]
+  (if-not (every? :probe (:branches plan))
+    (projected-rebuild plan db)
+    (let [bounded? (and (branching-leaves? plan (:schema db))
+                        (determined-basis? plan (:schema db)))
+          built (try
+                  (probe-rebuild plan db (when bounded? (volatile! 65536)))
+                  (catch cpp/jank.runtime.object_ref e
+                    (if (::budget (ex-data e)) nil (throw e))))]
+      (or built
+          (when-let [roots (factor-roots plan db nil)]
+            (let [support (provenance/support roots)
+                  answer (when-not (or (:aggregate plan) (:aggregate-plan plan)) (set (keys support)))]
+              (finish-build plan db roots support answer :factorized)))
+          (probe-rebuild plan db nil)))))
+
 (defn prepare
   "Prepare a positive connected query. Inputs contains values after the database.
-   The caller owns a track-changes! lease for the lifetime of incremental use.
+   The caller owns a summary or exact-change lease for incremental use.
    The optional strategy controls internal route comparisons."
   ([db form inputs] (prepare db form inputs {}))
   ([db form inputs {:keys [strategy] :or {strategy :auto}}]
   (when-not (contains? #{:auto :incremental :rebuild} strategy)
     (unsupported :strategy))
-  (when-not (and (map? (:entities db)) (nil? (:scan db)) (nil? (:row-root db)))
+  (when-not (and (or (map? (:entities db)) (:row-root db)) (nil? (:scan db)) (map? (:ave db)))
     (unsupported :source))
   (let [{:keys [find where in with] :as q} (query/sections form)
         bindings (or in '[$])
-        count? (and (= 2 (count find)) (= '. (second find))
-                    (seq? (first find)) (= 'count (ffirst find))
-                    (= 2 (count (first find))))
-        basis (if count? (vec (distinct (concat [(second (first find))] with))) (vec find))
-        root (if count? (ffirst where) (first find))]
-    (when-not (and (every? #{:find :where :in :with} (keys q))
+        scalar? (and (= 2 (count find)) (= '. (second find)))
+        scalar-agg (when (and scalar? (seq? (first find)) (= 2 (count (first find)))
+                              (contains? #{'count 'count-distinct 'sum 'min 'max} (ffirst find))
+                              (expr/variable? (second (first find))))
+                     (ffirst find))
+        aggregate-form? (some seq? (if scalar? (butlast find) find))
+        aggregate-plan (when (and aggregate-form? (not (contains? #{'count-distinct 'max} scalar-agg)))
+                         (provenance/compile-plan (:schema db) form inputs))
+        aggregate (when-not aggregate-plan scalar-agg)
+        count? (= scalar-agg 'count)
+        basis (cond aggregate-plan (:basis aggregate-plan)
+                    aggregate (vec (distinct (concat [(second (first find))] with)))
+                    :else (vec find))
+        root (cond aggregate-plan (:root aggregate-plan)
+                   aggregate (ffirst where)
+                   :else (first find))]
+    (when-not (and (every? #{:find :where :in :with :order-by} (keys q))
                    (= '$ (first bindings)) (= (count (rest bindings)) (count inputs))
                    (every? expr/variable? (rest bindings))
                    (every? expr/variable? basis) (expr/variable? root)
                    (not (contains? (set (rest bindings)) root))
-                   (or count? (and (seq find) (empty? with))))
+                   (or aggregate-plan aggregate (and (seq find) (empty? with) (not aggregate-form?)))
+                   (or aggregate-plan (not (contains? q :order-by))))
       (unsupported :shape))
-    ;; Validate original scoping before expanding alternatives.
     (query/prepare form (cons db inputs))
     (let [branches (expand-body where (set (rest bindings)))
           plans (mapv #(branch-plan db root % bindings inputs basis) branches)
           _ (when-not (every? (fn [b] (set/subset? (set basis) (set (:vars b)))) plans)
               (unsupported :projection))
-          plan {:root root :basis basis :count? count? :inputs (vec inputs)
+          plan {:root root :basis basis :count? count? :aggregate aggregate
+                :aggregate-plan aggregate-plan :inputs (vec inputs)
                 :branches plans :form form :routes (routes plans) :strategy strategy}]
       (assoc (rebuild plan db) :reason :initial :work {})))))
 
-(defn- bounded-union [out ids limit]
-  (cond
-    (and limit (> (count ids) limit)) [nil 1]
-    (or (nil? limit) (<= (+ (count out) (count ids)) limit))
-    [(into out ids) (count ids)]
-    :else (reduce (fn [[s n] id]
+(defn- bounded-union [out ids limit budget]
+  (let [n (count ids)]
+    (cond
+      (and limit (> n limit)) [nil 1]
+      (and budget (> n @budget)) (do (vreset! budget -1) [nil 1])
+      :else
+      (do
+        (when budget (vswap! budget - n))
+        (if (or (nil? limit) (<= (+ (count out) n) limit))
+          [(into out ids) n]
+          (reduce (fn [[s n] id]
                     (let [s (conj s id) n (inc n)]
                       (if (> (count s) limit) (reduced [nil n]) [s n])))
-                  [out 0] ids)))
+                  [out 0] ids))))))
 
-(defn- reverse-roots [db path eid limit]
+(defn- reverse-roots [db path eid limit budget]
   (loop [ids #{eid} attrs (reverse path) work 0]
-    (if-let [attr (first attrs)]
+    (if-let [step (first attrs)]
       (let [[next-ids work]
             (reduce (fn [[out work] target]
-                      (let [posting (get-in db [:ave attr target] #{})
-                            [out n] (bounded-union out posting limit)
+                      (let [[direction a] step
+                            posting (if (= :forward direction)
+                                      (get-in db [:ave a target] #{})
+                                      (get (query/row db target) a #{}))
+                            [out n] (bounded-union out posting limit budget)
                             work (+ work n)]
                         (if (nil? out) (reduced [nil work]) [out work])))
                     [#{} work] ids)]
         (if (nil? next-ids) [nil work] (recur next-ids (rest attrs) work)))
       [ids work])))
 
-(defn- path-roots [old db path eid out limit]
+(defn- path-roots [old db path eid out limit budget]
   (if (empty? path)
-    (bounded-union out #{eid} limit)
+    (bounded-union out #{eid} limit budget)
     (reduce (fn [[out work] source]
-              (let [[roots n] (reverse-roots source path eid limit)
-                    [out m] (if roots (bounded-union out roots limit) [nil 0])
+              (let [[roots n] (reverse-roots source path eid limit budget)
+                    [out m] (if roots (bounded-union out roots limit budget) [nil 0])
                     work (+ work n m)]
                 (if (nil? out) (reduced [nil work]) [out work])))
             [out 0] [old db])))
 
 (defn- affected-roots [plan old db changes limit]
-  (loop [changes (seq changes) seen #{} ids #{} work 0]
-    (if-let [{:keys [e a]} (first changes)]
-      (let [paths (get (:routes plan) a)]
-        (if (or (contains? seen [e a]) (nil? paths))
-          (recur (next changes) seen ids (inc work))
-          (let [[ids n]
-                (reduce (fn [[out work] path]
-                          (let [[out n] (path-roots old db path e out limit)
-                                work (+ work n)]
-                            (if (nil? out) (reduced [nil work]) [out work])))
-                        [ids 0] paths)
-                work (+ work n 1)]
-            (if (nil? ids) [nil work]
-              (recur (next changes) (conj seen [e a]) ids work)))))
-      [ids work])))
+  (let [budget (when limit (volatile! (min 65536 (max 256 (* 8 (inc limit))))))]
+    (loop [changes (seq changes) seen #{} ids #{} work 0]
+      (if (and budget (neg? @budget))
+        [nil work true]
+        (if-let [{:keys [e a]} (first changes)]
+          (do
+            (when budget (vswap! budget dec))
+            (let [paths (get (:routes plan) a)]
+              (if (or (contains? seen [e a]) (nil? paths))
+                (recur (next changes) seen ids (inc work))
+                (let [[ids n]
+                      (reduce (fn [[out work] path]
+                                (let [[out n] (path-roots old db path e out limit budget)
+                                      work (+ work n)]
+                                  (if (nil? out) (reduced [nil work]) [out work])))
+                              [ids 0] paths)
+                      work (+ work n 1)]
+                  (if (nil? ids) [nil work (and budget (neg? @budget))]
+                    (recur (next changes) (conj seen [e a]) ids work))))))
+          [ids work false])))))
+
+(defn- probe-roots [plan db roots budget]
+  (let [out (volatile! (transient {}))]
+    (doseq [{:keys [probe root-slot basis-slots]} (:branches plan)
+            root roots]
+      (reduce-probe db (update probe :initial #(when % (assoc % root-slot root)))
+        (fn [_ row]
+          (let [key (mapv #(nth row %) basis-slots)
+                rs @out part (get rs root {})]
+            (vreset! out (assoc! rs root (assoc part key (inc' (get part key 0)))))
+            nil)) nil budget))
+    (persistent! @out)))
+
+(defn- determined-basis? [plan schema]
+  ;; A root determines every projected slot through cardinality-one forward
+  ;; references or scalar fields. Other leaves may still have many witnesses.
+  (every?
+    (fn [{:keys [patterns]}]
+      (loop [known #{(:root plan)}]
+        (let [next (reduce (fn [known [e a v]]
+                             (if (and (contains? known e) (expr/variable? v)
+                                      (not= :db.cardinality/many (get-in schema [a :db/cardinality])))
+                               (conj known v) known)) known patterns)]
+          (if (= known next) (every? known (:basis plan)) (recur next)))))
+    (:branches plan)))
+
+(defn- branching-leaves? [plan schema]
+  (every?
+    (fn [{:keys [patterns]}]
+      (>= (count
+            (filter (fn [[e a v]]
+                      (or (and (expr/variable? v) (not (some #{v} (:basis plan)))
+                               (= 1 (count (filter #(some #{v} %) patterns)))
+                               (= :db.cardinality/many (get-in schema [a :db/cardinality])))
+                          (and (not= e (:root plan)) (not (some #{e} (:basis plan)))
+                               (= 1 (count (filter #(some #{e} %) patterns)))
+                               (= :db.type/ref (get-in schema [a :db/valueType])))))
+                    patterns)) 2))
+    (:branches plan)))
+
+(defn- factor-roots
+  "Use the shared factorized support walker when the root determines the
+   complete basis. This bounds projected products even with many witnesses."
+  [plan db roots]
+  (let [schema (:schema db)
+        p (when (and (branching-leaves? plan schema) (determined-basis? plan schema))
+            (or (:aggregate-plan plan)
+                (provenance/compile-plan schema (:form plan) (:inputs plan))))]
+    (when (and p (= (:root plan) (:root p)) (= (:basis plan) (:basis p)))
+      (provenance/contributions p db roots :support))))
 
 (defn- cost-model [plan roots]
   ;; A multi-arm query pays for each arm in both paths. Its full scan also
@@ -331,16 +481,28 @@
       :else
       (let [cost (cost-model plan (count by-root))
             limit (when (= strategy :auto) (:limit cost))
-            [rs discovery] (affected-roots plan db target (:changes delta) limit)
+            [rs discovery exhausted?] (affected-roots plan db target (:changes delta) limit)
             work (assoc cost :roots (when rs (count rs)) :discovery discovery)]
         (if (nil? rs)
-          (rebuilt plan target :dense work)
-          (let [new-roots (cond
+          (rebuilt plan target (if exhausted? :budget :dense) work)
+          (let [new-roots (when (and (seq rs) (every? :probe (:branches plan)))
+                            (try
+                              (probe-roots plan target rs
+                                (when (= strategy :auto)
+                                  (volatile! (min 65536 (max 1024 (* 16 (inc (count rs))))))))
+                              (catch cpp/jank.runtime.object_ref e
+                                (if (::budget (ex-data e)) nil (throw e)))))
+                factorized (when (and (seq rs) (every? :probe (:branches plan)) (nil? new-roots))
+                             (factor-roots plan target rs))
+                new-roots (or new-roots factorized)
+                probe-exhausted? (and (seq rs) (every? :probe (:branches plan)) (nil? new-roots))
+                new-roots (or new-roots (cond
+                            probe-exhausted? {}
                             (empty? rs) {}
                             (= 1 (count rs)) (let [r (first rs) s (root-support plan target (:inputs plan) r)]
                                               (if (seq s) {r s} {}))
-                            :else (group-roots plan target :many-form (conj (:inputs plan) rs)))
-                touched (when delta? (volatile! #{}))
+                            :else (group-roots plan target :many-form (conj (:inputs plan) rs))))
+                touched (when (or delta? (:aggregate plan) (:aggregate-plan plan)) (volatile! #{}))
                 [by-root next-support result]
                 (reduce (fn [[by-root support result] r]
                           (let [old (get by-root r {})
@@ -348,12 +510,27 @@
                                 keys (into (set (keys old)) (keys new))
                                 support (merge-support (merge-support support old -1) new 1)
                                 _ (when touched (vswap! touched into keys))
-                                result (if (:count? plan) (count support)
+                                result (if (or (:aggregate plan) (:aggregate-plan plan)) result
                                          (reduce (fn [s k] (if (contains? support k) (conj s k) (disj s k)))
                                                  result keys))]
                             [(if (seq new) (assoc by-root r new) (dissoc by-root r)) support result]))
                         [by-root support result] rs)
-                delta (when touched
+                index (when-let [op (:aggregate plan)]
+                        (reduce (fn [idx k]
+                                  (let [was (contains? support k) now (contains? next-support k)]
+                                    (if (= was now) idx
+                                      (aggregate-change op idx k (if now 1 -1)))))
+                                (:aggregate-index state) @touched))
+                aggregate-state (when (:aggregate-plan plan)
+                                  (aggregates/advance (:aggregate-state state)
+                                    (into [] (keep (fn [k]
+                                      (let [was (contains? support k) now (contains? next-support k)]
+                                        (when (not= was now) [k now])))) @touched)
+                                    next-support))
+                result (cond aggregate-state (:result aggregate-state)
+                             index (aggregate-result (:aggregate plan) index next-support)
+                             :else result)
+                delta (when (and delta? (not (or (:aggregate plan) (:aggregate-plan plan))))
                         (reduce (fn [out k]
                                   (cond
                                     (and (not (contains? support k)) (contains? next-support k))
@@ -362,10 +539,12 @@
                                     (update out :removed conj k)
                                     :else out))
                                 {:added #{} :removed #{}} @touched))]
-            (cond-> {:plan plan :db target :by-root by-root :support next-support
-                     :result result :mode :incremental :reason (if (= strategy :incremental) :forced :sparse)
-                     :work work :revisited (count rs)}
-              delta (assoc :result-delta delta))))))))
+            (if probe-exhausted?
+              (rebuilt plan target :budget work)
+              (cond-> {:plan plan :db target :by-root by-root :support next-support
+                     :result result :aggregate-index index :aggregate-state aggregate-state :mode :incremental :reason (if (= strategy :incremental) :forced :sparse)
+                     :work (cond-> work factorized (assoc :factorized? true)) :revisited (count rs)}
+              delta (assoc :result-delta delta)))))))))
 
 (defn advance [state target]
   (advance* state target false nil))

@@ -881,6 +881,92 @@ After repeated moves on the plain card, the heap remaining above the
 initial measurement after release rose from 0.41 to 16.23 MiB. These
 small samples show no consistent reduction in process memory.
 
+### Maintaining live reports
+
+The following studies compare successive native builds of Javelin on
+one Apple M4 Pro. Each row measures the time spent writing and manually
+refreshing one report across the scored edits. Startup, validation and
+fresh queries are separate. The values are median totals from two
+alternating process pairs per workload. The query and number of edits
+vary across rows, so compare the two columns within a row.
+
+| Comparison | Workload | Before (ms) | After (ms) |
+| --- | --- | ---: | ---: |
+| [M72 → M73](subscriptions/M73/README.md) | Filtered relation, 10,000 posts | 1,131 | 605 |
+| [M72 → M73](subscriptions/M73/README.md) | Filtered count, 10,000 posts | 908 | 598 |
+| [M73 → M74](subscriptions/M74/README.md) | Incoming references, 8,192 orders | 1,642 | 220 |
+| [M73 → M74](subscriptions/M74/README.md) | Filtered incoming references, 8,192 orders | 1,755 | 311 |
+| [M74 → M75](subscriptions/M75/README.md) | Filtered counts and sums, 8,192 rows | 1,296 | 380 |
+| [M74 → M75](subscriptions/M75/README.md) | Filtered minima, 8,192 rows | 910 | 374 |
+| [M74 → M75](subscriptions/M75/README.md) | Distinct count, 8,192 rows | 416 | 231 |
+| [M74 → M75](subscriptions/M75/README.md) | Integer sum, 8,192 rows | 534 | 221 |
+
+Small edits saw the largest gains. Changing one visible post took
+42.27 → 0.32 ms to refresh its filtered relation. A dense edit or a
+change to the whole permission scope could still require rebuilding.
+The M73 relation's writer p99 rose from 232 to 262 ms. In the separate
+memory check the count reader's active heap above the loaded database
+grew from 2.13 to 4.63 MiB. Neither measurement establishes a trend.
+
+The [nested pull comparison](subscriptions/M74/README.md) spans M72 to
+M74. A 10,000-child card used about 96 MiB less allocation to open.
+The plain card opened faster. The filtered card and its fresh query
+control both took longer in the first two pairs. A follow-up pair in
+reverse order gave 2,017 → 461 ms for filtered startup. Allocation
+fell consistently, but the timings do not establish a reliable speedup.
+
+### Work per change
+
+[M76](subscriptions/M76/README.md) asks how much work a small answer
+can hide. One entity has 300 values on each of two independent
+attributes. Its 90,000 combinations yield a single matching entity.
+Over four writes and refreshes, counting the matching entities took
+2,496 → 41 ms. Returning their IDs took 2,580 → 42 ms. A new value
+added 300 combinations without changing either answer. A query that
+returns the pairs themselves still has to produce every pair.
+
+In a separate pair of processes the count workload's peak physical
+footprint fell from 85.81 to 52.42 MiB. On the ordinary 8,192-row sum
+control, opening the subscription took 10.01 → 12.41 ms even though
+the total for writes and refreshes fell from 244 to 176 ms.
+
+[M77](subscriptions/M77/README.md) sent 40 unrelated writes to a store
+with 128 listeners. Previously all 128 advanced their cursors. With
+attribute routing, none did. Both builds stayed silent until the
+relevant edit and then delivered the right answer to all 128. Process
+allocation during unrelated writes fell from 179 to 5 MiB. The last
+listener reached its callback in 9.55 ms, up from 2.65 ms. The skipped
+interval exceeded the 32-revision window. Filtered listeners still
+checked for permission changes on each wakeup.
+
+### Paged rows and retained state
+
+[M78](subscriptions/M78/README.md) compared two durable stores with
+1,024 rows. Each process ran nine warmup edits and nine scored edits.
+The plain report on paged rows took
+73.82 → 32.39 ms across writes and refreshes. A single visible edit
+refreshed in 6.10 → 0.05 ms. Writer p99 rose from 18.21 to 24.86 ms.
+Keeping the rows in memory gave 24.47 → 25.87 ms across the same
+edits. Filtered reports on the new build took 30.98 ms in memory
+and 34.87 ms on paged rows. The earlier build could only run the
+filtered case with rows in memory.
+
+[M79](subscriptions/M79/README.md) compared 16 writes of 512 updates
+each while 32 plain subscribers waited to refresh. The writer total
+fell from 284 to 134 ms, and refreshing all 32 took 36.43 → 24.57 ms.
+The store retained row and attribute summaries and needed zero bytes
+of exact changes, down from about 1 MiB. With no readers it collected
+zero summary IDs. The no-reader writer total rose from 104 to 222 ms.
+Four extra pairs still showed a higher median, 102 → 187 ms, with
+wide variation between processes.
+
+In a separate test, 32 readers each requested all 8,192 rows. The
+shared cache kept 18 results instead of 32. Every reader still had its
+own complete result and received the right update. Peak physical
+footprint rose from 389 to 407 MiB in this pair. The
+[cache budget](../doc/adr/0092-subscription-resources.md) limits shared
+entries. It cannot bound the memory held by live readers.
+
 ## Analytics and graphs
 
 [STATS-CEB](stats-ceb/README.md) checks 146 exact counts across 58 join

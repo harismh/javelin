@@ -1,6 +1,11 @@
 # ADR-0080 · Deliver changed subscription results
 
-**Experiment · [M67](../../ROADMAP.md#m67-deliver-subscription-changes)** · [Decision records](README.md)
+**Accepted interface · [M67](../../ROADMAP.md#m67-deliver-subscription-changes)** · [Decision records](README.md)
+
+The [current contract](README.md#accepted-interfaces) covers ownership
+of the cursor, coalescing, serial callbacks and close. The
+[worker pool](0084-listener-scheduling.md), [wakeup rules](0090-listener-dependencies.md)
+and [failure diagnostics](0086-filtered-reports.md) are implementation choices.
 
 ## What should a slow screen see?
 

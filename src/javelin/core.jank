@@ -233,7 +233,7 @@
                          principal-eid
                          (= principal-eid (if (vector? principal)
                                             (get (:identity-index database) principal)
-                                            (when (contains? (:entities database) principal) principal))))
+                                            (when (some? (query/row database principal)) principal))))
             (auth-denied!))
           (let [prior (let [p @selection]
                         (when (and p (identical? (:source-id p) (store/source-id database))) p))]
@@ -290,8 +290,8 @@
   (cond
     (and (db? database) (ifn? predicate-or-options) (not (map? predicate-or-options)))
     (let [database (readable database)]
-      (when-not (and (map? (:entities database)) (map? (:ave database))
-                     (not-any? #(contains? database %) [:row-root :columns :scan :transactional-base :sparse-base]))
+      (when-not (and (or (map? (:entities database)) (:row-root database)) (map? (:ave database))
+                     (not-any? #(contains? database %) [:columns :scan :transactional-base :sparse-base]))
         (throw (ex-info "Filtering requires a local row snapshot" {:error :auth/unsupported})))
       (:view (auth-projection/selected database (policy/predicate-rows database predicate-or-options))))
     (and (store/conn? database) (map? predicate-or-options)

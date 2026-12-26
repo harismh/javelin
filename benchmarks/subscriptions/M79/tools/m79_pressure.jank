@@ -1,0 +1,55 @@
+(ns m79-pressure
+  "Actual broad query cache weight pressure from distinct alpha-renamed queries."
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m64-bench :as m64]
+            [m67-bench :as m67]
+            [m79-bench :as resources]))
+
+(defn form [i]
+  (let [e (symbol (str "?entity" i)) v (symbol (str "?value" i))]
+    [:find e v :where [e :post/value v]]))
+(defn answer [model]
+  (into #{} (keep (fn [[e a]] (when (contains? a :post/value) [e (:post/value a)]))) model))
+
+(defn active! [conn model n]
+  (let [before (answer model) revision (:revision (d/db conn))
+        [readers startup bytes]
+        (m64/allocated #(mapv (fn [i]
+                               (let [q (form i) op (d/subscribe q conn)]
+                                 {:op op :form q :reader i})) (range n)))]
+    (doseq [r readers] (base/check! before @(:op r) [:initial (:reader r)]))
+    (base/check! before (d/q (form 0) (d/db conn)) :fresh-initial)
+    (base/emit! {:stage :startup :readers n :startup-ns startup :allocated-bytes bytes
+                 :db-count (:count (d/db conn)) :entity-count (count (:entities (d/db conn)))})
+    (resources/cache! conn :active)
+    (m62/checkpoint! :memory :active :active-gc)
+    (let [plan (m67/prepare-write conn model [[:db/add 10000 :post/value 999999]])
+          commit (m67/commit! plan) wanted (answer (:after plan))]
+      (m67/check-write! plan commit 0 :visible)
+      (doseq [{:keys [op form reader]} readers]
+        (let [[report ns alloc] (m64/allocated #(d/refresh! op))]
+          (base/check! (m62/answer-report :union before wanted revision (:to commit)) report [:report reader])
+          (base/check! wanted @op [:answer reader])
+          (base/check! wanted (d/q form (d/db conn)) [:fresh reader])
+          (base/emit! {:stage :refresh :reader reader :refresh-ns ns :allocated-bytes alloc})))
+      (resources/cache! conn :final)
+      (m62/checkpoint! :memory :final :final-gc)
+      (doseq [r readers]
+        (d/close (:op r))
+        (base/check! true (d/closed? (:op r)) [:closed (:reader r)]))
+      (resources/cache! conn :closed)
+      (let [h (m62/history! conn :closed revision)]
+        (base/check! 0 (:bytes h) :released-history))
+      (m62/checkpoint! :memory :closed :closed-gc))))
+
+(defn -main [n readers]
+  (let [n (parse-long n) readers (parse-long readers) model (resources/model n)]
+    (d/with-conn [conn (d/create-conn nil resources/schema)]
+      (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+      (m62/checkpoint! :memory :loaded :loaded-gc)
+      (active! conn model readers)
+      (m62/checkpoint! :memory :released :released-gc)
+      (base/emit! {:stage :done :posts n :readers readers}))))

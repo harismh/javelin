@@ -6,11 +6,14 @@
 (defn create
   "Create a pool over an internal generation signal and its release function.
    The caller installs the pool in the store before starting it."
-  [signal-at release]
-  {:signal-at signal-at :initial-signal (atom (signal-at)) :release release
+  [signal-at summary-at release]
+  (let [signal (signal-at)
+        cursor (:cursor (summary-at nil))]
+  {:signal-at signal-at :summary-at summary-at :initial-cursor (atom cursor)
+   :initial-signal (atom signal) :release release
    :startup (promise)
-   :state (atom {:listeners {} :ready {} :head nil :tail nil :running {}
-                 :generation 0 :wake (promise) :started? false :closed? false})})
+   :state (atom {:listeners {} :watch {} :wild #{} :ready {} :head nil :tail nil :running {}
+                 :generation 0 :wake (promise) :started? false :closed? false})}))
 
 (defn closed? [pool] (:closed? @(:state pool)))
 
@@ -32,27 +35,46 @@
 
 (defn- wake [s] (assoc s :wake (promise)))
 
-(defn- dispatch! [pool]
+(defn- watch [s id attributes]
+  (if (nil? attributes) (update s :wild conj id)
+    (reduce (fn [s a] (update-in s [:watch a] (fnil conj #{}) id)) s attributes)))
+
+(defn- unwatch [s id attributes]
+  (if (nil? attributes) (update s :wild disj id)
+    (reduce (fn [s a]
+              (let [ids (disj (get-in s [:watch a] #{}) id)]
+                (if (seq ids) (assoc-in s [:watch a] ids) (update s :watch dissoc a))))
+            s attributes)))
+
+(defn- candidates [s changed]
+  (if (nil? changed) (keys (:listeners s))
+    (reduce (fn [ids a] (into ids (get-in s [:watch a] #{}))) (:wild s) changed)))
+
+(defn- dispatch! [pool changed]
   (let [state (:state pool)]
     (loop []
       (let [old @state]
         (when-not (:closed? old)
-          (let [next (-> (reduce enqueue old (keys (:listeners old)))
-                         (update :generation inc) wake)]
+          (let [next (reduce
+                       (fn [s id]
+                         (if (contains? (:running s) id)
+                           (assoc-in s [:running id] true)
+                           (enqueue s id)))
+                       old (candidates old changed))
+                next (-> next (update :generation inc) wake)]
             (if (compare-and-set! state old next)
               (deliver (:wake old) true)
               (recur))))))))
 
-(defn- dispatch-loop! [pool initial]
-  (loop [signal initial]
-    ;; Capture the next generation before dispatching. A commit during
-    ;; dispatch then wakes the next iteration rather than being lost.
+(defn- dispatch-loop! [pool initial cursor]
+  (loop [signal initial cursor cursor]
     (when (and signal (not (closed? pool)))
       @signal
       (when-not (closed? pool)
-        (let [next ((:signal-at pool))]
-          (dispatch! pool)
-          (recur next))))))
+        (let [next ((:signal-at pool))
+              {:keys [cursor attributes]} ((:summary-at pool) cursor)]
+          (dispatch! pool attributes)
+          (recur next cursor))))))
 
 (defn- claim! [pool]
   (let [state (:state pool)]
@@ -63,8 +85,8 @@
           (nil? (:head old)) [:wait (:wake old)]
           :else
           (let [id (:head old)
-                run (get-in old [:listeners id])
-                next (assoc-in (dequeue old id) [:running id] (:generation old))]
+                run (get-in old [:listeners id :run])
+                next (assoc-in (dequeue old id) [:running id] false)]
             (if (compare-and-set! state old next)
               [:run id run]
               (recur))))))))
@@ -73,10 +95,9 @@
   (let [state (:state pool)]
     (loop []
       (let [old @state
-            generation (get-in old [:running id])
+            dirty? (get-in old [:running id])
             next (update old :running dissoc id)
-            retry? (and (not (:closed? old)) (contains? (:listeners old) id)
-                        (not= generation (:generation old)))
+            retry? (and (not (:closed? old)) (contains? (:listeners old) id) dirty?)
             next (if retry? (wake (enqueue next id)) next)]
         (if (compare-and-set! state old next)
           (when retry? (deliver (:wake old) true))
@@ -101,7 +122,7 @@
       (let [old @state]
         (when-not (:closed? old)
           (if (compare-and-set! state old
-                (assoc old :closed? true :listeners {} :ready {} :head nil :tail nil :running {}))
+                (assoc old :closed? true :listeners {} :watch {} :wild #{} :ready {} :head nil :tail nil :running {}))
             (do (deliver (:wake old) true) ((:release pool)))
             (recur)))))))
 
@@ -117,9 +138,11 @@
           (:started? old) @(:startup pool)
           (compare-and-set! state old (assoc old :started? true))
           (try
-            (let [initial @(:initial-signal pool)]
+            (let [initial @(:initial-signal pool)
+                  cursor @(:initial-cursor pool)]
               (reset! (:initial-signal pool) nil)
-              (future (dispatch-loop! pool initial))
+              (reset! (:initial-cursor pool) nil)
+              (future (dispatch-loop! pool initial cursor))
               (dotimes [_ worker-count] (future (work-loop! pool)))
               (deliver (:startup pool) true)
               true)
@@ -138,7 +161,8 @@
     (loop []
       (let [old @state]
         (when (contains? (:listeners old) id)
-          (let [next (dequeue (update old :listeners dissoc id) id)
+          (let [attributes (get-in old [:listeners id :attributes])
+                next (unwatch (dequeue (update old :listeners dissoc id) id) id attributes)
                 last? (empty? (:listeners next))
                 next (if last? (assoc next :closed? true :ready {} :head nil :tail nil :running {}) next)]
             (if (compare-and-set! state old next)
@@ -150,12 +174,13 @@
 (defn enroll!
   "Register one non-overlapping task. Returns an idempotent cancellation
    function, or nil if this pool retired before registration."
-  [pool run]
+  [pool run attributes]
   (let [state (:state pool) id (gensym "listener")]
     (loop []
       (let [old @state]
         (when-not (:closed? old)
-          (let [next (-> old (assoc-in [:listeners id] run) (enqueue id) wake)]
+          (let [next (-> old (assoc-in [:listeners id] {:run run :attributes attributes})
+                         (watch id attributes) (enqueue id) wake)]
             (if (compare-and-set! state old next)
               (do (deliver (:wake old) true)
                   (fn [] (remove! pool id)))

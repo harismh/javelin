@@ -2,13 +2,15 @@
   "Bounded connection-local sharing of immutable subscription work.")
 
 (def ^:private capacity 32)
+(def ^:private max-weight 1048576)
+(def ^:private max-entry-weight 524288)
 
-(defn create [] (atom {:readers 0 :entries [] :flights [] :revision nil :closed? false}))
+(defn create [] (atom {:readers 0 :entries [] :flights [] :weight 0 :revision nil :closed? false}))
 
 (defn close! [cache]
   (loop []
     (let [old @cache
-          next {:readers 0 :entries [] :flights [] :revision nil :closed? true}]
+          next {:readers 0 :entries [] :flights [] :weight 0 :revision nil :closed? true}]
       (if (compare-and-set! cache old next)
         (doseq [flight (:flights old)] (deliver (:signal flight) true))
         (recur)))))
@@ -24,7 +26,7 @@
           (let [old @cache
                 n (max 0 (dec (:readers old)))
                 next (if (pos? n) (assoc old :readers n)
-                       (assoc old :readers 0 :entries [] :flights [] :revision nil))]
+                       (assoc old :readers 0 :entries [] :flights [] :weight 0 :revision nil))]
             (if (compare-and-set! cache old next)
               (when (zero? n)
                 (doseq [flight (:flights old)] (deliver (:signal flight) true)))
@@ -92,16 +94,37 @@
                 (when (and (= key (:key entry)) (identical? view (:view entry)))
                   (:value entry))) (:entries s))))))
 
+(defn- weight [view value]
+  ;; Charge the pinned snapshot and retained indexes in logical slots. Shared
+  ;; persistent structure is charged conservatively to each cache entry.
+  (let [m (:maintenance value) p (:projection value)
+        result (:result value)
+        result-size (cond
+                      (string? result) (* 2 (count result))
+                      (or (vector? result) (set? result) (map? result)) (count result)
+                      :else 1)]
+    (+ 32 result-size (* 4 (or (:count view) 0))
+       (* 4 (count (:support m))) (* 2 (count (:by-root m)))
+       (* 2 (count (:by-root p))) (count (:entries value)))))
+
 (defn remember! [cache revision view key value]
   (when key
-    (swap! cache
-      (fn [s]
-        (let [prior (:revision s)]
-          (if (or (:closed? s) (zero? (:readers s)) (and prior (> prior revision))) s
-            (let [entries (if (= prior revision) (:entries s) [])
-                  present? (some #(and (= key (:key %)) (identical? view (:view %))) entries)]
-              (if present? s
-                (let [entries (if (>= (count entries) capacity) (into [] (rest entries)) entries)]
-                  (assoc s :revision revision
-                           :entries (conj entries {:key key :view view :value value}))))))))))
+    (let [w (weight view value)]
+      (when (<= w max-entry-weight)
+        (swap! cache
+          (fn [s]
+            (let [prior (:revision s)]
+              (if (or (:closed? s) (zero? (:readers s)) (and prior (> prior revision))) s
+                (let [entries (if (= prior revision) (:entries s) [])
+                      total (if (= prior revision) (:weight s 0) 0)
+                      present? (some #(and (= key (:key %)) (identical? view (:view %))) entries)]
+                  (if present? s
+                    (loop [entries entries total total]
+                      (if (and (seq entries) (or (>= (count entries) capacity) (> (+ total w) max-weight)))
+                        (recur (into [] (rest entries)) (- total (:weight (first entries))))
+                        (assoc s :revision revision :weight (+ total w)
+                                 :entries (conj entries {:key key :view view :value value :weight w})))))))))))))
   value)
+
+(defn resource-status [cache]
+  (select-keys @cache [:readers :weight :revision :closed?]))

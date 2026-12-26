@@ -1,0 +1,38 @@
+(ns m76-support
+  "Independent multiplicity check for the high-degree projected product."
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.query.maintenance :as maintenance]
+            [maintenance-bench :as base]
+            [m67-bench :as m67]
+            [m76-bench :as star]))
+
+(def form '[:find ?root :where [?root :post/tag ?x] [?root :r/y ?y]])
+(defn support [model]
+  (into {} (keep (fn [[e a]]
+                   (let [n (* (count (:post/tag a)) (count (:r/y a)))]
+                     (when (pos? n) [[e] n])))) model))
+
+(defn -main [n]
+  (let [n (parse-long n) model (star/model n)]
+    (d/with-conn [conn (d/create-conn nil star/schema)]
+      (d/transact! conn (base/initial-tx model))
+      (let [db (d/db conn) prior (maintenance/prepare db form [])]
+        (base/check! (support model) (:support prior) :initial-support)
+        (base/emit! {:stage :support :phase :initial :builder (:builder prior) :support (:support prior)})
+        (loop [i 0 model model db db prior prior]
+          (when (< i 4)
+            (let [[phase tx] (star/step model n i)
+                  plan (m67/prepare-write conn model tx)
+                  commit (m67/commit! plan)
+                  next-db (d/db conn)
+                  next (maintenance/advance-summary-with-deltas prior next-db (store/change-summary db next-db))
+                  want (support (:after plan))]
+              (m67/check-write! plan commit i phase)
+              (base/check! want (:support next) [:support phase])
+              (base/check! (set (keys want)) (:result next) [:answer phase])
+              (base/check! (support model) (:support prior) [:old-support phase])
+              (base/emit! {:stage :support :phase phase :support want :mode (:mode next)
+                           :reason (:reason next) :builder (:builder next) :factorized? (get-in next [:work :factorized?])})
+              (recur (inc i) (:after plan) next-db next))))))
+    (base/emit! {:stage :done :degree n})))

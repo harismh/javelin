@@ -1,6 +1,11 @@
 # ADR-0060 · Filter snapshots and live connections
 
-**[M48](../../ROADMAP.md#m48-filtered-databases)** · [Decision records](README.md)
+**Accepted interface · [M48](../../ROADMAP.md#m48-filtered-databases)** · [Decision records](README.md)
+
+The [current contract](README.md#accepted-interfaces) covers a fixed
+predicate snapshot and a live principal bound to a local connection.
+[M78](0091-paged-subscriptions.md) extends row access to paged snapshots.
+The measurements below describe the original implementation.
 
 ## Which facts can a report use?
 
@@ -140,7 +145,8 @@ and policy definitions in trusted code. A predicate on a raw snapshot
 can inspect all its input, and a caller can retain any data already
 returned. Revocation applies to subsequent reads.
 
-The supported sources are ordinary local databases with in-memory row
-indexes. Authorizing imported columns, remote sessions and writes
+The supported sources are local databases with in-memory indexes
+over ordinary or [paged rows](0091-paged-subscriptions.md).
+Authorizing imported columns, remote sessions and writes
 requires separate work. A live read uses one source. A prepared query
 cannot switch to a different reader or to a raw snapshot.

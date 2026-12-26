@@ -1,0 +1,87 @@
+(ns m77-bench
+  "Listener wakeup routing with unrelated writes and exact visible barriers."
+  (:include "unistd.h" "gc/gc.h")
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m66-bench :as m66]
+            [m67-bench :as m67]))
+
+(def schema (assoc m66/scope-schema :post/noise {:db/valueType :db.type/long}))
+(defn model [] (assoc-in (m66/scope-model 64) [10000 :post/noise] 0))
+(defn answer [filtered? model]
+  (if filtered? (m66/scope-reference model 1)
+    (into #{} (keep (fn [[e a]] (when-let [v (:post/value a)] [e v]))) model)))
+
+(defn start! [conn filtered? want ids]
+  (mapv (fn [i]
+          (let [handle (if filtered? (d/filter conn {:principal [:user/id "a"]}) conn)
+                op (d/subscribe m66/scope-form handle) events (atom [])]
+            (base/check! want @op [:initial i])
+            (base/check! true (identical? op (d/listen! op #(m67/capture! events %))) [:register i])
+            {:reader i :op op :handle handle :events events})) ids))
+
+(defn transact-model! [conn model tx step phase]
+  (let [plan (m67/prepare-write conn model tx) commit (m67/commit! plan)]
+    (m67/check-write! plan commit step phase)
+    [(:after plan) commit]))
+
+(defn barrier! [conn filtered? readers model tx step phase expected-from]
+  (let [before (answer filtered? model)
+        [after commit] (transact-model! conn model tx step phase)
+        wanted (answer filtered? after)
+        _ (m67/await! #(every? (fn [r] (seq @(:events r))) readers) [:barrier phase])
+        latencies (mapv (fn [{:keys [reader op events handle]}]
+                          (let [event (first @events) report (:report event)
+                                from (:from report)
+                                expected (if filtered?
+                                           {:from expected-from :to (inc expected-from) :changed? true :result wanted}
+                                           (m62/answer-report :union before wanted from (:to commit)))]
+                            (base/check! true (if filtered? (= expected-from from) (<= expected-from from (dec (:to commit)))) [:from reader])
+                            (base/check! 1 (count @events) [:count reader])
+                            (base/check! expected report [:report reader])
+                            (base/check! wanted @op [:answer reader])
+                            (base/check! wanted (d/q m66/scope-form (if filtered? handle (d/db conn))) [:fresh reader])
+                            (reset! events [])
+                            (- (:at event) (:start commit)))) readers)]
+    (base/emit! {:stage :barrier :phase phase :step step :callbacks (count latencies)
+                 :first-ns (apply min latencies) :last-ns (apply max latencies)
+                 :write-ns (- (:finish commit) (:start commit))})
+    after))
+
+(defn -main [shape n steps]
+  (let [filtered? (= shape "filtered") n (parse-long n) steps (parse-long steps) initial (model)]
+    (d/with-conn [conn (d/create-conn nil schema)]
+      (d/transact! conn (base/initial-tx initial))
+      (let [revision (:revision (d/db conn)) t0 (base/nanos)
+            readers (start! conn filtered? (answer filtered? initial) (range n))
+            startup (- (base/nanos) t0)
+            _ (cpp/usleep 30000)
+            gc0 (long (cpp/GC_get_total_bytes)) start (base/nanos)
+            after-noise (loop [i 0 model initial]
+                          (if (= i steps) model
+                            (let [[next _] (transact-model! conn model [[:db/add 10000 :post/noise (inc i)]] i :noise)]
+                              (cpp/usleep 2000) (recur (inc i) next))))
+            _ (cpp/usleep 30000)
+            elapsed (- (base/nanos) start)
+            before-alloc (- (long (cpp/GC_get_total_bytes)) gc0)
+            rev-now (:revision (d/db conn))
+            advances (count (filter #(> (:revision (sub/status (:op %))) (if filtered? 0 revision)) readers))]
+        (doseq [r readers]
+          (base/check! 0 (count @(:events r)) [:noise-silent (:reader r)])
+          (base/check! (answer filtered? initial) @(:op r) [:noise-answer (:reader r)]))
+        (base/emit! {:stage :noise :writes steps :readers n :advanced-readers advances
+                     :elapsed-ns elapsed :allocated-bytes before-alloc :revision rev-now})
+        (let [visible (barrier! conn filtered? readers after-noise [[:db/add 10000 :post/value 99999]] steps :visible (if filtered? 0 revision))]
+          (when filtered?
+            (barrier! conn true readers visible [[:db/add 1 :user/group 2]] (inc steps) :policy 1)))
+        (doseq [r readers]
+          (base/check! 0 (count @(:events r)) [:no-extra (:reader r)])
+          (d/close (:op r))
+          (base/check! true (d/closed? (:op r)) [:closed (:reader r)])
+          (when filtered? (d/close (:handle r))))
+        (let [history (m62/history! conn :closed (dec (:revision (d/db conn))))]
+          (base/check! 0 (:bytes history) :released-history))
+        (base/emit! {:stage :done :shape (keyword shape) :readers n :steps steps
+                     :startup-ns startup :initial-revision revision :final-revision (:revision (d/db conn))})))))

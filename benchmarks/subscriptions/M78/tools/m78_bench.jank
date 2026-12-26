@@ -1,0 +1,34 @@
+(ns m78-bench
+  "Durable memory and paged snapshot subscriptions including authorized views."
+  (:require [javelin.core :as d]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m66-bench :as m66]
+            [m73-bench :as bench]))
+
+(defn ordinary [model]
+  (into #{} (keep (fn [[e a]] (when (contains? a :post/value) [e (:post/value a)]))) model))
+
+(defn -main [shape mode n warmup cycles protocol path]
+  (let [kind (keyword shape) n (parse-long n) warmup (parse-long warmup) cycles (parse-long cycles)
+        mode (keyword mode) protocol (keyword protocol)
+        filtered? (contains? #{:memory-filtered :disk-filtered} kind)
+        storage (if (contains? #{:disk-plain :disk-filtered} kind) :disk :memory)
+        model (m66/scope-model n) expected (if filtered? (partial bench/scope-answer :relation) ordinary)
+        t0 (base/nanos)]
+    (d/with-conn [conn (d/create-conn path m66/scope-schema {:snapshot-storage storage})]
+      (doseq [tx (partition-all 512 (base/initial-tx model))] (d/transact! conn (vec tx)))
+      (let [original (d/db conn) initial (:revision original)
+            want (ordinary model)
+            _ (base/check! want (d/q m66/scope-form original) :snapshot-before)
+            _ (when (= storage :disk) (d/evict-rows! original))
+            [handle bind-ns] (if filtered? (base/timed #(d/filter conn {:principal [:user/id "a"]})) [conn 0])]
+        (m62/checkpoint! protocol :loaded :loaded-gc)
+        (base/emit! {:stage :bind :bind-ns bind-ns})
+        (bench/active! {:conn conn :handle handle :kind kind :mode mode :n n :warmup warmup :cycles cycles :protocol protocol
+                        :filtered? filtered? :phase-count 9 :form m66/scope-form :inputs [] :expected expected :step-fn bench/scope-step} model)
+        (base/check! want (d/q m66/scope-form original) :old-snapshot)
+        (m62/checkpoint! protocol :released :released-gc)
+        (base/emit! {:stage :done :kind kind :posts n :warmup warmup :cycles cycles :mode mode :protocol protocol
+                     :steps (* 9 (+ warmup cycles)) :filtered? filtered? :storage storage :initial-revision initial
+                     :final-revision (:revision (d/db conn)) :elapsed-ns (- (base/nanos) t0)})))))

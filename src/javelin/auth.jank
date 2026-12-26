@@ -2,6 +2,7 @@
   "Trusted application authorization for local in-memory row stores."
   (:require [javelin.auth.projection :as projection]
             [javelin.store :as store]
+            [javelin.query :as query]
             [javelin.filter.cache :as policy-cache]))
 
 (def ^:private protected-marker (atom nil))
@@ -25,7 +26,8 @@
   [protected principal resolver]
   (when-not (and (identical? protected-marker (::marker (meta protected)))
                  (some? principal) (ifn? resolver)) (deny!))
-  (let [state (atom {:protected protected :principal principal :resolver resolver})]
+  (let [release (store/track-summaries! (:conn protected))
+        state (atom {:protected protected :principal principal :resolver resolver :summary-release release})]
     (with-meta {::id (atom nil)} {::marker handle-marker ::access (fn [] state)})))
 
 (defn unbind!
@@ -42,7 +44,8 @@
                 (let [pending @hooks]
                   (reset! hooks {})
                   (doseq [close (vals pending)] (close))))
-              (when-let [cache (:policy-cache before)] (policy-cache/release! cache)))
+              (when-let [cache (:policy-cache before)] (policy-cache/release! cache))
+              (when-let [release (:summary-release before)] (release)))
             (recur))))))
   nil)
 
@@ -66,15 +69,20 @@
   (let [protected (protect conn)
         identity (if (vector? principal) (vec principal) principal)
         db (store/db conn)
-        _ (when-not (and (map? (:entities db)) (map? (:ave db))
-                         (not-any? #(contains? db %) [:row-root :columns :scan :transactional-base :sparse-base]))
+        _ (when-not (and (or (map? (:entities db)) (:row-root db)) (map? (:ave db))
+                         (not-any? #(contains? db %) [:columns :scan :transactional-base :sparse-base]))
             (deny!))
         eid (if (vector? principal) (get (:identity-index db) principal)
-              (when (contains? (:entities db) principal) principal))
+              (when (some? (query/row db principal)) principal))
         state (atom {:protected protected :principal principal :identity identity
                      :policy? true :principal-eid eid :selection (atom nil)
                      :policy-cache (store/policy-cache conn) :close-hooks (atom {})})]
-    (policy-cache/acquire! (store/policy-cache conn))
+    (let [release (store/track-summaries! conn)]
+      (try
+        (policy-cache/acquire! (store/policy-cache conn))
+        (swap! state assoc :summary-release release)
+        (catch cpp/jank.runtime.object_ref e (release) (throw e))
+        (catch :default e (release) (throw e))))
     (with-meta {::id (atom nil)} {::marker handle-marker ::access (fn [] state)})))
 
 (defn ^:no-doc policy-connection

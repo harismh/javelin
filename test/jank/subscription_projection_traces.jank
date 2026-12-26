@@ -120,6 +120,7 @@
 ;; transaction that rolls back can have the same number as a later commit.
 (d/with-conn [c (d/create-conn nil schema)]
   (d/with-conn [peer (d/create-conn nil schema)]
+    (store/track-summaries! c)
     (let [initial (d/db c)
           tx [[:db/add 1 :agency/name "First"]]
           simulated (d/db-with initial tx)

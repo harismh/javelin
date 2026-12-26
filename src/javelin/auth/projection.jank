@@ -1,6 +1,8 @@
 (ns javelin.auth.projection
-  "Trusted application authorization for local, in-memory row snapshots."
+  "Trusted application authorization for local row snapshots."
   (:require [javelin.index :as index]
+            [javelin.query :as query]
+            [javelin.generation :as generation]
             [javelin.detached-view :as detached]
             [javelin.search.snapshot :as search]
             [javelin.store :as store]
@@ -23,8 +25,8 @@
       (contains? g :revision) (assoc :revision revision))))
 
 (defn supported! [db g]
-  (when-not (and (map? (:entities db)) (map? (:ave db)) (index/vae-current? db)
-                 (not-any? #(contains? db %) [:row-root :columns :scan :transactional-base :sparse-base]))
+  (when-not (and (or (map? (:entities db)) (:row-root db)) (map? (:ave db)) (index/vae-current? db)
+                 (not-any? #(contains? db %) [:columns :scan :transactional-base :sparse-base]))
     (throw (ex-info "Unsupported authorization source" {:error :auth/unsupported})))
   (when-not (:all? g)
     (when-not (every? #(contains? (:schema db) %) (:attributes g)) (deny!))
@@ -39,20 +41,20 @@
       (when-not (and (contains? (:schema db) attr) (not (get-in db [:schema attr :db/noindex])))
         (throw (ex-info "Authorization scope requires an indexed attribute" {:error :auth/unsupported}))))))
 
-(defn- visible? [entities scope eid]
-  (let [row (get entities eid)]
+(defn- visible? [db scope eid]
+  (let [row (query/row db eid)]
     (and row (or (nil? scope)
                  (some #(contains? (:values scope) %) (get row (:attribute scope)))))))
 
 (defn- visible-ids [db scope]
   (if-not scope
-    (set (keys (:entities db)))
+    (into #{} (if (:entities db) (keys (:entities db)) (generation/row-ids (:row-root db))))
     (reduce (fn [ids value] (into ids (get-in db [:ave (:attribute scope) value] #{})))
             #{} (:values scope))))
 
 (defn- project-row [db attrs scope visible eid]
   (when (contains? visible eid)
-    (let [row (get-in db [:entities eid])
+    (let [row (query/row db eid)
           out (reduce-kv
                 (fn [out a values]
                   (if (contains? attrs a)
@@ -111,7 +113,8 @@
 (defn- advance [db g old ids]
   (let [{:keys [attributes scope]} g
         before (:visible old)
-        visible (reduce (fn [s e] (if (visible? (:entities db) scope e) (conj s e) (disj s e))) before ids)
+        visible (reduce (fn [s e] (if (visible? db scope e)
+                                  (conj s e) (disj s e))) before ids)
         moved (filter #(not= (contains? before %) (contains? visible %)) ids)
         ;; Visibility changes also affect incoming references from unchanged rows.
         affected (reduce (fn [out target]
@@ -146,6 +149,9 @@
     {:source-id (store/source-id db) :source-revision (:revision db) :source-schema (:schema db) :visible visible
      :view view :mode :incremental :reprojected (count affected)}))
 
+(defn- weight [entry]
+  (+ 32 (* 4 (or (get-in entry [:view :count]) 0)) (* 2 (count (:visible entry)))))
+
 (defn project
   "Materialize a validated grant over a trusted local snapshot."
   [cache db g]
@@ -159,11 +165,17 @@
                   (and current same-schema? (= (:source-revision current) (:revision db))) current
                   (some? ids) (advance db g current ids)
                   :else (initial db g))]
-      (when-not (identical? current entry)
-        (swap! cache (fn [entries]
-                       (let [entries (if (and (not (contains? entries g)) (>= (count entries) 32))
-                                       (dissoc entries (first (keys entries))) entries)]
-                         (assoc entries g entry)))))
+      (when (and (not (identical? current entry))
+                 (<= (weight entry) 524288))
+        (swap! cache
+          (fn [entries]
+            (let [entries (dissoc entries g)]
+              (loop [entries entries]
+                (if (and (seq entries)
+                         (or (>= (count entries) 32)
+                             (> (+ (weight entry) (reduce + 0 (map weight (vals entries)))) 1048576)))
+                  (recur (dissoc entries (first (keys entries))))
+                  (assoc entries g entry)))))))
       (:view entry))))
 
 (defn status [cache g]

@@ -4,6 +4,10 @@
 
 ## What did a reader miss?
 
+The [M79 resource policy](0092-subscription-resources.md) makes the
+summary window demand-driven. A commit without an active consumer
+creates a gap. The coverage checks below still apply.
+
 Jo opens a sales report. One transaction changes an order total and
 another moves an order to a different branch. Jo runs the report again.
 Both changes matter, even if the two requests shared a native commit.

@@ -2,8 +2,10 @@
   "Bounded, connection-local reuse of detached policy selections.")
 
 (def ^:private capacity 32)
+(def ^:private max-weight 1048576)
+(def ^:private max-entry-weight 524288)
 
-(defn create [] (atom {:handles 0 :entries {} :order [] :flights {} :revision nil :closed? false}))
+(defn create [] (atom {:handles 0 :entries {} :order [] :weights {} :weight 0 :flights {} :revision nil :closed? false}))
 
 (defn acquire! [cache]
   (swap! cache (fn [state]
@@ -15,7 +17,7 @@
 (defn close! [cache]
   (loop []
     (let [old @cache
-          next (assoc old :handles 0 :entries {} :order [] :flights {} :revision nil :closed? true)]
+          next (assoc old :handles 0 :entries {} :order [] :weights {} :weight 0 :flights {} :revision nil :closed? true)]
       (if (compare-and-set! cache old next)
         (doseq [signal (vals (:flights old))] (deliver signal nil))
         (recur)))))
@@ -26,7 +28,7 @@
           n (max 0 (dec (:handles old)))]
       (if (pos? n)
         (when-not (compare-and-set! cache old (assoc old :handles n)) (recur))
-        (let [next (assoc old :handles 0 :entries {} :order [] :flights {} :revision nil)]
+        (let [next (assoc old :handles 0 :entries {} :order [] :weights {} :weight 0 :flights {} :revision nil)]
           (if (compare-and-set! cache old next)
             (doseq [signal (vals (:flights old))] (deliver signal nil))
             (recur)))))))
@@ -34,23 +36,40 @@
 (defn lookup [cache key]
   (when key (get-in @cache [:entries key])))
 
+(defn- weight [entry]
+  ;; Count retained maps and projected facts without walking authorization
+  ;; rows on admission. This is an estimate of logical slots, not bytes.
+  (+ 32 (* 4 (or (get-in entry [:view :count]) 0))
+     (* 2 (count (get-in entry [:grants :raw])))
+     (* 2 (count (:visible entry)))))
+
 (defn remember! [cache key entry & [signal]]
   (when key
-    (swap! cache
-      (fn [{:keys [handles entries order revision closed?] :as state}]
-        (let [incoming (first key)]
-          (if (or closed? (zero? handles) (and revision (< incoming revision))
-                  (and signal (not (identical? signal (get-in state [:flights key]))))) state
-            (let [new-revision? (or (nil? revision) (> incoming revision))
-                  entries (if new-revision? {} entries)
-                  order (if new-revision? [] order)
-                  full? (>= (count order) capacity)
-                  entries (if full? (dissoc entries (first order)) entries)
-                  order (if full? (into [] (rest order)) order)]
-              (if (contains? entries key) state
-                (assoc state :revision incoming :entries (assoc entries key entry)
-                             :order (conj order key)))))))))
+    (let [w (weight entry)]
+      (when (<= w max-entry-weight)
+        (swap! cache
+          (fn [{:keys [handles entries order revision closed?] :as state}]
+            (let [incoming (first key)]
+              (if (or closed? (zero? handles) (and revision (< incoming revision))
+                      (and signal (not (identical? signal (get-in state [:flights key]))))) state
+                (let [new-revision? (or (nil? revision) (> incoming revision))
+                      entries (if new-revision? {} entries)
+                      order (if new-revision? [] order)
+                      weights (if new-revision? {} (:weights state))
+                      total (if new-revision? 0 (:weight state 0))]
+                  (if (contains? entries key) state
+                    (loop [entries entries order order weights weights total total]
+                      (if (and (seq order) (or (>= (count order) capacity) (> (+ total w) max-weight)))
+                        (let [old (first order)]
+                          (recur (dissoc entries old) (into [] (rest order))
+                                 (dissoc weights old) (- total (get weights old 0))))
+                        (assoc state :revision incoming :entries (assoc entries key entry)
+                                     :order (conj order key) :weights (assoc weights key w)
+                                     :weight (+ total w)))))))))))))
   entry)
+
+(defn resource-status [cache]
+  (select-keys @cache [:handles :weight :revision :closed?]))
 
 (defn- retire-flight! [cache key signal]
   (loop []

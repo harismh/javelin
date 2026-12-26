@@ -4,8 +4,26 @@
 
 On December 14, 2026, we accepted ADRs 0001–0012 as the record of the
 design implemented in [`cc4dae7a`](https://github.com/harismh/javelin/commit/cc4dae7af7dcf1ccd838836b1e77888cf294e473).
-ADRs 0013–0023 are proposals. Each describes an experiment, the guarantees
-it must preserve and the evidence needed to decide whether to adopt it.
+The tables distinguish accepted decisions from proposals and measured
+experiments. A public interface can have several experimental execution
+strategies. The implementation limits and results belong to each study.
+
+## Accepted interfaces
+
+The M73–M79 review on December 26, 2026 records the public contracts in
+0060, 0075 and 0080 individually. The limits on cache size, query shapes
+and scheduling remain subject to measurement.
+
+| Interface | Contract | Implementation studies |
+| --- | --- | --- |
+| [Immutable reads](../../README.md#immutable-snapshots-and-mutable-execution) | One revision for rows, search and columns | [Paged revisions](0014-revision-bound-storage.md), [index consistency](0016-transactional-indexes.md) |
+| [Filtered reads](../../examples/jank/README.md#authorized-reads) | Resolve a live principal at each read, or filter one fixed snapshot | [Filtered databases](0060-filtered-databases.md), [visible transitions](0083-detached-view-transitions.md) |
+| [Subscribed queries](../../examples/jank/README.md#query-subscriptions) | A reader owns its cursor and can skip revisions | [Manual refresh](0075-pull-based-subscriptions.md), [answer sharing](0079-shared-subscriptions.md) |
+| [Listeners](../../examples/jank/README.md#listening-for-changes) | One callback at a time per reader, with coalesced changes | [Delivery](0080-subscription-delivery.md), [worker sharing](0084-listener-scheduling.md) |
+
+The [provenance compiler](0065-factorized-provenance.md) and
+[comparison of proofs](0072-differential-provenance.md) remain internal.
+The database does not retain permanent history by default.
 
 ## Current design
 
@@ -25,9 +43,9 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | [0012](0012-loopback-service.md) | Session-scoped remote handles | Handles expire with the session. Traffic stays local. |
 | [0071](0071-history-policy.md) | Keep durable history optional | Readers can retain immutable values and request provenance. Applications decide which events to preserve. |
 
-## Proposed changes
+## Milestones and experiments
 
-| Milestone | Proposed decision | Builds on |
+| Milestone | Decision record | Builds on |
 | --- | --- | --- |
 | M0 | [0013 · Isolate read contention and write latency](0013-measuring-contention.md) | 0003, 0006, 0007, 0009 |
 | M1 | [0014 · Retain disk-backed revisions and share column blocks](0014-revision-bound-storage.md) | 0002–0006, 0010 |
@@ -77,7 +95,7 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M45 | [0057 · Split a reduction within one read transaction](0057-parallel-scans.md) | 0005, 0055, 0056 |
 | M46 | [0058 · Check reader and writer progress at the same time](0058-mixed-workloads.md) | 0005, 0020, 0056, 0057 |
 | M47 | [0059 · Authorize reads before query execution](0059-authorized-reads.md) | 0003, 0010–0012, 0016, 0019 |
-| M48 | [0060 · Filter snapshots and live connections](0060-filtered-databases.md) | 0003, 0006, 0010, 0011, 0059 |
+| M48 | [0060 · Filter snapshots and live connections](0060-filtered-databases.md) · Accepted interface | 0003, 0006, 0010, 0011, 0059 |
 | M49 | [0061 · Share the work of filtering a database](0061-policy-reuse.md) | 0003, 0006, 0059, 0060 |
 | M50 | [0062 · Check compiled queries across revisions](0062-compiler-test-feedback.md) | 0003, 0029, 0040 |
 | M51 | [0063 · Refresh readers across several committed revisions](0063-committed-changes.md) | 0006, 0007, 0060, 0061 |
@@ -91,17 +109,24 @@ it must preserve and the evidence needed to decide whether to adopt it.
 | M59 | [0072 · Explain how a query result changed](0072-differential-provenance.md) | 0063, 0065, 0068–0071 |
 | M60 | [0073 · Reuse unchanged proofs across snapshots](0073-reuse-unchanged-proofs.md) | 0063, 0069, 0071, 0072 |
 | M61 | [0074 · Limit memory use during packed comparisons](0074-packed-proof-memory.md) | 0065, 0072, 0073 |
-| M62 | [0075 · Refresh a subscribed query on demand](0075-pull-based-subscriptions.md) | 0063, 0064, 0071, 0074 |
+| M62 | [0075 · Refresh a subscribed query on demand](0075-pull-based-subscriptions.md) · Accepted interface | 0063, 0064, 0071, 0074 |
 | M63 | [0076 · Update nested pull results across revisions](0076-incremental-pull-projections.md) | 0003, 0063, 0064, 0075 |
 | M64 | [0077 · Rebuild subscription state in one pass](0077-subscription-rebuilds.md) | 0064, 0065, 0070, 0075, 0076 |
 | M65 | [0078 · Use indexed joins for subscription rebuilds](0078-subscription-probes.md) | 0064, 0075, 0076, 0077 |
 | M66 | [0079 · Share immutable subscription results](0079-shared-subscriptions.md) | 0060, 0061, 0075, 0076, 0078 |
-| M67 | [0080 · Deliver changed subscription results](0080-subscription-delivery.md) | 0060, 0063, 0075, 0079 |
+| M67 | [0080 · Deliver changed subscription results](0080-subscription-delivery.md) · Accepted interface | 0060, 0063, 0075, 0079 |
 | M68 | [0081 · Share policy projections during delivery](0081-shared-policy-projections.md) | 0061, 0063, 0079, 0080 |
 | M69 | [0082 · Reuse unchanged children in a nested pull](0082-nested-pull-sharing.md) | 0063, 0076, 0079 |
 | M70 | [0083 · Maintain pulls on authorized views](0083-detached-view-transitions.md) | 0060, 0061, 0076, 0081, 0082 |
 | M71 | [0084 · Share delivery workers across listeners](0084-listener-scheduling.md) | 0079, 0080, 0081 |
 | M72 | [0085 · Update ordered child lists](0085-ordered-pull-membership.md) | 0076, 0082, 0083 |
+| M73 | [0086 · Maintain filtered reports](0086-filtered-reports.md) | 0064, 0079, 0080, 0083 |
+| M74 | [0087 · Follow incoming references](0087-dependency-routes.md) | 0064, 0076, 0082 |
+| M75 | [0088 · Maintain aggregate subscriptions](0088-subscription-aggregates.md) | 0069, 0070, 0086 |
+| M76 | [0089 · Bound incremental work](0089-maintenance-budget.md) | 0065, 0078, 0088 |
+| M77 | [0090 · Route listener wakeups](0090-listener-dependencies.md) | 0063, 0080, 0084 |
+| M78 | [0091 · Follow paged rows](0091-paged-subscriptions.md) | 0014, 0060, 0086, 0087 |
+| M79 | [0092 · Bound shared state](0092-subscription-resources.md) | 0063, 0079, 0090 |
 
 ## Reviewing a proposal
 

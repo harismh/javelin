@@ -1,0 +1,84 @@
+(ns m79-bench
+  "Summary retention, cache pressure and writer cost with lagged readers."
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [maintenance-bench :as base]
+            [m62-bench :as m62]
+            [m64-bench :as m64]
+            [m67-bench :as m67]))
+
+(def schema {:post/group {:db/valueType :db.type/long}
+             :post/value {:db/valueType :db.type/long}
+             :user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :user/group {:db/valueType :db.type/long}})
+(def scoped-schema
+  (assoc schema :db/policies
+         '{:value {:read [?p :post/value ?v] :in [$ ?u] :where [[?u :user/group ?g] [?p :post/group ?g]]}}))
+(def scoped-form '[:find ?e ?v :where [?e :post/value ?v]])
+(def form '[:find ?e ?v :in $ ?g :where [?e :post/group ?g] [?e :post/value ?v]])
+(defn model [n]
+  (into (into {} (map (fn [g] [(inc g) {:user/id (str "p" g) :user/group g}])) (range 32))
+        (map (fn [i] [(+ 10000 i) {:post/group (mod i 32) :post/value i}])) (range n)))
+(defn answer [model group]
+  (into #{} (keep (fn [[e a]] (when (= group (:post/group a)) [e (:post/value a)]))) model))
+
+(defn cache! [conn phase]
+  (let [s @(store/subscription-cache conn) policy @(store/policy-cache conn)]
+    (base/emit! {:stage :cache :phase phase :entries (count (:entries s)) :readers (:readers s)
+                 :flights (count (:flights s)) :logical-weight (:weight s)
+                 :policy-entries (count (:entries policy)) :policy-handles (:handles policy) :policy-weight (:weight policy)})))
+
+(defn active! [conn filtered? n initial readers steps protocol]
+  (let [begin (:revision (d/db conn))
+        t0 (base/nanos)
+        ops (mapv (fn [g]
+                    (let [handle (if filtered? (d/filter conn {:principal [:user/id (str "p" g)]}) conn)
+                          [op ns bytes] (m64/allocated #(if filtered? (d/subscribe scoped-form handle) (d/subscribe form conn g)))]
+                      (base/check! (answer initial g) @op [:initial g])
+                      {:op op :handle handle :group g :prior @op :startup-ns ns :allocated-bytes bytes}))
+                  (range readers))]
+    (base/emit! {:stage :startup :readers readers :wall-ns (- (base/nanos) t0)
+                 :setup-ns (reduce + 0 (map :startup-ns ops)) :allocated-bytes (reduce + 0 (map :allocated-bytes ops))})
+    (cache! conn :active)
+    (m62/checkpoint! protocol :active :active-gc)
+    (let [model (loop [i 0 model initial]
+                  (if (= i steps) model
+                    (let [tx (mapv (fn [j] [:db/add (+ 10000 j) :post/value (+ 1000000 (* i 10000) j)]) (range (min n 512)))
+                          plan (m67/prepare-write conn model tx)
+                          commit (m67/commit! plan)]
+                      (m67/check-write! plan commit i :dense)
+                      (m62/history! conn :lagged begin)
+                      (recur (inc i) (:after plan)))))
+          revision (:revision (d/db conn))]
+      (doseq [{:keys [op handle group prior]} ops]
+        (let [want (answer model group)
+              [report ns bytes] (m64/allocated #(d/refresh! op))]
+          (base/check! (answer initial group) prior [:retained group])
+          (base/check! (if filtered? {:from 0 :to 1 :changed? true :result want}
+                         (m62/answer-report :union prior want begin revision)) report [:report group])
+          (base/check! want @op [:answer group])
+          (base/check! want (if filtered? (d/q scoped-form handle) (d/q form (d/db conn) group)) [:fresh group])
+          (base/emit! {:stage :refresh :reader group :refresh-ns ns :allocated-bytes bytes :from begin :to revision})))
+      (cache! conn :final)
+      (m62/checkpoint! protocol :final :final-gc)
+      (doseq [r ops]
+        (d/close (:op r))
+        (base/check! true (d/closed? (:op r)) [:closed (:group r)])
+        (base/check! nil @(:op r) [:cleared (:group r)])
+        (when filtered? (d/close (:handle r))))
+      (cache! conn :closed)
+      (let [status (m62/history! conn :closed begin)]
+        (base/check! 0 (:bytes status) :released-history))
+      (m62/checkpoint! protocol :closed :closed-gc))))
+
+(defn -main [shape n readers steps protocol]
+  (let [filtered? (= shape "filtered") n (parse-long n) readers (parse-long readers) steps (parse-long steps)
+        protocol (keyword protocol) initial (model n)]
+    (d/with-conn [conn (d/create-conn nil (if filtered? scoped-schema schema))]
+      (doseq [tx (partition-all 512 (base/initial-tx initial))] (d/transact! conn (vec tx)))
+      (let [begin (:revision (d/db conn))]
+        (m62/checkpoint! protocol :loaded :loaded-gc)
+        (active! conn filtered? n initial readers steps protocol)
+        (m62/checkpoint! protocol :released :released-gc)
+        (base/emit! {:stage :done :shape (keyword shape) :posts n :readers readers :steps steps :protocol protocol
+                     :initial-revision begin :final-revision (:revision (d/db conn))})))))

@@ -3,7 +3,8 @@
   (:require [javelin.core :as d]
             [javelin.filter.cache :as cache]
             [javelin.filter.policy :as policy]
-            [javelin.store :as store]))
+            [javelin.store :as store]
+            [javelin.subscription :as subscription]))
 
 (def schema
   {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
@@ -80,6 +81,7 @@
     (await! #(and (d/closed? sub) (nil? @sub) (nil? (store/listen-signal c))))
     (assert (= [{:from 0 :to 1 :changed? true :result #{[11 55]}}] @reports))
     (assert (= (d/q totals kai) @peer))
+    (assert (= :authorization (:failure (subscription/status sub))))
     (d/close jo)
     (d/close kai)))
 

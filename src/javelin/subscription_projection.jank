@@ -61,8 +61,8 @@
         order (when (:order-by q) (query/window-order q find))
         order-root? (and (= 1 (count order)) (< (ffirst order) (count parsed))
                          (= root (:entity (nth parsed (ffirst order)))))]
-    (when-not (and (map? (:entities db)) (map? (:ave db))
-                   (not-any? #(contains? db %) [:scan :row-root :columns])
+    (when-not (and (or (map? (:entities db)) (:row-root db)) (map? (:ave db))
+                   (not-any? #(contains? db %) [:scan :columns])
                    (every? #{:find :where :in :order-by} (keys q))
                    (seq parsed) (expr/variable? root)
                    (every? #(= root (:entity %)) pulls)
@@ -72,7 +72,8 @@
       (decline!))
     (let [vars (vec (distinct (cons root (map :entity (filter #(= :var (:kind %)) parsed)))))
           deps (reduce (fn [out {:keys [pattern]}]
-                         (merge-with set/union out (dependencies (:schema db) pattern)))
+                         (merge-with set/union out (or (tree/dependencies (:schema db) pattern)
+                                                     (dependencies (:schema db) pattern))))
                        {} pulls)]
       {:form form :root root :vars vars :columns parsed :dependencies deps
        :shape {:scalar? scalar? :ordered? (boolean (seq order)) :descending? (boolean (second (first order)))}
@@ -104,16 +105,28 @@
         pull (if projectors (fn [_ pattern id] ((get projectors pattern) id)) pull)]
     (fn [base] (render plan db pull base))))
 
-(defn- scalar-tree [plan db by-root pull]
+(defn- tree-pull [db pull prepare-pull]
+  ;; Reuse prepared flat selectors within one immutable tree pass only.
+  (if-not prepare-pull pull
+    (let [cache (volatile! {})]
+      (fn [_ pattern id]
+        (let [project (or (get @cache pattern)
+                          (let [project (prepare-pull db pattern)]
+                            (when (< (count @cache) 256)
+                              (vswap! cache assoc pattern project))
+                            project))]
+          (project id))))))
+
+(defn- scalar-tree [plan db by-root pull prepare-pull]
   (when (and (get-in plan [:shape :scalar?]) (= 1 (count by-root))
              (some map? (:pattern (first (:columns plan)))))
-    (tree/prepare db (:pattern (first (:columns plan))) (ffirst by-root) pull)))
+    (tree/prepare db (:pattern (first (:columns plan))) (ffirst by-root) (tree-pull db pull prepare-pull))))
 
 (defn- from-base [plan base inputs pull prepare-pull reason]
   (let [db (:db base)
         by-root (root-rows (:result base))]
     (when by-root
-      (let [tree (scalar-tree plan db by-root pull)
+      (let [tree (scalar-tree plan db by-root pull prepare-pull)
             render-row (if tree (fn [_] [(get-in tree [:node :value])])
                          (renderer plan db pull prepare-pull))
             result (rows/prepare-roots (:shape plan) (keys by-root)
@@ -128,7 +141,7 @@
     (when (or (identical? (:result old-base) (:result base))
               (= (:result old-base) (:result base)))
       (let [by-root (:by-root state)
-            tree (scalar-tree plan (:db base) by-root pull)
+            tree (scalar-tree plan (:db base) by-root pull (:prepare-pull state))
             render-row (if tree (fn [_] [(get-in tree [:node :value])])
                          (renderer plan (:db base) pull (:prepare-pull state)))
             result (rows/reproject (:rows state)
@@ -229,7 +242,7 @@
              (empty? (get-in base [:result-delta :added]))
              (empty? (get-in base [:result-delta :removed])))
     (when-let [{:keys [tree changed?]} (tree/advance (:tree state) (get-in state [:base :db])
-                                                   db entries (:pull state))]
+                                                   db entries (tree-pull db (:pull state) (:prepare-pull state)))]
       (let [value (get-in tree [:node :value])
             old-rows (:rows state)
             tuple (when changed? [value])
@@ -265,7 +278,7 @@
           (nil? roots) (or (reuse-base state plan base (:inputs state) (:pull state) :dense)
                            (from-base plan base (:inputs state) (:pull state) (:prepare-pull state) :dense))
           :else
-          (let [tree (scalar-tree plan db by-root (:pull state))]
+          (let [tree (scalar-tree plan db by-root (:pull state) (:prepare-pull state))]
           (when-let [result (rows/advance (:rows state) roots
                                (fn [root]
                                  (when-let [base-row (get by-root root)]

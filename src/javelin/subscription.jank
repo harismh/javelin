@@ -4,6 +4,7 @@
             [javelin.query :as query]
             [javelin.query.expression :as expr]
             [javelin.query.maintenance :as maintenance]
+            [javelin.detached-view :as detached]
             [javelin.subscription-projection :as projection]
             [javelin.store :as store]
             [javelin.subscription-cache :as cache]))
@@ -83,7 +84,8 @@
 
 (defn- maintained-value [state]
   ;; Ordinary scalar count over an empty relation is nil.
-  (if (and (get-in state [:plan :count?]) (empty? (:support state)))
+  (if (and (or (get-in state [:plan :aggregate])
+           (get-in state [:plan :aggregate-plan :scalar?])) (empty? (:support state)))
     nil (:result state)))
 
 (defn- initial [db form inputs execute pull prepare-pull]
@@ -168,16 +170,14 @@
                      (cache/lookup cache (:source-revision source) db key))
             first-state (if shared (shared-state shared)
                           (relation-endpoint
-                            (if filtered?
-                              (if-let [p (projection/prepare db form inputs pull prepare-pull)]
-                                {:projection p :result (get-in p [:rows :result])
-                                 :mode (:mode p) :reason (:reason p) :revisited (:revisited p)}
-                                {:result (execute db) :mode :query :reason :authorized :revisited 0})
-                              (initial db form inputs execute pull prepare-pull))
+                            (let [state (initial db form inputs execute pull prepare-pull)]
+                              (if (and filtered? (= :query (:mode state)))
+                                (assoc state :reason :authorized) state))
                             shape))
             _ (when (and (not shared) key (reusable? first-state filtered? positive?))
                 (cache/remember! cache (:source-revision source) db key (payload first-state)))
-            release (when (:maintenance first-state) (store/track-changes! conn))]
+            release (when (and (not filtered?) (or (:maintenance first-state) (:projection first-state)))
+                      (store/track-summaries! conn))]
         (try
           (let [state (atom (merge first-state
                               {:phase :open :shared? (boolean shared) :revision (if filtered? 0 (:revision db))
@@ -187,7 +187,8 @@
                                :filtered-view (when filtered? db)
                                :shape (if filtered? (assoc shape :delta? false) shape) :execute execute}))
                 sub (atom (:result first-state) :meta {::marker marker ::control state
-                                                      ::listener-phase (atom :idle)})]
+                                                      ::listener-phase (atom :idle)
+                                                      ::failure (atom nil)})]
             (try
               (let [unregister-conn (store/on-connection-close! conn #(close! sub))
                     unregister-policy (try (when register-policy-close (register-policy-close #(close! sub)))
@@ -216,12 +217,20 @@
            :result value :mode :query :reason :unsupported :revisited 0)))
 
 (defn- maintained-next [old db]
-  (let [maintained
-        (when-let [m (:maintenance old)]
+  (let [m (:maintenance old)
+        entries (when m (store/change-summary (:db m) db))
+        maintained
+        (when m
           (try
-            (if (get-in old [:shape :delta?])
-              (maintenance/advance-with-deltas m db)
-              (maintenance/advance m db))
+            (if entries
+              (let [attrs (set (keys (get-in m [:plan :routes])))
+                    entries (mapv #(update % :attributes (fn [as] (set/intersection as attrs))) entries)
+                    size (reduce (fn [n {:keys [ids attributes]}]
+                                   (+' n (*' (count ids) (count attributes)))) 0 entries)]
+                (if (> size 8192)
+                  (assoc (maintenance/prepare db (get-in m [:plan :form]) (get-in m [:plan :inputs])) :reason :dense)
+                  (maintenance/advance-summary-with-deltas m db entries)))
+              (assoc (maintenance/prepare db (get-in m [:plan :form]) (get-in m [:plan :inputs])) :reason :coverage))
             (catch cpp/jank.runtime.object_ref e
               (when-not (unsupported? e) (throw e))
               nil)))]
@@ -247,6 +256,25 @@
     (= (frequencies a) (frequencies b))
     (= a b)))
 
+(defn- filtered-maintenance [prior db]
+  (when prior
+    (try
+      (let [plan (:plan prior)
+            entries (detached/transition (:db prior) db)
+            relevant (when entries
+                       (mapv #(update % :attributes
+                                (fn [attrs] (set/intersection attrs (set (keys (:routes plan))))))
+                             entries))
+            size (when relevant
+                   (reduce (fn [n {:keys [ids attributes]}]
+                             (+' n (*' (count ids) (count attributes)))) 0 relevant))]
+        (if (and relevant (<= size 8192))
+          (maintenance/advance-detached-with-deltas prior db relevant)
+          (assoc (maintenance/prepare db (:form plan) (:inputs plan))
+                 :reason (if relevant :dense :coverage))))
+      (catch cpp/jank.runtime.object_ref e
+        (if (unsupported? e) nil (throw e))))))
+
 (defn- next-different [old source shared eligible?]
   (let [filtered? (:filtered? old)
         db (:db source)
@@ -255,21 +283,25 @@
     (if filtered?
       (let [p (if shared (:projection shared)
                 (when-let [prior (:projection old)] (projection/advance prior db)))
+            m (if shared (:maintenance shared)
+                (filtered-maintenance (:maintenance old) db))
             value (cond shared (:result shared)
                         p (get-in p [:rows :result])
+                        m (maintained-value m)
                         :else ((:execute old) db))
             changed? (if (and p (not shared) (= :incremental (:mode p)))
                        (get-in p [:rows :changed?])
                        (not (same-answer? (:shape old) (:result old) value)))
-            next (assoc old :projection p :filtered-view db :source-revision (:source-revision source) :result (if changed? value (:result old))
+            m (when m (dissoc m :result-delta))
+            next (assoc old :projection p :maintenance m :filtered-view db :source-revision (:source-revision source) :result (if changed? value (:result old))
                             :revision (if changed? (inc (:revision old)) (:revision old))
-                            :mode (cond shared :shared p (:mode p) :else :query)
-                            :reason (cond shared :shared p (:reason p) :else :authorized)
-                            :revisited (if (and p (not shared)) (:revisited p) 0)
+                            :mode (cond shared :shared p (:mode p) m (:mode m) :else :query)
+                            :reason (cond shared :shared p (:reason p) m (:reason m) :else :authorized)
+                            :revisited (if shared 0 (or (:revisited p) (:revisited m) 0))
                             :shared? (boolean shared))]
         (when (and eligible? (not shared))
           (cache/remember! cache (:source-revision source) db key
-                           (cond-> {:result value} p (assoc :projection p))))
+                           (cond-> {:result value} p (assoc :projection p) m (assoc :maintenance m))))
         next)
       (let [crossings (when shared (matching-crossings old shared))
             next (if shared
@@ -398,7 +430,9 @@
                     (do (close! sub) (throw (closed-error)))))
                 (catch cpp/jank.runtime.object_ref e
                   (if (and (:filtered? old) (= :auth/denied (:error (ex-data e))))
-                    (do (when owner (compare-and-set! (listener-phase sub) :listening :failed))
+                    (do (when owner
+                          (reset! (::failure (meta sub)) :authorization)
+                          (compare-and-set! (listener-phase sub) :listening :failed))
                         (close! sub))
                     (compare-and-set! state busy old))
                   (throw e))
@@ -407,26 +441,40 @@
 
 (defn refresh! [sub] (refresh-owned! sub nil))
 
-(defn- fail-listener! [sub phase]
+(defn- fail-listener! [sub phase reason]
   (loop []
     (let [old @phase]
       (when (contains? #{:listening :delivering} old)
         (if (compare-and-set! phase old :failed)
-          (close! sub)
+          (do (reset! (::failure (meta sub)) reason) (close! sub))
           (recur))))))
 
 (defn- listen-once! [sub owner callback]
-  (let [phase (listener-phase sub)]
+  (let [phase (listener-phase sub)
+        stage (volatile! :refresh)]
     (try
       (when (= :listening @phase)
         (let [report (refresh-owned! sub owner)]
           (when (and (:changed? report) (compare-and-set! phase :listening :delivering))
+            (vreset! stage :callback)
             (try (callback report)
                  (finally (compare-and-set! phase :delivering :listening))))))
-      (catch cpp/jank.runtime.object_ref _
-        (fail-listener! sub phase))
+      (catch cpp/jank.runtime.object_ref e
+        (fail-listener! sub phase (if (and (= :refresh @stage) (= :auth/denied (:error (ex-data e))))
+                                    :authorization @stage)))
       (catch :default _
-        (fail-listener! sub phase)))))
+        (fail-listener! sub phase @stage)))))
+
+(defn- listener-attributes [state]
+  ;; Policy changes can affect a view without touching a query attribute.
+  ;; Unknown query paths therefore always receive generation notifications.
+  (when-not (:filtered? state)
+    (cond
+      (:projection state)
+      (set/union (set (keys (get-in state [:projection :base :plan :routes])))
+                 (set (keys (get-in state [:projection :plan :dependencies]))))
+      (:maintenance state) (set (keys (get-in state [:maintenance :plan :routes])))
+      :else nil)))
 
 (defn listen!
   "Give background delivery exclusive ownership of this subscription cursor."
@@ -451,7 +499,8 @@
               (recur)
               (try
                 (when-not (compare-and-set! phase :idle :listening) (throw (closed-error)))
-                (let [unregister (store/enroll-listener! conn #(listen-once! sub owner callback))]
+                (let [unregister (store/enroll-listener! conn #(listen-once! sub owner callback)
+                                                           (listener-attributes old))]
                   (reset! registration unregister)
                   ;; A worker or close hook may retire the cursor before
                   ;; enrollment returns its cancellation function.
@@ -472,4 +521,5 @@
   (let [s @(control sub)
         s (if (= :busy (:phase s)) (:previous s) s)]
     (assoc (select-keys s [:phase :revision :mode :reason :revisited :shared? :shared-delta?])
-           :listener-phase @(listener-phase sub))))
+           :listener-phase @(listener-phase sub)
+           :failure @(::failure (meta sub)))))

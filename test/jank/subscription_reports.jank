@@ -1,0 +1,89 @@
+(ns subscription-report-checks
+  "Compare maintained reports against a sales ledger and fresh queries."
+  (:require [clojure.set :as set]
+            [javelin.core :as d]
+            [javelin.subscription :as sub]))
+
+(def schema
+  {:shop/name {:db/valueType :db.type/string}
+   :sale/shop {:db/valueType :db.type/ref}
+   :sale/price {:db/valueType :db.type/long}
+   :sale/label {:db/valueType :db.type/string :db/cardinality :db.cardinality/many}})
+(def shops {1 "East" 2 "West" 3 "North"})
+(def ledger {11 [1 5] 12 [1 5] 13 [1 9] 14 [2 5] 15 [2 8] 16 [3 6]})
+(def incoming
+  '[:find ?s ?price :where [?s :shop/name ?name] [?sale :sale/shop ?s] [?sale :sale/price ?price]])
+(def grouped
+  '[:find ?name (count ?price) (sum ?price) :with ?sale
+    :where [?sale :sale/shop ?s] [?s :shop/name ?name] [?sale :sale/price ?price]
+    :order-by ?name])
+(def minimum
+  '[:find ?name (min ?price) :with ?sale
+    :where [?sale :sale/price ?price] [?sale :sale/shop ?s] [?s :shop/name ?name]
+    :order-by ?name])
+(def distinct-prices '[:find (count-distinct ?price) . :with ?sale :where [?sale :sale/price ?price]])
+(def total '[:find (sum ?price) . :with ?sale :where [?sale :sale/price ?price]])
+(def reports [incoming grouped minimum distinct-prices total])
+
+(defn- expected [sales]
+  (let [prices (map second (vals sales))
+        by-shop (sort-by first
+                  (for [[id rows] (group-by first (vals sales))]
+                    [(get shops id) (mapv second rows)]))]
+    [(set (vals sales))
+     (mapv (fn [[shop xs]] [shop (count xs) (reduce +' 0 xs)]) by-shop)
+     (mapv (fn [[shop xs]] [shop (apply min xs)]) by-shop)
+     (when (seq prices) (count (set prices)))
+     (when (seq prices) (reduce +' 0 prices))]))
+
+(defn- sale [[id [shop price]]]
+  {:db/id id :sale/shop shop :sale/price price})
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c (into (mapv (fn [[id name]] {:db/id id :shop/name name}) shops)
+                       (map sale ledger)))
+  (let [initial (d/db c)
+        subs (mapv #(d/subscribe % c) reports)
+        saved (mapv deref subs)]
+    (assert (= saved (expected ledger)))
+    (assert (every? #(= :build (:mode (sub/status %))) subs))
+    ;; Remove both tied winners, move an order, edit the promoted winner,
+    ;; and remove the last member of each group. Refill after an empty result.
+    (loop [old ledger
+           changes [[11 nil] [12 nil] [14 [1 5]] [14 [1 -9]] [15 [3 6]]
+                    [13 [1 5000000000]] [16 nil] [15 nil] [14 nil] [13 nil]
+                    [11 [2 0]] [12 [2 0]] [12 [3 10]]]]
+      (when-let [[id values] (first changes)]
+        (let [next-sales (if values (assoc old id values) (dissoc old id))
+              before (expected old)
+              after (expected next-sales)]
+          (d/transact! c (if values [(sale [id values])] [[:db/retractEntity id]]))
+          (doseq [i (range (count subs))]
+            (let [form (nth reports i) s (nth subs i)
+                  previous (nth before i) current (nth after i)
+                  report (d/refresh! s)]
+              (assert (= current @s (:result report) (d/q form (d/db c)))
+                      {:form form :change (first changes) :report report :expected current})
+              (assert (= (:changed? report) (not= previous current)))
+              (when (zero? i)
+                (assert (= (:added report) (set/difference current previous)))
+                (assert (= (:removed report) (set/difference previous current))))))
+          (recur next-sales (next changes)))))
+    (assert (= saved (expected ledger) (mapv #(d/q % initial) reports)))
+    (doseq [s subs] (d/close s))))
+
+;; Three labels support the same price. Their multiplicity contributes
+;; no additional rows to the :with basis, even after a retraction.
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 11 :sale/price 8 :sale/label ["a" "b" "c"]}
+                  {:db/id 12 :sale/price 8 :sale/label ["a"]}])
+  (let [query '[:find (sum ?price) . :with ?sale
+                :where [?sale :sale/price ?price] [?sale :sale/label ?label]]
+        s (d/subscribe query c)]
+    (assert (= 16 @s))
+    (doseq [[label value] [["a" 16] ["b" 16] ["c" 8]]]
+      (d/transact! c [[:db/retract 11 :sale/label label]])
+      (assert (= value (:result (d/refresh! s)) @s (d/q query (d/db c)))))
+    (d/close s)))
+
+(println :subscription-reports-passed)

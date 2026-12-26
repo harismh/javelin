@@ -134,6 +134,13 @@ M69 [updates a nested pull](#m69-reuse-unchanged-children-in-a-nested-pull) when
 M70 [updates a pull through a live filter](#m70-maintain-pulls-on-authorized-views) using only changes visible to the reader.
 M71 [shares delivery workers](#m71-share-delivery-workers-across-listeners) across listeners on a local store.
 M72 [updates ordered child lists](#m72-update-ordered-child-lists) when a few children enter or leave a nested pull.
+M73 [maintains filtered reports](#m73-maintain-filtered-reports) from changes visible to each reader.
+M74 [follows incoming references](#m74-follow-incoming-references) to find affected roots.
+M75 [maintains aggregate subscriptions](#m75-maintain-aggregate-subscriptions) from distinct contributions.
+M76 [bounds incremental work](#m76-bound-incremental-work) on dense edits and large products.
+M77 [routes listener wakeups](#m77-route-listener-wakeups) using query and pull dependencies.
+M78 [follows paged rows](#m78-follow-paged-rows) through filters, joins and pulls.
+M79 [bounds shared state](#m79-bound-shared-state) and separates summaries from exact changes.
 
 ## M0 Measure contention
 
@@ -1552,6 +1559,69 @@ can exchange places without losing track of the next price edit.
 Measure [front, middle and tail changes](benchmarks/subscriptions/M72/README.md)
 on ordinary and filtered cards. Separate allocation during a refresh
 from the space retained by the active subscription and past answers.
+
+## M73 Maintain filtered reports
+
+When two orders have the same price, hiding one may change the order
+count while leaving the set of prices alone. Maintain [visible
+support](doc/adr/0086-filtered-reports.md) for eligible queries.
+Rebuild if the authorized snapshots cannot be connected. Distinguish
+background refresh, authorization and callback failures without keeping
+private data in diagnostics. [Measure](benchmarks/subscriptions/M73/README.md)
+the cost of refreshing, writing and keeping the reader open.
+
+## M74 Follow incoming references
+
+To find a customer's orders, follow the reference backwards. When
+one moves, follow it forward on both snapshots to find both owners.
+Record these [directions](doc/adr/0087-dependency-routes.md) when
+preparing a join. Reuse a nested pull's dependencies and prepare its
+selectors once per build. [Compare](benchmarks/subscriptions/M74/README.md)
+first answers, sparse changes and full rebuilds on plain and filtered data.
+
+## M75 Maintain aggregate subscriptions
+
+Two matching labels can refer to the same sale. Use the [aggregate
+basis](doc/adr/0088-subscription-aggregates.md) to decide when that sale
+enters or leaves a group. Preserve ties and remove a group when its
+last sale disappears. [Check](benchmarks/subscriptions/M75/README.md)
+grouped counts and sums, minima and scalar results against an independent
+calculation after each edit.
+
+## M76 Bound incremental work
+
+A small edit can affect many roots or many combinations within a
+single root. [Limit the work](doc/adr/0089-maintenance-budget.md)
+spent discovering those roots and probing their matches. Count
+independent witnesses in factors when the root determines the answer.
+Rebuild when an update would cost too much. [Compare](benchmarks/subscriptions/M76/README.md)
+branching queries with ordinary probes.
+
+## M77 Route listener wakeups
+
+A price edit can change a receipt. An unrelated note can leave every
+total alone. [Index listeners](doc/adr/0090-listener-dependencies.md)
+by the attributes their plans read. Schedule all filtered readers so a
+grant change can always reach them. Missing coverage wakes every reader.
+[Measure](benchmarks/subscriptions/M77/README.md) unrelated writes,
+then prove that a relevant write still reaches each listener.
+
+## M78 Follow paged rows
+
+Use the [same revision-bound reads](doc/adr/0091-paged-subscriptions.md)
+for in-memory rows and evictable pages. Check the visible result after
+page eviction, a transfer, a permission change and compaction. Retain an
+older answer through close and reopen. [Compare](benchmarks/subscriptions/M78/README.md)
+the same transactions and queries under both storage policies.
+
+## M79 Bound shared state
+
+Use row and attribute summaries for local subscriptions. Reserve exact
+old and new values for readers that request them. [Limit shared
+caches](doc/adr/0092-subscription-resources.md) by estimated size and
+entry count. Make skipping or evicting a cached answer safe for a
+reader that lags behind. [Measure](benchmarks/subscriptions/M79/README.md)
+writer latency, retained state and release with different reader counts.
 
 ## How to evaluate a change
 

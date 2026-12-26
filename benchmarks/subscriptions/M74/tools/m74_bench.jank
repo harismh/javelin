@@ -1,0 +1,65 @@
+(ns m74-bench
+  "Incoming and outgoing reference updates with projected duplicate supports."
+  (:require [m73-bench :as bench]))
+
+(def customer-start 100)
+(def order-start 10000)
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/group {:db/valueType :db.type/long}
+   :customer/name {:db/valueType :db.type/long}
+   :customer/group {:db/valueType :db.type/long}
+   :order/customer {:db/valueType :db.type/ref}
+   :order/total {:db/valueType :db.type/long}
+   :order/group {:db/valueType :db.type/long}})
+
+(def scoped-schema
+  (assoc schema :db/policies
+    '{:customer-name {:read [?e :customer/name ?v] :in [$ ?u] :where [[?u :user/group ?g] [?e :customer/group ?g]]}
+      :order-customer {:read [?e :order/customer ?v] :in [$ ?u] :where [[?u :user/group ?g] [?e :order/group ?g]]}
+      :order-total {:read [?e :order/total ?v] :in [$ ?u] :where [[?u :user/group ?g] [?e :order/group ?g]]}}))
+
+(def form '[:find ?customer :where [?customer :customer/name ?name]
+                                  [?order :order/customer ?customer]
+                                  [?order :order/total ?x]])
+(defn customers [n] (max 4 (quot n 64)))
+(defn singleton [n] (+ customer-start (customers n)))
+(defn model [n]
+  (let [m (into {1 {:user/id "a" :user/group 1}}
+                (map (fn [i] [(+ customer-start i) {:customer/name i :customer/group 1}]))
+                (range (inc (customers n))))]
+    (into m
+          (map (fn [i] [(+ order-start i) {:order/customer (if (= (dec n) i) (singleton n) (+ customer-start (mod i (customers n))))
+                                         :order/total i :order/group 1}]))
+          (range n))))
+
+(defn answer [filtered? model]
+  (let [g (get-in model [1 :user/group])]
+    (into #{} (keep (fn [[_ a]]
+                      (when-let [c (:order/customer a)]
+                        (let [customer (get model c)]
+                          (when (and (contains? a :order/total) (contains? customer :customer/name)
+                                     (or (not filtered?) (and (= g (:order/group a)) (= g (:customer/group customer)))))
+                            [c]))))) model)))
+
+(defn step [model n i]
+  (let [cycle (quot i 8) last-order (+ order-start (dec n)) v (+ 1000000 (* cycle 100000))]
+    (case (mod i 8)
+      0 [:duplicate-move [[:db/add order-start :order/customer (if (= customer-start (get-in model [order-start :order/customer])) (inc customer-start) customer-start)]]]
+      1 [:singleton-away [[:db/add last-order :order/customer customer-start]]]
+      2 [:singleton-back [[:db/add last-order :order/customer (singleton n)]]]
+      3 [:retract-order [[:db/retract last-order :order/total (get-in model [last-order :order/total])]]]
+      4 [:restore-order [[:db/add last-order :order/total v]]]
+      5 [:retract-root [[:db/retract customer-start :customer/name (get-in model [customer-start :customer/name])]]]
+      6 [:restore-root [[:db/add customer-start :customer/name v]]]
+      7 [:dense (mapv (fn [j] [:db/add (+ order-start j) :order/total (+ v 10000 j)]) (range n))])))
+
+(defn -main [shape mode n warmup cycles protocol]
+  (let [kind (keyword shape)]
+    (if (contains? #{:join :authorized-join} kind)
+      (let [n (parse-long n) filtered? (= kind :authorized-join)]
+        (bench/study! {:kind kind :mode (keyword mode) :n n :warmup (parse-long warmup)
+                       :cycles (parse-long cycles) :protocol (keyword protocol) :filtered? filtered?
+                       :phase-count 8 :form form :inputs [] :expected (partial answer filtered?) :step-fn step}
+                      (if filtered? scoped-schema schema) (model n)))
+      (bench/-main shape mode n warmup cycles protocol))))

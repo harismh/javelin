@@ -1,0 +1,97 @@
+(ns subscription-disk-checks
+  "Exercise the same reports through memory and evictable row snapshots."
+  (:require [javelin.core :as d]
+            [javelin.subscription :as sub]))
+
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/shop {:db/valueType :db.type/string}
+   :row/shop {:db/valueType :db.type/string}
+   :basket/id {:db/valueType :db.type/string}
+   :line/basket {:db/valueType :db.type/ref}
+   :line/price {:db/valueType :db.type/long}
+   :db/policies
+   (into {} (for [a [:basket/id :line/basket :line/price]]
+              [a {:read ['?e a '_] :in '[$ ?who]
+                  :where '[[?who :user/shop ?s] [?e :row/shop ?s]]}]))})
+
+(def data [{:db/id 1 :user/id "Jo" :user/shop "A"}
+           {:db/id 10 :basket/id "B1" :row/shop "A"}
+           {:db/id 20 :basket/id "B2" :row/shop "B"}
+           {:db/id 101 :line/basket 10 :line/price 5 :row/shop "A"}
+           {:db/id 102 :line/basket 10 :line/price 7 :row/shop "A"}
+           {:db/id 103 :line/basket 20 :line/price 8 :row/shop "B"}])
+(def lines '[:find ?b ?p :where [?b :basket/id ?id]
+              [?l :line/basket ?b] [?l :line/price ?p]])
+(def amounts '[:find ?line ?p :where [?line :line/price ?p]])
+(def summary '[:find (sum ?p) . :with ?l :where [?l :line/price ?p]])
+(def basket '[:find (pull ?b [:basket/id {:line/_basket [:line/price]}]) .
+              :where [?b :basket/id "B1"]])
+
+(defn- visible! [view s form expected]
+  (let [report (d/refresh! s)]
+    (assert (= expected (:result report) @s (d/q form view)))
+    (assert (= #{:from :to :changed? :result} (set (keys report))))))
+
+(doseq [storage [:memory :disk]]
+  (let [path (str (first *command-line-args*) "/" (name storage))
+        opts {:snapshot-storage storage}
+        before
+        (d/with-conn [c (d/create-conn path schema opts)]
+          (d/transact! c data)
+          (let [db (d/db c)
+                pred (d/filter db (fn [_ fact] (= :line/price (:a fact))))
+                jo (d/filter c {:principal [:user/id "Jo"]})
+                numeric (d/filter c {:principal 1})
+                raw (d/subscribe lines c)
+                raw-card (d/subscribe basket c)
+                purchases (d/subscribe lines jo)
+                receipt (d/subscribe basket jo)
+                total (d/subscribe summary numeric)
+                first-card @receipt]
+            (assert (= #{[10 5] [10 7] [20 8]} @raw))
+            (assert (= 20 (d/q summary pred)))
+            (assert (= first-card @raw-card
+                       {:basket/id "B1" :line/_basket [{:line/price 5} {:line/price 7}]}))
+            (assert (= 12 @total))
+            (assert (= #{[10 5] [10 7]} @purchases))
+            (assert (= :build (:mode (sub/status raw))))
+            (assert (= :build (:mode (sub/status raw-card))))
+            (when (= storage :disk) (d/evict-rows! db))
+            (d/transact! c [[:db/add 102 :line/price 9]])
+            (assert (= #{[10 5] [10 9] [20 8]} (:result (d/refresh! raw))))
+            (assert (= :incremental (:mode (sub/status raw))))
+            (visible! jo purchases lines #{[10 5] [10 9]})
+            (visible! numeric total summary 14)
+            (when (= storage :disk)
+              (d/compact-rows! c)
+              (d/evict-rows! (d/db c)))
+            ;; Move a line to an invisible basket. Its price remains visible.
+            (d/transact! c [[:db/add 102 :line/basket 20]])
+            (visible! jo purchases lines #{[10 5]})
+            (visible! jo receipt basket {:basket/id "B1" :line/_basket [{:line/price 5}]})
+            (visible! numeric total summary 14)
+            (assert (= @receipt (:result (d/refresh! raw-card))))
+            (assert (= #{[10 5] [20 9] [20 8]} (:result (d/refresh! raw))))
+            (d/transact! c [[:db/add 1 :user/shop "B"]])
+            (visible! jo purchases lines #{[20 8]})
+            (visible! jo receipt basket nil)
+            (visible! numeric total summary 8)
+            (assert (= 20 (d/q summary pred)))
+            (assert (= first-card (d/q basket db)))
+            (d/close jo)
+            (d/close numeric)
+            (assert (every? d/closed? [receipt total purchases]))
+            db))]
+    (d/with-conn [c (d/create-conn path schema opts)]
+      (let [jo (d/filter c {:principal [:user/id "Jo"]}) live (d/subscribe amounts jo)]
+        (assert (= #{[103 8]} @live))
+        (d/transact! c [[:db/retract 1 :user/id "Jo"] [:db/add 2 :user/id "Jo"]
+                        [:db/add 2 :user/shop "A"]])
+        (assert (try (d/refresh! live) false
+                     (catch cpp/jank.runtime.object_ref e (= :auth/denied (:error (ex-data e))))))
+        (assert (and (nil? @live) (d/closed? live)))
+        (d/close jo)))
+    (assert (= #{[10 5] [10 7] [20 8]} (d/q lines before)))))
+
+(println :subscription-disk-passed)

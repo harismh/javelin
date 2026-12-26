@@ -28,7 +28,7 @@
 (defn- principal-id [db principal]
   (if (vector? principal)
     (get (:identity-index db) principal)
-    (when (contains? (:entities db) principal) principal)))
+    (when (some? (query/row db principal)) principal)))
 
 (defn- bind-value [env term value]
   (cond
@@ -47,7 +47,7 @@
             (when envs
               (let [next (into [] (take 4097)
                                (for [env envs
-                                     actual (get-in db [:entities principal a] #{})
+                                     actual (get (query/row db principal) a #{})
                                      :let [bound (bind-value env v actual)]
                                      :when bound] bound))]
                 (when (<= (count next) 4096) (set next)))))
@@ -129,7 +129,7 @@
                               (if (every? #(% bound {}) tests)
                                 (update-in out [eid attr] (fnil conj #{}) actual) out)
                               out))
-                          out (get-in db [:entities eid attr] #{}))))
+                          out (get (query/row db eid) attr #{}))))
                     out group))
                 out ids)))
           out envs))
@@ -188,13 +188,11 @@
     #{} policies))
 
 (defn predicate-rows [db pred]
-  (reduce-kv
-    (fn [out e row]
-      (reduce-kv (fn [out a vs]
-                   (reduce (fn [out v]
-                             (if (pred db {:e e :a a :v v :tx 1 :added true})
-                               (update-in out [e a] (fnil conj #{}) v) out)) out vs))
-                 out row)) {} (:entities db)))
+  ;; Stream facts from the pinned source, including paged row roots.
+  (reduce (fn [out [e a v]]
+            (if (pred db {:e e :a a :v v :tx 1 :added true})
+              (update-in out [e a] (fnil conj #{}) v) out))
+          {} (query/facts db nil nil nil)))
 
 (defn refresh
   "Refresh raw grants and reference-pruned rows. ids and attrs must describe

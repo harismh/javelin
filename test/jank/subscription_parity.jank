@@ -1,0 +1,79 @@
+(ns subscription-parity-checks
+  "A policy reader advances by visible answers, even when the underlying support changes."
+  (:require [javelin.core :as d]
+            [javelin.store :as store]
+            [javelin.subscription :as sub]))
+
+(def schema
+  {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+   :user/branch {:db/valueType :db.type/string}
+   :order/branch {:db/valueType :db.type/string}
+   :order/amount {:db/valueType :db.type/long}
+   :db/policies
+   '{:amounts {:read [?order :order/amount _] :in [$ ?reader]
+               :where [[?reader :user/branch ?branch] [?order :order/branch ?branch]]}}})
+
+(def amounts '[:find ?order ?amount :where [?order :order/amount ?amount]])
+(def unique-amounts '[:find (count ?amount) . :where [?order :order/amount ?amount]])
+(def orders '[:find (count ?amount) . :with ?order :where [?order :order/amount ?amount]])
+
+(defn- check! [reader form s version expected]
+  (let [changed? (not= @s expected)
+        report (d/refresh! s)]
+    (assert (= {:from version :to (if changed? (inc version) version)
+                :changed? changed? :result expected} report))
+    (assert (= expected @s (d/q form reader)))))
+
+(d/with-conn [conn (d/create-conn nil schema)]
+  (d/transact! conn [{:db/id 1 :user/id "Jo" :user/branch "East"}
+                     {:db/id 2 :user/id "Kai" :user/branch "East"}
+                     {:db/id 10 :order/branch "East" :order/amount 5}
+                     {:db/id 11 :order/branch "East" :order/amount 5}
+                     {:db/id 12 :order/branch "East" :order/amount 7}
+                     {:db/id 13 :order/branch "West" :order/amount 9}])
+  (let [jo (d/filter conn {:principal [:user/id "Jo"]})
+        kai (d/filter conn {:principal [:user/id "Kai"]})
+        rows (d/subscribe amounts jo) slow (d/subscribe amounts kai)
+        unique (d/subscribe unique-amounts jo) all (d/subscribe orders jo)
+        parent (:revision (d/db conn)) initial @rows]
+    (assert (= initial @slow #{[10 5] [11 5] [12 7]}))
+    (assert (= 2 @unique))
+    (assert (= 3 @all))
+    ;; Lose a support for 5 while the distinct answer stays the same.
+    (d/transact! conn [[:db/add 10 :order/branch "West"]])
+    (check! jo amounts rows 0 #{[11 5] [12 7]})
+    (check! jo unique-amounts unique 0 2)
+    (check! jo orders all 0 2)
+    (assert (every? #(= :incremental (:mode (sub/status %))) [rows unique all]))
+    (assert (zero? (:bytes (store/change-status (d/db conn) parent))))
+    ;; A hidden write does not advance an answer. A subsequent visible
+    ;; change removes the last support. The late peer skips both edits.
+    (d/transact! conn [[:db/add 10 :order/amount 8]])
+    (check! jo amounts rows 1 #{[11 5] [12 7]})
+    (d/transact! conn [[:db/add 11 :order/amount 7]])
+    (check! jo amounts rows 1 #{[11 7] [12 7]})
+    (check! jo unique-amounts unique 0 1)
+    (check! jo orders all 1 2)
+    (check! kai amounts slow 0 #{[11 7] [12 7]})
+    ;; The next detached transition starts after our last published answer.
+    (d/transact! conn [[:db/add 11 :order/amount 18]])
+    (assert (= #{[11 18] [12 7]} (d/q amounts jo)))
+    (d/transact! conn [[:db/add 12 :order/amount 19]])
+    (check! jo amounts rows 2 #{[11 18] [12 19]})
+    (check! jo unique-amounts unique 1 2)
+    (d/transact! conn [[:db/add 1 :user/branch "West"]])
+    (check! jo amounts rows 3 #{[10 8] [13 9]})
+    (check! jo unique-amounts unique 2 2)
+    (check! jo orders all 1 2)
+    (d/transact! conn [[:db/retract 1 :user/branch "West"]])
+    (check! jo amounts rows 4 #{})
+    (check! jo unique-amounts unique 2 nil)
+    (check! jo orders all 1 nil)
+    (check! kai amounts slow 1 #{[11 18] [12 19]})
+    (assert (= initial #{[10 5] [11 5] [12 7]}))
+    (assert (zero? (:bytes (store/change-status (d/db conn) parent))))
+    (d/close jo)
+    (d/close kai)
+    (assert (every? d/closed? [rows unique all slow]))))
+
+(println :subscription-parity-passed)

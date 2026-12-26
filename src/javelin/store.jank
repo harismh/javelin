@@ -564,12 +564,17 @@
           (recur (assoc h :exact-first (inc r))))
         h))))
 
+(defn- summaries-needed? [state]
+  (or (pos? (:trackers state 0)) (pos? (:summary-readers state 0))))
+
 (defn- commit-history [state pending token]
   (swap! state
     (fn [s]
       (let [entries (:entries pending)
             s (reduce (fn [h r]
                         (let [e (get entries r)
+                              e (if (summaries-needed? s) e
+                                  (assoc e :ids nil :attributes nil))
                               e (if (zero? (:trackers s)) (dissoc e :changes :bytes) e)]
                           (append-entry h e)))
                       s (range (:first pending) (inc (:last pending))))]
@@ -631,19 +636,51 @@
        :parent parent-revision :revision (:revision database)
        :entries entries :changes (vec (mapcat :changes entries))})))
 
+(declare on-connection-close!)
+
+(defn ^:no-doc track-summaries!
+  "Lease bounded row/attribute summaries without retaining exact values.
+   Closing the owning connection releases the lease."
+  [conn]
+  (let [state (::change-state (meta (db conn)))
+        released (atom false)
+        unregister (atom nil)
+        release (fn []
+                  (when (compare-and-set! released false true)
+                    (swap! state update :summary-readers dec)
+                    (when-let [f @unregister] (f))))]
+    (when-not state (throw (ex-info "Change summaries unavailable" {})))
+    (swap! state update :summary-readers (fnil inc 0))
+    (try
+      (let [remove-hook (on-connection-close! conn release)]
+        (reset! unregister remove-hook)
+        (when @released (remove-hook))
+        release)
+      (catch cpp/jank.runtime.object_ref e (release) (throw e))
+      (catch :default e (release) (throw e)))))
+
 (defn ^:no-doc track-changes! [conn]
   (let [state (::change-state (meta (db conn)))
-        released (atom false)]
+        released (atom false)
+        unregister (atom nil)
+        release (fn []
+                  (when (compare-and-set! released false true)
+                    (swap! state (fn [s]
+                                   (let [s (update s :trackers dec)]
+                                     (if (zero? (:trackers s))
+                                       (-> s (update :entries #(into {} (map (fn [[r e]] [r (dissoc e :changes :bytes)]) %)))
+                                           (assoc :exact-count 0 :byte-count 0 :exact-first nil))
+                                       s))))
+                    (when-let [f @unregister] (f))))]
     (when-not state (throw (ex-info "Change tracking unavailable" {})))
     (swap! state update :trackers inc)
-    (fn []
-      (when (compare-and-set! released false true)
-        (swap! state (fn [s]
-                       (let [s (update s :trackers dec)]
-                         (if (zero? (:trackers s))
-                           (-> s (update :entries #(into {} (map (fn [[r e]] [r (dissoc e :changes :bytes)]) %)))
-                               (assoc :exact-count 0 :byte-count 0 :exact-first nil))
-                           s))))))))
+    (try
+      (let [remove-hook (on-connection-close! conn release)]
+        (reset! unregister remove-hook)
+        (when @released (remove-hook))
+        release)
+      (catch cpp/jank.runtime.object_ref e (release) (throw e))
+      (catch :default e (release) (throw e)))))
 
 (defn ^:no-doc change-status [database parent]
   (when-let [state (::change-state (meta database))]
@@ -651,6 +688,7 @@
       {:revisions (count (:entries s))
        :ids (:id-count s)
        :bytes (:byte-count s)
+       :summary-readers (:summary-readers s 0)
        :covered? (some? (covered database parent))
        :exact? (some? (committed-changes database parent))})))
 
@@ -678,7 +716,7 @@
 (defn ^:no-doc on-connection-close!
   "Register an internal, nonblocking cleanup for this connection only."
   [conn cleanup]
-  (when-not (primary-connection? conn)
+  (when-not (conn? conn)
     (throw (ex-info "Expected a local connection" {:error :subscription/source})))
   (lmdb/locked (:handle (live conn))
     (fn []
@@ -750,27 +788,43 @@
     (catch cpp/jank.runtime.object_ref e (release) (throw e))
     (catch :default e (release) (throw e))))
 
+(defn- notification-reader [store]
+  ;; Keep only a revision, lineage token and schema between notifications.
+  ;; Missing coverage or schema changes require waking every listener.
+  (fn [cursor]
+    (let [db (:snapshot @(:published store))
+          revision (:revision db)
+          token (::change-token (meta db))
+          schema (:schema db)
+          [parent from old-schema] cursor
+          entries (when (and cursor (= schema old-schema)) (covered db parent))
+          valid? (and entries
+                      (if (seq entries) (= from (:parent-token (first entries))) (= from token)))]
+      {:cursor [revision token schema]
+       :attributes (when valid? (reduce into #{} (map :attributes entries)))})))
+
 (defn ^:no-doc enroll-listener!
   "Enroll a listener in the store's bounded worker pool. Returns an
    idempotent cancellation function."
-  [conn run]
+  ([conn run] (enroll-listener! conn run nil))
+  ([conn run attributes]
   (let [store (::store (meta conn))
         slot (:listener-pool store)
         notifications (:notifications store)]
     (loop []
       (when (closed? conn) (throw (ex-info "Connection is closed" {})))
       (if-let [pool @slot]
-        (if-let [release (scheduler/enroll! pool run)]
+        (if-let [release (scheduler/enroll! pool run attributes)]
           (if-let [release (start-enrolled! pool release)] release
             (do (compare-and-set! slot pool nil) (recur)))
           (do (compare-and-set! slot pool nil) (recur)))
         (let [release-signal (acquire-listener! conn)
-              pool (scheduler/create (signal-reader notifications) release-signal)
-              release (scheduler/enroll! pool run)]
+              pool (scheduler/create (signal-reader notifications) (notification-reader store) release-signal)
+              release (scheduler/enroll! pool run attributes)]
           (if (compare-and-set! slot nil pool)
             (if-let [release (start-enrolled! pool release)] release
               (do (compare-and-set! slot pool nil) (recur)))
-            (do (release) (recur))))))))
+            (do (release) (recur)))))))))
 
 (defn- publish! [store data id]
   ;; Writers and refreshes serialize here, but a committed-ID probe can
@@ -1208,7 +1262,8 @@
                 (assoc after :entities entities))
         state (::change-state (meta before))
         token (random-uuid)
-        ids (when (and (= schema (:schema before)) (<= (count changed) 4096))
+        ids (when (and state (summaries-needed? @state)
+                       (= schema (:schema before)) (<= (count changed) 4096))
               (into #{} (map :e) updates))
         exact (when (and state (pos? (:trackers @state)) (some? ids)
                          (<= (count updates) exact-count))

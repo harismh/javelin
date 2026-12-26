@@ -1,0 +1,31 @@
+(ns m76-bench
+  "Bounded high-degree products with a projected-away relation control."
+  (:require [m73-bench :as bench]
+            [m75-bench :as ordinary]))
+
+(def schema {:post/tag {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+             :r/y {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}})
+(defn model [n] {1 {:post/tag (set (range n)) :r/y (set (range n))} 2 {:post/tag #{1} :r/y #{1}}})
+(defn answer [kind model]
+  (let [roots (into #{} (keep (fn [[e a]] (when (and (seq (:post/tag a)) (seq (:r/y a))) [e]))) model)]
+    (if (= kind :star-count) (when (seq roots) (count roots)) roots)))
+(defn step [model n i]
+  (let [cycle (quot i 4) next (+ 100000 cycle)]
+    (case (mod i 4)
+      0 [:add-arm [[:db/add 1 :post/tag next]]]
+      1 [:remove-arm [[:db/retract 1 :post/tag next]]]
+      2 [:empty-arm (mapv (fn [v] [:db/retract 1 :post/tag v]) (range n))]
+      3 [:restore-arm (mapv (fn [v] [:db/add 1 :post/tag v]) (range n))])))
+
+(defn -main [shape mode n warmup cycles protocol]
+  (let [kind (keyword shape)]
+    (if (contains? #{:star-count :star-projected} kind)
+      (let [n (parse-long n)]
+        (bench/study! {:kind kind :mode (keyword mode) :n n :warmup (parse-long warmup) :cycles (parse-long cycles)
+                       :protocol (keyword protocol) :filtered? false :phase-count 4
+                       :form (case kind
+                         :star-count '[:find (count ?root) . :where [?root :post/tag ?x] [?root :r/y ?y]]
+                         :star-projected '[:find ?root :where [?root :post/tag ?x] [?root :r/y ?y]])
+                       :inputs [] :expected (partial answer kind) :step-fn step}
+                      schema (model n)))
+      (ordinary/-main shape mode n warmup cycles protocol))))

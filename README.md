@@ -188,6 +188,11 @@ from smaller pull patterns. If one Pokémon changes its name, an eligible
 scalar pull can reuse the other Pokémon on the same card. The listener
 receives the whole card as one immutable value.
 
+For a [report grouped by customer](examples/jank/README.md#following-totals-by-customer),
+the same API can update counts and sums as orders move between customers.
+Javelin can follow these changes on [paged rows](doc/adr/0091-paged-subscriptions.md)
+and through a [live permission filter](examples/jank/README.md#authorized-reads).
+
 ## Query planner
 
 ```clojure

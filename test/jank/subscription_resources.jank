@@ -1,0 +1,164 @@
+(ns subscription-resource-checks
+  (:include "unistd.h")
+  (:require [javelin.core :as d]
+            [javelin.auth :as auth]
+            [javelin.query.maintenance :as maintenance]
+            [javelin.store :as store]
+            [javelin.subscription-cache :as cache]
+            [javelin.filter.cache :as policy-cache]
+            [javelin.listener-scheduler :as scheduler]
+            [javelin.subscription-pull :as tree]))
+
+;; Independent many-valued leaves multiply support without materializing the
+;; product. Subsequent edits use the same distinct basis and retain old state.
+(d/with-conn [conn (d/create-conn nil
+                    {:item/a {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}
+                     :item/b {:db/valueType :db.type/long :db/cardinality :db.cardinality/many}})]
+  (d/transact! conn (vec (concat (map (fn [n] [:db/add 1 :item/a n]) (range 300))
+                                (map (fn [n] [:db/add 1 :item/b n]) (range 300)))))
+  (store/track-summaries! conn)
+  (let [db (d/db conn)
+        form '[:find ?e :where [?e :item/a ?a] [?e :item/b ?b]]
+        before (maintenance/prepare db form [])]
+    (assert (= :factorized (:builder before)))
+    (assert (= {[1] 90000} (:support before)))
+    (d/transact! conn [[:db/add 1 :item/a 300]])
+    (let [after (d/db conn)
+          next (maintenance/advance-summary-with-deltas before after (store/change-summary db after))]
+      (assert (= true (get-in next [:work :factorized?])))
+      (assert (= {[1] 90300} (:support next)))
+      (assert (= #{[1]} (:result next)))
+      (assert (= {:added #{} :removed #{}} (:result-delta next)))
+      (assert (= {[1] 90000} (:support before))))))
+
+;; Summary leases never retain exact values and are idempotently released.
+(d/with-conn [conn (d/create-conn nil {:x {:db/valueType :db.type/long}})]
+  (d/transact! conn [[:db/add 1 :x 1]])
+  (let [rev (:revision (d/db conn))
+        sub (d/subscribe '[:find ?e :where [?e :x ?v]] conn)]
+    (assert (= 1 (:summary-readers (store/change-status (d/db conn) rev))))
+    (d/transact! conn [[:db/add 1 :x 2]])
+    (assert (zero? (:bytes (store/change-status (d/db conn) rev))))
+    (d/close sub)
+    (d/close sub)
+    (assert (zero? (:summary-readers (store/change-status (d/db conn) rev))))))
+
+;; Idle commits mark a coverage gap. A new lease cannot reconstruct the
+;; missed revision, and both policy handles and connection close release it.
+(let [c (d/create-conn nil {:x {:db/valueType :db.type/long}})]
+  (d/transact! c [[:db/add 1 :x 1]])
+  (let [idle (d/db c)
+        lease (store/track-summaries! c)]
+    (d/transact! c [[:db/add 1 :x 2]])
+    (assert (= #{1} (store/changed-rows (d/db c) (:revision idle))))
+    (lease)
+    (assert (= #{1} (store/changed-rows (d/db c) (:revision idle))))
+    (d/transact! c [[:db/add 1 :x 3]])
+    (assert (nil? (store/changed-rows (d/db c) (:revision idle))))
+    (let [again (store/track-summaries! c)
+          snap (d/db c)
+          live (d/filter c {:principal 1})
+          legacy (auth/bind (auth/protect c) :reader (fn [_] {:all? true}))]
+      (assert (= 3 (:summary-readers (store/change-status snap (:revision idle)))))
+      (d/transact! c [[:db/add 1 :x 4]])
+      (assert (= #{1} (store/changed-rows (d/db c) (:revision snap))))
+      (assert (nil? (store/changed-rows (d/db c) (:revision idle))))
+      (d/close live)
+      (d/close legacy)
+      (assert (= 1 (:summary-readers (store/change-status (d/db c) (:revision snap)))))
+      (let [last-db (d/db c)]
+        (d/close c)
+        (assert (zero? (:summary-readers (store/change-status last-db (:revision snap)))))
+        (again)))))
+
+;; An oversized cache entry is never retained.
+(let [c (cache/create) release (cache/acquire! c)
+      large {:count 1000000}]
+  (cache/remember! c 1 large :large {:result #{[1]}})
+  (assert (nil? (cache/lookup c 1 large :large)))
+  (cache/remember! c 1 {:count 1} :small {:result #{[1]}})
+  (assert (pos? (:weight (cache/resource-status c))))
+  (release)
+  (assert (zero? (:weight (cache/resource-status c)))))
+
+;; Large scalar results must not bypass the entry budget when the source
+;; contains only a few facts.
+(let [c (cache/create) release (cache/acquire! c)
+      view {:count 1}
+      large (loop [s "x" n 20] (if (zero? n) s (recur (str s s) (dec n))))]
+  (cache/remember! c 1 view :large {:result large})
+  (assert (nil? (cache/lookup c 1 view :large)))
+  (assert (zero? (:weight (cache/resource-status c))))
+  (release))
+
+;; Attribute routing uses the same checked dependencies as nested pulls.
+;; Wait for the scheduler to drain each generation before checking call counts.
+(defn- await-idle! [pool generation]
+  (loop [tries 2000]
+    (let [s @(:state pool)]
+      (if (and (>= (:generation s) generation) (empty? (:ready s)) (empty? (:running s)))
+        true
+        (do (assert (pos? tries) "Scheduler did not drain")
+            (cpp/usleep 10000)
+            (recur (dec tries)))))))
+
+(let [schema {:post/owner {:db/valueType :db.type/ref}
+              :person/name {:db/valueType :db.type/string}}
+      deps (tree/dependencies schema [:post/title])]
+  ;; The real nested selector includes both the reference and leaf attribute.
+  (assert (nil? deps)))
+
+(let [signal (atom (promise))
+      summary (atom {:cursor 0 :attributes nil})
+      pool (scheduler/create #(deref signal)
+             (fn [cursor] (if (nil? cursor) {:cursor 0} @summary)) (fn [] (deliver @signal true)))
+      calls (atom {:nested 0 :other 0 :wild 0})
+      schema {:post/owner {:db/valueType :db.type/ref}
+              :person/name {:db/valueType :db.type/string}}
+      deps (set (keys (tree/dependencies schema [{:post/owner [:person/name]}])))
+      stop-nested (scheduler/enroll! pool #(swap! calls update :nested inc) deps)
+      stop-other (scheduler/enroll! pool #(swap! calls update :other inc) #{:other/value})
+      stop-wild (scheduler/enroll! pool #(swap! calls update :wild inc) nil)]
+  (assert (= #{:post/owner :person/name} deps))
+  (scheduler/start! pool)
+  (await-idle! pool 0)
+  (assert (= {:nested 1 :other 1 :wild 1} @calls))
+  (let [old @signal]
+    (reset! summary {:cursor 1 :attributes #{:person/name}})
+    (reset! signal (promise))
+    (deliver old true))
+  (await-idle! pool 1)
+  (assert (= {:nested 2 :other 1 :wild 2} @calls))
+  (let [old @signal]
+    (reset! summary {:cursor 2 :attributes nil})
+    (reset! signal (promise))
+    (deliver old true))
+  (await-idle! pool 2)
+  (assert (= {:nested 3 :other 2 :wild 3} @calls))
+  (stop-nested) (stop-other) (stop-wild)
+  (assert (scheduler/closed? pool)))
+
+;; Admission is bounded by both entry and total weight, and close clears it.
+(let [c (cache/create) release (cache/acquire! c)
+      view {:count 100000}]
+  (doseq [k [:a :b :c]] (cache/remember! c 1 view k {:result #{}}))
+  (assert (nil? (cache/lookup c 1 view :a)))
+  (assert (some? (cache/lookup c 1 view :b)))
+  (assert (<= (:weight (cache/resource-status c)) 1048576))
+  (cache/close! c)
+  (release)
+  (assert (zero? (:weight (cache/resource-status c)))))
+
+(let [c (policy-cache/create)]
+  (policy-cache/acquire! c)
+  (doseq [k [[1 :a] [1 :b] [1 :c]]]
+    (policy-cache/remember! c k {:view {:count 100000}}))
+  (assert (nil? (policy-cache/lookup c [1 :a])))
+  (assert (some? (policy-cache/lookup c [1 :b])))
+  (assert (<= (:weight (policy-cache/resource-status c)) 1048576))
+  (policy-cache/remember! c [1 :huge] {:view {:count 1000000}})
+  (assert (nil? (policy-cache/lookup c [1 :huge])))
+  (policy-cache/close! c)
+  (assert (zero? (:weight (policy-cache/resource-status c)))))
+
+(println :subscription-resources-passed)

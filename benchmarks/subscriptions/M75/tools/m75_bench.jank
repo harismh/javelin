@@ -1,0 +1,51 @@
+(ns m75-bench
+  "Grouped count/sum/min and scalar distinct/sum maintenance."
+  (:require [m73-bench :as bench]))
+
+(def schema {:user/id {:db/valueType :db.type/string :db/unique :db.unique/identity}
+             :user/group {:db/valueType :db.type/long}
+             :agg/group {:db/valueType :db.type/long}
+             :agg/value {:db/valueType :db.type/long}
+             :agg/scope {:db/valueType :db.type/long}})
+(def scoped-schema
+  (assoc schema :db/policies
+    '{:group {:read [?e :agg/group ?v] :in [$ ?u] :where [[?u :user/group ?g] [?e :agg/scope ?g]]}
+      :value {:read [?e :agg/value ?v] :in [$ ?u] :where [[?u :user/group ?g] [?e :agg/scope ?g]]}}))
+
+(defn model [n]
+  (into {1 {:user/id "a" :user/group 1}}
+        (map (fn [i] [(+ 10000 i) {:agg/group (mod i 32) :agg/value (mod i 128) :agg/scope 1}])) (range n)))
+
+(defn values [model]
+  (keep (fn [[_ a]] (when (contains? a :agg/value) (:agg/value a))) model))
+
+(defn answer [kind model]
+  (case kind
+    (:grouped :grouped-min) (into [] (map (fn [[g vs]] (if (= kind :grouped-min) [g (apply min vs)] [g (count vs) (reduce + 0 vs)])))
+                   (sort-by first (reduce (fn [out [_ a]]
+                             (if (and (contains? a :agg/group) (contains? a :agg/value))
+                               (update out (:agg/group a) (fnil conj []) (:agg/value a)) out)) {} model)))
+    :distinct (let [vs (set (values model))] (when (seq vs) (count vs)))
+    :sum (let [vs (values model)] (when (seq vs) (reduce + 0 vs)))))
+
+(defn step [model n i]
+  (let [cycle (quot i 6) v (+ 100000 (* cycle 100000))]
+    (case (mod i 6)
+      0 [:new-min [[:db/add 10000 :agg/value (- v)]]]
+      1 [:duplicate-value [[:db/add 10000 :agg/value 1]]]
+      2 [:group-move [[:db/add 10000 :agg/group (if (= 0 (get-in model [10000 :agg/group])) 1 0)]]]
+      3 [:retract [[:db/retract 10000 :agg/value (get-in model [10000 :agg/value])]]]
+      4 [:restore [[:db/add 10000 :agg/value 0]]]
+      5 [:dense (mapv (fn [j] [:db/add (+ 10000 j) :agg/value (+ v (mod j 128))]) (range n))])))
+
+(defn -main [shape mode n warmup cycles protocol]
+  (let [kind (keyword shape) n (parse-long n) filtered? (contains? #{:grouped :grouped-min} kind)]
+    (bench/study! {:kind kind :mode (keyword mode) :n n :warmup (parse-long warmup)
+                   :cycles (parse-long cycles) :protocol (keyword protocol) :filtered? filtered?
+                   :phase-count 6 :form (case kind
+                     :grouped-min '[:find ?g (min ?v) :with ?e :where [?e :agg/group ?g] [?e :agg/value ?v] :order-by ?g]
+                     :grouped '[:find ?g (count ?v) (sum ?v) :with ?e :where [?e :agg/group ?g] [?e :agg/value ?v] :order-by ?g]
+                     :distinct '[:find (count-distinct ?v) . :where [?e :agg/value ?v]]
+                     :sum '[:find (sum ?v) . :with ?e :where [?e :agg/value ?v]])
+                   :inputs [] :expected (partial answer kind) :step-fn step}
+                  (if filtered? scoped-schema schema) (model n))))

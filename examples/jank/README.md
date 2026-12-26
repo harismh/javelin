@@ -154,6 +154,41 @@ identity check closes a [filtered subscription](#authorized-reads).
   a change. For a collection returned as a vector, use `:order-by` to
   make the order predictable between refreshes.
 
+#### Following totals by customer
+
+An order for 42 and a second order for 42 should contribute 84. Use
+`:with ?order` to count each sale once, including when the amounts are
+equal. The same query works with `d/q` and `d/subscribe`.
+This example groups by name. Include `?customer` in `:find` if two
+customers can share a name.
+
+```clojure
+(def customer-totals
+  '[:find ?name (count ?total) (sum ?total)
+    :with ?order
+    :where [?order :order/customer ?customer]
+           [?customer :customer/name ?name]
+           [?order :order/total ?total]
+    :order-by ?name])
+
+(d/with-conn [c (d/create-conn nil schema)]
+  (d/transact! c [{:db/id 1 :customer/name "Jo"}
+                  {:db/id 2 :order/customer 1 :order/total 42}
+                  {:db/id 3 :order/customer 1 :order/total 42}])
+  (let [totals (d/subscribe customer-totals c)]
+    (assert (= [["Jo" 2 84]] @totals))
+    (d/transact! c [[:db/add 3 :order/total 50]])
+    (assert (= [["Jo" 2 92]] (:result (d/refresh! totals))
+               (d/q customer-totals (d/db c))))))
+```
+
+Javelin can [maintain groups](../../doc/adr/0088-subscription-aggregates.md)
+when a sale moves or its amount changes. If the change affects much of
+the report, it can [rebuild the groups](../../doc/adr/0089-maintenance-budget.md).
+You get the complete report either way.
+
+#### Following a customer card
+
 To follow an entity and its incoming references, put `pull` in the
 query. For example, a change to order 2 changes Jo’s card even though
 the customer record stays the same.
@@ -244,6 +279,8 @@ Two subscriptions to the same query with the same inputs on one
 connection can [share an immutable answer](../../doc/adr/0079-shared-subscriptions.md).
 If one reader saw 50 and another last saw 42, a refresh to 60 reports
 different removals. Closing one leaves the other free to keep reading.
+An oversized entry can [skip the shared cache](../../doc/adr/0092-subscription-resources.md).
+Each reader still holds its own last answer until refresh or close.
 
 Use one local primary connection or a [live policy filter](#authorized-reads).
 Use ordinary queries for fixed snapshots, transactions and remote sources.
@@ -281,6 +318,10 @@ second reader.
 Each local store shares [four background workers](../../doc/adr/0084-listener-scheduling.md)
 across its listeners. A listener runs one callback at a time. Keep
 callbacks short. If all four block, further deliveries wait for a slot.
+The scheduler can [skip unrelated changes](../../doc/adr/0090-listener-dependencies.md)
+for a query with known dependencies. A policy change can affect a
+filtered reader even if the application data stays the same, so every
+local write can trigger an access check for that reader.
 
 If the callback is busy while the total changes from 60 to 65 to 70,
 its next report can go straight from 60 to 70. A callback can transact
@@ -385,8 +426,11 @@ the worker discards the stale result and checks her access again.
 Losing all grants can yield an empty answer. Losing the bound identity
 closes the subscription. Closing the live filter cancels pending work.
 
-Live reads use a single local database with in-memory row indexes.
-The data can live on disk. Keep a live handle across repeated reads
+Live reads use a single local database with in-memory indexes. Both
+ordinary and [paged row snapshots](../../doc/adr/0091-paged-subscriptions.md)
+support filtered subscriptions. For paged rows use
+`(d/create-conn path schema {:snapshot-storage :disk})`. The selected
+facts and current answer still take memory. Keep a handle across reads
 and close it when the session ends. Two readers can [share the visible
 indexes](../../doc/adr/0061-policy-reuse.md) on one connection when
 Javelin can verify that their permissions match. Each reader still
@@ -395,10 +439,11 @@ for policy syntax, supported sources and limits.
 
 If several transactions commit between reads, Javelin can [refresh
 affected rows together](../../doc/adr/0063-committed-changes.md).
-The store remembers at most 32 revisions. A large edit can shorten
-that window. When the history is incomplete or a policy change can
-affect other rows, the reader rebuilds its selection at the requested
-revision. A fixed snapshot keeps its original facts in either case.
+The store records summaries for at most 32 revisions while a reader
+needs them. A large edit can shorten that window. When a summary is
+missing or a policy change can affect other rows, the reader rebuilds
+its selection at the requested revision. A fixed snapshot keeps its
+original facts in either case.
 
 #### Tenant access
 

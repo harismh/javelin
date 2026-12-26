@@ -1,6 +1,11 @@
 # ADR-0075 · Refresh a subscribed query on demand
 
-**Experiment · [M62](../../ROADMAP.md#m62-pull-based-subscriptions)** · [Decision records](README.md)
+**Accepted interface · [M62](../../ROADMAP.md#m62-pull-based-subscriptions)** · [Decision records](README.md)
+
+The [current contract](README.md#accepted-interfaces) covers manual
+refresh, the last immutable result and a private cursor per reader.
+The [change tracking strategy](0092-subscription-resources.md) and
+[aggregate plans](0088-subscription-aggregates.md) have since evolved.
 
 ## What should a screen show after three writes?
 

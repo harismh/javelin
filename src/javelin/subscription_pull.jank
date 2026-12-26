@@ -1,7 +1,8 @@
 (ns javelin.subscription-pull
   "Immutable, indexed pull trees for a single subscription root."
   (:require [clojure.set :as set]
-            [javelin.pull :as pull]))
+            [javelin.pull :as pull]
+            [javelin.query :as query]))
 
 (def ^:private max-edge-edits 64)
 
@@ -40,10 +41,26 @@
                 [(update node :flat conj attr) routes])))))
       [{:flat [] :children {}} routes] pairs)))
 
+(defn dependencies
+  "Return the dependency routes from the same checked tree used for patching.
+   Unsupported selectors may use the general projection dependency walker."
+  [schema pattern]
+  (try
+    (let [[_ routes] (compile-node schema pattern [] {})]
+      (reduce-kv
+        (fn [out a paths]
+          (assoc out a
+            (into #{} (map (fn [[path _ direction]]
+                             [(mapv (fn [[_ a d]] [d a]) path) direction]))
+                  paths)))
+        {} routes))
+    (catch cpp/jank.runtime.object_ref e
+      (if (::decline (ex-data e)) nil (throw e)))))
+
 (defn- child-ids [db eid {:keys [attr direction]}]
   (if (= direction :reverse)
     (get-in db [:ave attr eid] #{})
-    (get-in db [:entities eid attr] #{})))
+    (get (query/row db eid) attr #{})))
 
 (defn- lower-bound [ids id]
   (loop [lo 0 hi (count ids)]
@@ -190,7 +207,7 @@
       (fn [out id]
         (let [was? (has-id? ids id)
               now? (if (= :reverse (:direction spec))
-                     (contains? (get-in db [:entities id a] #{}) eid)
+                     (contains? (get (query/row db id) a #{}) eid)
                      (contains? (child-ids db eid spec) id))]
           (if (= was? now?) out (bounded-conj out [id now?]))))
       [] candidates)))
@@ -270,7 +287,7 @@
     (let [[attr a direction] (first steps)
           parents (if (= direction :forward)
                     (get-in db [:ave a id] #{})
-                    (get-in db [:entities id a] #{}))]
+                    (get (query/row db id) a #{}))]
       (reduce (fn [out parent]
                 (into out (walk-paths db root (rest steps) parent
                                       (cons [attr id] suffix) budget)))
@@ -297,8 +314,8 @@
                       (reduce
                         (fn [out [path attr direction]]
                           (let [targets (if (= direction :reverse)
-                                          (set/union (get-in before [:entities e a] #{})
-                                                     (get-in db [:entities e a] #{}))
+                                          (set/union (get (query/row before e) a #{})
+                                                     (get (query/row db e) a #{}))
                                           [e])]
                             (reduce
                               (fn [out target]

@@ -4,6 +4,10 @@
 
 ## One answer, two refresh reports
 
+Since this experiment, [filtered reports](0086-filtered-reports.md)
+can also maintain visible matches. [M79](0092-subscription-resources.md)
+adds a size limit to the entry limit described below.
+
 An order total changes from 42 to 50 and back to 42. A dashboard
 refreshes after each edit. A second dashboard misses the first edit.
 Both now show 42, but only the first should report a change.
